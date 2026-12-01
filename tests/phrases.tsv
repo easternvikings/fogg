@@ -1,0 +1,93 @@
+# What the model should do with each phrase. Run tests/eval to score it.
+# Columns, separated by a tab: expected route(s) | focused window | what was heard
+# Several acceptable routes are separated by "|". A window of "-" means a plain terminal.
+# Add the phrases you actually say, especially ones fogg got wrong (see `fogg log`).
+
+# --- talking to fogg: it answers, and never types what was said, in any window
+answer	com.t3tools.T3Code | myproject / main	Cool beans! What do we have here?
+answer	-	hello there
+answer	-	what can you do
+answer	-	what time is it
+answer	-	I think we should move the meeting to Thursday because Alex is away
+answer	com.t3tools.T3Code | myproject	can you search the codebase for where the token is checked
+answer|agent	com.t3tools.T3Code | myproject	open the config file and change the timeout to thirty seconds
+answer	org.omarchy.agent | claude	what does this function do
+answer	chromium | Inbox - Mail	hi Alex comma could you send me the invoice for October
+answer	-	the volume of data we process has doubled since last year
+answer	-	remind me why we decided to close the window on this deal
+answer	-	bonjour comment ca va
+answer	-	testing one two three
+answer	com.t3tools.T3Code | myproject	Fog rolls in over the harbour before sunrise
+
+# --- commands
+web_search	-	search for flights to Berlin
+web_search	-	look up the weather in Munich tomorrow
+web_search|open_app	-	open the browser and search for flights to Berlin
+web_search	chromium | New Tab	google best mechanical keyboards
+open_app	-	open obsidian
+open_app	-	launch the calculator
+open_app	-	open whatsapp
+open_app	com.t3tools.T3Code | myproject	fogg open the file manager
+open_app	-	switch to t3 code
+open_url	-	go to github dot com
+open_url	-	open hacker news
+volume	-	turn the volume down
+volume	-	louder
+volume	-	mute the sound
+volume	com.t3tools.T3Code | myproject	Fog mute
+media	-	pause the music
+media	-	next song
+media	-	skip this track
+screenshot	-	take a screenshot
+screenshot	-	screenshot a region
+workspace	-	go to workspace three
+workspace	-	switch to desktop five
+window	-	close this window
+window	-	make this window full screen
+reminder	-	remind me in ten minutes to check the oven
+reminder	-	set a reminder for half an hour call Sam
+nightlight	-	turn on the night light
+lock	-	lock the computer
+lock	-	lock the screen
+dictation_language	-	switch dictation to Spanish
+dictation_language	-	switch to English dictation
+agent	-	ask claude to fix the failing test in the myproject repo
+agent	-	tell the agent to update my hyprland config so the gaps are smaller
+agent	chromium | New Tab	Fogg, have claude write a script that backs up my notes folder
+terminal	-	run git status in the terminal
+terminal	-	in a terminal show me the disk usage of my home folder
+terminal|answer	-	fogg how much disk space is free
+
+wake_word|stay	-	fogg stop listening
+wake_word	chromium | New Tab	go to sleep
+wake_word	-	turn off the wake word
+stay	-	fogg stay with me
+stay	chromium | New Tab	keep listening
+stay	-	that's all thanks
+stay	com.t3tools.T3Code | myproject	okay you can go now
+wake_word	-	start listening for your name again
+voice	-	speak aloud
+voice	-	be quiet
+voice	-	turn off your voice
+voice	chromium | New Tab	talk to me
+
+# --- multi-step & recent utterances
+volume|answer	chromium | YouTube - Chromium	set the volume to mute and then tell me the capital of Australia
+web_search	chromium | New Tab - Chromium	find how to set up Gemini Flash for T3 code
+agent|answer	chromium | DuckDuckGo - Chromium	I want you to find out how to set up Gemini Flash on T3 code and then go ahead and set it up
+
+# --- questions
+answer	-	how many kilometers is a marathon
+answer	-	what is fifteen percent of two hundred and forty
+answer	chromium | New Tab	what is the capital of Australia
+answer	-	Fog, how do you say thank you in Spanish
+
+# --- asking for something to be typed at the cursor
+type	chromium | Inbox - Mail	write a polite reply saying I can not come on Friday
+type	-	fogg type a commit message for fixing a typo in the readme
+type	com.t3tools.T3Code | myproject	type hello world
+
+# --- nothing
+ignore	-	never mind
+ignore|answer	-	uh
+ignore	-	cancel that

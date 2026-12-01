@@ -1,0 +1,221 @@
+"""Shared helpers for fogg's desktop UI modules (settings, onboarding, tray)."""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import tomllib
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FOGG_BIN = os.path.join(HERE, "fogg")
+THEME_COLORS_PATH = os.path.expanduser("~/.local/state/omarchy/current/theme/colors.toml")
+
+DEFAULT_THEME = {
+    "mode": "dark",
+    "accent": "#7aa2f7",
+    "background": "#1a1b26",
+    "dark_background": "#13141c",
+    "darker_background": "#0e0e14",
+    "lighter_background": "#24283b",
+    "foreground": "#a9b1d6",
+    "dark_foreground": "#565f89",
+    "bright_foreground": "#c0caf5",
+    "muted": "#414868",
+    "green": "#9ece6a",
+    "red": "#f7768e",
+}
+
+
+def load_fogg():
+    loader = importlib.machinery.SourceFileLoader("fogg_cli_mod", FOGG_BIN)
+    spec = importlib.util.spec_from_loader("fogg_cli_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def parse_hex_rgb(hex_color: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    s = str(hex_color or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+        except ValueError:
+            pass
+    return fallback
+
+
+def read_omarchy_theme(path: str = THEME_COLORS_PATH) -> dict[str, str]:
+    """Read Omarchy's active theme colors.toml, falling back to dark defaults."""
+    theme = dict(DEFAULT_THEME)
+    try:
+        with open(path, "rb") as f:
+            for k, v in tomllib.load(f).items():
+                if isinstance(v, str) and v.strip():
+                    theme[k] = v.strip()
+    except Exception:
+        pass
+    return theme
+
+
+def build_theme_css(theme: dict[str, str]) -> str:
+    """Build GTK 4 / Libadwaita CSS variables matching Omarchy's live theme."""
+    bg, dark_bg, card_bg = theme["background"], theme["dark_background"], theme["lighter_background"]
+    fg, dim_fg, accent, muted, green = (
+        theme["bright_foreground"], theme["dark_foreground"], theme["accent"], theme["muted"], theme["green"],
+    )
+    return f"""
+@define-color window_bg_color {bg};
+@define-color window_fg_color {fg};
+@define-color view_bg_color {bg};
+@define-color view_fg_color {fg};
+@define-color headerbar_bg_color {dark_bg};
+@define-color headerbar_fg_color {fg};
+@define-color sidebar_bg_color {dark_bg};
+@define-color sidebar_fg_color {fg};
+@define-color card_bg_color {card_bg};
+@define-color card_fg_color {fg};
+@define-color popover_bg_color {card_bg};
+@define-color popover_fg_color {fg};
+@define-color accent_bg_color {accent};
+@define-color accent_color {accent};
+@define-color accent_fg_color {dark_bg};
+window {{ background-color: {bg}; color: {fg}; }}
+.fogg-sidebar {{ background-color: {dark_bg}; border-right: 1px solid alpha({muted}, 0.45); }}
+.fogg-sidebar listview, .fogg-sidebar list {{ background-color: transparent; }}
+.fogg-sidebar row {{ border-radius: 8px; margin: 2px 8px; padding: 4px 8px; }}
+.fogg-sidebar row:selected {{ background-color: alpha({accent}, 0.22); color: {fg}; }}
+.fogg-brand-title {{ font-size: 16px; font-weight: 800; letter-spacing: 0.5px; }}
+.fogg-brand-sub {{ font-size: 11px; color: {dim_fg}; }}
+.fogg-speed-pill {{ background-color: alpha({accent}, 0.20); color: {accent}; border: 1px solid alpha({accent}, 0.45); border-radius: 999px; padding: 3px 12px; font-family: monospace; font-weight: 700; font-size: 14px; }}
+.fogg-value-pill {{ background-color: alpha({muted}, 0.35); color: {fg}; border-radius: 6px; padding: 2px 9px; font-family: monospace; font-size: 12px; }}
+.fogg-saved-badge {{ color: {green}; font-size: 12px; font-weight: 600; padding: 2px 8px; }}
+.fogg-preset-btn {{ padding: 3px 10px; min-height: 26px; font-family: monospace; font-size: 12px; }}
+.fogg-swatch {{ border-radius: 6px; border: 1px solid alpha({fg}, 0.28); min-width: 24px; min-height: 24px; }}
+"""
+
+
+def apply_gtk_theme(Adw, Gdk, Gtk, css_provider, extra_css_fn=None) -> dict[str, str]:
+    theme = read_omarchy_theme()
+    Adw.StyleManager.get_default().set_color_scheme(
+        Adw.ColorScheme.FORCE_LIGHT if theme.get("mode") == "light" else Adw.ColorScheme.FORCE_DARK
+    )
+    css = build_theme_css(theme) + (extra_css_fn(theme) if extra_css_fn else "")
+    css_provider.load_from_string(css)
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+    return theme
+
+
+def bind_close_shortcuts(window, Gdk, Gtk) -> None:
+    def _on_key(_ctrl, keyval, _keycode, state) -> bool:
+        if keyval == Gdk.KEY_Escape or (
+            (state & Gdk.ModifierType.CONTROL_MASK)
+            and keyval in (Gdk.KEY_q, Gdk.KEY_Q, Gdk.KEY_w, Gdk.KEY_W)
+        ):
+            window.close()
+            return True
+        return False
+
+    ctrl = Gtk.EventControllerKey()
+    ctrl.connect("key-pressed", _on_key)
+    window.add_controller(ctrl)
+
+
+def run_bg(argv: list[str]) -> None:
+    try:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def service_active(unit: str) -> bool:
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", "is-active", unit],
+            capture_output=True, text=True, timeout=1.5,
+        ).stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def open_url(url: str) -> None:
+    import shutil
+    browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
+    if browser:
+        run_bg([browser, url])
+
+
+def build_t3_action_argv(t3_status: dict) -> tuple[str, list[str]]:
+    """Build (kind, argv) for opening or installing T3 Code from the UI."""
+    import shlex
+    import shutil
+    if t3_status.get("installed"):
+        open_cmd = list(t3_status.get("open_command") or [])
+        if open_cmd:
+            return ("open", open_cmd)
+    install_cmd = list(t3_status.get("install_command") or [])
+    if install_cmd:
+        cmd_str = " ".join(shlex.quote(p) for p in install_cmd)
+        shell_body = (
+            f"echo 'Installing T3 Code (recommended fogg companion)...'; "
+            f"{cmd_str}; status=$?; echo ''; "
+            f"if [ $status -eq 0 ]; then echo 'T3 Code installed! Return to fogg and click Re-check.'; "
+            f"else echo 'Install exited with status '$status'. Visit https://t3.codes for other platforms.'; fi; "
+            f"read -rp 'Press Enter to close...'"
+        )
+        foot = shutil.which("foot")
+        if foot:
+            return ("install", [foot, "-T", "Install T3 Code", "--", "bash", "-c", shell_body])
+        omarchy_term = shutil.which("omarchy-launch-terminal")
+        if omarchy_term:
+            return ("install", [omarchy_term, "bash", "-c", shell_body])
+        xdg_term = shutil.which("xdg-terminal-exec")
+        if xdg_term:
+            return ("install", [xdg_term, "-e", "bash", "-c", shell_body])
+    browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
+    if browser:
+        return ("url", [browser, str(t3_status.get("url") or "https://t3.codes")])
+    return ("none", [])
+
+
+def format_t3_status_summary(t3_status: dict) -> dict[str, str]:
+    """Format T3 Code detection state for Setup Wizard and Settings rows."""
+    installed = bool(t3_status.get("installed"))
+    running = bool(t3_status.get("running"))
+    cli_path = str(t3_status.get("cli_path") or "")
+    fb_term = str(t3_status.get("fallback_terminal") or "")
+    fb_agent = str(t3_status.get("fallback_agent") or "")
+    fb_desc = (fb_term + (f" + {fb_agent}" if fb_agent else "")) if fb_term else "local terminal"
+    install_hint = str(t3_status.get("install_hint") or t3_status.get("url") or "https://t3.codes")
+    if installed and running:
+        return {
+            "title": "T3 Code",
+            "subtitle": f"Installed & running ({cli_path or 'desktop app'}) · ready for background voice self-upgrades",
+            "badge": "Ready",
+            "badge_ok": "1",
+            "action_label": "Open T3 Code",
+        }
+    if installed:
+        return {
+            "title": "T3 Code",
+            "subtitle": f"Installed ({cli_path or 'desktop app'}) · launch for background self-upgrades (falls back to {fb_desc} when closed)",
+            "badge": "Installed",
+            "badge_ok": "1",
+            "action_label": "Open T3 Code",
+        }
+    return {
+        "title": "T3 Code (Recommended)",
+        "subtitle": f"Not installed · install via `{install_hint}` for background threaded upgrades (without it, fogg falls back to {fb_desc})",
+        "badge": "Optional",
+        "badge_ok": "",
+        "action_label": "Install T3 Code" if t3_status.get("install_command") else "Get T3 Code",
+    }

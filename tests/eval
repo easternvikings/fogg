@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Score the model on tests/phrases.tsv: does each phrase take the route it should?
+
+    tests/eval            every phrase, misses listed at the end
+    tests/eval -v         also show the arguments the model filled in
+    tests/eval volume     only phrases whose expected route contains "volume"
+
+Nothing is carried out: this only asks the model. Uses the same config fogg
+does, so with Claude as the model every phrase is one small request on your
+Claude account. Times are for a model that is ready, as it is when you speak:
+fogg starts Claude the moment the key goes down.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+loader = importlib.machinery.SourceFileLoader("fogg", os.path.join(here, "fogg"))
+fogg = importlib.util.module_from_spec(importlib.util.spec_from_loader("fogg", loader))
+loader.exec_module(fogg)
+
+verbose = "-v" in sys.argv[1:]
+override_provider = None
+override_model = None
+only, it = [], iter(sys.argv[1:])
+for a in it:
+    if a in ("-p", "--provider"):
+        override_provider = next(it, None)
+    elif a in ("-m", "--model"):
+        override_model = next(it, None)
+    elif not a.startswith("-"):
+        only.append(a)
+
+cfg = fogg.load_config()
+if override_provider:
+    cfg.setdefault("model", {})["provider"] = fogg.normalize_provider(override_provider)
+prov = fogg.provider_of(cfg)
+if override_model:
+    cfg.setdefault("model", {}).setdefault(prov, {})["model"] = override_model
+routes = fogg.routes_of(cfg)
+which = fogg.model_client(cfg).describe()
+print(f"config: {cfg['_path']}\nmodel:  {which}\n")
+
+rows = []
+with open(os.path.join(here, "tests", "phrases.tsv"), encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line.strip() or line.startswith("#"):
+            continue
+        want, window, heard = line.split("\t", 2)
+        if only and not any(o in want for o in only):
+            continue
+        cls, _, title = window.partition(" | ")
+        win = {"class": "foot", "title": "user@host:~"} if window.strip() == "-" else {"class": cls, "title": title}
+        rows.append((want.split("|"), win, heard))
+
+cloud_parallel = fogg.provider_of(cfg) != "local" and not fogg._providers().is_local_endpoint(
+    fogg.provider_settings(cfg).get("endpoint", "")
+)
+
+
+def ask(row):
+    want, win, heard = row
+    # Claude gets the head start it has while someone is speaking; a local
+    # server is asked one phrase at a time, as it answers them.
+    brain = fogg.ready_brain(cfg, routes, settle=1.5)
+    try:
+        return fogg.decide(cfg, routes, heard, win, brain)
+    finally:
+        if brain:
+            brain.close(wait=True)
+
+
+from concurrent.futures import ThreadPoolExecutor
+
+with ThreadPoolExecutor(max_workers=6 if cloud_parallel else 1) as pool:
+    answers = list(pool.map(ask, rows))
+
+misses, times, problems = [], [], 0
+for (want, win, heard), (calls, facts) in zip(rows, answers):
+    if facts.get("model_error"):
+        sys.exit(f"The model cannot be reached: {facts['model_error']}")
+    times.append(facts["model_ms"])
+    got = [name for name, _ in calls]
+    good = bool(got) and not facts.get("fallback") and all(g in want for g in got)
+    # Would the arguments pass fogg's own checks?
+    arg_note = ""
+    for name, args in calls:
+        try:
+            fogg.resolve_args(routes[name], args)
+        except fogg.Problem as e:
+            good, arg_note = False, f"  !! {e}"
+            problems += 1
+    mark = "ok  " if good else "MISS"
+    shown = ", ".join(n + (" " + json.dumps(a, ensure_ascii=False) if verbose or not good else "")
+                      for n, a in calls)
+    if facts.get("fallback"):
+        shown += f"  (no usable reply: {facts.get('model_said', '')!r})"
+    print(f"{mark} {facts['model_ms']:5} ms  {heard[:58]:58} -> {shown}{arg_note}")
+    if not good:
+        misses.append((heard, "|".join(want), shown))
+
+times.sort()
+print(f"\n{len(rows) - len(misses)} of {len(rows)} as expected. "
+      f"Decision time: median {times[len(times) // 2]} ms, slowest {times[-1]} ms.")
+if misses:
+    print("\nMisses (expected -> got):")
+    for heard, want, got in misses:
+        print(f"  \"{heard}\"\n      {want} -> {got}")
+sys.exit(1 if misses else 0)
