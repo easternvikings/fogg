@@ -4261,7 +4261,8 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
                 "window": {"class": "com.t3tools.T3Code", "title": "Work"},
                 "did": [{"route": "answer", "args": {"text": "I can't see logs from here."}}],
             }) + "\n")
-        cfg = {"self_improve": {"enabled": True, "repo": "/tmp/fake-fogg", "t3_command": ["/usr/bin/t3"],
+        cfg = {"self_improve": {"enabled": True, "repo": "/tmp/fake-fogg", "live_dir": "/tmp/fake-fogg-live",
+                                "t3_command": ["/usr/bin/t3"],
                                 "thread_mode": "persistent", "thread_title": "fogg · Self-Evolution"}}
 
         # Default prompt is minimal: clean task + 1-line fogg announce reminder, no dialogue-log bloat or boilerplate.
@@ -4343,7 +4344,8 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
         self.assertIn("fogg announce", start_call)
 
     def test_evolve_recovers_model_from_archived_thread_and_cached_metadata(self):
-        cfg = {"self_improve": {"enabled": True, "repo": "/tmp/fake-fogg", "t3_command": ["/usr/bin/t3"],
+        cfg = {"self_improve": {"enabled": True, "repo": "/tmp/fake-fogg", "live_dir": "/tmp/fake-fogg-live",
+                                "t3_command": ["/usr/bin/t3"],
                                 "thread_mode": "persistent", "thread_title": "fogg · Self-Evolution"}}
         # Reproduce archived persistent thread with no cached provider/model and no active threads in repo.
         fogg._evolve_save_thread({
@@ -4416,7 +4418,8 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
         self.assertFalse(fogg._wants_new_evolve_thread("Make it faster", "Raise speed", explicit="no"))
         self.assertFalse(fogg._wants_new_evolve_thread("Keep this in the same thread", "Same thread"))
 
-        cfg = {"self_improve": {"enabled": True, "repo": "/tmp/fake-fogg", "t3_command": ["/usr/bin/t3"],
+        cfg = {"self_improve": {"enabled": True, "repo": "/tmp/fake-fogg", "live_dir": "/tmp/fake-fogg-live",
+                                "t3_command": ["/usr/bin/t3"],
                                 "thread_mode": "persistent", "thread_title": "fogg · Self-Evolution"}}
         fogg._evolve_save_thread({
             "thread_id": "mcp:existing-1",
@@ -8528,6 +8531,96 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
         )
         self.assertEqual(hushes_off, [])
         self.assertEqual(handled_off, [])
+
+        # 6) Garbled AEC echo (non-matching Whisper output like "Park." / "My dog.")
+        #    that stops as soon as fogg pauses playback is rejected as echo without
+        #    triggering a self-interruption loop, raises the adaptive echo floor so
+        #    a repeat echo at the same level doesn't even pause TTS again, and still
+        #    lets a louder real speaker barge in cleanly.
+        audio_garbled_echo_then_human = (
+            tone_frames(6, 2)
+            + tone_frames(8, 200)   # 1st echo burst -> pauses, vanishes immediately -> hush='go', learns echo floor
+            + tone_frames(18, 2)
+            + tone_frames(12, 200)  # 2nd echo burst at same level -> ignored completely (no pause!)
+            + tone_frames(12, 2)
+            + tone_frames(20, 500)  # real human louder than echo floor, keeps talking past pause -> hush='stop'
+            + tone_frames(20, 2)
+        )
+        _, hushes_ge, handled_ge, _ = run_scenario(
+            {}, f"{pid} answer\nBarge-in stops me whenever it hears speech or noise over my voice.",
+            audio_garbled_echo_then_human,
+            ["Stop that now.", "Stop that now."],
+        )
+        self.assertEqual(hushes_ge, ["pause", "go", "pause", "stop"])
+        self.assertEqual(handled_ge, ["Stop that now."])
+
+        # 7) Short reply finishing naturally while hushed from echo (loud_after_pause == 0)
+        #    must NOT promote the captured echo into phase='awake' or trigger handle().
+        orig_write = fogg.write
+        hush_short = []
+        handled_short = []
+        short_frames = [0]
+
+        def short_spy_write(name, text=""):
+            if name == "hush":
+                hush_short.append(str(text))
+                if str(text) == "pause":
+                    # Simulate short TTS clip finishing right after pause fires.
+                    fogg.remove("speaking")
+            return orig_write(name, text)
+
+        audio_short_echo = (
+            tone_frames(6, 2)
+            + tone_frames(8, 200)   # triggers hush='pause', then speaking exits immediately
+            + tone_frames(30, 2)    # quiet after TTS ends
+        )
+        fake_src_short = mock.MagicMock()
+        fake_src_short.stdout = io.BytesIO(audio_short_echo)
+        fake_src_short.poll.return_value = None
+        cfg_short = {
+            "wake": {
+                "words": ["fogg", "fog"],
+                "language": "en",
+                "device": fogg.AEC_SOURCE,
+                "loudness": 2.0,
+                "min_level": 0.0003,
+                "check_s": 0.65,
+                "pause_s": 0.3,
+                "unfinished_s": 0.0,
+                "converse_s": 0,
+                "ask_s": 0,
+                "barge_in": "auto",
+                "barge_x": 1.8,
+                "url": "http://127.0.0.1:1/inference",
+            },
+            "subtitles": {"enabled": True, "max_chars": 280, "interval_ms": 500, "min_audio_ms": 500},
+            "speech": {"stream": False},
+            "overlay": {"show_heard": True, "done_ms": 300},
+            "voice": {"enabled": False},
+            "sounds": {"enabled": False},
+            "audio": {"pause_other": False},
+        }
+        with mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "STATE_DIR", state_dir), \
+             mock.patch.object(fogg, "SOCK", sock_path), \
+             mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:1/inference"), \
+             mock.patch.object(fogg, "whisper_text", return_value="All right."), \
+             mock.patch.object(fogg, "handle", side_effect=lambda *a, **k: handled_short.append(a[1])), \
+             mock.patch.object(fogg, "ready_brain", return_value=None), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "audio_hold"), \
+             mock.patch.object(fogg, "audio_release"), \
+             mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+             mock.patch.object(fogg, "audio_will_resume_mpris", return_value=False), \
+             mock.patch.object(fogg, "write", side_effect=short_spy_write), \
+             mock.patch("subprocess.Popen", return_value=fake_src_short):
+            orig_write("speaking", f"{pid} answer\nAnytime.")
+            fogg.remove("hush")
+            fogg.cmd_listen(cfg_short, [])
+            fogg.remove("speaking")
+            fogg.remove("hush")
+        self.assertEqual(hush_short, ["pause"])
+        self.assertEqual(handled_short, [])
 
 
 class TestCopyFoggReplies(unittest.TestCase):

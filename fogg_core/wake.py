@@ -165,7 +165,7 @@ def wake_settings(cfg):
         "pause_s": float(w.get("pause_s", 0.6)),
         "unfinished_s": float(w.get("unfinished_s", 1.6)),
         "barge_in": _barge_in_active(cfg, device),
-        "barge_x": float(w.get("barge_x", 1.8)),
+        "barge_x": float(w.get("barge_x", 2.8)),
         "follow_s": float(w.get("follow_s", 6)),
         "converse_s": float(w.get("converse_s", 10)),
         "ask_s": float(w.get("ask_s", 10)),
@@ -1176,9 +1176,11 @@ def cmd_listen(cfg, argv):
         # A voice playing through fogg: whose (a process id), its kind
         # ('answer' vs external 'recording'), and any speech the user makes over it.
         voice, voice_kind, hushed, false_stops, deaf_until = "", "", False, 0, 0
-        over = collections.deque(maxlen=7)
+        over = collections.deque(maxlen=8)
+        over_levels = collections.deque(maxlen=8)
         seg_over, quiet_over = bytearray(), 0
-        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+        over_check_s, hush_frames, loud_after_pause, voice_frames = w["check_s"], 0, 0, 0
+        voice_echo_floor, barge_trigger_peak = 0.0, 0.0
 
         def _cfg_mtime():
             try:
@@ -1189,7 +1191,7 @@ def cmd_listen(cfg, argv):
         cfg_mtime = _cfg_mtime()
 
         def sync_live_wake():
-            nonlocal cfg_mtime
+            nonlocal cfg_mtime, voice_echo_floor
             mt = _cfg_mtime()
             reloaded = False
             if mt and mt != cfg_mtime:
@@ -1210,6 +1212,7 @@ def cmd_listen(cfg, argv):
             if "unfinished_s" in wc:
                 w["unfinished_s"] = float(wc["unfinished_s"])
             if reloaded:
+                voice_echo_floor = 0.0
                 base_h = str(wc.get("hint") or "").strip() or default_wake_hint(w["words"])
                 w["hint"] = build_stt_hint(state["cfg"], base_h)
 
@@ -1333,7 +1336,7 @@ def cmd_listen(cfg, argv):
                 who = sp_pid if (sp_alive and read("hush") != "stop") else ""
                 if who != voice:
                     if voice and not who:
-                        if hushed and (voice_kind in ("answer", "guide") or turn is not None or staying()):
+                        if hushed and loud_after_pause >= 3 and (voice_kind in ("answer", "guide") or turn is not None or staying()):
                             # Fogg finished speaking right as the user began talking over it:
                             # keep the captured audio and transition seamlessly to listening.
                             remove("hush")
@@ -1341,6 +1344,10 @@ def cmd_listen(cfg, argv):
                             remove("followup_handoff.json")
                             write("awake", str(os.getpid()))
                             voice, voice_kind, hushed, turn = "", "", False, None
+                            over_check_s, hush_frames, loud_after_pause, voice_frames = w["check_s"], 0, 0, 0
+                            barge_trigger_peak = 0.0
+                            over.clear()
+                            over_levels.clear()
                             phase, seg, quiet, checked_at, peak = "awake", seg_over, quiet_over, 0, w["min_level"]
                             follow_left, follow_total_s, follow_window = 0, 0.0, False
                             follow_confirm, follow_expect_reply = False, False
@@ -1353,18 +1360,26 @@ def cmd_listen(cfg, argv):
                             spark.send({"state": "listening", "style": style_of(state["cfg"])})
                             get_ready()
                         else:
+                            if hushed:
+                                remove("hush")
+                                if barge_trigger_peak > 0:
+                                    voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
                             deaf_until = n + 10   # the room rings on for a moment
                             voice, voice_kind, hushed, false_stops = "", "", False, 0
-                            over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                            over_check_s, hush_frames, loud_after_pause, voice_frames = w["check_s"], 0, 0, 0
+                            barge_trigger_peak = 0.0
                             over.clear()
+                            over_levels.clear()
                     else:
                         sync_live_wake()
                         if turn is None and phase != "idle":
                             let_go()
                             reset()
                         voice, voice_kind, hushed, false_stops = who, sp_kind, False, 0
-                        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                        over_check_s, hush_frames, loud_after_pause, voice_frames = w["check_s"], 0, 0, 0
+                        barge_trigger_peak = 0.0
                         over.clear()
+                        over_levels.clear()
                         lead.clear()
             if n % 5 == 0:
                 # The talk key, for dictation or for fogg, has the floor.
@@ -1458,34 +1473,59 @@ def cmd_listen(cfg, argv):
                         reset()
                     continue
                 if not hushed:
+                    voice_frames += 1
                     lead.append(frame)
-                    over.append(level > bar * w["barge_x"])
-                    # ~150 ms of voice within a 210 ms window: catches normal
-                    # conversational speech (even short words) while rejecting
-                    # brief clicks/keystrokes.
-                    if false_stops < 3 and len(over) == over.maxlen and sum(over) >= 5:
+                    barge_bar = max(bar * w["barge_x"], voice_echo_floor)
+                    if voice_frames > 3:
+                        over.append(level > barge_bar)
+                        over_levels.append(level)
+                    # ~180 ms of sustained voice within a 240 ms window: catches
+                    # normal conversational speech while rejecting brief clicks
+                    # and PipeWire AEC echo transients.
+                    if false_stops < 2 and len(over) == over.maxlen and sum(over) >= 6:
+                        barge_trigger_peak = max(over_levels) if over_levels else level
                         hushed, seg_over, quiet_over = True, bytearray(b"".join(lead)), 0
                         over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
                         write("hush", "pause")
-                        note("a sound over fogg's voice: the voice waits")
+                        note(f"a sound over fogg's voice ({barge_trigger_peak / bar:.1f}x bar): the voice waits")
                     continue
                 seg_over += frame
                 hush_frames += 1
-                quiet_over = 0 if loud else quiet_over + 1
-                if hush_frames > 5 and loud:
+                post_bar = max(bar, voice_echo_floor * 0.5, barge_trigger_peak * 0.35)
+                post_loud = level > post_bar
+                quiet_over = 0 if post_loud else quiet_over + 1
+                if hush_frames > 5 and post_loud:
                     loud_after_pause += 1
                 if n % 2 == 0:
                     spark.send({"state": "level", "rms": plain})
                 seg_s = len(seg_over) / (RATE * 2)
                 paused_enough = quiet_over * FRAME_S >= 0.35
                 if paused_enough or seg_s >= over_check_s:
+                    user_spoke_after_pause = loud_after_pause >= 3
+                    user_spoke_in_silence = loud_after_pause >= 4
+                    if not user_spoke_after_pause:
+                        if not paused_enough and quiet_over < 4 and seg_s < 1.35:
+                            # Still right after the speaker drain window; give active
+                            # speech one more slice before classifying it as echo.
+                            over_check_s = seg_s + 0.35
+                            continue
+                        if barge_trigger_peak > 0:
+                            voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
+                        note(f"a sound over fogg's voice stopped on pause (echo; floor {voice_echo_floor:.4f}) -> the voice goes on")
+                        write("hush", "go")
+                        hushed, false_stops = False, false_stops + 1
+                        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                        barge_trigger_peak = 0.0
+                        over.clear()
+                        over_levels.clear()
+                        lead.clear()
+                        continue
                     text = hear(seg_over)
                     woke, rest_over = split_wake(text, pattern)
                     # Over fogg's own answer (whether started by wake word,
                     # talk key, or announcement) any words are a reply; over
                     # an external `fogg speak` recording it takes fogg's name.
                     is_own_answer = (voice_kind in ("answer", "guide")) or (speaking_kind() in ("answer", "guide")) or (turn is not None)
-                    user_spoke_in_silence = loud_after_pause >= 4
                     is_echo = (not user_spoke_in_silence) and echo_of(text, speaking_words())
                     for_fogg = bool(text) and not is_echo \
                         and (woke or not is_noise_transcript(rest_over, followup=True)) \
@@ -1503,6 +1543,10 @@ def cmd_listen(cfg, argv):
                         write("awake", str(os.getpid()))
                         sync_live_wake()
                         voice, voice_kind, hushed, turn = "", "", False, None   # the turn's thread ends by itself
+                        over_check_s, hush_frames, loud_after_pause, voice_frames = w["check_s"], 0, 0, 0
+                        barge_trigger_peak = 0.0
+                        over.clear()
+                        over_levels.clear()
                         phase, seg, quiet, checked_at, peak = "awake", seg_over, quiet_over, 0, level
                         follow_left, follow_total_s, follow_window = 0, 0.0, False
                         follow_confirm, follow_expect_reply = False, False
@@ -1525,13 +1569,21 @@ def cmd_listen(cfg, argv):
                                 partial_state["last_at"] = time.monotonic()
                         get_ready()
                     else:
+                        if (is_echo or not text or is_noise_transcript(rest_over, followup=True)) and barge_trigger_peak > 0:
+                            voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
                         note(f"a sound over fogg's voice, not words for fogg ({text[:40]!r}) -> the voice goes on")
                         write("hush", "go")
                         hushed, false_stops = False, false_stops + 1
                         over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                        barge_trigger_peak = 0.0
                         over.clear()
+                        over_levels.clear()
                         lead.clear()
                 continue
+            if voice_echo_floor > 0.0:
+                voice_echo_floor *= 0.9998
+                if voice_echo_floor < w["min_level"]:
+                    voice_echo_floor = 0.0
             if n < deaf_until:
                 continue
 
