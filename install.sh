@@ -1,22 +1,53 @@
 #!/bin/bash
-# Put fogg in place for this user. Safe to run again; it never overwrites your config.
+# Put fogg CLI, desktop entries, and optional standalone services in place for this user.
+# Safe to run again; never overwrites your existing config or ~/.config/omarchy/shell.json.
 #
-#   ~/.local/bin/fogg                         -> this folder's fogg
-#   ~/.config/fogg/config.toml                your copy of config.toml (kept if it exists)
-#   ~/.config/systemd/user/fogg-overlay.service   the spark, started with the desktop
-#   ~/.config/systemd/user/fogg-tray.service      top-bar tray icon & settings launcher
+#   ~/.local/bin/fogg                             -> this folder's fogg
+#   ~/.config/fogg/config.toml                    your copy of config.toml (kept if it exists)
+#   ~/.local/share/applications/fogg-*.desktop    launcher entries for Settings & Setup Wizard
 #
-# It does not touch your key bindings. See README.md for the two lines to add.
+# When installed as an Omarchy shell plugin (`omarchy plugin add ... --enable`),
+# omarchy-shell hosts the spark overlay and bar widget directly, so separate
+# fogg-overlay.service / fogg-tray.service units are not enabled unless you pass --standalone.
+#
+# Options:
+#   --live                  isolate live fogg in a ~/.local/share/fogg/live git worktree
+#   --standalone            also install & enable fogg-overlay.service and fogg-tray.service
+#   --with-browser-bridge   also install the optional Chromium audio-ducking bridge
+#
+# It does not touch your Hyprland keybindings or Omarchy shell config. See README.md.
 
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 
-for cmd in voxtype wtype qs python3; do
-  command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }
+LIVE=0
+STANDALONE=0
+WITH_BRIDGE=0
+for arg in "$@"; do
+  case "$arg" in
+    --live) LIVE=1 ;;
+    --standalone) STANDALONE=1 ;;
+    --with-browser-bridge) WITH_BRIDGE=1 ;;
+    -h|--help)
+      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
 done
 
-mkdir -p ~/.local/bin ~/.local/share/applications ~/.config/fogg/routes.d ~/.config/systemd/user
+for cmd in voxtype wtype python3; do
+  command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd" >&2; exit 1; }
+done
+
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.config/fogg/routes.d ~/.config/systemd/user
 ln -sfn "$here/fogg" ~/.local/bin/fogg
+for icon in "$here"/assets/icons/fogg*-symbolic.svg; do
+  [[ -f "$icon" ]] && ln -sfn "$icon" ~/.local/share/icons/hicolor/scalable/apps/"$(basename "$icon")"
+done
 
 cat > ~/.local/share/applications/fogg-settings.desktop <<EOF
 [Desktop Entry]
@@ -49,7 +80,19 @@ else
   echo "Wrote ~/.config/fogg/config.toml"
 fi
 
-cat > ~/.config/systemd/user/fogg-overlay.service <<EOF
+OMARCHY_PLUGIN_ACTIVE=0
+if [[ "$here" == "$HOME/.config/omarchy/plugins/"* ]]; then
+  OMARCHY_PLUGIN_ACTIVE=1
+elif command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  if omarchy-plugin-list --json 2>/dev/null | jq -e 'any(.[]; .id == "suns.fogg" and .enabled == true)' >/dev/null 2>&1; then
+    OMARCHY_PLUGIN_ACTIVE=1
+  fi
+fi
+
+if (( STANDALONE )) || (( ! OMARCHY_PLUGIN_ACTIVE )); then
+  command -v qs >/dev/null || { echo "Missing required command for standalone overlay: qs (Quickshell)" >&2; exit 1; }
+
+  cat > ~/.config/systemd/user/fogg-overlay.service <<EOF
 [Unit]
 Description=fogg overlay: the spark shown while fogg listens
 PartOf=graphical-session.target
@@ -64,7 +107,7 @@ RestartSec=2
 WantedBy=graphical-session.target
 EOF
 
-cat > ~/.config/systemd/user/fogg-tray.service <<EOF
+  cat > ~/.config/systemd/user/fogg-tray.service <<EOF
 [Unit]
 Description=fogg tray: persistent top-bar icon and menu
 PartOf=graphical-session.target
@@ -79,45 +122,32 @@ RestartSec=2
 WantedBy=graphical-session.target
 EOF
 
-systemctl --user daemon-reload
-systemctl --user enable --quiet fogg-overlay.service fogg-tray.service
-systemctl --user restart fogg-overlay.service fogg-tray.service
-echo "Started the overlay (fogg-overlay.service) and tray icon (fogg-tray.service)."
-
-# Pin fogg's tray icon in Omarchy's top bar so it stays visible while idle.
-if [[ -f ~/.config/omarchy/shell.json ]]; then
-  python3 -c '
-import json, os
-p = os.path.expanduser("~/.config/omarchy/shell.json")
-with open(p, encoding="utf-8") as f:
-    data = json.load(f)
-changed = False
-layout = data.get("bar", {}).get("layout", {})
-for section in layout.values():
-    if not isinstance(section, list):
-        continue
-    for idx, entry in enumerate(section):
-        if entry == "omarchy.tray":
-            section[idx] = {"id": "omarchy.tray", "pinned": ["fogg"]}
-            changed = True
-        elif isinstance(entry, dict) and entry.get("id") == "omarchy.tray":
-            pinned = list(entry.get("pinned", []))
-            if "fogg" not in pinned:
-                pinned.append("fogg")
-                entry["pinned"] = pinned
-                changed = True
-if changed:
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, p)
-' || true
+  systemctl --user daemon-reload
+  systemctl --user enable --quiet fogg-overlay.service fogg-tray.service
+  systemctl --user restart fogg-overlay.service fogg-tray.service
+  echo "Started standalone overlay (fogg-overlay.service) and tray icon (fogg-tray.service)."
+  for _ in $(seq 30); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.1; done
+  sleep 0.3
+else
+  echo "Omarchy plugin suns.fogg is active — omarchy-shell hosts the spark overlay and bar widget."
 fi
+
+if (( LIVE )); then
+  "$here/fogg" deploy init --source "$here" --skip-tests
+  here=$(dirname "$(readlink -f ~/.local/bin/fogg)")
+fi
+
 echo
-for _ in $(seq 30); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.1; done
-sleep 0.3
 ~/.local/bin/fogg check || true
+
+if (( WITH_BRIDGE )); then
+  ~/.local/bin/fogg audio bridge install || true
+elif [[ -d ~/.config/chromium || -f ~/.config/chromium-flags.conf ]]; then
+  echo
+  echo "Optional: for visible browser-slider audio ducking in Chromium, run:"
+  echo "  fogg audio bridge install"
+fi
+
 echo
 if ! command -v t3 >/dev/null 2>&1 && ! command -v t3code >/dev/null 2>&1; then
   echo "Recommended companion: T3 Code (https://t3.codes)"

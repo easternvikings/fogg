@@ -1,0 +1,3300 @@
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+RUN = os.path.expanduser(os.environ.get("FOGG_RUNTIME_DIR") or os.path.join(RUNTIME, "fogg"))
+CONFIG_DIR = os.path.expanduser(
+    os.environ.get("FOGG_CONFIG_DIR")
+    or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "fogg")
+)
+STATE_DIR = os.path.expanduser(
+    os.environ.get("FOGG_STATE_DIR")
+    or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "fogg")
+)
+HEARD = os.path.join(RUN, "heard.txt")
+SOCK = os.path.join(RUN, "overlay.sock")
+LOG = os.path.join(STATE_DIR, "log.jsonl")
+VOXTYPE_STATE = os.path.join(RUNTIME, "voxtype", "state")
+UNIT = "fogg-overlay.service"
+TRAY_UNIT = "fogg-tray.service"
+
+
+class Problem(Exception):
+    """Something went wrong that the user should be told in a few words."""
+
+
+class TalkedOn(Exception):
+    """The user went on speaking, or pressed the key again, before anything
+    was done with what they had said so far: it no longer stands by itself."""
+
+
+# ----------------------------------------------------------------- config --
+
+def config_path():
+    if os.environ.get("FOGG_CONFIG"):
+        return os.environ["FOGG_CONFIG"]
+    own = os.path.join(CONFIG_DIR, "config.toml")
+    return own if os.path.exists(own) else os.path.join(HERE, "config.toml")
+
+
+def user_config_path(create=True):
+    """Writable user config path (~/.config/fogg/config.toml unless FOGG_CONFIG is set).
+    Never modifies the shipped repository config.toml by accident."""
+    if os.environ.get("FOGG_CONFIG"):
+        return os.environ["FOGG_CONFIG"]
+    own = os.path.join(CONFIG_DIR, "config.toml")
+    if create and not os.path.exists(own):
+        import shutil
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        src = os.path.join(HERE, "config.toml")
+        if os.path.exists(src):
+            shutil.copy2(src, own)
+        else:
+            with open(own, "w", encoding="utf-8") as f:
+                f.write("")
+    return own
+
+
+# Known numeric bounds & type coercions for user-tunable settings:
+#   (section, key) -> (kind, min_val, max_val, round_digits)
+SETTING_RULES = {
+    **{k: ("bool", None, None, None) for k in (
+        ("voice", "enabled"), ("voice", "trim_silence"),
+        ("subtitles", "enabled"), ("subtitles", "gpu"),
+        ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"),
+        ("audio", "duck"), ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
+        ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
+        ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
+        ("safety", "confirm_destructive"),
+        ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
+        ("wake", "gpu"),
+        ("harness", "enabled"), ("harness", "confirm_destructive"),
+        ("vision", "enabled"), ("vision", "include_cursor"),
+    )},
+    **{k: ("list_str", None, None, None) for k in (
+        ("audio", "ignore"), ("vocabulary", "words"),
+        ("safety", "confirm_routes"), ("safety", "confirm_actions"), ("safety", "extra_patterns"),
+        ("overlay", "colors"), ("wake", "words"),
+    )},
+    ("vocabulary", "replacements"): ("dict_str", None, None, None),
+    ("wake", "barge_in"): ("barge_in", None, None, None),
+    ("wake", "barge_x"): ("float", 1.0, 10.0, 2),
+    ("voice", "speed"): ("float", 0.5, 2.5, 2),
+    ("voice", "max_pause_ms"): ("int", 0, 1000, None),
+    ("voice", "timeout_s"): ("int", 1, 300, None),
+    ("subtitles", "interval_ms"): ("int", 50, 2000, None),
+    ("subtitles", "min_audio_ms"): ("int", 120, 3000, None),
+    ("subtitles", "vad_threshold"): ("float", 0.0, 1.0, 2),
+    ("subtitles", "max_chars"): ("int", 60, 1000, None),
+    ("subtitles", "timeout_s"): ("float", 0.5, 60.0, 1),
+    ("model", "timeout_s"): ("int", 1, 300, None),
+    ("model.anthropic", "temperature"): ("float", 0.0, 1.0, 2),
+    ("model.anthropic", "max_tokens"): ("int", 16, 32768, None),
+    ("model.gemini", "temperature"): ("float", 0.0, 2.0, 2),
+    ("model.gemini", "max_tokens"): ("int", 16, 32768, None),
+    ("model.gemini", "thinking_budget"): ("int", 0, 32768, None),
+    ("model.openai", "temperature"): ("float", 0.0, 2.0, 2),
+    ("model.openai", "max_tokens"): ("int", 16, 32768, None),
+    ("model.openrouter", "temperature"): ("float", 0.0, 2.0, 2),
+    ("model.openrouter", "max_tokens"): ("int", 16, 32768, None),
+    ("model.local", "temperature"): ("float", 0.0, 2.0, 2),
+    ("model.local", "max_tokens"): ("int", 16, 32768, None),
+    ("sounds", "volume"): ("float", 0.0, 1.0, 2),
+    ("audio", "duck_level"): ("int", 5, 100, None),
+    ("audio", "duck_mode"): ("duck_mode", None, None, None),
+    ("keys", "tap_ms"): ("int", 50, 2000, None),
+    ("keys", "double_ms"): ("int", 100, 3000, None),
+    ("speech", "timeout_s"): ("int", 5, 600, None),
+    ("safety", "confirm_timeout_s"): ("int", 5, 180, None),
+    ("typing", "delay_ms"): ("int", 0, 200, None),
+    ("conversation", "memory_s"): ("int", 0, 86400, None),
+    ("conversation", "turns"): ("int", 0, 50, None),
+    ("overlay", "size"): ("int", 60, 500, None),
+    ("overlay", "bottom"): ("int", 0, 600, None),
+    ("overlay", "sensitivity"): ("float", 0.1, 5.0, 2),
+    ("overlay", "done_ms"): ("int", 200, 30000, None),
+    ("overlay", "answer_ms_per_char"): ("int", 0, 500, None),
+    ("overlay", "tray_icon"): ("tray_icon", None, None, None),
+    ("wake", "loudness"): ("float", 0.5, 10.0, 2),
+    ("wake", "min_level"): ("float", 0.00005, 0.1, 5),
+    ("wake", "check_s"): ("float", 0.3, 5.0, 2),
+    ("wake", "vad_threshold"): ("float", 0.0, 1.0, 2),
+    ("wake", "pause_s"): ("float", 0.1, 10.0, 2),
+    ("wake", "unfinished_s"): ("float", 0.0, 15.0, 2),
+    ("wake", "follow_s"): ("int", 1, 60, None),
+    ("wake", "converse_s"): ("int", 0, 600, None),
+    ("wake", "ask_s"): ("int", 0, 600, None),
+    ("wake", "stay_s"): ("int", 5, 3600, None),
+    ("wake", "max_check_s"): ("float", 1.0, 30.0, 2),
+    ("harness", "timeout_s"): ("int", 5, 1800, None),
+    ("harness", "session_ttl_s"): ("int", 0, 86400, None),
+    ("harness", "max_steps"): ("int", 1, 50, None),
+    ("vision", "timeout_s"): ("int", 5, 300, None),
+    ("vision", "quality"): ("int", 1, 100, None),
+    ("vision", "max_dim"): ("int", 0, 4096, None),
+    ("clipboard", "enabled"): ("bool", None, None, None),
+    ("clipboard", "max_chars"): ("int", 500, 200000, None),
+    ("clipboard", "timeout_s"): ("int", 5, 300, None),
+    ("web", "enabled"): ("bool", None, None, None),
+    ("web", "timeout_s"): ("int", 5, 120, None),
+    ("watch", "enabled"): ("bool", None, None, None),
+    ("watch", "poll_s"): ("float", 0.25, 30.0, 2),
+    ("watch", "max_hours"): ("float", 0.1, 72.0, 1),
+    ("self_improve", "context_turns"): ("int", 0, 20, None),
+    ("self_improve", "auto_promote"): ("bool", None, None, None),
+}
+
+
+def _parse_bool_value(value):
+    if isinstance(value, (bool, int, float)):
+        return bool(value)
+    s = str(value).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    raise Problem(f"Invalid boolean value: {value!r}")
+
+
+def _as_str_list(value, lower=False):
+    raw = value.split(",") if isinstance(value, str) else (value or ())
+    out = [str(x).strip() for x in raw if str(x).strip()]
+    return [x.lower() for x in out] if lower else out
+
+
+def normalize_setting(section, key, value):
+    """Coerce and clamp a setting value according to SETTING_RULES."""
+    rule = SETTING_RULES.get((section, key))
+    if not rule:
+        return value
+    kind, lo, hi, digits = rule
+    if kind == "bool":
+        return _parse_bool_value(value)
+    if kind in ("int", "float"):
+        try:
+            v = int(round(float(value))) if kind == "int" else float(value)
+        except (TypeError, ValueError) as e:
+            raise Problem(f"Invalid {'integer' if kind == 'int' else 'number'} for {section}.{key}: {value!r}") from e
+        if lo is not None:
+            v = max(lo, v)
+        if hi is not None:
+            v = min(hi, v)
+        return round(v, digits) if (kind == "float" and digits is not None) else v
+    if kind == "list_str":
+        if isinstance(value, (str, list, tuple)):
+            return _as_str_list(value)
+        raise Problem(f"Invalid list for {section}.{key}: {value!r}")
+    if kind == "dict_str":
+        if isinstance(value, str):
+            import json
+            try:
+                value = json.loads(value)
+            except Exception as e:
+                raise Problem(f"Invalid mapping for {section}.{key}: {value!r}") from e
+        if isinstance(value, dict):
+            return {str(k).strip(): str(v).strip() for k, v in value.items() if str(k).strip() and str(v).strip()}
+        raise Problem(f"Invalid mapping for {section}.{key}: {value!r}")
+    if kind == "barge_in":
+        if isinstance(value, bool):
+            return value
+        s = str(value).strip().lower()
+        return "auto" if s == "auto" else _parse_bool_value(s)
+    if kind == "duck_mode":
+        return _parse_duck_mode(value)
+    if kind == "tray_icon":
+        return _parse_tray_icon(value)
+    return value
+
+
+def _toml_format_value(value):
+    """Serialize a Python scalar, list, or inline table as valid single-line TOML."""
+    import json
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        s = f"{round(value, 6):.6f}".rstrip("0")
+        return s + "0" if s.endswith(".") else s
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_format_value(x) for x in value) + "]"
+    if isinstance(value, dict):
+        import re
+        items = [
+            f"{(str(k) if re.fullmatch(r'[A-Za-z0-9_-]+', str(k)) else json.dumps(str(k), ensure_ascii=False))} = {_toml_format_value(v)}"
+            for k, v in value.items()
+        ]
+        return "{ " + ", ".join(items) + " }" if items else "{}"
+    raise Problem(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def _scan_toml_line(line, active_delim=None):
+    """Single-pass TOML line scanner returning (comment_start_idx_or_-1, net_bracket_balance, next_multiline_delim)."""
+    i, n = 0, len(line)
+    in_dq = in_sq = escaped = False
+    bal = 0
+    while i < n:
+        if active_delim:
+            if active_delim == '"""' and line[i] == "\\":
+                i += 2
+            elif line[i:i + 3] == active_delim:
+                active_delim = None
+                i += 3
+            else:
+                i += 1
+            continue
+        ch = line[i]
+        if escaped:
+            escaped = False
+        elif in_dq:
+            escaped = (ch == "\\")
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        elif ch == "#":
+            return i, bal, None
+        elif line[i:i + 3] in ('"""', "'''"):
+            active_delim = line[i:i + 3]
+            i += 3
+            continue
+        elif ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch in "[{":
+            bal += 1
+        elif ch in "]}":
+            bal -= 1
+        i += 1
+    return -1, bal, active_delim
+
+
+def _split_toml_comment(text):
+    idx, _, _ = _scan_toml_line(text)
+    if idx < 0:
+        return text.rstrip(" \t"), ""
+    j = idx
+    while j > 0 and text[j - 1] in (" ", "\t"):
+        j -= 1
+    return text[:j], text[j:]
+
+
+def patch_toml_text(text, updates):
+    """Surgically update key/value pairs in TOML text while preserving comments,
+    formatting, multiline strings, inline comments, and untouched sections."""
+    import re
+    items = [(s, k, v) for (s, k), v in updates.items()] if isinstance(updates, dict) else list(updates)
+    if not items:
+        return text
+
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+
+    sec_re = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(?:#.*)?$")
+    arr_sec_re = re.compile(r"^\s*\[\[.+?\]\]\s*(?:#.*)?$")
+    key_re = re.compile(r"^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)(.*)$")
+    commented_key_re = re.compile(r"^(\s*#\s*)([A-Za-z0-9_-]+)\s*=")
+
+    for section, key, value in items:
+        formatted = _toml_format_value(value)
+        active_delim, cur_section = None, ""
+        sec_found, sec_last_content, commented_idx, first_route_idx = False, -1, -1, -1
+        replaced = False
+
+        for i, raw in enumerate(lines):
+            stripped = raw.rstrip("\r\n")
+            eol = raw[len(stripped):] or "\n"
+            if active_delim is not None:
+                _, _, active_delim = _scan_toml_line(stripped, active_delim)
+                if cur_section == section:
+                    sec_last_content = i
+                continue
+            if arr_sec_re.match(stripped):
+                if first_route_idx < 0:
+                    first_route_idx = i
+                cur_section = "__array__"
+                continue
+            m_sec = sec_re.match(stripped)
+            if m_sec:
+                cur_section = m_sec.group(1).strip()
+                if cur_section == section:
+                    sec_found, sec_last_content = True, i
+                continue
+            if cur_section == section:
+                m_key = key_re.match(stripped)
+                if m_key and m_key.group(2) == key:
+                    indent, kname, eq, rest = m_key.groups()
+                    code, comment = _split_toml_comment(rest)
+                    end_i = i
+                    _, bal, next_delim = _scan_toml_line(code)
+                    if next_delim is not None:
+                        while end_i + 1 < len(lines) and next_delim is not None:
+                            end_i += 1
+                            _, _, next_delim = _scan_toml_line(lines[end_i].rstrip("\r\n"), next_delim)
+                        comment = ""
+                    else:
+                        while bal > 0 and end_i + 1 < len(lines):
+                            end_i += 1
+                            _, db, _ = _scan_toml_line(lines[end_i].rstrip("\r\n"))
+                            bal += db
+                            comment = ""
+                    lines[i:end_i + 1] = [f"{indent}{kname}{eq}{formatted}{comment}{eol}"]
+                    replaced = True
+                    break
+                m_ck = commented_key_re.match(stripped)
+                if m_ck and m_ck.group(2) == key:
+                    commented_idx = i
+                if stripped.strip() and not stripped.lstrip().startswith("#"):
+                    sec_last_content = i
+            _, _, active_delim = _scan_toml_line(stripped)
+
+        if replaced:
+            continue
+        new_line = f"{key} = {formatted}\n"
+        if sec_found:
+            lines.insert((commented_idx + 1) if commented_idx >= 0 else (sec_last_content + 1), new_line)
+        else:
+            block = [f"\n[{section}]\n", new_line]
+            if first_route_idx >= 0:
+                ins = first_route_idx
+                while ins > 0 and (not lines[ins - 1].strip() or lines[ins - 1].lstrip().startswith("#")):
+                    ins -= 1
+                lines[ins:ins] = block + ["\n"]
+            else:
+                if lines and lines[-1].strip():
+                    block.insert(0, "\n")
+                lines.extend(block)
+    return "".join(lines)
+
+
+def update_config(updates, path=None):
+    """Atomically apply comment-preserving updates to config.toml after validating TOML."""
+    import tempfile
+    import tomllib
+    target = path or user_config_path(create=True)
+    normalized = {}
+    for (section, key), value in (updates.items() if isinstance(updates, dict) else [((s, k), v) for s, k, v in updates]):
+        normalized[(section, key)] = normalize_setting(section, key, value)
+    try:
+        with open(target, encoding="utf-8") as f:
+            old_text = f.read()
+    except FileNotFoundError:
+        old_text = ""
+    new_text = patch_toml_text(old_text, normalized)
+    try:
+        tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as e:
+        raise Problem(f"Refusing to write invalid config: {e}") from e
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".config-", suffix=".toml.tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return normalized
+
+
+def apply_setting(section, key, value, path=None):
+    """Persist a single setting to config.toml and sync live runtime state flags."""
+    applied = update_config({(section, key): value}, path=path)
+    val = applied[(section, key)]
+    if section == "voice" and key == "enabled":
+        set_voice(bool(val))
+    elif section == "subtitles" and key == "enabled":
+        set_subtitles(bool(val))
+    elif section == "self_improve" and key == "enabled":
+        set_self_improve(bool(val))
+    elif section == "audio" and key in ("duck", "duck_level", "duck_mode") and audio_has_saved_state():
+        try:
+            import tomllib
+            target = path or user_config_path(create=False)
+            if os.path.isfile(target):
+                with open(target, "rb") as f:
+                    live_cfg = tomllib.load(f)
+                live_cfg["_path"] = target
+            else:
+                live_cfg = {"audio": {key: val}}
+            audio_sync_active_duck(live_cfg)
+        except Exception:
+            pass
+    return val
+
+
+def reset_config(path=None, backup=True):
+    """Restore user config.toml to fogg's shipped defaults, keeping a .bak backup.
+
+    Preserves learned rules, routes.d drop-ins, and saved provider API keys.
+    """
+    import tempfile
+    import tomllib
+    src = os.path.join(HERE, "config.toml")
+    if not os.path.isfile(src):
+        raise Problem(f"Default config not found: {src}")
+    with open(src, encoding="utf-8") as f:
+        default_text = f.read()
+    try:
+        parsed = tomllib.loads(default_text)
+    except tomllib.TOMLDecodeError as e:
+        raise Problem(f"Default config is invalid TOML: {e}") from e
+
+    target = path or user_config_path(create=False)
+    if os.path.realpath(target) == os.path.realpath(src):
+        raise Problem("Refusing to overwrite the shipped repository config.toml")
+
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, exist_ok=True)
+    backup_path = ""
+    if backup and os.path.isfile(target):
+        backup_path = target + ".bak"
+        with open(target, "rb") as src_f:
+            old_bytes = src_f.read()
+        fd_b, tmp_b = tempfile.mkstemp(prefix=".config-bak-", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd_b, "wb") as bf:
+                bf.write(old_bytes)
+            os.chmod(tmp_b, 0o600)
+            os.replace(tmp_b, backup_path)
+        except Exception:
+            try:
+                os.unlink(tmp_b)
+            except OSError:
+                pass
+            raise
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".config-", suffix=".toml.tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(default_text)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    set_voice(bool(parsed.get("voice", {}).get("enabled", True)))
+    set_subtitles(bool(parsed.get("subtitles", {}).get("enabled", True)))
+    set_self_improve(bool(parsed.get("self_improve", {}).get("enabled", False)))
+    return {"path": target, "backup": backup_path, "config": parsed}
+
+
+def get_setting(cfg, section, key, default=None):
+    """Read a nested setting from loaded config dict (supports dotted sections like 'model.claude')."""
+    cur = cfg
+    for part in section.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    if isinstance(cur, dict) and key in cur:
+        return cur[key]
+    return default
+
+
+def load_config():
+    import tomllib
+    path = config_path()
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise Problem(f"Config error: {e}") from e
+    cfg["_path"] = path
+    routes_dir = os.path.join(os.path.dirname(path), "routes.d")
+    loaded_dropins = []
+    if os.path.isdir(routes_dir):
+        routes = list(cfg.get("route", []))
+        for fn in sorted(os.listdir(routes_dir)):
+            if not fn.endswith(".toml"):
+                continue
+            drop = os.path.join(routes_dir, fn)
+            if not os.path.isfile(drop):
+                continue
+            try:
+                with open(drop, "rb") as f:
+                    extra = tomllib.load(f)
+            except tomllib.TOMLDecodeError as e:
+                raise Problem(f"Route config error ({fn}): {e}") from e
+            chunk = extra.get("route", [])
+            if isinstance(chunk, dict):
+                chunk = [chunk]
+            if isinstance(chunk, list):
+                routes.extend(chunk)
+            loaded_dropins.append(drop)
+        cfg["route"] = routes
+    cfg["_routes_d"] = loaded_dropins
+    return cfg
+
+
+def routes_of(cfg):
+    """Enabled routes by name, in file order. Later entries (e.g. routes.d)
+    override or disable earlier ones with the same name."""
+    out, disabled = {}, set()
+    evolve_on = self_improve_enabled(cfg)
+    for r in cfg.get("route", []):
+        name = r.get("name")
+        if not name:
+            continue
+        if r.get("action") in ("evolve", "learn", "deploy") and not evolve_on:
+            continue
+        if r.get("enabled", True):
+            out[name] = r
+            disabled.discard(name)
+        else:
+            out.pop(name, None)
+            disabled.add(name)
+    if evolve_on:
+        for r in self_improve_routes():
+            name = r["name"]
+            if name not in out and name not in disabled:
+                out[name] = r
+    return out
+
+
+def arg_specs(route):
+    """A route's arguments as {name: spec dict}; the short form is a description."""
+    return {k: ({"description": v} if isinstance(v, str) else dict(v))
+            for k, v in route.get("args", {}).items()}
+
+
+# ------------------------------------------------------------ small tools --
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def path(name):
+    return os.path.join(RUN, name)
+
+
+def read(name):
+    try:
+        with open(path(name)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def read_ms(name):
+    try:
+        return int(read(name))
+    except ValueError:
+        return 0
+
+
+def write(name, value=""):
+    with open(path(name), "w") as f:
+        f.write(str(value))
+
+
+def remove(name):
+    try:
+        os.unlink(path(name))
+    except OSError:
+        pass
+
+
+class locked:
+    """Hold RUN/<name> exclusively. With wait=False, .held says whether we got
+    it; with a number, it is tried for that many seconds."""
+
+    def __init__(self, name, wait=True):
+        self.name, self.wait, self.held, self.fd = name, wait, False, None
+
+    def __enter__(self):
+        import fcntl
+        self.fd = os.open(path(self.name), os.O_CREAT | os.O_RDWR, 0o600)
+        patient = self.wait is True
+        deadline = time.monotonic() + (0 if patient else float(self.wait))
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if patient else fcntl.LOCK_NB))
+                self.held = True
+            except OSError:
+                self.held = False
+            if self.held or time.monotonic() >= deadline:
+                return self
+            time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+def spawn(argv, log_name=None):
+    """Start a command on its own, detached from this process."""
+    import subprocess
+    if log_name:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, log_name), "ab") as out:
+            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                    start_new_session=True)
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def expand(argv):
+    return [os.path.expanduser(a) for a in argv]
+
+
+def voxtype(*args, timeout=None):
+    import subprocess
+    try:
+        return subprocess.run(["voxtype", *args], capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError as e:
+        raise Problem("voxtype is not installed") from e
+    except subprocess.TimeoutExpired as e:
+        raise Problem("The recognizer took too long") from e
+
+
+def voxtype_state():
+    try:
+        with open(VOXTYPE_STATE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def log_event(**event):
+    _append_jsonl(LOG, event)
+
+
+def _read_json(filepath, default=None):
+    import json
+    try:
+        with open(filepath, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {} if default is None else default
+
+
+def _write_json_atomic(filepath, data, mode=None, indent=None):
+    import json
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    tmp = filepath + ".part"
+    if mode is not None:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+    else:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+    os.replace(tmp, filepath)
+
+
+def _append_jsonl(filepath, entry):
+    import json
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **entry}
+    with open(filepath, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _read_toggle(filepath, default):
+    try:
+        with open(filepath, encoding="utf-8") as f:
+            val = f.read().strip().lower()
+        if val in ("on", "off"):
+            return val == "on"
+    except OSError:
+        pass
+    return bool(default)
+
+
+def _write_toggle(filepath, on):
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("on\n" if on else "off\n")
+
+
+def _window_label(win, empty="none"):
+    w = win or {}
+    return " | ".join(filter(None, (w.get("class"), w.get("title")))) or empty
+
+
+def _hypr_json(subcmd, default):
+    import json
+    import subprocess
+    try:
+        out = subprocess.run(["hyprctl", subcmd, "-j"], capture_output=True, text=True, timeout=2).stdout
+        data = json.loads(out or ("[]" if isinstance(default, list) else "{}"))
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return default
+
+
+def _systemctl(*args, timeout=None):
+    import subprocess
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _unit_path(unit):
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "systemd", "user", unit)
+
+
+def _svc_active(unit):
+    try:
+        return _systemctl("is-active", unit, timeout=1.5).stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def _install_and_start_unit(unit, unit_file, desc, exec_start, restart_mode="on-failure",
+                            restart_sec=2, after="graphical-session.target", restart=False,
+                            err_label="service"):
+    os.makedirs(os.path.dirname(unit_file), exist_ok=True)
+    with open(unit_file, "w", encoding="utf-8") as f:
+        f.write(f"[Unit]\nDescription={desc}\nPartOf=graphical-session.target\nAfter={after}\n\n"
+                f"[Service]\nExecStart={exec_start}\nRestart={restart_mode}\nRestartSec={restart_sec}\n\n"
+                "[Install]\nWantedBy=graphical-session.target\n")
+    _systemctl("daemon-reload")
+    r = _systemctl("restart", unit) if restart else _systemctl("enable", "--now", unit)
+    if r.returncode != 0:
+        raise Problem(r.stderr.strip() or f"Could not {'restart' if restart else 'start'} {err_label}")
+
+
+def _kill_pg(proc, wait=False, sigterm_timeout=4):
+    import signal
+    import subprocess
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        if wait:
+            try:
+                proc.wait(timeout=sigterm_timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+
+
+def _tail_last_line(filepath, default="no reason given"):
+    try:
+        with open(filepath, "rb") as f:
+            f.seek(max(0, os.path.getsize(filepath) - 300))
+            return (f.read().decode(errors="replace").strip().splitlines() or [default])[-1]
+    except OSError:
+        return default
+
+
+CORE_BEHAVIOR_RULES = (
+    "Keep all answers short, concise, neutral, and to the point; never add more than was asked.",
+    "Make answers maximally efficient: use as few words as needed with no filler, pauses, or breaks, so they take as little time as possible to read or hear.",
+    "Do not repeat information the user can already see in the focused window (like a price on a chart); treat vague questions like 'how are we doing' as casual conversation.",
+    "After completing a task with a visible result on screen (e.g. opening a window, app, note, or file), stay completely silent with no 'Done' unless there is an error, partial failure, caveat, or important detail to report, in which case briefly say it. For non-visible background tasks, just say 'Done' (or briefly state any caveat or important detail).",
+    "Everything in fogg must be controllable by voice: never tell the user to edit files or settings manually, and every new fogg feature must include a voice command.",
+    "If asked to open an app or window that is already open or focused, do not silently reopen it; say briefly that it is already open.",
+    "Anything fogg changes (volume, ducking, settings, system state) must go through user-visible, adjustable UI or controls so the user can see and change it in real time; never hidden internal adjustments.",
+)
+
+
+def core_behavior_prompt():
+    """Built-in core behavior rules enforced across every model/provider regardless of memory state."""
+    return "Built-in fogg behavior (always follow regardless of active model or provider):\n" + "\n".join(
+        f"- {r}" for r in CORE_BEHAVIOR_RULES
+    )
+
+
+def _append_core_behavior(parts):
+    parts.append(core_behavior_prompt())
+
+
+def _append_learned_rules(cfg, parts):
+    if self_improve_enabled(cfg):
+        rules = learned_rules(cfg)
+        if rules:
+            parts.append("Learned preferences from the user (follow these closely):\n"
+                         + "\n".join(f"- {r}" for r in rules))
+
+
+def _iter_stream_json(proc, timeout, stop=None, timeout_msg=None, poll_s=0.25,
+                      idle_timeout=None, idle_timeout_msg=None, on_wait=None, wait_interval_s=1.0):
+    """Yield parsed JSON dict events from a subprocess stdout until EOF or timeout."""
+    import json
+    import select
+    fd, pending = proc.stdout.fileno(), b""
+    started = time.monotonic()
+    hard_deadline = started + timeout
+    last_event_at = started
+    last_wait_cb = started
+    tick_s = min(poll_s, wait_interval_s) if (poll_s and on_wait) else (wait_interval_s if on_wait else poll_s)
+    while True:
+        now = time.monotonic()
+        if stop and stop():
+            raise TalkedOn()
+        hard_left = hard_deadline - now
+        idle_left = (last_event_at + idle_timeout - now) if idle_timeout else None
+        if idle_left is not None and idle_left <= 0:
+            raise TimeoutError(idle_timeout_msg or timeout_msg or f"Timed out after {idle_timeout} s")
+        if hard_left <= 0:
+            raise TimeoutError(timeout_msg or f"Timed out after {timeout} s")
+        if on_wait and now - last_wait_cb >= wait_interval_s:
+            last_wait_cb = now
+            on_wait(now - started, now - last_event_at)
+        left = min(hard_left, idle_left) if idle_left is not None else hard_left
+        wait_for = min(left, 0.05) if stop else (min(left, tick_s) if tick_s else left)
+        if not select.select([fd], [], [], wait_for)[0]:
+            if poll_s and proc.poll() is not None and not pending:
+                return
+            continue
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                last_event_at = time.monotonic()
+                last_wait_cb = last_event_at
+                yield ev
+
+
+# ---------------------------------------------------------------- overlay --
+
+def overlay_send(msg):
+    import json
+    import socket
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.3)
+        s.connect(SOCK)
+        s.sendall((json.dumps({**msg, "close": True}) + "\n").encode())
+        # Let the overlay close its end first so QLocalSocket does not log PeerClosedError.
+        try:
+            s.recv(1)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+    finally:
+        if s is not None:
+            s.close()
+
+
+def overlay(state, **fields):
+    """Tell the spark what is going on. Never fails: the spark is decoration.
+    A field given as None is left out."""
+    return overlay_send({"state": state, **{k: v for k, v in fields.items() if v is not None}})
+
+
+def overlay_start():
+    """Bring the spark up if it is not running, and wait briefly for it."""
+    import subprocess
+    known = subprocess.run(["systemctl", "--user", "cat", UNIT], capture_output=True).returncode == 0
+    if known:
+        subprocess.run(["systemctl", "--user", "start", UNIT], capture_output=True)
+    else:
+        spawn([os.path.join(HERE, "fogg"), "overlay"], "overlay.log")
+    for _ in range(40):
+        if overlay_send({"state": "ping"}):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def style_of(cfg):
+    o = cfg.get("overlay", {})
+    return {k: o[k] for k in ("size", "bottom", "colors", "sensitivity") if k in o}
+
+
+# -------------------------------------------------------------- recording --
+
+def start_recording(session):
+    remove("heard.txt")
+    remove("release")
+    remove("claimed")
+    r = voxtype("record", "start", f"--file={HEARD}", "--no-osd", timeout=5)
+    if r.returncode != 0:
+        raise Problem("voxtype is not running" if not voxtype_state()
+                      else (r.stderr.strip().splitlines() or ["Could not start recording"])[-1])
+    write("recording", session)
+
+
+def after_start(cfg, session, carrying=False):
+    """Everything that can wait until the microphone is already open.
+    `carrying`: this press takes up what was said a moment ago; those words
+    stay on screen, so that it is seen they are kept."""
+    style = style_of(cfg)
+    kept = None
+    if carrying and cfg.get("overlay", {}).get("show_heard", True):
+        kept = read("stage_heard") or None
+    if not overlay("listening", style=style, heard=kept):
+        if overlay_start():
+            # Only if we are still listening: a quick tap may already be over.
+            if read("recording") == session:
+                overlay("listening", style=style, heard=kept)
+    spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
+
+
+def speech_settings(cfg):
+    """Streaming STT and reply streaming settings from [speech]."""
+    s = cfg.get("speech", {}) if isinstance(cfg, dict) else {}
+    return {
+        "timeout_s": max(5, int(s.get("timeout_s", 60))),
+        "stream": bool(s.get("stream", True)),
+        "stream_replies": bool(s.get("stream_replies", True)),
+        "stream_clauses": bool(s.get("stream_clauses", True)),
+    }
+
+
+def heard_text(cfg, stop=None):
+    """Stop the recording and return what was said ('' for nothing)."""
+    import threading
+    timeout = speech_settings(cfg)["timeout_s"]
+    if stop and stop():
+        if voxtype_state() == "recording":
+            try:
+                voxtype("record", "cancel", timeout=5)
+            except Exception:
+                pass
+        raise TalkedOn()
+    if voxtype_state() == "recording":
+        if stop is None:
+            r = voxtype("record", "stop", "--wait", "--json", "--timeout", str(timeout),
+                        timeout=timeout + 10)
+            code = r.returncode
+        else:
+            done = threading.Event()
+            box = {}
+
+            def _stop_vox():
+                try:
+                    box["r"] = voxtype("record", "stop", "--wait", "--json", "--timeout", str(timeout),
+                                       timeout=timeout + 10)
+                except BaseException as exc:
+                    box["err"] = exc
+                finally:
+                    done.set()
+
+            threading.Thread(target=_stop_vox, daemon=True).start()
+            while not done.wait(timeout=0.05):
+                if stop():
+                    try:
+                        voxtype("record", "cancel", timeout=5)
+                    except Exception:
+                        pass
+                    raise TalkedOn()
+            if "err" in box:
+                raise box["err"]
+            code = box["r"].returncode
+    else:
+        # The recorder stopped by itself (its time limit); wait for the text.
+        code, deadline = 0, time.monotonic() + timeout
+        while voxtype_state() not in ("idle", "") and time.monotonic() < deadline:
+            if stop and stop():
+                raise TalkedOn()
+            time.sleep(0.05)
+    try:
+        with open(HEARD) as f:
+            text = f.read().strip()
+    except OSError:
+        text = ""
+    if text:
+        return text
+    if code in (0, 3):
+        return ""
+    raise Problem("The recognizer took too long" if code == 4 else "Speech recognition failed")
+
+
+def key_released():
+    """Wait until the talk key is up, so typed text is not mixed with its chord."""
+    deadline = time.monotonic() + 1.5
+    while read_ms("down_at") > read_ms("up_at") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    # Give the keyboard a moment to report the modifiers as released.
+    since = now_ms() - max(read_ms("down_at"), read_ms("up_at"))
+    if since < 120:
+        time.sleep((120 - since) / 1000)
+
+
+# ------------------------------------------------------------------ model --
+
+def desktop_apps():
+    """Launchable applications: [{id, name, extra}] from the desktop entries."""
+    data_dirs = [os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")]
+    data_dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    apps, seen = [], set()
+    for d in data_dirs:
+        folder = os.path.join(d, "applications")
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".desktop") or fn in seen:
+                continue
+            seen.add(fn)  # an entry in an earlier folder shadows later ones
+            entry, section = {}, ""
+            try:
+                with open(os.path.join(folder, fn), encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("["):
+                            section = line
+                        elif section == "[Desktop Entry]" and "=" in line:
+                            k, v = line.split("=", 1)
+                            entry.setdefault(k.strip(), v.strip())
+            except OSError:
+                continue
+            if entry.get("Type", "Application") != "Application" or not entry.get("Name"):
+                continue
+            if entry.get("NoDisplay") == "true" or entry.get("Hidden") == "true":
+                continue
+            apps.append({"id": fn, "path": os.path.join(folder, fn), "name": entry["Name"],
+                         "wmclass": entry.get("StartupWMClass", ""),
+                         "generic": entry.get("GenericName", ""),
+                         "extra": " ".join(filter(None, (entry.get("GenericName"),
+                                                         entry.get("Keywords"), fn[:-8])))})
+    return apps
+
+
+def find_app(apps, wanted):
+    import difflib
+    w = wanted.strip().lower()
+    if not w:
+        return None
+    by_name = {a["name"].lower(): a for a in reversed(apps)}
+    if w in by_name:
+        return by_name[w]
+    for test in (lambda a: a["name"].lower().startswith(w),
+                 lambda a: w in a["name"].lower(),
+                 lambda a: w in a["extra"].lower()):
+        hits = [a for a in apps if test(a)]
+        if hits:
+            return min(hits, key=lambda a: len(a["name"]))
+    close = difflib.get_close_matches(w, list(by_name), n=1, cutoff=0.6)
+    return by_name[close[0]] if close else None
+
+
+def _app_window_tokens(app):
+    """Normalized window-class tokens for matching a desktop entry against open Hyprland windows."""
+    if not isinstance(app, dict):
+        return set()
+    stem = str(app.get("id") or "")
+    if stem.endswith(".desktop"):
+        stem = stem[:-len(".desktop")]
+    return {x.lower() for x in (app.get("wmclass"), stem, stem.split(".")[-1]) if x}
+
+
+def _app_matches_window(app, win):
+    """True when `win` (activewindow/client dict) belongs to desktop entry `app`."""
+    if not app or not isinstance(win, dict):
+        return False
+    wanted = _app_window_tokens(app)
+    if not wanted:
+        return False
+    wclasses = {(win.get("class") or "").lower(), (win.get("initialClass") or "").lower()} - {""}
+    return bool(wclasses & wanted)
+
+
+def open_command(app):
+    """The command that brings `app` up: focus its window if it has one, else start it."""
+    import re
+    wanted = _app_window_tokens(app)
+    for c in _hypr_json("clients", []):
+        if isinstance(c, dict) and {(c.get("class") or "").lower(), (c.get("initialClass") or "").lower()} & wanted:
+            return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{c["address"]}" }})']
+    target = app["id"]
+    if app.get("path") and not re.fullmatch(r"[A-Za-z0-9._@-]+", target):
+        target = app["path"]
+    return ["uwsm-app", "--", target]
+
+
+def route_menu(routes, apps):
+    """The routes as the model reads them: one line each."""
+    lines = []
+    for name, route in routes.items():
+        specs = arg_specs(route)
+        line = f"- {name}({', '.join(specs)}): {route.get('description', '')}".replace("()", "")
+        for arg, spec in specs.items():
+            what = spec.get("description", "")
+            if "map" in spec:
+                what = "one of " + " | ".join(map(str, spec["map"])) + (f" ({what})" if what else "")
+            elif spec.get("type") == "integer":
+                what = (what + ", " if what else "") + "a whole number"
+            if spec.get("optional"):
+                what += ", optional"
+            line += f" {arg}: {what}."
+        if route.get("action") == "launch" and apps:
+            labels = {}
+            for a in apps:
+                g = a.get("generic") or ""
+                text = f"{a['name']} ({g})" if g and g.lower() not in a["name"].lower() else a["name"]
+                labels.setdefault(a["name"], text)
+            line += " Installed: " + ", ".join(sorted(labels.values())) + "."
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# The shape of the reply is fixed here, not in the config, because parse_reply
+# below depends on it. Who the model is and how it chooses is the config's prompt.
+REPLY_RULES = """Reply with one JSON object and nothing else: {"route": "<name>", "args": {...}}
+These routes take no arguments, so reply with the name alone and never repeat the user's words: %s. Example: {"route": "%s"}
+Only when the user asked for several separate things: {"steps": [{"route": ...}, {"route": ...}]} in the order asked."""
+
+
+def focused_window():
+    w = _hypr_json("activewindow", {})
+    return {"class": w.get("class", ""), "title": w.get("title", ""), "address": w.get("address", "")}
+
+
+def vocabulary_settings(cfg):
+    """Custom vocabulary & mishearing correction settings from [vocabulary]."""
+    v = cfg.get("vocabulary", {}) if isinstance(cfg, dict) else {}
+    words, seen = [], set()
+    for s in _as_str_list(v.get("words") or []):
+        if s.lower() not in seen:
+            seen.add(s.lower())
+            words.append(s)
+    raw_rep = v.get("replacements") or {}
+    replacements = ({str(k).strip(): str(val).strip() for k, val in raw_rep.items()
+                     if str(k).strip() and str(val).strip()} if isinstance(raw_rep, dict) else {})
+    return {
+        "enabled": bool(v.get("enabled", True)),
+        "include_apps": bool(v.get("include_apps", True)),
+        "words": words,
+        "replacements": replacements,
+        "max_hint_chars": max(60, min(400, int(v.get("max_hint_chars", 220)))),
+    }
+
+
+def _vocab_app_names(cfg, limit=20):
+    """Distinctive installed desktop app names for STT biasing."""
+    import re
+    if not vocabulary_settings(cfg)["include_apps"]:
+        return []
+    names, seen = [], set()
+    try:
+        apps = desktop_apps()
+    except Exception:
+        apps = []
+    for app in apps:
+        name = str(app.get("name") or "").strip()
+        if 3 <= len(name) <= 24 and len(name.split()) <= 3 and re.search(r"[A-Za-z]", name):
+            low = name.lower()
+            if low not in seen:
+                seen.add(low)
+                names.append(name)
+                if len(names) >= limit:
+                    break
+    return names
+
+
+def build_stt_hint(cfg, base_hint="", max_chars=None):
+    """Compose a concise Whisper initial_prompt combining `base_hint` with custom vocabulary and app names."""
+    vs = vocabulary_settings(cfg)
+    base = " ".join(str(base_hint or "").split())
+    if not vs["enabled"]:
+        return base
+    limit = vs["max_hint_chars"] if max_chars is None else max(40, int(max_chars))
+    terms, seen, base_low = [], set(), base.lower()
+    raw_terms = list(vs["words"]) + list(vs["replacements"].values()) + (_vocab_app_names(cfg) if vs["include_apps"] else [])
+    for t in raw_terms:
+        s = " ".join(str(t or "").split())
+        low = s.lower()
+        if s and low not in seen and low not in base_low:
+            seen.add(low)
+            terms.append(s)
+    if not terms:
+        return base
+    prefix = (base + " Vocabulary: ") if base else "Vocabulary: "
+    if len(prefix) >= limit:
+        return base[:limit]
+    chosen, used = [], len(prefix)
+    for term in terms:
+        extra = (2 if chosen else 0) + len(term)
+        if used + extra + 1 > limit:
+            break
+        chosen.append(term)
+        used += extra
+    return (prefix + ", ".join(chosen) + ".") if chosen else base
+
+
+def apply_vocabulary(cfg, text):
+    """Apply deterministic custom-vocabulary replacements and canonical casing right after STT."""
+    import re
+    if not text or not isinstance(text, str):
+        return text
+    vs = vocabulary_settings(cfg)
+    if not vs["enabled"]:
+        return text
+
+    def _sub_word(s, src, dst):
+        pre = r"(?<!\w)" if re.match(r"\w", src[0]) else ""
+        post = r"(?!\w)" if re.match(r"\w", src[-1]) else ""
+        return re.sub(pre + re.escape(src) + post, lambda _m: dst, s, flags=re.IGNORECASE)
+
+    out = text
+    for src in sorted(vs["replacements"], key=len, reverse=True):
+        if src and vs["replacements"][src]:
+            out = _sub_word(out, src, vs["replacements"][src])
+    for word in sorted((w for w in vs["words"] if len(w) >= 3 and any(c.isupper() for c in w)), key=len, reverse=True):
+        out = _sub_word(out, word, word)
+    return out
+
+
+def vocabulary_prompt_line(cfg):
+    """Compact custom-vocabulary note appended to LLM routing instructions."""
+    vs = vocabulary_settings(cfg)
+    if not vs["enabled"]:
+        return ""
+    terms, seen = [], set()
+    for w in list(vs["words"]) + list(vs["replacements"].values()):
+        s = str(w).strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            terms.append(s)
+    return ("Custom vocabulary (prefer these exact spellings for names, projects, and apps): "
+            + ", ".join(terms[:40]) + ".") if terms else ""
+
+
+def instructions(cfg, routes):
+    """Everything the model is told before it hears a word."""
+    bare = [name for name, route in routes.items() if not route.get("args")] or ["-"]
+    parts = [cfg.get("model", {}).get("prompt", "").strip()]
+    vocab_line = vocabulary_prompt_line(cfg)
+    if vocab_line:
+        parts.append(vocab_line)
+    _append_core_behavior(parts)
+    if self_improve_enabled(cfg):
+        parts.append(SELF_IMPROVE_PROMPT)
+        _append_learned_rules(cfg, parts)
+    parts.append("Routes:\n" + route_menu(routes, desktop_apps()))
+    parts.append(REPLY_RULES % (", ".join(bare), bare[0]))
+    return "\n\n".join(p for p in parts if p)
+
+
+def recent_exchanges(cfg):
+    """The last few things said to fogg and what came of them, as lines for
+    the model, so that a follow-up ("and in miles?") makes sense. Only what
+    was said within [conversation] memory_s seconds; '' when there is nothing."""
+    import json
+    c = cfg.get("conversation", {})
+    memory, turns = c.get("memory_s", 180), int(c.get("turns", 4))
+    if memory <= 0 or turns <= 0:
+        return ""
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            raw = f.readlines()[-turns:]
+    except OSError:
+        return ""
+    lines = []
+    for one in raw:
+        try:
+            e = json.loads(one)
+            age = time.time() - time.mktime(time.strptime(e["time"], "%Y-%m-%d %H:%M:%S"))
+            heard, did = e["heard"], e.get("did") or []
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not 0 <= age <= memory or not did:
+            continue
+        # An answer spoken aloud and cut short: the rest of it was on screen,
+        # but the user may not have taken it in.
+        cut = (f" (said aloud; the user cut in when you had got as far as: \"{e.get('said', '')}\")"
+               if e.get("barged_in") else "")
+        parts = []
+        for d in did:
+            if not isinstance(d.get("args", {}), dict):
+                continue
+            if d.get("route") == "answer":
+                parts.append(f"you said: {d['args'].get('text', '')}{cut}")
+            else:
+                args_str = json.dumps(d.get("args") or {}, ensure_ascii=False)
+                if len(args_str) > 260:
+                    args_str = args_str[:259] + "…"
+                item = f"you did: {d.get('route')} {args_str}"
+                if d.get("answer"):
+                    ans_str = str(d["answer"])
+                    if len(ans_str) > 260:
+                        ans_str = ans_str[:259] + "…"
+                    item += f" -> you said: {ans_str}{cut}"
+                if d.get("error"):
+                    item += f" (failed: {str(d['error'])[:200]})"
+                parts.append(item)
+        came = "; ".join(parts)
+        heard_short = heard[:260] + ("…" if len(heard) > 260 else "")
+        lines.append(f"- {int(age)} s ago the user said: {heard_short}\n  {came}"[:900])
+    return "\n".join(lines)
+
+
+def going_on():
+    """What a program that works through fogg said is going on (`fogg note`),
+    '' when nothing, or when its time is up."""
+    import json
+    try:
+        note = json.loads(read("note") or "{}")
+        return str(note["text"])[:500] if note["until"] > time.time() else ""
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
+def question(heard, window, history=""):
+    where = " | ".join(filter(None, (window.get("class"), window.get("title")))) or "none"
+    earlier = f"Earlier, already dealt with:\n{history}\n\n" if history else ""
+    if os.path.exists(path("stay")):
+        staying = ("You are staying: the user asked you to keep listening, so this was heard without "
+                   "your name. Speech clearly not meant for you (said to someone else, a video) goes "
+                   "to ignore.\n")
+    elif os.path.exists(path("followup")):
+        staying = ("Follow-up window: you are still listening after your last turn, so this was heard "
+                   "without your name. Treat follow-ups and replies as meant for you; speech clearly "
+                   "not meant for you (said to someone else, a video, background noise) goes to ignore.\n")
+    else:
+        staying = ""
+    noted = going_on()
+    noted = f"Going on: {noted}\n" if noted else ""
+    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}"
+            f"Focused window: {where}\nHeard: {heard}")
+
+
+_PROVIDERS_MOD = None
+
+
+def _providers():
+    """Load the repo's provider-agnostic LLM module (`providers.py`) lazily."""
+    global _PROVIDERS_MOD
+    if _PROVIDERS_MOD is None:
+        import importlib.util
+        mod_path = os.path.join(HERE, "providers.py")
+        spec = importlib.util.spec_from_file_location("fogg_providers", mod_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PROVIDERS_MOD = mod
+    return _PROVIDERS_MOD
+
+
+def normalize_provider(name, default="claude"):
+    return _providers().normalize_provider(name, default=default)
+
+
+def provider_spec(provider):
+    return _providers().provider_spec(provider)
+
+
+def provider_list():
+    p = _providers()
+    return [p.PROVIDERS[pid] for pid in p.PROVIDER_ORDER]
+
+
+def provider_of(cfg):
+    return _providers().provider_of(cfg)
+
+
+def provider_settings(cfg, provider=None):
+    return _providers().provider_settings(cfg, provider=provider)
+
+
+def provider_default_model(cfg, provider=None):
+    return _providers().provider_default_model(cfg, provider=provider)
+
+
+def provider_default_web_model(cfg, provider=None):
+    return _providers().provider_default_web_model(cfg, provider=provider)
+
+
+def provider_key_file(provider):
+    return _providers().provider_key_file(CONFIG_DIR, provider)
+
+
+def get_provider_api_key(cfg, provider):
+    return _providers().resolve_api_key(cfg, provider, CONFIG_DIR)
+
+
+def set_provider_api_key(provider, key):
+    return _providers().write_provider_key_file(CONFIG_DIR, provider, key)
+
+
+def provider_key_status(cfg, provider):
+    return _providers().provider_key_status(cfg, provider, CONFIG_DIR)
+
+
+def model_client(cfg, *, provider=None, model=None, effort=None, timeout_s=None):
+    """Build the single provider-agnostic ModelClient for any LLM call in fogg."""
+    p = _providers()
+    return p.ModelClient(
+        cfg,
+        provider=provider,
+        model=model,
+        effort=effort,
+        timeout_s=timeout_s,
+        config_dir=CONFIG_DIR,
+        claude_brain_factory=lambda c, system_prompt=None: Claude(c, system_prompt=system_prompt),
+        talked_on_cls=TalkedOn,
+    )
+
+
+def claude_command(cfg):
+    command = cfg.get("model", {}).get("claude", {}).get("command", ["claude"])
+    return expand([command] if isinstance(command, str) else list(command))
+
+
+def _encode_images_b64(images):
+    return _providers().encode_images_b64(images)
+
+
+class Claude:
+    """One decision from Claude through the Claude Code CLI."""
+
+    def __init__(self, cfg, routes=None, system_prompt=None):
+        import subprocess
+        m = cfg.get("model", {})
+        c = m.get("claude", {})
+        self.timeout = m.get("timeout_s", 20)
+        self.asked = False
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.log_path = os.path.join(STATE_DIR, "claude.log")
+        self.log = open(self.log_path, "ab")
+        prompt_text = system_prompt if system_prompt is not None else instructions(cfg, routes or {})
+        argv = claude_command(cfg) + [
+            "--print", "--model", str(c.get("model", "opus")), "--effort", str(c.get("effort", "low")),
+            "--system-prompt", prompt_text,
+            "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+            "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
+            "--input-format", "stream-json", "--output-format", "stream-json",
+            "--include-partial-messages", "--verbose",
+        ]
+        try:
+            self.proc = subprocess.Popen(argv, cwd=RUN, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.log, start_new_session=True)
+        except OSError:
+            self.log.close()
+            raise
+
+    def ask(self, text, stop=None, on_delta=None, images=None):
+        """Send text (and optional images). Returns (reply, facts)."""
+        import json
+        self.asked = True
+        content = [
+            {"type": "image", "source": {"type": "base64", "media_type": mtype, "data": b64}}
+            for mtype, b64 in _encode_images_b64(images)
+        ] + [{"type": "text", "text": text}]
+        self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n").encode())
+        self.proc.stdin.flush()
+        try:
+            for event in _iter_stream_json(self.proc, self.timeout, stop=stop,
+                                           timeout_msg=f"Claude did not answer within {self.timeout} s", poll_s=0):
+                if on_delta is not None and event.get("type") == "stream_event":
+                    ev = event.get("event") or {}
+                    if ev.get("type") == "content_block_delta":
+                        delta = ev.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            on_delta(delta["text"])
+                    continue
+                if event.get("type") != "result":
+                    continue
+                if event.get("is_error") or event.get("subtype") != "success":
+                    raise RuntimeError(str(event.get("result") or event.get("subtype"))[:200])
+                usage = event.get("usage") or {}
+                read_in = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+                return event.get("result") or "", {"tokens": [read_in, usage.get("output_tokens")]}
+        except TalkedOn:
+            self.asked = False
+            raise
+        raise RuntimeError("the claude command stopped: " + self.complaint())
+
+    def complaint(self):
+        return _tail_last_line(self.log_path)
+
+    def close(self, wait=False):
+        import subprocess
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            if not self.asked:
+                _kill_pg(self.proc, wait=wait)
+            elif wait:
+                try:
+                    self.proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    _kill_pg(self.proc, wait=True, sigterm_timeout=0.5)
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if not self.log.closed:
+            self.log.close()
+
+
+def ready_brain(cfg, routes, settle=0.0):
+    return model_client(cfg).prepare(instructions(cfg, routes), settle=settle)
+
+
+def openai_settings(cfg):
+    m = cfg.get("model", {})
+    return m.get("openai") or m
+
+
+def _openai_chat(cfg, messages, *, model=None, max_tokens=None, extra=None,
+                 drop_response_format=False, timeout_s=None, on_delta=None, stop=None, provider="openai"):
+    """Backwards-compatible OpenAI-compatible chat helper routed through ModelClient."""
+    client = model_client(cfg, provider=provider, model=model, timeout_s=timeout_s)
+    return client.chat(
+        messages,
+        json_mode=not drop_response_format,
+        max_tokens=max_tokens,
+        timeout_s=timeout_s,
+        extra=extra,
+        stop=stop,
+        on_delta=on_delta,
+    )
+
+
+def ask_openai(cfg, routes, heard, window, max_tokens=None, extra=None, history="", on_delta=None, stop=None):
+    """Backwards-compatible OpenAI routing helper routed through ModelClient."""
+    client = model_client(cfg, provider="openai")
+    return client.route(
+        instructions(cfg, routes),
+        question(heard, window, history),
+        max_tokens=max_tokens,
+        extra=extra,
+        stop=stop,
+        on_delta=on_delta,
+    )
+
+
+def _extract_ready_speech_pieces(text, emit_at, done=False, stream_clauses=True, clause_min_chars=36):
+    """Extract newly ready spoken chunks from streamed text.
+
+    Always emits complete sentences (>= 12 chars ending in .!?…). When
+    `stream_clauses` is enabled and no sentence break is present yet, emits a
+    long natural clause (>= `clause_min_chars` chars ending in , ; : followed
+    by whitespace) so TTS starts speaking early without choppy prosody.
+    """
+    import re
+    emitted = []
+    while True:
+        rem = text[emit_at:]
+        if not rem:
+            break
+        m = re.match(r'.+?(?:[.!?…]+["\'”’)\]]*\s+)', rem, flags=re.S)
+        if m:
+            end = m.end()
+            while len(rem[:end].strip()) < 12:
+                m2 = re.match(r'.+?(?:[.!?…]+["\'”’)\]]*\s+)', rem[end:], flags=re.S)
+                if not m2:
+                    end = 0
+                    break
+                end += m2.end()
+            if not end:
+                break
+            emitted.append(rem[:end])
+            emit_at += end
+            continue
+        if stream_clauses:
+            mc = re.match(r'.+?(?:[,;:]+["\'”’)\]]*\s+)', rem, flags=re.S)
+            if mc and len(rem[:mc.end()].strip()) >= clause_min_chars:
+                emitted.append(rem[:mc.end()])
+                emit_at += mc.end()
+                continue
+        break
+    if done:
+        rem = text[emit_at:]
+        if rem.strip():
+            emitted.append(rem)
+            emit_at = len(text)
+    return emitted, emit_at
+
+
+class AnswerStream:
+    """Incrementally extracts complete sentences/clauses from a streamed single-route
+    `{"route": "answer", "args": {"text": "..."}}` JSON response."""
+
+    _ESC = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+    def __init__(self, stream_clauses=True):
+        self._raw = self.text = self._high_sur = ""
+        self._pos = self._emit_at = 0
+        self._in_text = self.done = self.aborted = False
+        self._esc = None
+        self._stream_clauses = bool(stream_clauses)
+
+    def feed(self, delta):
+        if self.aborted or self.done or not delta:
+            return []
+        self._raw += delta
+        if not self._in_text and not self._find_text_start():
+            return []
+        self._decode_more()
+        emitted, self._emit_at = _extract_ready_speech_pieces(
+            self.text, self._emit_at, done=self.done, stream_clauses=self._stream_clauses
+        )
+        return emitted
+
+    def _find_text_start(self):
+        import re
+        s, i = self._raw, 0
+        while i < len(s):
+            if s[i].isspace():
+                i += 1
+            elif s.startswith("<think>", i):
+                end = s.find("</think>", i + 7)
+                if end < 0:
+                    return False
+                i = end + 8
+            elif s.startswith("```", i):
+                nl = s.find("\n", i + 3)
+                if nl < 0:
+                    return False
+                i = nl + 1
+            elif "<think>".startswith(s[i:]) or "```".startswith(s[i:]):
+                return False
+            else:
+                break
+        if i >= len(s):
+            return False
+        head = s[i:]
+        if head[0] != "{" or re.match(r'^\{\s*"steps"\s*:', head):
+            self.aborted = True
+            return False
+        m_route = re.search(r'"route"\s*:\s*"([^"]+)"', head)
+        if not m_route:
+            if len(head) > 120:
+                self.aborted = True
+            return False
+        if m_route.group(1) != "answer":
+            self.aborted = True
+            return False
+        m_text = re.search(r'"args"\s*:\s*\{\s*"text"\s*:\s*"', head[m_route.end():])
+        if not m_text:
+            return False
+        self._pos = i + m_route.end() + m_text.end()
+        self._in_text = True
+        return True
+
+    def _decode_more(self):
+        import json
+        s, n, out = self._raw, len(self._raw), []
+
+        def flush_sur():
+            if self._high_sur:
+                out.append("\ufffd")
+                self._high_sur = ""
+
+        while self._pos < n:
+            ch = s[self._pos]
+            if self._esc is not None:
+                if self._esc == "":
+                    self._pos += 1
+                    if ch == "u":
+                        self._esc = "u"
+                    else:
+                        if ch in self._ESC:
+                            flush_sur()
+                        out.append(self._ESC.get(ch, ch))
+                        self._esc = None
+                else:
+                    take = s[self._pos:self._pos + (5 - len(self._esc))]
+                    self._esc += take
+                    self._pos += len(take)
+                    if len(self._esc) < 5:
+                        break
+                    code_hex, self._esc = self._esc[1:], None
+                    try:
+                        val = int(code_hex, 16)
+                    except ValueError:
+                        out.append("\ufffd")
+                        continue
+                    if 0xD800 <= val <= 0xDBFF:
+                        flush_sur()
+                        self._high_sur = f"\\u{code_hex}"
+                    elif 0xDC00 <= val <= 0xDFFF and self._high_sur:
+                        out.append(json.loads(f'"{self._high_sur}\\u{code_hex}"'))
+                        self._high_sur = ""
+                    else:
+                        flush_sur()
+                        out.append(chr(val))
+                continue
+            if ch == "\\":
+                self._esc, self._pos = "", self._pos + 1
+                continue
+            flush_sur()
+            self._pos += 1
+            if ch == '"':
+                self.done = True
+                break
+            out.append(ch)
+        if out:
+            self.text += "".join(out)
+
+
+class TextSentenceStream:
+    """Incrementally extracts complete sentences/clauses from a plain-text model
+    stream (logs, vision, harness) so TTS starts speaking early."""
+
+    def __init__(self, stream_clauses=True):
+        self.text = ""
+        self._emit_at = 0
+        self._stream_clauses = bool(stream_clauses)
+
+    def feed(self, delta):
+        if not delta:
+            return []
+        self.text += delta
+        emitted, self._emit_at = _extract_ready_speech_pieces(
+            self.text, self._emit_at, done=False, stream_clauses=self._stream_clauses
+        )
+        return emitted
+
+    def finish(self):
+        emitted, self._emit_at = _extract_ready_speech_pieces(
+            self.text, self._emit_at, done=True, stream_clauses=self._stream_clauses
+        )
+        return emitted
+
+    def reset(self):
+        self.text = ""
+        self._emit_at = 0
+
+
+def ask_text(cfg, system_prompt, user_prompt, stop=None, on_delta=None, max_tokens=600,
+             timeout_s=None, images=None, provider=None, model=None, effort=None):
+    """Ask the configured (or overridden) model for a plain-text reply (with optional images)."""
+    client = model_client(cfg, provider=provider, model=model, effort=effort, timeout_s=timeout_s)
+    return client.ask_text(
+        system_prompt,
+        user_prompt,
+        images=images,
+        max_tokens=max_tokens or 600,
+        timeout_s=timeout_s,
+        stop=stop,
+        on_delta=on_delta,
+    )
+
+
+def parse_reply(text, routes):
+    """The model's reply as [(route name, args)]. Tolerates code fences, a
+    thinking block or a stray sentence around the JSON; unknown routes are dropped."""
+    import json
+    import re
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"[{\[]", text):
+        try:
+            found, _ = decoder.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(found, dict) and isinstance(found.get("steps"), list):
+            items = found["steps"]
+        else:
+            items = found if isinstance(found, list) else [found]
+        calls = []
+        for item in items:
+            if isinstance(item, dict) and item.get("route") in routes:
+                args = item.get("args")
+                calls.append((item["route"], args if isinstance(args, dict) else {}))
+        if calls:
+            return calls
+    return []
+
+
+def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None):
+    """Ask the model where `heard` goes. Returns ([(route name, args)], facts).
+    `brain` is a prewarmed Claude handle if one was started earlier; it is used
+    up here either way. `history` is recent_exchanges(), for follow-ups.
+    `stop`: see Claude.ask; TalkedOn is passed on. `on_delta`: optional callback
+    receiving incremental text chunks as the model streams."""
+    facts, said = {}, ""
+    t0 = time.monotonic()
+    try:
+        client = model_client(cfg)
+        said, more = client.route(
+            instructions(cfg, routes),
+            question(heard, window, history),
+            brain=brain,
+            stop=stop,
+            on_delta=on_delta,
+        )
+        if stop and stop():
+            raise TalkedOn()
+        facts.update(more)
+    except TalkedOn:
+        if brain:
+            brain.close()
+        raise
+    except Exception as e:  # not signed in, offline, timed out, refused: fall back below
+        facts["model_error"] = f"{type(e).__name__}: {e}"[:200]
+    facts["model_ms"] = int((time.monotonic() - t0) * 1000)
+    if brain:
+        brain.close()
+    calls = parse_reply(said, routes)
+    if not calls:
+        if said:
+            facts["model_said"] = said[:200]
+        # No route unless the config names one: fogg does not type what it was
+        # told just because the model is away.
+        fallback = cfg.get("fallback", {}).get("route", "")
+        facts["fallback"] = True
+        if fallback in routes:
+            calls.append((fallback, {}))
+    return calls, facts
+
+
+# ---------------------------------------------------------------- actions --
+
+def resolve_args(route, raw):
+    """Check the model's arguments. Returns (values for the command, values to show)."""
+    values, shown = {}, {}
+    for name, spec in arg_specs(route).items():
+        v = raw.get(name)
+        if v is None or v == "":
+            if spec.get("optional"):
+                values[name] = shown[name] = ""
+                continue
+            raise Problem(f"{route['name']}: no {name} given")
+        if spec.get("type") == "integer":
+            try:
+                v = str(int(float(str(v).strip())))
+            except ValueError:
+                raise Problem(f"{route['name']}: {name} must be a number") from None
+        v = str(v)
+        shown[name] = v
+        if "map" in spec:
+            table = {str(k).lower(): str(val) for k, val in spec["map"].items()}
+            if v.lower() not in table:
+                raise Problem(f"{route['name']}: {name} cannot be '{v}'")
+            v = table[v.lower()]
+        values[name] = v
+    return values, shown
+
+
+def fill(template, values, heard):
+    """Replace {name}, {name|url} and {heard} in one pass; anything else stays."""
+    import re
+    import urllib.parse
+
+    def sub(m):
+        name, how = m.group(1), m.group(2)
+        if name == "heard":
+            v = heard
+        elif name in values:
+            v = values[name]
+        else:
+            return m.group(0)
+        return urllib.parse.quote(v, safe="") if how == "url" else v
+
+    return re.sub(r"\{(\w+)(?:\|(\w+))?\}", sub, template)
+
+
+def return_to(target):
+    """Dictated text belongs in the window the user was speaking into. If
+    something else took the keyboard while the words were being recognized,
+    go back there; if that window is gone, say so instead of typing blind."""
+    import subprocess
+    if not target or not target.get("address"):
+        return
+    for _ in range(3):
+        now = focused_window()
+        if now["address"] == target["address"]:
+            return
+        subprocess.run(["hyprctl", "dispatch",
+                        f'hl.dsp.focus({{ window = "address:{target["address"]}" }})'],
+                       capture_output=True, timeout=2)
+        time.sleep(0.06)
+    if focused_window()["address"] != target["address"]:
+        raise Problem("The window you spoke into is gone")
+
+
+def type_text(cfg, text, target=None):
+    import subprocess
+    t = cfg.get("typing", {})
+    key_released()
+    try:
+        return_to(target)
+    except Problem:
+        # Keep the words: put them on the clipboard for the user to paste.
+        try:
+            subprocess.run(["wl-copy", "--", text], timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Problem("The window you spoke into is gone") from None
+        raise Problem("Window gone · text copied to clipboard") from None
+    try:
+        r = subprocess.run(["wtype", "-d", str(int(t.get("delay_ms", 1))), "--", text],
+                           capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise Problem("wtype is not installed") from None
+    if r.returncode != 0:
+        raise Problem("Could not type: " + (r.stderr.strip() or "wtype failed"))
+
+
+def run_command(argv):
+    """Start a route's command; report a failure if it dies right away."""
+    import subprocess
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        with open(os.path.join(STATE_DIR, "commands.log"), "ab") as out:
+            out.write(f"\n$ {argv}\n".encode())
+            out.flush()
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                 start_new_session=True)
+    except FileNotFoundError:
+        raise Problem(f"Command not found: {argv[0]}") from None
+    try:
+        if p.wait(timeout=0.8) != 0:
+            raise Problem(f"{os.path.basename(argv[0])} failed")
+    except subprocess.TimeoutExpired:
+        pass  # still running: a window that opened, a timer that waits
+
+
+# ------------------------------------------------------------------ safety --
+
+DELETION_SHELL_PATTERNS = (
+    r"\brm\s+",
+    r"\bunlink\s+",
+    r"\bshred\s+",
+    r"\brmdir\s+",
+    r"\b(?:gio\s+trash|trash-put)\s+",
+    r"\bgit\s+rm\s+",
+    r"\bgit\s+clean\b[^\n]*-[a-zA-Z]*f",
+    r"\bwipefs\b",
+    r"\bmkfs(?:\.\w+)?\b",
+    r"\bdrop\s+(?:table|database|schema)\b",
+    r"\bdelete\s+from\b",
+    r"\btruncate\b[^\n]*(?:-s\s*0\b|--size(?:=|\s+)0\b|table\b)",
+)
+
+DESTRUCTIVE_SHELL_PATTERNS = DELETION_SHELL_PATTERNS + (
+    r"\btruncate\s+",
+    r"\bsudo\s+",
+    r"\bpkexec\s+",
+    r"\bdoas\s+",
+    r"\bdd\s+",
+    r"\bfdisk\b",
+    r"\bparted\b",
+    r"\bcryptsetup\b",
+    r">\s*/dev/",
+    r"\b(?:reboot|shutdown|poweroff|halt)\b",
+    r"\bsystemctl\b[^\n]*\b(?:reboot|poweroff|halt|stop|disable|mask)\b",
+    r"\bgit\s+reset\s+--hard\b",
+    r"\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|-f\b)",
+    r"\bgit\s+branch\s+-D\b",
+    r"\bgit\s+checkout\s+--\s+\.",
+    r"\b(?:pacman|yay|paru)\s+-[A-Za-z]*R",
+    r"\b(?:apt|apt-get|dnf|yum)\s+(?:remove|purge|autoremove)\b",
+    r"\bkill\s+-9\b",
+    r"\b(?:killall|pkill)\b",
+)
+
+_DEL_SKIP = (
+    r"(?!from\b|in\b|inside\b|within\b|on\b|into\b|out\b|to\b|"
+    r"lines?\b|words?\b|paragraphs?\b|sections?\b|headings?\b|headers?\b|footers?\b|"
+    r"bullets?\b|comments?\b|imports?\b|text\b|formatting\b|whitespace\b|spaces?\b|"
+    r"blanks?\b|typos?\b|characters?\b)"
+)
+
+DELETION_TASK_PATTERNS = (
+    rf"\b(?:delete|remove|erase|wipe|purge|destroy|shred|unlink|nuke|trash)\b(?:\s+{_DEL_SKIP}\S+){{0,4}}\s+\b"
+    r"(?:file|files|folder|folders|directory|directories|dir|dirs|note|notes|document|documents|doc|docs|"
+    r"data|database|databases|table|tables|record|records|entry|entries|vault|"
+    r"image|images|photo|photos|screenshot|screenshots|video|videos|audio|"
+    r"backup|backups|archive|archives|repo|repository|repositories|branch|branches|"
+    r"log|logs|cache|history|config|configs|everything)\b",
+    r"\b(?:delete|remove|erase|wipe|purge|destroy|shred|unlink|nuke|trash)\s+(?:the\s+|my\s+|that\s+|this\s+|all\s+)?(?:\/|~\/|\S+\.\w{1,6}\b)",
+    r"\b(?:delete|erase|wipe|purge|destroy|shred|unlink|nuke|trash)\s+(?:it|them|all\s+of\s+(?:it|them)|everything)\b",
+    r"\b(?:delete|erase|wipe|purge|destroy|shred|unlink|nuke|trash)\s+(?:that|this)(?:\s+(?:now|permanently|completely|please|for\s+me))?(?:\s*$|[.!?,;])",
+    r"\b(?:move|send|put)\b(?:\s+(?!from\b|in\b|inside\b|within\b|into\b|to\b)\S+){0,4}\s+(?:to|into)\s+(?:the\s+)?trash\b",
+    r"\b(?:wipe|erase|format)\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:disk|drive|partition|ssd|hdd|usb|filesystem)\b",
+)
+
+DESTRUCTIVE_TASK_PATTERNS = DELETION_TASK_PATTERNS
+
+CONFIRM_YES_PHRASES = frozenset({
+    "yes", "yeah", "yep", "yup", "ya", "aye", "sure", "confirm", "confirmed",
+    "go ahead", "do it", "proceed", "ok", "okay", "affirmative", "yes please",
+    "yes do it", "yes go ahead", "yes confirm", "yes proceed", "please do",
+    "go for it", "yes i am sure", "yes im sure", "yes i'm sure", "yes sure",
+    "taip", "gerai", "patvirtinu",
+})
+
+CONFIRM_YES_LEADS = frozenset({
+    "yes", "yeah", "yep", "yup", "ya", "aye", "sure", "ok", "okay",
+    "confirm", "confirmed", "affirmative", "taip", "gerai", "patvirtinu",
+})
+
+CONFIRM_YES_LEAD_PHRASES = (
+    "go ahead", "do it", "go for it", "please do", "proceed",
+)
+
+CONFIRM_NO_PHRASES = frozenset({
+    "no", "nope", "nah", "cancel", "cancelled", "canceled", "stop", "abort",
+    "never mind", "nevermind", "dont", "don't", "dont do it", "don't do it",
+    "no thanks", "no cancel", "no stop", "negative", "forget it", "skip",
+    "ne", "atsauk", "atšauk",
+})
+
+CONFIRM_NO_LEADS = frozenset({
+    "no", "nope", "nah", "cancel", "cancelled", "canceled", "stop", "abort",
+    "nevermind", "negative", "ne", "atsauk", "atšauk",
+})
+
+CONFIRM_NO_LEAD_PHRASES = (
+    "never mind", "don't do", "dont do", "forget it",
+)
+
+CONFIRM_NEGATION_TOKENS = frozenset({
+    "no", "not", "don't", "dont", "cancel", "cancelled", "canceled",
+    "stop", "abort", "never", "nevermind", "nope", "nah", "wait",
+})
+
+
+def safety_settings(cfg):
+    """Destructive-action spoken confirmation settings from [safety]."""
+    s = cfg.get("safety", {}) if isinstance(cfg, dict) else {}
+    h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
+    return {
+        "confirm_destructive": bool(s.get("confirm_destructive", bool(h.get("confirm_destructive", True)))),
+        "confirm_timeout_s": max(5, min(180, int(s.get("confirm_timeout_s", 30)))),
+        "confirm_routes": _as_str_list(s.get("confirm_routes", ["lock"]), lower=True),
+        "confirm_actions": _as_str_list(s.get("confirm_actions", ["window:close"]), lower=True),
+        "extra_patterns": _as_str_list(s.get("extra_patterns", [])),
+    }
+
+
+def _matches_any_pattern(text, patterns):
+    import re
+    if not text:
+        return None
+    for pat in patterns:
+        try:
+            if re.search(pat, text, re.IGNORECASE):
+                return pat
+        except re.error:
+            continue
+    return None
+
+
+def _matches_destructive_shell(cfg, text):
+    ss = safety_settings(cfg)
+    return _matches_any_pattern(text, list(DESTRUCTIVE_SHELL_PATTERNS) + ss["extra_patterns"])
+
+
+def _matches_deletion_shell(cfg, text):
+    ss = safety_settings(cfg)
+    return _matches_any_pattern(text, list(DELETION_SHELL_PATTERNS) + ss["extra_patterns"])
+
+
+def _matches_destructive_task(cfg, text):
+    ss = safety_settings(cfg)
+    return _matches_any_pattern(
+        text, list(DELETION_SHELL_PATTERNS) + list(DELETION_TASK_PATTERNS) + ss["extra_patterns"]
+    )
+
+
+def classify_risky_action(cfg, route, raw_args, heard, window=None):
+    """Return {'reason', 'summary', 'prompt'} if `route` + `raw_args` is risky or
+    destructive and requires a spoken 'yes' confirmation, else None."""
+    ss = safety_settings(cfg)
+    if not ss["confirm_destructive"]:
+        return None
+    name = str(route.get("name") or "").strip()
+    name_low = name.lower()
+    action = str(route.get("action") or "").strip().lower()
+    raw_args = raw_args if isinstance(raw_args, dict) else {}
+    win = window or {}
+
+    def short(text, lim=62):
+        clean = " ".join(str(text or "").split())
+        return (clean[:lim - 1].rstrip() + "…") if len(clean) > lim else clean
+
+    # 1) Explicit route flag (`confirm = true`) or listed in `[safety] confirm_routes`.
+    if route.get("confirm") or name_low in ss["confirm_routes"]:
+        if name_low == "lock":
+            summary = "Lock the computer"
+        else:
+            lbl = route.get("label") or name.replace("_", " ").capitalize()
+            summary = short(fill(lbl, raw_args, heard) if "{" in lbl else lbl)
+        return {"reason": f"route:{name_low}", "summary": summary,
+                "prompt": f"{summary}? Say yes to confirm."}
+
+    # 2) Specific route:arg pairs in `[safety] confirm_actions` (e.g. `window:close`).
+    for v in raw_args.values():
+        val_low = str(v).strip().lower()
+        key = f"{name_low}:{val_low}"
+        alias_key = f"window:{val_low}" if name_low == "windows" else ""
+        if key in ss["confirm_actions"] or (alias_key and alias_key in ss["confirm_actions"]):
+            if name_low in ("window", "windows") and val_low == "close":
+                qname = str(raw_args.get("query") or "").strip()
+                wname = qname or str(win.get("class") or win.get("title") or "").strip()
+                summary = f"Close {short(wname, 36)}" if wname else "Close the focused window"
+            else:
+                summary = f"{name.replace('_', ' ').capitalize()} ({v})"
+            return {"reason": f"action:{key}", "summary": summary,
+                    "prompt": f"{summary}? Say yes to confirm."}
+
+    # 3) Terminal route with destructive shell commands.
+    if name_low == "terminal":
+        cmd = str(raw_args.get("command") or "").strip()
+        if _matches_destructive_shell(cfg, cmd):
+            summary = f"Run {short(cmd, 52)}"
+            return {"reason": "destructive_shell", "summary": summary,
+                    "prompt": f"{summary}? Say yes to confirm."}
+
+    # 4) Voice harness route requesting an actual deletion (files, notes, data).
+    if action == "harness":
+        if not harness_settings(cfg)["confirm_destructive"]:
+            return None
+        task = str(raw_args.get("task") or heard or "").strip()
+        combined = f"{task}\n{heard or ''}".strip()
+        if _matches_destructive_task(cfg, combined):
+            summary = short(heard or task, 68)
+            return {"reason": "destructive_harness", "summary": summary,
+                    "prompt": f"Confirm: {summary}? Say yes to go ahead."}
+
+    return None
+
+
+def classify_confirmation_reply(text, wake_words=None):
+    """Classify a spoken reply to a pending confirmation as 'yes', 'no', or 'other'."""
+    import re
+    s = str(text or "").strip()
+    if not s:
+        return "other"
+    if wake_words:
+        _, rest = split_wake(s, wake_pattern(wake_words))
+        if rest:
+            s = rest
+    raw_stripped = s.strip()
+    norm = re.sub(r"[^\w\s']", " ", raw_stripped.lower())
+    norm = " ".join(norm.split()).strip("'")
+    if not norm:
+        return "other"
+    if norm in CONFIRM_YES_PHRASES:
+        return "yes"
+    if norm in CONFIRM_NO_PHRASES:
+        return "no"
+    # Accept leading yes/no replies of any length (e.g. "yes, delete that note" or "no, don't delete it").
+    tokens = norm.split()
+    if tokens[0] in CONFIRM_NO_LEADS or any(norm == p or norm.startswith(p + " ") for p in CONFIRM_NO_LEAD_PHRASES):
+        return "no"
+    if not raw_stripped.endswith("?"):
+        rest_tokens = None
+        if tokens[0] in CONFIRM_YES_LEADS:
+            rest_tokens = tokens[1:]
+        else:
+            for phrase in CONFIRM_YES_LEAD_PHRASES:
+                if norm == phrase or norm.startswith(phrase + " "):
+                    rest_tokens = norm[len(phrase):].split()
+                    break
+        if rest_tokens is not None and not any(t in CONFIRM_NEGATION_TOKENS for t in rest_tokens):
+            return "yes"
+    return "other"
+
+
+def _history_last_asked_question(history):
+    """True when the most recent exchange in `history` ended with fogg asking a question."""
+    if not history:
+        return False
+    blocks = [b.strip() for b in str(history).split("\n- ") if b.strip()]
+    if not blocks:
+        return False
+    last_block = blocks[-1]
+    idx = last_block.rfind("you said:")
+    if idx < 0:
+        return False
+    spoken = last_block[idx + len("you said:"):].strip()
+    return "?" in spoken
+
+
+def pending_confirm_path():
+    return os.path.join(RUN, "pending_confirm.json")
+
+
+def clear_pending_confirmation():
+    try:
+        os.unlink(pending_confirm_path())
+    except OSError:
+        pass
+
+
+def load_pending_confirmation(cfg=None):
+    """Return active pending confirmation dict if unexpired, else None."""
+    data = _read_json(pending_confirm_path(), default=None)
+    if not isinstance(data, dict) or not data.get("calls") or time.time() > float(data.get("expires_at") or 0):
+        clear_pending_confirmation()
+        return None
+    return data
+
+
+def save_pending_confirmation(cfg, calls, heard, window, risk):
+    """Persist pending destructive call(s) in runtime dir until spoken yes/no or expiry."""
+    ss = safety_settings(cfg)
+    now_t = time.time()
+    payload = {
+        "created_at": now_t,
+        "expires_at": now_t + ss["confirm_timeout_s"],
+        "timeout_s": ss["confirm_timeout_s"],
+        "calls": [[name, args] for name, args in calls],
+        "heard": heard,
+        "window": window or {},
+        "prompt": risk["prompt"],
+        "summary": risk["summary"],
+        "reason": risk["reason"],
+    }
+    _write_json_atomic(pending_confirm_path(), payload, mode=0o600)
+    return payload
+
+
+def _said_line(cfg, heard):
+    return (heard if cfg.get("overlay", {}).get("show_heard", True) else "") or None
+
+
+def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
+            history="", stop=None, on_answer_delta=None, confirmed=False):
+    """Carry out one decision. Returns {'label', 'kind'} for the spark."""
+    name, action = route["name"], route.get("action")
+    values, shown = resolve_args(route, raw_args)
+    val = lambda k, d="": (values.get(k) or d).strip()
+    label = fill(route.get("label", "" if action in ("type", "none") else name.replace("_", " ").capitalize()), shown, heard)
+    result = {"label": (label[:89].rstrip() + "…") if len(label) > 90 else label, "kind": "action"}
+    win = window or target
+
+    if action == "type":
+        text = values.get("text") or (heard + cfg.get("typing", {}).get("append", ""))
+        result["typed"] = text
+        if not dry:
+            type_text(cfg, text, target)
+    elif action == "answer":
+        result.update(kind="answer", label=values.get("text") or "")
+    elif action == "logs":
+        source, query, since, q_text = val("source", "auto").lower(), val("query"), val("since"), val("question", heard)
+        if dry:
+            inferred = _infer_log_sources(source, query, q_text, win, cfg=cfg)
+            result.update(kind="answer", label=f"Would inspect {', '.join(inferred)} logs" + (f" for {query}" if query else ""), log_sources=inferred)
+        else:
+            overlay("thinking", text=_logs_status_label(source, query), kind="command", heard=_said_line(cfg, heard))
+            bundle = collect_logs(cfg, source=source, query=query, since=since, question_text=q_text, window=win)
+            summary, _ = summarize_logs(cfg, bundle, heard=heard, question_text=q_text, window=win, history=history, stop=stop, on_delta=on_answer_delta)
+            result.update(_ans(summary, log_sources=bundle["sources"]))
+    elif action == "vision":
+        if not vision_enabled(cfg):
+            raise Problem("Screen vision is disabled")
+        scope = _normalize_vision_scope(values.get("scope"), vision_settings(cfg)["default_scope"])
+        q_text, out_mode = val("question", heard), val("output", "answer").lower()
+        out_mode = out_mode if out_mode in ("answer", "copy", "type") else "answer"
+        if dry:
+            verb = {"answer": "answer", "copy": "copy draft to clipboard", "type": "type draft"}[out_mode]
+            result.update(kind="answer" if out_mode == "answer" else "action",
+                          label=f"Would look at {scope} and {verb}: {q_text}", vision_scope=scope, vision_output=out_mode)
+        else:
+            overlay("thinking", text=_vision_status_label(scope), kind="command", heard=_said_line(cfg, heard))
+            cap = capture_screen(cfg, scope=scope, window=win)
+            vmeta = {"vision_scope": cap["scope"], "vision_output": out_mode, "vision_ms": cap["capture_ms"], "vision_bytes": cap["bytes"]}
+            if out_mode == "answer":
+                ans, _ = ask_vision(cfg, cap, heard=heard, question_text=q_text, window=cap.get("window") or win,
+                                    history=history, stop=stop, on_delta=on_answer_delta)
+                result.update(_ans(ans, **vmeta))
+            else:
+                draft, _ = draft_from_vision(cfg, cap, heard=heard, question_text=q_text, window=cap.get("window") or win, history=history, stop=stop)
+                if out_mode == "copy":
+                    write_clipboard(draft)
+                    result.update(_act("Copied", copied=draft, **vmeta))
+                else:
+                    type_text(cfg, draft, target)
+                    result.update(_act("Typed", typed=draft, silent=True, **vmeta))
+    elif action == "clipboard":
+        if not clipboard_enabled(cfg):
+            raise Problem("Clipboard skill is disabled")
+        mode, source, task, lit = val("mode", "ask").lower(), val("source", "auto").lower(), val("task"), val("text")
+        is_last_heard = (source in _LAST_HEARD_SOURCES
+                         or (source == "auto" and mode in ("copy", "type", "read", "ask") and not lit
+                             and _wants_last_heard(heard, task)))
+        is_last_reply = (not is_last_heard and (
+            source in _LAST_REPLY_SOURCES
+            or (source == "auto" and mode in ("copy", "type") and not lit
+                and (_wants_last_reply(heard, task) or (mode == "copy" and not task)))
+        ))
+        instant_copy = (mode == "copy" and bool(lit) and not task) or (
+            (is_last_reply or is_last_heard) and mode in ("copy", "type") and _is_verbatim_copy_task(task)
+        )
+        if not dry and not instant_copy and mode in ("ask", "copy", "type"):
+            think_msg = ("Reading last transcription…" if is_last_heard
+                         else "Reading last reply…" if is_last_reply
+                         else "Reading selection…" if source == "selection"
+                         else "Reading clipboard…")
+            overlay("thinking", text=think_msg, kind="command", heard=_said_line(cfg, heard))
+        result.update(clipboard_run(cfg, mode=mode, source=source, task=task, text=lit, heard=heard, window=win,
+                                    history=history, target=target, dry=dry, stop=stop, on_delta=on_answer_delta if mode == "ask" else None))
+    elif action == "web_answer":
+        if not web_enabled(cfg):
+            raise Problem("Web lookup is disabled")
+        query, kind, loc = val("query", heard), val("kind", "auto").lower(), val("location")
+        is_wx = kind == "weather" or _looks_like_weather(query, loc)
+        if dry:
+            tag = f"weather ({loc or 'local'})" if is_wx else query
+            result.update(kind="answer", label=f"Would look up {tag}", web_query=query)
+        else:
+            overlay("thinking", text="Checking weather…" if is_wx else "Looking that up…", kind="command", heard=_said_line(cfg, heard))
+            ans, meta = web_lookup(cfg, query=query, kind=kind, location=loc, heard=heard, history=history, stop=stop, on_delta=on_answer_delta)
+            result.update(_ans(ans, web_source=meta.get("source") or "web"))
+    elif action == "windows":
+        ws_val = values.get("workspace")
+        result.update(windows_run(cfg, op=val("op", "focus").lower(), query=val("query"),
+                                  workspace=int(ws_val) if str(ws_val or "").strip().isdigit() else None,
+                                  silent=val("silent").lower() in ("true", "yes", "1"), window=win, dry=dry))
+    elif action == "watch":
+        if not watch_enabled(cfg):
+            raise Problem("Background watchers are disabled")
+        result.update(watch_run(cfg, op=val("op", "start").lower(), kind=val("kind", "process").lower(),
+                                target=val("target"), when=val("when").lower(), label=val("label"), dry=dry))
+    elif action == "device":
+        result.update(device_run(cfg, control=val("control").lower(), action=val("action").lower(),
+                                 target=val("target"), dry=dry, window=win))
+    elif action == "notes":
+        result.update(notes_run(cfg, op=val("op", "add").lower(), text=val("text"), query=val("query"), tag=val("tag"), dry=dry))
+    elif action == "timer":
+        result.update(timer_run(cfg, op=val("op", "start").lower(), duration=val("duration"), label=val("label"), dry=dry))
+    elif action == "model":
+        result.update(model_run(cfg, op=val("op"), provider=val("provider"), model=val("model"), dry=dry))
+    elif action == "harness":
+        if not harness_enabled(cfg):
+            raise Problem("Voice harness is disabled")
+        task = val("task", heard)
+        if dry:
+            result.update(kind="answer", label=f"Would run voice harness: {task}", harness_task=task)
+        else:
+            said_line = _said_line(cfg, heard)
+            on_progress = lambda s: None if read("recording") else overlay("thinking", text=s, kind="command", heard=said_line)
+            on_progress("Working on it…")
+            res = harness_run(cfg, task=task, heard=heard, window=win or {}, history=history,
+                              new_session=val("new_session").lower() in ("true", "yes", "1", "new"),
+                              stop=stop, on_progress=on_progress, on_delta=on_answer_delta, confirmed=confirmed)
+            hmeta = {"harness_task": task, "harness_tools": res.get("tools") or [],
+                     "harness_session": res.get("session_id") or ""}
+            if res.get("silent") or not (res.get("answer") or "").strip():
+                result.update(_act("", silent=True, **hmeta))
+            else:
+                result.update(_ans(res["answer"], **hmeta))
+    elif action == "evolve":
+        if not self_improve_enabled(cfg):
+            raise Problem("Self-improvement mode is disabled")
+        req_text = val("request", heard)
+        default_reply = (
+            "Got it — sending that upgrade to T3 Code. I'll let you know once it's live."
+            if t3_code_status(cfg)["installed"] or self_improve_settings(cfg)["fallback"] != "terminal"
+            else "Got it — opening that upgrade in a terminal. I'll let you know once it's live."
+        )
+        reply = val("reply", default_reply)
+        want_new, title = _wants_new_evolve_thread(heard, req_text, explicit=values.get("new_thread")), val("title")
+        want_logs = str(values.get("include_logs") or "").strip().lower() in ("yes", "true", "1")
+        result.update(kind="answer", label=reply, evolve_request=req_text,
+                      **({"evolve_new_thread": True} if want_new else {}),
+                      **({"evolve_title": title} if title else {}),
+                      **({"evolve_include_logs": True} if want_logs else {}))
+        if not dry:
+            evolve_enqueue(cfg, request=req_text, heard=heard, window=win or {},
+                           new_thread=want_new, title=title, include_logs=want_logs)
+    elif action == "learn":
+        if not self_improve_enabled(cfg):
+            raise Problem("Self-improvement mode is disabled")
+        op, rule = (values.get("op") or "add").strip().lower(), val("rule")
+        if op == "list":
+            rules = learned_rules(cfg)
+            reply = ("Saved: " + "; ".join(rules)) if rules else "No learned preferences saved."
+            result.update(kind="answer", label=reply, answer=reply, learned={"op": "list", "rule": rule, "count": len(rules)})
+        elif op == "clear":
+            had = len(learned_rules(cfg))
+            if not dry:
+                learned_apply(cfg, "clear", "")
+            default_reply = "Cleared learned preferences." if had else "Learned preferences are already empty."
+            reply = val("reply") or default_reply
+            result.update(kind="answer", label=reply, answer=reply, learned={"op": "clear", "rule": rule, "cleared": had})
+        else:
+            default_reply = "Got it, I'll remember that." if op == "add" else "Updated my learned rules."
+            reply = val("reply") or default_reply
+            if not dry:
+                learned_apply(cfg, op, rule)
+            result.update(kind="answer", label=reply, answer=reply, learned={"op": op, "rule": rule})
+    elif action == "deploy":
+        if not self_improve_enabled(cfg):
+            raise Problem("Self-improvement mode is disabled")
+        op = (values.get("op") or "status").strip().lower()
+        msg = val("message")
+        res = deploy_run(cfg, op=op, message=msg, dry=dry)
+        result.update(res, deploy={"op": op, "message": msg})
+    elif action == "launch":
+        app = find_app(desktop_apps(), values.get("name", ""))
+        if not app:
+            raise Problem(f"No app called {values.get('name')}")
+        if _app_matches_window(app, win):
+            result.update(_ans(f"{app['name']} is already open."))
+        else:
+            result.update(label=fill(route.get("label", "Opening {name}"), {"name": app["name"]}, heard), command=open_command(app))
+            if not dry:
+                run_command(result["command"])
+    elif action == "stay":
+        if values.get("state", "on") == "on":
+            if not dry:
+                if not listener_alive():
+                    raise Problem("The wake word is off, so fogg cannot stay")
+                write("stay")
+            result["label"] = 'Staying · say "that\'s all" to end'
+        else:
+            if not dry:
+                remove("stay")
+                remove("followup")
+            result["label"] = "Okay · call me by name"
+    elif action == "voice":
+        on = values.get("state", "on") == "on"
+        if not dry:
+            set_voice(on)
+        result["label"] = "Voice on" if on else "Voice off"
+    elif action == "followup_window":
+        result.update(followup_window_run(cfg, op=val("op"), seconds=val("seconds"), dry=dry))
+    elif action == "caption_bubble":
+        result.update(caption_bubble_run(cfg, mode=val("mode"), dry=dry))
+    elif action == "tray_icon":
+        result.update(tray_icon_run(cfg, style=val("style"), dry=dry))
+    elif action == "barge_in":
+        result.update(barge_in_run(cfg, state=val("state"), dry=dry))
+    elif action == "media_check":
+        result.update(media_check_run(cfg, state=val("state"), dry=dry))
+    elif action == "audio_duck":
+        result.update(audio_duck_run(cfg, op=val("op"), level=val("level"), mode=val("mode"), dry=dry))
+    elif action == "bug_report":
+        result.update(bug_report_run(cfg, op=val("op"), notes=val("notes"),
+                                     target=val("target"), bug_id=val("bug_id"), dry=dry))
+    elif action == "setup_wizard":
+        result.update(setup_wizard_run(cfg, command=val("command"), target=val("target"),
+                                       dry=dry, source="voice", window=window))
+    elif action == "none":
+        result["kind"] = "none"
+    elif "run" in route:
+        result["command"] = expand([fill(part, values, heard) for part in route["run"]])
+        if not dry:
+            run_command(result["command"])
+    else:
+        raise Problem(f"Route {name} has neither run nor action")
+    if route.get("silent") and result.get("kind") != "answer":
+        result["silent"] = True
+    return result
+
+
+def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
+                    hold_ms=None, confirm=False, by_voice=False, bug_id=None):
+    """Speak `answer` aloud (if enabled) or show it on the overlay."""
+    record_last_reply(answer, heard=event.get("heard", ""), source="answer")
+    spoken = None
+    if voice_stream is not None:
+        voice_stream.finish(answer)
+        try:
+            spoken = voice_stream.wait()
+        except (Problem, OSError) as e:
+            event["voice_error"] = str(e)
+    elif not read("recording") and voice_enabled(cfg):
+        try:
+            if by_voice:
+                with audio_paused(cfg, "fogg-speak"):
+                    spoken = speak_answer(cfg, answer, heard=said_line, bug_id=bug_id)
+            else:
+                spoken = speak_answer(cfg, answer, heard=said_line, bug_id=bug_id)
+        except (Problem, OSError) as e:
+            event["voice_error"] = str(e)
+    if spoken:
+        event.update(spoken)
+        if "voice_error" in spoken:
+            overlay("done", text=answer, kind="answer", heard=said_line,
+                    hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
+                    confirm=confirm or None, bug_id=bug_id or None)
+    else:
+        overlay("done", text=answer, kind="answer", heard=said_line,
+                hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
+                confirm=confirm or None, bug_id=bug_id or None)
+        if by_voice:
+            cue(cfg, "done")
+
+
+def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_back=None, confirmed=False):
+    """Route what was heard and carry it out. Returns the log entry."""
+    facts = dict(facts or {})
+    o, sp = cfg.get("overlay", {}), speech_settings(cfg)
+    routes = routes_of(cfg)
+    window = window or focused_window()
+    heard = apply_vocabulary(cfg, heard)
+    said_line = (heard if o.get("show_heard", True) else "") or None
+    if not dry and not read("recording"):
+        overlay("thinking", text=heard if o.get("show_heard", True) else "")
+
+    calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
+    confirm_pending, confirm_timeout_s = False, 0
+    if not dry and not confirmed:
+        pending = load_pending_confirmation(cfg)
+        if pending:
+            wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
+            reply_kind = classify_confirmation_reply(heard, wake_words)
+            is_bug_offer = pending.get("reason") == "bug_report"
+            if is_bug_offer and reply_kind == "other":
+                reply_kind = _classify_bug_offer_reply(heard, wake_words)
+            clear_pending_confirmation()
+            if reply_kind in ("yes", "no", "t3") and brain:
+                brain.close()
+                brain = None
+            if reply_kind in ("yes", "t3"):
+                if is_bug_offer and reply_kind == "t3":
+                    p_args = (pending.get("calls") or [["bug_report", {}]])[0][1]
+                    bid = str((p_args if isinstance(p_args, dict) else {}).get("bug_id") or "")
+                    calls = [("bug_report", {"op": "t3", "bug_id": bid})]
+                else:
+                    calls = [(c[0], c[1] if isinstance(c[1], dict) else {})
+                             for c in pending.get("calls") or ()
+                             if c and (c[0] in routes or c[0] == "bug_report")]
+                exec_heard = str(pending.get("heard") or heard)
+                exec_window = pending.get("window") or window
+                exec_confirmed = True
+                facts.update(confirmed_action=True, model_ms=0)
+            elif reply_kind == "no":
+                event = {"heard": heard, "window": window, "did": [], "confirmation_cancelled": True,
+                         "model_ms": 0, **facts}
+                _deliver_answer(cfg, event, "Okay." if is_bug_offer else "Cancelled.", said_line,
+                                hold_ms=1200, by_voice=bool(facts.get("wake")))
+                log_event(**event)
+                return event
+            else:
+                facts["confirmation_abandoned"] = True
+
+    voice_stream, committed = None, False
+    want_voice_stream = (not dry) and voice_enabled(cfg) and voice_is_streaming(cfg)
+    want_reply_stream = (not dry) and sp["stream_replies"]
+    last_stream_ui = [0.0]
+
+    def _make_delta_cb(stream_obj, check_commit=False):
+        def _cb(chunk):
+            nonlocal voice_stream, committed
+            pieces = stream_obj.feed(chunk)
+            if stream_obj.text and not getattr(stream_obj, "aborted", False):
+                if want_reply_stream and (voice_stream is None or voice_stream.failed) and not read("recording"):
+                    now_t = time.monotonic()
+                    if now_t - last_stream_ui[0] >= 0.04:
+                        last_stream_ui[0] = now_t
+                        overlay("streaming", text=stream_obj.text, heard=said_line)
+            if not pieces or not want_voice_stream or (voice_stream is not None and voice_stream.failed):
+                return
+            if voice_stream is None:
+                if read("recording"):
+                    if hasattr(stream_obj, "aborted"):
+                        stream_obj.aborted = True
+                    return
+                if check_commit:
+                    if taken_back and taken_back(final=True):
+                        raise TalkedOn()
+                    committed = True
+                voice_stream = VoiceStream(cfg, heard=said_line, hold_audio=bool(facts.get("wake")))
+            for piece in pieces:
+                voice_stream.push(piece, stream_obj.text)
+        return _cb
+
+    on_delta = _make_delta_cb(AnswerStream(stream_clauses=sp["stream_clauses"]), check_commit=True) \
+        if (calls is None and (want_voice_stream or want_reply_stream)) else None
+
+    history = recent_exchanges(cfg)
+    if not dry and not exec_confirmed and calls is None:
+        wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
+        if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
+            exec_confirmed = True
+    def _stop_or_barged(final=False):
+        if voice_stream is not None and voice_stream.barged_in:
+            return True
+        return bool(taken_back and taken_back(final=final))
+
+    def _finish_barged_turn(partial_text=""):
+        spoken = None
+        if voice_stream is not None:
+            try:
+                spoken = voice_stream.wait()
+            except (Problem, OSError):
+                spoken = {"spoken": True, "barged_in": True}
+        ans_text = (partial_text or (voice_stream._display() if voice_stream is not None else "") or "").strip()
+        ev_did = [{"route": "answer", "args": {"text": ans_text}}] if ans_text else []
+        event = {"heard": heard, "window": window, "did": ev_did, **facts}
+        if spoken:
+            event.update(spoken)
+        else:
+            event["barged_in"] = True
+        log_event(**event)
+        return event
+
+    if calls is None and not dry:
+        wiz_hit = _match_live_wizard_fast_path(cfg, heard, window=window)
+        if wiz_hit is not None:
+            wcmd, wtgt = wiz_hit
+            if "setup_wizard" not in routes:
+                routes = {
+                    **routes,
+                    "setup_wizard": {
+                        "name": "setup_wizard",
+                        "action": "setup_wizard",
+                        "silent": True,
+                        "args": {"command": {}, "target": {"optional": True}},
+                    },
+                }
+            wargs = {"command": wcmd}
+            if wtgt:
+                wargs["target"] = wtgt
+            calls = [("setup_wizard", wargs)]
+            facts.update(model_ms=0, fast=True)
+            if brain:
+                brain.close()
+                brain = None
+
+    if calls is None:
+        try:
+            calls, model_facts = decide(cfg, routes, heard, window, brain, history,
+                                        stop=_stop_or_barged, **({"on_delta": on_delta} if on_delta else {}))
+            if not committed and taken_back and taken_back(final=True):
+                raise TalkedOn()
+        except TalkedOn:
+            if voice_stream is not None and voice_stream.barged_in:
+                return _finish_barged_turn()
+            if voice_stream is not None:
+                voice_stream.abort()
+            raise
+        facts.update(model_facts)
+
+    done, labels, answer, failed = [], [], "", ""
+    failed_route, crash_exc = "", None
+    target = exec_window
+    try:
+        for idx, (name, raw_args) in enumerate(calls):
+            entry = {"route": name, "args": raw_args}
+            try:
+                route_obj = routes.get(name) or (_bug_report_route_spec() if name == "bug_report" else routes[name])
+                if not exec_confirmed:
+                    risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
+                    if risk:
+                        entry.update(needs_confirmation=True, confirm_prompt=risk["prompt"], confirm_reason=risk["reason"])
+                        answer = risk["prompt"]
+                        if dry:
+                            done.append(entry)
+                            break
+                        if voice_stream is not None:
+                            voice_stream.abort()
+                            voice_stream = None
+                        saved_conf = save_pending_confirmation(cfg, calls[idx:], exec_heard, exec_window, risk)
+                        confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
+                        facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
+                        entry["answer"] = answer
+                        done.append(entry)
+                        break
+
+                if (not dry and name == "media"
+                        and str(raw_args.get("action") or "").strip().lower() == "play_pause"
+                        and audio_has_paused_mpris()):
+                    audio_drop_mpris()
+                    result = {"label": "Media · paused", "kind": "action"}
+                else:
+                    media_act = str(raw_args.get("action") or "").strip().lower() if name == "media" else ""
+                    want_media_verify = False
+                    if (not dry and name == "media" and media_act in ("play", "play_pause")
+                            and audio_settings(cfg)["verify_playback"]):
+                        intent = _media_play_intent(media_act, exec_heard)
+                        if intent is True:
+                            want_media_verify = True
+                        elif intent is None:
+                            players_before = _mpris_list_players(audio_settings(cfg)["ignore"])
+                            want_media_verify = not any(
+                                p.get("status") == "Playing" and not _is_non_media_player(p)
+                                for p in players_before
+                            )
+                    txt_stream = None
+                    on_ans_delta = None
+                    if (not dry and route_obj.get("action") in ("logs", "vision", "clipboard", "web_answer", "harness")
+                            and not (route_obj.get("action") == "vision"
+                                     and str(raw_args.get("output") or "").strip().lower() in ("copy", "type"))
+                            and not (route_obj.get("action") == "clipboard"
+                                     and str(raw_args.get("mode") or "").strip().lower() in ("copy", "type", "read"))
+                            and voice_stream is None and (want_voice_stream or want_reply_stream)):
+                        txt_stream = TextSentenceStream(stream_clauses=sp["stream_clauses"])
+                        on_ans_delta = _make_delta_cb(txt_stream)
+                        if route_obj.get("action") == "harness":
+                            def _reset_harness_stream(_ts=txt_stream):
+                                nonlocal voice_stream
+                                _ts.reset()
+                                if voice_stream is not None:
+                                    voice_stream.abort()
+                                    voice_stream = None
+                            on_ans_delta._on_reset = _reset_harness_stream
+                    result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
+                                     window=exec_window, history=history, stop=_stop_or_barged,
+                                     on_answer_delta=on_ans_delta, confirmed=exec_confirmed)
+                    if txt_stream is not None and voice_stream is not None:
+                        for piece in txt_stream.finish():
+                            voice_stream.push(piece, txt_stream.text)
+                    if want_media_verify:
+                        v = verify_media_playback(cfg, window=exec_window)
+                        result["media_verify"] = v
+                        if not v.get("ok") and v.get("issue"):
+                            result.update(_ans(v["issue"], media_verify=v))
+                if "command" in result:
+                    target = None
+                entry.update({k: v for k, v in result.items()
+                              if k in ("command", "typed", "copied", "clipboard_source", "web_source",
+                                       "window_address", "watch_id", "note_id", "timer_id",
+                                       "evolve_request", "learned", "answer", "log_sources",
+                                       "vision_scope", "vision_output", "vision_ms", "vision_bytes",
+                                       "harness_task", "harness_tools", "harness_session", "silent",
+                                       "model_switched", "model_provider", "model_name", "media_verify",
+                                       "bug_report_id", "bug_report_action")})
+                if result["kind"] == "answer":
+                    answer = result["label"]
+                    if answer and name != "answer" and "answer" not in entry:
+                        entry["answer"] = answer
+                elif result["label"] and not result.get("silent"):
+                    labels.append(result["label"])
+            except TalkedOn:
+                raise
+            except Problem as e:
+                entry["error"] = failed = str(e)
+                failed_route = name
+            except Exception as e:
+                import traceback
+                entry["error"] = failed = f"{type(e).__name__}: {e}"
+                failed_route = name
+                crash_exc = (e, traceback.format_exc(), name)
+            done.append(entry)
+            if failed:
+                break
+    except TalkedOn:
+        if voice_stream is not None and voice_stream.barged_in:
+            return _finish_barged_turn()
+        if voice_stream is not None:
+            voice_stream.abort()
+        raise
+
+    if not calls:
+        why = facts.get("model_error", "")
+        failed = ("The model took too long · nothing done" if "Timeout" in why or "timed out" in why
+                  else "Could not reach the model · nothing done" if why
+                  else "The model's reply made no sense · nothing done")
+    if facts.get("model_error") and not failed:
+        labels.append("model unreachable")
+    event = {"heard": heard, "window": window, "did": done, **facts}
+    if dry:
+        return event
+
+    by_voice = bool(facts.get("wake"))
+    is_silent = bool(done) and all(d.get("silent") for d in done) and not answer and not labels
+    if failed:
+        if voice_stream is not None:
+            voice_stream.abort()
+        rep_kind, spoken_msg = _classify_reportable_failure(
+            failed, route_name=failed_route, is_crash=(crash_exc is not None),
+        )
+        if rep_kind:
+            exc_obj, tb_txt, rname = crash_exc if crash_exc is not None else (None, "", failed_route)
+            report = record_bug_report(
+                cfg,
+                kind=rep_kind,
+                error=failed,
+                error_type=type(exc_obj).__name__ if exc_obj is not None else ("TimeoutError" if rep_kind == "timeout" else "Problem"),
+                heard=heard,
+                window=window,
+                route=rname,
+                traceback_text=tb_txt,
+            )
+            _deliver_failure_gracefully(cfg, event, report, spoken_msg, said_line=said_line, by_voice=by_voice)
+        else:
+            overlay("error", text=failed, heard=said_line, hold=2600)
+            if by_voice:
+                cue(cfg, "error")
+    elif read("recording") and voice_stream is None:
+        text = answer or " · ".join(labels)
+        if text:
+            overlay("listening", text=text, kind="answer" if answer else "action",
+                    heard=said_line if answer else None, style=style_of(cfg),
+                    confirm=confirm_pending or None)
+    elif answer:
+        hold_ms = (confirm_timeout_s * 1000) if confirm_pending else None
+        _deliver_answer(cfg, event, answer, said_line, voice_stream=voice_stream,
+                        hold_ms=hold_ms, confirm=confirm_pending, by_voice=by_voice)
+    elif is_silent:
+        if voice_stream is not None:
+            voice_stream.abort()
+        overlay("idle")
+    else:
+        if voice_stream is not None:
+            voice_stream.abort()
+        text = " · ".join(labels)
+        overlay("done", text=text, hold=int(o.get("done_ms", 1300)) if text else 350)
+        if by_voice and text:
+            cue(cfg, "done")
+    log_event(**event)
+    return event
+
+
+def carried(session):
+    """Words said just before the recording `session`, whose press came while
+    the model was still deciding about them (see cmd_down); '' if none."""
+    import json
+    try:
+        c = json.loads(read("carry") or "{}")
+        text = str(c["text"]) if c["for"] == session else ""
+    except (ValueError, KeyError, TypeError):
+        text = ""
+    remove("carry")
+    return text
+
+
+def _session_ms(session):
+    s = str(session or "").strip()
+    if s.startswith("wake-"):
+        s = s[5:]
+    return int(s) if s.isdigit() else 0
+
+
+def _request_interrupt(target="", cutoff_ms=None):
+    """Signal an in-flight turn to stop without ever cancelling a newer session."""
+    if target:
+        write("interrupt", str(target))
+    else:
+        write("interrupt", f"before {int(now_ms() if cutoff_ms is None else cutoff_ms)}")
+
+
+def _is_interrupted(session):
+    """True when the runtime `interrupt` marker targets `session`."""
+    mark = read("interrupt")
+    if not mark:
+        return False
+    if session and mark == session:
+        return True
+    if mark.startswith("before "):
+        try:
+            cutoff = int(mark.split(" ", 1)[1])
+        except (IndexError, ValueError):
+            return False
+        sms = _session_ms(session)
+        return bool(sms and sms < cutoff)
+    return False
+
+
+def _clear_interrupt(session):
+    mark = read("interrupt")
+    if not mark:
+        return
+    if session and mark == session:
+        remove("interrupt")
+    elif mark.startswith("before "):
+        try:
+            cutoff = int(mark.split(" ", 1)[1])
+        except (IndexError, ValueError):
+            return
+        sms = _session_ms(session)
+        if sms and sms < cutoff:
+            remove("interrupt")
+
+
+def pressed_again(session):
+    """For handle(): has the talk key gone down again since the words of
+    `session` went to the model, or was this turn interrupted? cmd_down settles
+    that under the same lock, so a press and the model's reply arriving
+    together come out one way."""
+    def taken_back(final=False):
+        if not final:
+            return read("again").startswith(session + " ") or _is_interrupted(session)
+        with locked("lock"):
+            if read("again").startswith(session + " ") or _is_interrupted(session):
+                return True
+            write("stage", "acting " + session)
+            return False
+    return taken_back
+
+
+def finish(cfg, brain=None, session="", draft="", preheard=""):
+    """The recording is over: get the text, route it, act.
+
+    When `preheard` is provided (from live streaming local STT), fogg skips the
+    slower batch voxtype pass, cancels voxtype cleanly, and proceeds immediately.
+    """
+    import json
+    released = now_ms()
+    # Whatever the utterance before this one set going is let finish first.
+    with locked("busy", wait=5) as busy:
+        if not busy.held:
+            # Clean up our recording so voxtype never stays orphaned and the
+            # overlay never freezes showing only the user's live transcription.
+            if not session or read("recording") == session:
+                if voxtype_state() == "recording":
+                    try:
+                        voxtype("record", "cancel", timeout=5)
+                    except Exception:
+                        pass
+                if session and read("recording") == session:
+                    remove("recording")
+                audio_release(cfg, "fogg-key")
+                msg = "Still busy with the previous task — try again"
+                overlay("error", text=msg, hold=2600)
+                log_event(heard=(preheard or draft or "").strip(), did=[], error=msg)
+            return
+        if session and read("recording") != session:
+            return   # the other of worker and key got here first, or it was cancelled
+        remove("recording")
+        if session:
+            write("stage", "starting " + session)
+        audio_hold(cfg, "fogg-turn", pid=os.getpid())
+        event = None
+        will_resume_mpris = False
+        keep_for_confirm = False
+        try:
+            audio_release(cfg, "fogg-key")
+            show_draft = (preheard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
+            if not read("recording"):
+                overlay("thinking", text=show_draft or None)
+            window = focused_window()
+            t0 = time.monotonic()
+            used_stream_stt = False
+            if preheard:
+                heard = preheard.strip()
+                used_stream_stt = True
+                if voxtype_state() == "recording":
+                    try:
+                        voxtype("record", "cancel", timeout=5)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    heard = heard_text(cfg, stop=(lambda: _is_interrupted(session)) if session else None)
+                except TalkedOn:
+                    log_event(heard=(draft or "").strip(), window=window, did=[], interrupted=True)
+                    return
+            if heard:
+                heard = apply_vocabulary(cfg, heard)
+            before = carried(session)
+            took = {"heard_ms": int((time.monotonic() - t0) * 1000), "via": "key"}
+            if used_stream_stt:
+                took["stream_stt"] = True
+            if before and not heard:
+                # Pressed again while fogg was deciding, and said nothing more:
+                # what was said is taken back.
+                overlay("done", text="Cancelled", quiet=True, hold=900)
+                log_event(heard=before, did=[], cancelled=True)
+                return
+            if not heard:
+                # Say so, rather than vanish, when there was time to say
+                # something: a muted microphone looks the same as a slip.
+                held_ms = released - int(session) if session.isdigit() else 0
+                if held_ms >= 700:
+                    overlay("done", text="Heard nothing", quiet=True, hold=900)
+                else:
+                    overlay("idle")
+                return
+            if before:
+                heard, took["joined"] = f"{before} {heard}", True
+            if session and _is_interrupted(session):
+                log_event(heard=heard, window=window, did=[], interrupted=True, **took)
+                return
+            write("stage_heard", heard)
+            write("stage", "deciding " + session)
+            try:
+                event = handle(cfg, heard, facts=took, window=window, brain=brain,
+                               taken_back=pressed_again(session) if session else None)
+            except TalkedOn:
+                nxt = read("again").partition(" ")[2] if session and read("again").startswith(session + " ") else ""
+                if nxt:
+                    # The key went down again before the model had answered: these
+                    # words wait for the ones being said now (see cmd_down).
+                    write("carry", json.dumps({"text": heard, "for": nxt}))
+                else:
+                    log_event(heard=heard, window=window, did=[], interrupted=True, **took)
+        except Problem as e:
+            overlay("error", text=str(e), hold=2600)
+            log_event(error=str(e))
+        except Exception as e:
+            event = _recover_from_crash(
+                cfg, e,
+                heard=(locals().get("heard") or (preheard or draft or "")).strip(),
+                window=locals().get("window"),
+                by_voice=False,
+            )
+        finally:
+            if session and read("stage").endswith(" " + session):
+                remove("stage")
+            if session and read("again").startswith(session + " "):
+                remove("again")
+            if session:
+                _clear_interrupt(session)
+            if event is not None and not read("recording") and listener_alive():
+                if followup_outcome(cfg, event).get("confirm"):
+                    lpid = read("listening")
+                    audio_hold(cfg, "fogg-wake", pid=int(lpid) if lpid.isdigit() else 0)
+                    keep_for_confirm = True
+            will_resume_mpris = (not keep_for_confirm) and audio_will_resume_mpris(cfg)
+            audio_release(cfg, "fogg-turn")
+        if event is not None and not read("recording"):
+            _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris)
+
+
+def worker_alive(session):
+    """Is the worker that was started beside this recording still there?"""
+    pid, _, its = read("worker").partition(" ")
+    if its != session or not pid.isdigit():
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"_worker" in f.read()
+    except OSError:
+        return False
+
+
+def release(cfg):
+    """Speech is over. The worker that has been running beside the recording
+    has the model ready, so it finishes the job; without one, do it here."""
+    session = read("recording")
+    if session and worker_alive(session):
+        write("release", session)
+        for _ in range(50):
+            time.sleep(0.01)
+            if read("recording") != session or read("claimed") == session:
+                return  # it has taken over
+    finish(cfg, session=session)
+
+
+# --------------------------------------------------------------- commands --
+
+def cmd_down(cfg):
+    keys = cfg.get("keys", {})
+    todo, session, carrying = None, str(now_ms()), False
+    with locked("lock"):
+        now = now_ms()
+        write("down_at", now)
+        remove("followup_handoff.json")
+        last_tap = read_ms("last_tap")
+        remove("last_tap")
+        state = voxtype_state()
+        ours = bool(read("recording"))
+        if keys.get("double_tap") and now - last_tap < keys.get("double_ms", 400):
+            # Second tap of a double tap: drop the recording the first one began.
+            write("mode", "ignore")
+            remove("recording")
+            voxtype("record", "cancel", timeout=5)
+            todo = "double"
+        elif state == "recording" and ours:
+            write("mode", "ignore")  # latched by an earlier tap: this tap ends it
+            todo = "finish"
+        elif state in ("recording", "transcribing", "streaming"):
+            write("mode", "ignore")  # plain dictation is using the recognizer
+        else:
+            # fogg may still be busy with what was said before. The key has the
+            # floor all the same: a voice that is speaking stops by itself
+            # (see speak_wav), an in-flight acting turn is interrupted so it
+            # releases `busy`, and this press is recorded like any other.
+            with locked("busy", wait=False) as busy:
+                free = busy.held
+            stage, _, whose = read("stage").partition(" ")
+            if not free and stage == "deciding" and whose:
+                # The model has not answered yet and the key is down again:
+                # the user was not finished. The decision is dropped unseen,
+                # and what was said goes again with what is said now, as one.
+                write("again", f"{whose} {session}")
+                carrying = True
+            elif not free:
+                _request_interrupt(whose, cutoff_ms=_session_ms(session))
+            else:
+                remove("interrupt")
+            try:
+                audio_hold(cfg, "fogg-key")
+                start_recording(session)
+            except Problem as e:
+                audio_release(cfg, "fogg-key")
+                write("mode", "ignore")
+                overlay_start()
+                overlay("error", text=str(e), hold=2600)
+                return 1
+            except BaseException:
+                audio_release(cfg, "fogg-key")
+                write("mode", "ignore")
+                raise
+            write("pressed", now)
+            write("mode", "started")
+            todo = "started"
+    if todo == "double":
+        audio_release(cfg, "fogg-key")
+        overlay("idle")
+        spawn(expand(keys["double_tap"]))
+    elif todo == "finish":
+        release(cfg)
+    elif todo == "started":
+        try:
+            after_start(cfg, session, carrying)
+        except BaseException:
+            audio_release(cfg, "fogg-key")
+            raise
+    return 0
+
+
+def cmd_up(cfg):
+    keys = cfg.get("keys", {})
+    with locked("lock"):
+        now = now_ms()
+        write("up_at", now)
+        mode = read("mode")
+        remove("mode")
+        if mode != "started":
+            return 0
+        if now - read_ms("pressed") < keys.get("tap_ms", 250):
+            write("last_tap", now)  # a tap: keep listening until the next one
+            return 0
+    release(cfg)
+    return 0
+
+
+def cmd_toggle(cfg):
+    session, carrying = str(now_ms()), False
+    with locked("lock"):
+        state, ours = voxtype_state(), bool(read("recording"))
+        if state == "recording" and ours:
+            todo = "finish"
+        elif state in ("recording", "transcribing", "streaming"):
+            return 0
+        else:
+            remove("followup_handoff.json")
+            with locked("busy", wait=False) as busy:
+                free = busy.held
+            stage, _, whose = read("stage").partition(" ")
+            if not free and stage == "deciding" and whose:
+                write("again", f"{whose} {session}")
+                carrying = True
+            elif not free:
+                _request_interrupt(whose, cutoff_ms=_session_ms(session))
+            else:
+                remove("interrupt")
+            if not free or read("speaking"):
+                write("hush", "stop")
+            try:
+                audio_hold(cfg, "fogg-key")
+                start_recording(session)
+            except Problem as e:
+                audio_release(cfg, "fogg-key")
+                overlay_start()
+                overlay("error", text=str(e), hold=2600)
+                return 1
+            except BaseException:
+                audio_release(cfg, "fogg-key")
+                raise
+            todo = "started"
+    if todo == "finish":
+        release(cfg)
+    else:
+        try:
+            after_start(cfg, session, carrying)
+        except BaseException:
+            audio_release(cfg, "fogg-key")
+            raise
+    return 0
+
+
+def cmd_cancel(cfg):
+    with locked("lock"):
+        if read("recording"):
+            remove("recording")
+            voxtype("record", "cancel", timeout=5)
+        remove("mode")
+        with locked("busy", wait=False) as busy:
+            free = busy.held
+        if not free:
+            _, _, whose = read("stage").partition(" ")
+            _request_interrupt(whose, cutoff_ms=now_ms() + 1)
+        if not free or read("speaking"):
+            write("hush", "stop")
+    clear_pending_confirmation()
+    audio_release(cfg, "fogg-key")
+    overlay("idle", reason="cancel")
+    return 0
+
+
+def cmd_worker(cfg, session):
+    """Runs beside one recording, from the moment the key goes down. It gets
+    the model ready while the user speaks, streams live subtitles if enabled,
+    then waits for one of three things: the key coming up (release), the
+    recorder stopping by itself at its time limit, or the recording being
+    cancelled. The first two it finishes; after the third it just leaves."""
+    brain = None
+    live = None
+    write("worker", f"{os.getpid()} {session}")
+    try:
+        want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
+        want_stream_stt = speech_settings(cfg)["stream"]
+        if want_partials or want_stream_stt:
+            live = LiveSubtitles(cfg, session, emit_partials=want_partials)
+            if not live.start():
+                live = None
+        routes = routes_of(cfg)
+        try:
+            brain = ready_brain(cfg, routes)
+        except Exception:
+            brain = None
+        seen_recording, started = False, time.monotonic()
+        while read("recording") == session and time.monotonic() - started < 3600:
+            state = voxtype_state()
+            if state == "recording":
+                seen_recording = True
+            stopped_itself = state != "recording" and (seen_recording or time.monotonic() - started > 3)
+            if read("release") == session or stopped_itself:
+                write("claimed", session)
+                preheard = ""
+                if live is not None:
+                    if want_stream_stt:
+                        preheard = live.finalize()
+                        draft = preheard
+                    else:
+                        draft = live.stop()
+                    live = None
+                else:
+                    draft = ""
+                finish(cfg, brain, session, draft=draft, preheard=preheard)
+                break
+            time.sleep(0.01)
+    except Exception as e:
+        try:
+            _recover_from_crash(cfg, e, by_voice=False)
+        except Exception:
+            pass
+    finally:
+        if live:
+            live.stop()
+        if brain:
+            brain.close(wait=True)
+        if read("worker").endswith(" " + session):
+            remove("worker")
+        if read("release") == session:
+            remove("release")
+        if read("claimed") == session:
+            remove("claimed")
+        if read("recording") == session:
+            if voxtype_state() == "recording":
+                try:
+                    voxtype("record", "cancel", timeout=5)
+                except Exception:
+                    pass
+            remove("recording")
+            audio_release(cfg, "fogg-key")
+        elif not read("recording"):
+            audio_release(cfg, "fogg-key")
+    return 0
+
+

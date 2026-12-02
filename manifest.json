@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "suns.fogg",
+  "name": "fogg",
+  "version": "1.0.0",
+  "author": "Teodoras Grigaliūnas",
+  "license": "MIT",
+  "homepage": "https://github.com/sunsakis/fogg",
+  "description": "Voice layer for Omarchy and Hyprland with a reactive Quickshell spark overlay, live captions, local STT/TTS, wake word, and desktop controls.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "fogg",
+    "description": "Voice layer status and quick controls",
+    "category": "Productivity",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

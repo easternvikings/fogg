@@ -1,0 +1,62 @@
+#!/bin/bash
+# Remove fogg user services, CLI symlink, and desktop entries.
+# Keeps ~/.config/fogg and ~/.local/state/fogg unless --purge is passed.
+#
+# Options:
+#   --purge           also remove ~/.config/fogg and ~/.local/state/fogg
+#   --remove-plugin   also run `omarchy plugin remove suns.fogg`
+
+set -euo pipefail
+
+PURGE=0
+REMOVE_PLUGIN=0
+for arg in "$@"; do
+  case "$arg" in
+    --purge) PURGE=1 ;;
+    --remove-plugin) REMOVE_PLUGIN=1 ;;
+    -h|--help)
+      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+UNITS=(
+  fogg-overlay.service
+  fogg-tray.service
+  fogg-listen.service
+  fogg-voice.service
+  fogg-stt.service
+)
+
+for unit in "${UNITS[@]}"; do
+  systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
+  rm -f "$HOME/.config/systemd/user/$unit"
+done
+systemctl --user daemon-reload >/dev/null 2>&1 || true
+
+if [[ -L "$HOME/.local/bin/fogg" ]]; then
+  rm -f "$HOME/.local/bin/fogg"
+fi
+
+rm -f "$HOME/.local/share/applications/fogg-settings.desktop"
+rm -f "$HOME/.local/share/applications/fogg-setup.desktop"
+
+if (( REMOVE_PLUGIN )) && command -v omarchy >/dev/null 2>&1; then
+  omarchy plugin remove suns.fogg || true
+elif [[ -e "$HOME/.config/omarchy/plugins/suns.fogg" || -L "$HOME/.config/omarchy/plugins/suns.fogg" ]]; then
+  echo "To remove the Omarchy shell plugin as well, run:"
+  echo "  omarchy plugin remove suns.fogg"
+fi
+
+if (( PURGE )); then
+  rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg"
+  echo "Removed fogg services, launchers, config (~/.config/fogg), and state (~/.local/state/fogg)."
+else
+  echo "Removed fogg services, CLI symlink, and desktop entries."
+  echo "Kept ~/.config/fogg and ~/.local/state/fogg (re-run with --purge to delete them)."
+fi

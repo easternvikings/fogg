@@ -2,6 +2,7 @@
 """Graphical Settings window for fogg (GTK 4 + Libadwaita, Omarchy-themed)."""
 
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -18,6 +19,7 @@ from ui import (  # noqa: E402
     bind_close_shortcuts,
     build_t3_action_argv,
     build_theme_css,
+    disable_scroll_wheel,
     format_t3_status_summary,
     load_fogg,
     open_url,
@@ -52,6 +54,38 @@ VOICE_LANGUAGES = [
 ]
 EFFORT_OPTS = [("Low", "low"), ("Medium", "medium"), ("High", "high")]
 
+SETTINGS_PAGES = (
+    ("voice", "Voice & Audio", "audio-speakers-symbolic"),
+    ("listening", "Listening", "audio-input-microphone-symbolic"),
+    ("model", "Model & Agent", "system-run-symbolic"),
+    ("overlay", "Overlay", "preferences-desktop-display-symbolic"),
+    ("system", "System", "preferences-system-symbolic"),
+)
+
+PAGE_ALIASES = {
+    "voice": "voice", "tts": "voice", "audio": "voice", "duck": "voice",
+    "ducking": "voice", "sound": "voice", "sounds": "voice",
+    "listening": "listening", "listen": "listening", "wake": "listening",
+    "subtitles": "listening", "captions": "listening", "stt": "listening",
+    "speech": "listening", "vocabulary": "listening", "vocab": "listening",
+    "words": "listening",
+    "model": "model", "models": "model", "ai": "model", "llm": "model",
+    "provider": "model", "harness": "model", "agent": "model", "tools": "model",
+    "safety": "model", "confirm": "model", "confirmation": "model",
+    "conversation": "model", "memory": "model", "followup": "model",
+    "overlay": "overlay", "spark": "overlay", "bubble": "overlay",
+    "appearance": "overlay", "keys": "overlay",
+    "system": "system", "evolve": "system", "upgrades": "system",
+    "self-upgrades": "system", "preferences": "system", "learned": "system",
+    "rules": "system", "services": "system",
+}
+
+
+def resolve_page_id(name: str | None) -> str:
+    """Resolve a page ID or legacy alias to one of the canonical SETTINGS_PAGES IDs."""
+    key = str(name or "").strip().lower()
+    return PAGE_ALIASES.get(key, "voice")
+
 
 def provider_combo_options(include_inherit: bool = False) -> list[tuple[str, str]]:
     """Build (display_label, provider_id) dropdown options from providers.py."""
@@ -79,12 +113,67 @@ def format_key_status(ks: dict) -> tuple[str, str]:
     return ("Optional", "API key optional for local endpoints")
 
 
+def format_services_summary(
+    voice_ready: bool, stt_ready: bool, wake_active: bool, overlay_active: bool,
+) -> str:
+    """Compact one-line status summary for the collapsed Background Services expander."""
+    running = [
+        name for name, ok in (
+            ("Voice", voice_ready),
+            ("Whisper", stt_ready),
+            ("Wake", wake_active),
+            ("Overlay", overlay_active),
+        ) if ok
+    ]
+    if not running:
+        return "No background services running"
+    if len(running) == 4:
+        return "All 4 services running"
+    return " · ".join(running) + " running"
+
+
+def format_deploy_status_summary(ds: dict) -> dict[str, str]:
+    """Format live worktree & deploy status for the Settings UI."""
+    ds = ds if isinstance(ds, dict) else {}
+    isolated = bool(ds.get("isolated"))
+    wt_exists = bool(ds.get("worktree_exists"))
+    short = str(ds.get("live_short") or "")
+    has_pending = bool(ds.get("has_unpromoted_changes"))
+    can_rb = bool(ds.get("can_rollback"))
+    ap = bool(ds.get("auto_promote", True))
+    if isolated:
+        pending_txt = "unpromoted dev changes" if has_pending else "matches dev"
+        ap_txt = "auto-promote on" if ap else "auto-promote off"
+        return {
+            "badge": "Isolated",
+            "subtitle": f"live@{short or '?'} · {pending_txt} · {ap_txt}",
+            "deploy_label": "Deploy Now" if has_pending else "Up to Date",
+            "deploy_sensitive": "1" if has_pending else "",
+            "rollback_visible": "1" if can_rb else "",
+        }
+    if wt_exists:
+        return {
+            "badge": "Inactive",
+            "subtitle": f"Worktree exists ({short or '?'}) but ~/.local/bin/fogg points elsewhere",
+            "deploy_label": "Activate Live",
+            "deploy_sensitive": "1",
+            "rollback_visible": "",
+        }
+    return {
+        "badge": "Direct",
+        "subtitle": "Running directly from dev repo · initialize worktree to isolate live usage",
+        "deploy_label": "Isolate Live",
+        "deploy_sensitive": "1",
+        "rollback_visible": "",
+    }
+
+
 def _parse_page_arg(argv: list[str]) -> str:
     for i, a in enumerate(argv):
         if a == "--page" and i + 1 < len(argv):
-            return argv[i + 1].strip().lower()
+            return resolve_page_id(argv[i + 1])
         if a.startswith("--page="):
-            return a.split("=", 1)[1].strip().lower()
+            return resolve_page_id(a.split("=", 1)[1])
     return "voice"
 
 
@@ -103,22 +192,40 @@ def run_app(argv: list[str]) -> int:
             self.cfg = self.fogg.load_config()
             self._loading = True
             self._pending: dict[tuple[str, str], tuple[int, object]] = {}
+            self._bound_syncers: dict[tuple[str, str], object] = {}
+            self._external_reload_hooks: list = []
             self._saved_timer_id = 0
+            self._config_reload_timer_id = 0
             self._css_provider = Gtk.CssProvider()
             self._theme_monitor = None
+            self._config_monitor = None
             self._test_proc = None
 
-            self.set_default_size(900, 660)
-            self.set_size_request(680, 480)
+            self.set_default_size(820, 580)
+            self.set_size_request(640, 460)
             self._apply_theme()
             self._watch_theme()
+            self._register_actions()
             self._build_ui()
             self._select_page(page)
             self._loading = False
+            self._watch_config()
             self._refresh_server_statuses_async()
 
             bind_close_shortcuts(self, Gdk, Gtk)
             self.connect("close-request", self._on_close_request)
+
+        # ----------------------------------------------------- actions --
+
+        def _register_actions(self) -> None:
+            for name, cb in (
+                ("setup", lambda *_: (self._flush_pending(), run_bg([FOGG_BIN, "setup"]))),
+                ("bug_report", lambda *_: run_bg([FOGG_BIN, "bug", "open"])),
+                ("reset_defaults", lambda *_: self._confirm_reset_defaults()),
+            ):
+                act = Gio.SimpleAction.new(name, None)
+                act.connect("activate", cb)
+                self.add_action(act)
 
         # ----------------------------------------------------- theming --
 
@@ -136,6 +243,62 @@ def run_app(argv: list[str]) -> int:
                 self._theme_monitor.connect("changed", lambda *_: GLib.idle_add(lambda: (self._apply_theme(), False)[1]))
             except Exception:
                 pass
+
+        def _watch_config(self) -> None:
+            try:
+                cfg_path = self.fogg.config_path()
+                cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
+                watch_names = {os.path.basename(cfg_path)}
+                try:
+                    rules_path = self.fogg.self_improve_settings(self.cfg)["rules_path"]
+                    if os.path.dirname(os.path.abspath(rules_path)) == cfg_dir:
+                        watch_names.add(os.path.basename(rules_path))
+                except Exception:
+                    pass
+                if not os.path.isdir(cfg_dir):
+                    return
+                self._config_monitor = Gio.File.new_for_path(cfg_dir).monitor_directory(
+                    Gio.FileMonitorFlags.NONE, None
+                )
+
+                def _on_cfg_change(_mon, f1, f2, _ev):
+                    names = {f.get_basename() for f in (f1, f2) if f is not None}
+                    if not (watch_names & names):
+                        return
+                    if self._config_reload_timer_id:
+                        GLib.source_remove(self._config_reload_timer_id)
+                    self._config_reload_timer_id = GLib.timeout_add(120, self._reload_external_config)
+
+                self._config_monitor.connect("changed", _on_cfg_change)
+            except Exception:
+                pass
+
+        def _reload_external_config(self) -> bool:
+            self._config_reload_timer_id = 0
+            try:
+                fresh = self.fogg.load_config()
+            except Exception:
+                return False
+            self._loading = True
+            try:
+                self.cfg = fresh
+                for (section, key), sync_fn in list(self._bound_syncers.items()):
+                    if (section, key) in self._pending:
+                        continue
+                    val = self.fogg.get_setting(fresh, section, key, None)
+                    if val is not None:
+                        try:
+                            sync_fn(val)
+                        except Exception:
+                            pass
+                for hook in list(self._external_reload_hooks):
+                    try:
+                        hook()
+                    except Exception:
+                        pass
+            finally:
+                self._loading = False
+            return False
 
         # -------------------------------------------------- persistence --
 
@@ -189,15 +352,23 @@ def run_app(argv: list[str]) -> int:
                     pass
                 self._commit_setting(section, key, value)
 
-        def _flash_saved(self, text: str = "Saved", is_error: bool = False) -> None:
+        def _toast(self, text: str, timeout: int = 3) -> None:
+            if hasattr(self, "_toast_overlay"):
+                toast = Adw.Toast.new(text)
+                toast.set_timeout(timeout)
+                self._toast_overlay.add_toast(toast)
+
+        def _flash_saved(self, text: str = "Saved", is_error: bool = False, badge: str | None = None) -> None:
+            if is_error:
+                self._toast(text, timeout=4)
             if not hasattr(self, "_saved_label"):
                 return
-            self._saved_label.set_text(text if is_error else "Saved ✓")
+            self._saved_label.set_text(text if is_error else (badge or "Saved ✓"))
             self._saved_label.set_tooltip_text(text)
             self._saved_label.set_visible(True)
             if self._saved_timer_id:
                 GLib.source_remove(self._saved_timer_id)
-            self._saved_timer_id = GLib.timeout_add(2400, self._hide_saved)
+            self._saved_timer_id = GLib.timeout_add(2200, self._hide_saved)
 
         def _hide_saved(self) -> bool:
             self._saved_timer_id = 0
@@ -212,7 +383,7 @@ def run_app(argv: list[str]) -> int:
         # ----------------------------------------------- widget helpers --
 
         def _switch_row(self, title, subtitle, section, key, default, extra_cb=None, initial=None):
-            row = Adw.SwitchRow(title=title, subtitle=subtitle)
+            row = Adw.SwitchRow(title=title, subtitle=subtitle or "")
             row.set_active(bool(self._get(section, key, default) if initial is None else initial))
 
             def _on_notify(r, _p):
@@ -222,20 +393,19 @@ def run_app(argv: list[str]) -> int:
                     extra_cb(val)
 
             row.connect("notify::active", _on_notify)
+            self._bound_syncers[(section, key)] = lambda v, r=row: r.set_active(bool(v)) if r.get_active() != bool(v) else None
             return row
 
         def _slider_row(self, title, subtitle, section, key, default, lo, hi, step, fmt,
                         is_int=False, marks=None, pill_class="fogg-value-pill"):
             val = max(lo, min(hi, float(self._get(section, key, default))))
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            for side, px in (("top", 8), ("bottom", 8), ("start", 14), ("end", 14)):
                 getattr(box, f"set_margin_{side}")(px)
 
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
-            lbl_title = Gtk.Label(label=title, xalign=0)
-            lbl_title.add_css_class("heading")
-            labels.append(lbl_title)
+            labels.append(Gtk.Label(label=title, xalign=0))
             if subtitle:
                 lbl_sub = Gtk.Label(label=subtitle, xalign=0, wrap=True)
                 lbl_sub.add_css_class("caption")
@@ -250,6 +420,7 @@ def run_app(argv: list[str]) -> int:
 
             adj = Gtk.Adjustment(value=val, lower=lo, upper=hi, step_increment=step, page_increment=step * 4)
             scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj, draw_value=False, hexpand=True)
+            disable_scroll_wheel(scale, Gtk)
             digits = 0 if is_int else (2 if step < 0.1 else 1)
             scale.set_digits(digits)
             scale.set_round_digits(digits)
@@ -262,6 +433,16 @@ def run_app(argv: list[str]) -> int:
                 self._save_debounced(section, key, v, delay_ms=160)
 
             scale.connect("value-changed", _on_val)
+
+            def _sync_slider(new_val, s=scale, p=pill):
+                nv = max(lo, min(hi, float(new_val)))
+                cur_v = int(round(s.get_value())) if is_int else round(s.get_value(), digits)
+                tgt_v = int(round(nv)) if is_int else round(nv, digits)
+                if cur_v != tgt_v:
+                    s.set_value(nv)
+                    p.set_text(fmt(tgt_v))
+
+            self._bound_syncers[(section, key)] = _sync_slider
             box.append(scale)
             row = Adw.PreferencesRow(child=box, activatable=False)
             return row, scale, pill
@@ -269,10 +450,20 @@ def run_app(argv: list[str]) -> int:
         def _spin_row(self, title, subtitle, section, key, default, lo, hi, step=1, digits=0):
             val = max(lo, min(hi, float(self._get(section, key, default))))
             adj = Gtk.Adjustment(value=val, lower=lo, upper=hi, step_increment=step, page_increment=step * 5)
-            row = Adw.SpinRow(title=title, subtitle=subtitle, adjustment=adj, digits=digits)
+            row = Adw.SpinRow(title=title, subtitle=subtitle or "", adjustment=adj, digits=digits)
+            disable_scroll_wheel(row, Gtk)
             row.connect("notify::value", lambda r, _p: self._save_debounced(
                 section, key, int(round(r.get_value())) if digits == 0 else round(r.get_value(), digits), delay_ms=200
             ))
+
+            def _sync_spin(new_val, r=row):
+                nv = max(lo, min(hi, float(new_val)))
+                cur_v = int(round(r.get_value())) if digits == 0 else round(r.get_value(), digits)
+                tgt_v = int(round(nv)) if digits == 0 else round(nv, digits)
+                if cur_v != tgt_v:
+                    r.set_value(nv)
+
+            self._bound_syncers[(section, key)] = _sync_spin
             return row
 
         def _entry_row(self, title, section, key, default="", as_list=False):
@@ -288,6 +479,42 @@ def run_app(argv: list[str]) -> int:
 
             row.connect("changed", lambda _r: _commit(False))
             row.connect("entry-activated", lambda _r: _commit(True))
+
+            def _sync_entry(new_val, r=row):
+                if r.has_focus():
+                    return
+                new_text = (", ".join(str(x) for x in new_val) if isinstance(new_val, (list, tuple)) else str(new_val or "")) if as_list else str(new_val if new_val is not None else default)
+                if r.get_text() != new_text:
+                    r.set_text(new_text)
+
+            self._bound_syncers[(section, key)] = _sync_entry
+            return row
+
+        def _cmd_entry_row(self, title: str, section: str, key: str):
+            row = Adw.EntryRow(title=title)
+            val = self._get(section, key, [])
+            text = " ".join(shlex.quote(str(x)) for x in val if str(x).strip()) if isinstance(val, (list, tuple)) else str(val or "")
+            row.set_text(text)
+
+            def _commit(immediate=False):
+                raw = row.get_text().strip()
+                try:
+                    out = shlex.split(raw) if raw else []
+                except ValueError:
+                    out = [raw] if raw else []
+                (self._save_now if immediate else self._save_debounced)(section, key, out)
+
+            row.connect("changed", lambda _r: _commit(False))
+            row.connect("entry-activated", lambda _r: _commit(True))
+
+            def _sync_cmd(new_val, r=row):
+                if r.has_focus():
+                    return
+                new_text = " ".join(shlex.quote(str(x)) for x in new_val if str(x).strip()) if isinstance(new_val, (list, tuple)) else str(new_val or "")
+                if r.get_text() != new_text:
+                    r.set_text(new_text)
+
+            self._bound_syncers[(section, key)] = _sync_cmd
             return row
 
         def _combo_row(self, title, subtitle, section, key, options, default):
@@ -297,70 +524,67 @@ def run_app(argv: list[str]) -> int:
             if match_idx < 0:
                 opts.append((str(cur), cur))
                 match_idx = len(opts) - 1
-            row = Adw.ComboRow(title=title, subtitle=subtitle, model=Gtk.StringList.new([lbl for lbl, _ in opts]))
+            row = Adw.ComboRow(title=title, subtitle=subtitle or "", model=Gtk.StringList.new([lbl for lbl, _ in opts]))
             row.set_selected(match_idx)
             row.connect("notify::selected", lambda r, _p: self._save_now(section, key, opts[r.get_selected()][1]) if 0 <= r.get_selected() < len(opts) else None)
+
+            def _sync_combo(new_val, r=row, options_list=opts):
+                idx = next((i for i, (_, v) in enumerate(options_list) if v == new_val or str(v).lower() == str(new_val).lower()), -1)
+                if idx >= 0 and r.get_selected() != idx:
+                    r.set_selected(idx)
+
+            self._bound_syncers[(section, key)] = _sync_combo
             return row
 
         def _service_row(self, title, subtitle, btn_label, unit, label):
             row = Adw.ActionRow(title=title, subtitle=subtitle)
             btn = Gtk.Button(label=btn_label, valign=Gtk.Align.CENTER)
+            btn.add_css_class("flat")
             btn.connect("clicked", lambda _b: self._restart_service(unit, label))
             row.add_suffix(btn)
             return row
 
-        def _add_rows(self, group, specs):
+        def _expander_row(self, title: str, subtitle: str = "") -> Adw.ExpanderRow:
+            return Adw.ExpanderRow(title=title, subtitle=subtitle, expanded=False)
+
+        def _add_rows(self, container, specs):
+            add = container.add_row if isinstance(container, Adw.ExpanderRow) else container.add
             for spec in specs:
                 kind = spec[0]
                 if kind == "switch":
-                    group.add(self._switch_row(*spec[1:]))
+                    add(self._switch_row(*spec[1:]))
                 elif kind == "spin":
-                    group.add(self._spin_row(*spec[1:]))
+                    add(self._spin_row(*spec[1:]))
                 elif kind == "entry":
-                    group.add(self._entry_row(*spec[1:]))
+                    add(self._entry_row(*spec[1:]))
+                elif kind == "cmd":
+                    add(self._cmd_entry_row(*spec[1:]))
                 elif kind == "combo":
-                    group.add(self._combo_row(*spec[1:]))
+                    add(self._combo_row(*spec[1:]))
                 elif kind == "slider":
                     row, _, _ = self._slider_row(*spec[1:])
-                    group.add(row)
-
-        def _spec_page(self, title, icon, groups):
-            page = Adw.PreferencesPage(title=title, icon_name=icon)
-            for gtitle, gdesc, rows in groups:
-                g = Adw.PreferencesGroup(title=gtitle, description=gdesc or "")
-                self._add_rows(g, rows)
-                page.add(g)
-            return page
+                    add(row)
 
         # --------------------------------------------------- main layout --
 
         def _build_ui(self) -> None:
-            self._split = Adw.NavigationSplitView(min_sidebar_width=205, max_sidebar_width=240)
+            self._split = Adw.NavigationSplitView(min_sidebar_width=185, max_sidebar_width=210)
 
             sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             sidebar.add_css_class("fogg-sidebar")
-            brand = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
-                            margin_top=16, margin_bottom=12, margin_start=16, margin_end=12)
-            for txt, cls in (("fogg", "fogg-brand-title"), ("Voice layer settings", "fogg-brand-sub")):
-                lbl = Gtk.Label(label=txt, xalign=0)
-                lbl.add_css_class(cls)
-                brand.append(lbl)
+            brand = Gtk.Label(label="fogg", xalign=0, margin_top=14, margin_bottom=10, margin_start=16, margin_end=12)
+            brand.add_css_class("fogg-brand-title")
             sidebar.append(brand)
 
             self._nav_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, vexpand=True)
-            self._pages = [
-                ("voice", "Voice", "audio-speakers-symbolic", self._build_voice_page),
-                ("subtitles", "Speech & Subtitles", "media-view-subtitles-symbolic", self._build_subtitles_page),
-                ("vocabulary", "Vocabulary", "accessories-dictionary-symbolic", self._build_vocabulary_page),
-                ("safety", "Safety", "security-high-symbolic", self._build_safety_page),
-                ("model", "Model", "system-run-symbolic", self._build_model_page),
-                ("audio", "Audio & Sounds", "audio-volume-high-symbolic", self._build_audio_page),
-                ("wake", "Wake Word", "audio-input-microphone-symbolic", self._build_wake_page),
-                ("overlay", "Overlay", "preferences-desktop-display-symbolic", self._build_overlay_page),
-                ("conversation", "Conversation", "user-available-symbolic", self._build_conversation_page),
-                ("harness", "Harness", "utilities-terminal-symbolic", self._build_harness_page),
-                ("evolve", "Self-Upgrades", "software-update-available-symbolic", self._build_evolve_page),
-            ]
+            builders = {
+                "voice": self._build_voice_page,
+                "listening": self._build_listening_page,
+                "model": self._build_model_page,
+                "overlay": self._build_overlay_page,
+                "system": self._build_system_page,
+            }
+            self._pages = [(pid, title, icon, builders[pid]) for pid, title, icon in SETTINGS_PAGES]
             self._page_ids = [p[0] for p in self._pages]
             self._page_titles = {p[0]: p[1] for p in self._pages}
 
@@ -378,42 +602,41 @@ def run_app(argv: list[str]) -> int:
 
             self._nav_list.connect("row-selected", self._on_nav_selected)
             sidebar.append(self._nav_list)
-
-            setup_btn = Gtk.Button(label="Run Setup Wizard…", margin_start=10, margin_end=10, margin_top=6)
-            setup_btn.add_css_class("flat")
-            setup_btn.connect("clicked", lambda _b: (self._flush_pending(), run_bg([FOGG_BIN, "setup"])))
-            sidebar.append(setup_btn)
-
-            cfg_hint = Gtk.Label(
-                label="~/.config/fogg/config.toml", xalign=0, ellipsize=3,
-                margin_start=14, margin_end=10, margin_bottom=12, margin_top=6,
-                tooltip_text=self.fogg.user_config_path(create=False),
-            )
-            cfg_hint.add_css_class("fogg-brand-sub")
-            sidebar.append(cfg_hint)
             self._split.set_sidebar(Adw.NavigationPage.new(sidebar, "fogg"))
 
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
-            self._header_title = Adw.WindowTitle(title="Voice", subtitle="Live-saved to config.toml")
+            self._header_title = Adw.WindowTitle(title="Voice & Audio")
             header.set_title_widget(self._header_title)
+
+            menu = Gio.Menu()
+            sec_tools = Gio.Menu()
+            sec_tools.append("Setup Wizard…", "win.setup")
+            sec_tools.append("Report Bug…", "win.bug_report")
+            menu.append_section(None, sec_tools)
+            sec_reset = Gio.Menu()
+            sec_reset.append("Reset to Defaults…", "win.reset_defaults")
+            menu.append_section(None, sec_reset)
+
+            menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="More options")
+            header.pack_end(menu_btn)
 
             self._saved_label = Gtk.Label(label="Saved ✓", visible=False)
             self._saved_label.add_css_class("fogg-saved-badge")
             header.pack_end(self._saved_label)
 
-            test_btn = Gtk.Button(label="Test Voice")
-            test_btn.add_css_class("suggested-action")
-            test_btn.connect("clicked", lambda _b: self._test_voice())
-            header.pack_end(test_btn)
-
             toolbar.add_top_bar(header)
             toolbar.set_content(self._stack)
             self._split.set_content(Adw.NavigationPage.new(toolbar, "Settings"))
-            self.set_content(self._split)
+
+            self._toast_overlay = Adw.ToastOverlay()
+            self._toast_overlay.set_child(self._split)
+            self.set_content(self._toast_overlay)
 
         def _select_page(self, pid: str) -> None:
-            pid = pid if pid in self._page_ids else "voice"
+            pid = resolve_page_id(pid)
+            if pid not in self._page_ids:
+                pid = "voice"
             row = self._nav_list.get_row_at_index(self._page_ids.index(pid))
             if row is not None:
                 self._nav_list.select_row(row)
@@ -426,83 +649,173 @@ def run_app(argv: list[str]) -> int:
                 self._stack.set_visible_child_name(pid)
                 self._header_title.set_title(self._page_titles.get(pid, "Settings"))
 
-        # --------------------------------------------------- Pages --
+        def _confirm_reset_defaults(self) -> None:
+            dlg = Adw.AlertDialog(
+                heading="Reset Settings to Defaults?",
+                body=(
+                    "Restores ~/.config/fogg/config.toml to defaults and backs up your current file as config.toml.bak.\n\n"
+                    "Learned preferences, custom routes, and saved API keys are kept."
+                ),
+            )
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("reset", "Reset to Defaults")
+            dlg.set_response_appearance("reset", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+            dlg.connect("response", lambda _d, resp: self._perform_reset_defaults() if resp == "reset" else None)
+            dlg.present(self)
+
+        def _perform_reset_defaults(self) -> None:
+            for _k, (tid, _v) in list(self._pending.items()):
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+            self._pending.clear()
+            try:
+                info = self.fogg.reset_config()
+                self.cfg = self.fogg.load_config()
+            except Exception as e:
+                self._flash_saved(f"Reset failed: {e}", is_error=True)
+                return
+
+            cur_page = self._stack.get_visible_child_name() or "voice"
+            self._loading = True
+            self._bound_syncers.clear()
+            self._external_reload_hooks.clear()
+            try:
+                for pid, _title, _icon, builder in self._pages:
+                    old = self._stack.get_child_by_name(pid)
+                    if old is not None:
+                        self._stack.remove(old)
+                    self._stack.add_named(builder(), pid)
+            finally:
+                self._loading = False
+            self._select_page(cur_page)
+            self._refresh_server_statuses_async()
+            self._restart_active_services()
+            bak_note = f" (backup: {os.path.basename(info['backup'])})" if info.get("backup") else ""
+            self._toast(f"Restored defaults{bak_note}")
+            self._flash_saved(f"Restored defaults{bak_note}", badge="Defaults restored ✓")
+
+        def _restart_active_services(self) -> None:
+            units = [self.fogg.WAKE_UNIT, self.fogg.VOICE_UNIT, self.fogg.STT_UNIT]
+
+            def _worker():
+                for unit in units:
+                    if service_active(unit):
+                        subprocess.run(["systemctl", "--user", "restart", unit],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        # -------------------------------------------- Page 1: Voice & Audio --
 
         def _build_voice_page(self) -> Adw.PreferencesPage:
-            page = Adw.PreferencesPage(title="Voice", icon_name="audio-speakers-symbolic")
-            g_main = Adw.PreferencesGroup(
-                title="Speaking Speed &amp; Output",
-                description="Changes apply live on the very next spoken turn — no restart needed.",
-            )
-            g_main.add(self._switch_row(
-                "Speak Answers Aloud",
-                "Stream fogg's spoken replies through local Kokoro-82M TTS (falls back to text subtitles if unavailable)",
-                "voice", "enabled", True, initial=self.fogg.voice_enabled(self.cfg),
-            ))
+            page = Adw.PreferencesPage(title="Voice & Audio", icon_name="audio-speakers-symbolic")
+
+            g_voice = Adw.PreferencesGroup(title="Voice")
+            test_btn = Gtk.Button(label="Test Voice", valign=Gtk.Align.CENTER)
+            test_btn.add_css_class("flat")
+            test_btn.connect("clicked", lambda _b: self._test_voice())
+            g_voice.set_header_suffix(test_btn)
+
+            voice_on = bool(self.fogg.voice_enabled(self.cfg))
             cur_speed = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
-            speed_row, self._speed_scale, _ = self._slider_row(
-                "Voice Speed", "Native speaking rate multiplier in Kokoro (1.0x = normal, 1.5x = brisk)",
+            speed_row, _, _ = self._slider_row(
+                "Voice Speed", "",
                 "voice", "speed", cur_speed, 0.70, 2.00, 0.05, lambda v: f"{float(v):.2f}x",
-                marks=[(0.70, "0.7x"), (1.00, "1.0x"), (1.25, "1.25x"), (1.50, "1.5x"), (1.75, "1.75x"), (2.00, "2.0x")],
+                marks=[(0.70, "0.7x"), (1.00, "1.0x"), (1.25, "1.25x"), (1.50, "1.5x"), (2.00, "2.0x")],
                 pill_class="fogg-speed-pill",
             )
-            g_main.add(speed_row)
+            speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_heart")
+            lang_row = self._combo_row("Language", "", "voice", "language", [(l, l) for l in VOICE_LANGUAGES], "English")
 
-            pbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
-                           margin_top=6, margin_bottom=8, margin_start=14, margin_end=14)
-            plbl = Gtk.Label(label="Presets:", xalign=0)
-            plbl.add_css_class("caption")
-            plbl.add_css_class("dim-label")
-            pbox.append(plbl)
-            for preset in (0.85, 1.0, 1.25, 1.5, 1.75, 2.0):
-                b = Gtk.Button(label=f"{preset:g}x")
-                b.add_css_class("flat")
-                b.add_css_class("fogg-preset-btn")
-                b.connect("clicked", lambda _b, val=preset: (self._speed_scale.set_value(val), self._save_now("voice", "speed", val)))
-                pbox.append(b)
-            pbox.append(Gtk.Box(hexpand=True))
-            prev_btn = Gtk.Button(label="Preview Speed")
-            prev_btn.add_css_class("suggested-action")
-            prev_btn.connect("clicked", lambda _b: self._test_voice())
-            pbox.append(prev_btn)
-            g_main.add(Adw.PreferencesRow(child=pbox, activatable=False))
+            def _sync_voice_deps(on: bool):
+                for w in (speed_row, speaker_row, lang_row, test_btn):
+                    w.set_sensitive(bool(on))
 
-            self._test_phrase_row = Adw.EntryRow(title="Preview Phrase")
-            self._test_phrase_row.set_text("Hello! This is fogg speaking at your chosen speed.")
-            g_main.add(self._test_phrase_row)
-            page.add(g_main)
+            g_voice.add(self._switch_row(
+                "Speak Answers Aloud", "Local Kokoro-82M voice output",
+                "voice", "enabled", True, extra_cb=_sync_voice_deps, initial=voice_on,
+            ))
+            g_voice.add(speed_row)
+            g_voice.add(speaker_row)
+            g_voice.add(lang_row)
+            _sync_voice_deps(voice_on)
+            page.add(g_voice)
 
-            for gtitle, specs in (
-                ("Voice Character", [
-                    ("combo", "Speaker", "Kokoro-82M voice", "voice", "speaker", VOICE_SPEAKERS, "af_heart"),
-                    ("combo", "Language", "Target spoken language for Kokoro synthesis", "voice", "language", [(l, l) for l in VOICE_LANGUAGES], "English"),
-                ]),
-                ("Pacing &amp; Low-Latency Streaming", [
-                    ("switch", "Trim Silence", "Strip leading/trailing dead air and compress long internal pauses", "voice", "trim_silence", True),
-                    ("slider", "Max Internal Pause", "Cap silent gaps inside speech for tight delivery", "voice", "max_pause_ms", 35, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (35, "35"), (100, "100"), (250, "250 ms")]),
-                    ("spin", "Request Timeout (s)", "Seconds to wait for the voice server", "voice", "timeout_s", 20, 5, 120, 1),
-                ]),
-            ):
-                g = Adw.PreferencesGroup(title=gtitle)
-                self._add_rows(g, specs)
-                page.add(g)
+            g_audio = Adw.PreferencesGroup(title="Audio &amp; Cues")
+            duck_on = bool(self._get("audio", "duck", True))
+            duck_lvl_row, _, _ = self._slider_row(
+                "Other Audio Volume", "Volume of other apps while talking",
+                "audio", "duck_level", 25, 5, 100, 5, lambda v: f"{int(round(float(v)))}%",
+                True, [(5, "5%"), (25, "25%"), (50, "50%"), (100, "100%")],
+            )
+            duck_mode_row = self._combo_row(
+                "Volume Control Method", "Adjust player sliders directly or the system audio mixer",
+                "audio", "duck_mode",
+                [("App & Player Sliders", "visible"), ("System Audio Mixer (PipeWire)", "backend")],
+                "visible",
+            )
 
-            g_srv = Adw.PreferencesGroup(title="Voice Server")
-            self._voice_status_row = self._service_row("Local TTS Server", "Checking server status…", "Restart", self.fogg.VOICE_UNIT, "Voice server")
-            g_srv.add(self._voice_status_row)
-            self._add_rows(g_srv, [
-                ("entry", "Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream"),
+            def _sync_duck_deps(on: bool):
+                duck_lvl_row.set_visible(bool(on))
+                duck_mode_row.set_visible(bool(on))
+
+            g_audio.add(self._switch_row(
+                "Lower Volume of Other Audio", "Quiet other apps while talking and restore afterwards",
+                "audio", "duck", True, extra_cb=_sync_duck_deps, initial=duck_on,
+            ))
+            g_audio.add(duck_lvl_row)
+            g_audio.add(duck_mode_row)
+            _sync_duck_deps(duck_on)
+
+            cues_on = bool(self._get("sounds", "enabled", True))
+            cue_vol_row, _, _ = self._slider_row(
+                "Cue Volume", "",
+                "sounds", "volume", 0.5, 0.0, 1.0, 0.05, lambda v: f"{int(round(float(v) * 100))}%",
+                False, [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")],
+            )
+            g_audio.add(self._switch_row(
+                "Sound Cues", "Soft chimes for wake word and errors",
+                "sounds", "enabled", True, extra_cb=lambda on: cue_vol_row.set_visible(bool(on)), initial=cues_on,
+            ))
+            g_audio.add(cue_vol_row)
+            cue_vol_row.set_visible(cues_on)
+            page.add(g_audio)
+
+            g_adv = Adw.PreferencesGroup()
+            exp = self._expander_row("Advanced", "Pacing, media playback, and TTS server")
+            pause_on = bool(self._get("audio", "pause_other", False))
+            resume_row = self._switch_row("Resume Paused Media", "Resume media players after speaking", "audio", "resume", True)
+            resume_row.set_visible(pause_on)
+
+            self._add_rows(exp, [
+                ("switch", "Trim Silence", "Strip dead air and tighten long pauses", "voice", "trim_silence", True),
+                ("slider", "Max Internal Pause", "", "voice", "max_pause_ms", 35, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (35, "35"), (100, "100"), (250, "250 ms")]),
+            ])
+            exp.add_row(self._switch_row(
+                "Pause Media Players", "Pause media while talking instead of lowering volume",
+                "audio", "pause_other", False, extra_cb=lambda on: resume_row.set_visible(bool(on)), initial=pause_on,
+            ))
+            exp.add_row(resume_row)
+            self._add_rows(exp, [
+                ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True),
+                ("entry", "Ignored Players / Apps (comma-separated)", "audio", "ignore", "", True),
+                ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1),
+                ("entry", "TTS Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream"),
                 ("entry", "TTS Model", "voice", "model", "hexgrad/Kokoro-82M"),
             ])
-            page.add(g_srv)
+            g_adv.add(exp)
+            page.add(g_adv)
             return page
 
         def _test_voice(self) -> None:
             self._flush_pending()
-            phrase = self._test_phrase_row.get_text().strip() if hasattr(self, "_test_phrase_row") else ""
-            if not phrase:
-                spd = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
-                phrase = f"Testing fogg voice at {spd:g}x speed."
+            spd = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
+            phrase = f"Hello! This is fogg speaking at {spd:g}x speed."
             if self._test_proc and self._test_proc.poll() is None:
                 try:
                     self._test_proc.terminate()
@@ -516,58 +829,51 @@ def run_app(argv: list[str]) -> int:
             except OSError as e:
                 self._flash_saved(f"Preview failed: {e}", is_error=True)
 
-        def _build_subtitles_page(self) -> Adw.PreferencesPage:
-            page = self._spec_page("Speech & Subtitles", "media-view-subtitles-symbolic", [
-                ("Low-Latency Streaming", "Stream both speech recognition and replies for faster responses.", [
-                    ("switch", "Stream Speech Recognition", "Finalize push-to-talk & wake transcripts from warm local Whisper (~30 ms)", "speech", "stream", True),
-                    ("switch", "Stream Replies Live", "Show answer text word-by-word above the spark as the model writes it", "speech", "stream_replies", True),
-                    ("switch", "Early Clause Voice Streaming", "Start speaking long opening clauses before the full sentence finishes", "speech", "stream_clauses", True),
-                ]),
-                ("Live Streaming Subtitles", "Show words live above the spark while you speak.", [
-                    ("switch", "Enable Live Subtitles", "Stream live partial transcripts during push-to-talk and wake listening", "subtitles", "enabled", True, None, self.fogg.subtitles_enabled(self.cfg)),
-                    ("switch", "Use GPU Acceleration", "Faster (~20-45 ms updates). Restart subtitles server after changing.", "subtitles", "gpu", True),
-                    ("slider", "Refresh Interval", "How often live subtitles refresh while you speak", "subtitles", "interval_ms", 75, 50, 500, 25, lambda v: f"{int(v)} ms", True, [(50, "50"), (150, "150"), (300, "300"), (500, "500 ms")]),
-                    ("slider", "Minimum Audio Length", "Minimum speech buffered before sending the first partial", "subtitles", "min_audio_ms", 160, 120, 800, 20, lambda v: f"{int(v)} ms", True),
-                    ("slider", "VAD Threshold", "Voice activity detection sensitivity (higher = stricter noise filtering)", "subtitles", "vad_threshold", 0.35, 0.05, 0.95, 0.05, lambda v: f"{float(v):.2f}"),
-                    ("spin", "Max Displayed Characters", "Trim older words past this length", "subtitles", "max_chars", 280, 60, 800, 20),
-                    ("entry", "Language", "subtitles", "language", "en"),
-                    ("entry", "Spelling Hint", "subtitles", "hint", "Fogg."),
-                ]),
-            ])
-            g_srv = Adw.PreferencesGroup(title="Subtitles Server &amp; Capture")
-            self._stt_status_row = self._service_row("Whisper Live Server", "Checking server status…", "Restart", self.fogg.STT_UNIT, "Subtitles server")
-            g_srv.add(self._stt_status_row)
-            self._add_rows(g_srv, [
-                ("entry", "Microphone Device", "subtitles", "device", "@DEFAULT_SOURCE@"),
-                ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin"),
-                ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference"),
-                ("entry", "Secondary STT URL (optional)", "subtitles", "lt_url", ""),
-            ])
-            page.add(g_srv)
-            return page
+        # ---------------------------------------------- Page 2: Listening --
 
-        def _build_vocabulary_page(self) -> Adw.PreferencesPage:
-            page = Adw.PreferencesPage(title="Vocabulary", icon_name="accessories-dictionary-symbolic")
+        def _build_listening_page(self) -> Adw.PreferencesPage:
+            page = Adw.PreferencesPage(title="Listening", icon_name="audio-input-microphone-symbolic")
+
+            g_wake = Adw.PreferencesGroup(title="Wake Word")
+            self._wake_switch = Adw.SwitchRow(title='Wake Word ("fogg")', subtitle="Checking listener…")
+            self._wake_switch.connect("notify::active", self._on_wake_toggled)
+            g_wake.add(self._wake_switch)
+            self._add_rows(g_wake, [
+                ("combo", "Voice Barge-In", "Speak over fogg to interrupt", "wake", "barge_in", [
+                    ("Auto (echo-cancelled mic)", "auto"),
+                    ("Always On (headphones)", True),
+                    ("Off (talk key only)", False),
+                ], "auto"),
+                ("spin", "Follow-Up Window (s)", "Keep listening after replies (0 = off)", "wake", "converse_s", 10, 0, 600, 5),
+            ])
+            page.add(g_wake)
+
+            g_speech = Adw.PreferencesGroup(title="Subtitles &amp; Vocabulary")
+            g_speech.add(self._switch_row(
+                "Live Subtitles", "Show words live above the spark while speaking",
+                "subtitles", "enabled", True, initial=self.fogg.subtitles_enabled(self.cfg),
+            ))
+
             vb = self.fogg.vocabulary_settings(self.cfg)
+            vocab_on = bool(vb["enabled"])
             app_count = len(self.fogg._vocab_app_names(self.cfg, limit=100))
 
-            g_main = Adw.PreferencesGroup(
-                title="Custom Vocabulary",
-                description="Bias Whisper and post-STT correction toward your names, projects, and installed apps.",
-            )
-            g_main.add(self._switch_row("Enable Custom Vocabulary", "Feed custom terms into Whisper prompts and fix mishearings", "vocabulary", "enabled", True, extra_cb=lambda _v: self._refresh_vocab_preview()))
-            g_main.add(self._switch_row("Include Installed Desktop Apps", f"Automatically bias recognition toward installed apps ({app_count} found)", "vocabulary", "include_apps", True, extra_cb=lambda _v: self._refresh_vocab_preview()))
-            words_row = self._entry_row("Custom Words (comma-separated)", "vocabulary", "words", "", as_list=True)
-            words_row.connect("changed", lambda _r: self._refresh_vocab_preview())
-            g_main.add(words_row)
-            page.add(g_main)
+            vocab_words_row = self._entry_row("Custom Words (comma-separated)", "vocabulary", "words", "", as_list=True)
+            vocab_words_row.connect("changed", lambda _r: self._refresh_vocab_test())
 
             self._vocab_reps: dict[str, str] = dict(vb["replacements"])
             self._vocab_rep_rows: list[Adw.ActionRow] = []
-            self._vocab_reps_group = Adw.PreferencesGroup(
-                title="Mishearing Replacements",
-                description='Map recurring speech recognition mishearings (e.g. "omarchi") to canonical spellings ("Omarchy").',
-            )
+            self._vocab_reps_exp = self._expander_row("Mishearing Replacements", self._vocab_reps_summary())
+            self._vocab_reps_exp.add_row(self._switch_row(
+                "Include Installed Apps", f"Bias Whisper toward desktop apps ({app_count} found)",
+                "vocabulary", "include_apps", True, extra_cb=lambda _v: self._refresh_vocab_test(),
+            ))
+            self._vocab_test_entry = Adw.EntryRow(title="Test a phrase…")
+            self._vocab_test_result = Adw.ActionRow(title="Corrected Output", subtitle="", visible=False)
+            self._vocab_test_entry.connect("changed", lambda _r: self._refresh_vocab_test())
+            self._vocab_reps_exp.add_row(self._vocab_test_entry)
+            self._vocab_reps_exp.add_row(self._vocab_test_result)
+
             self._vocab_src_entry = Adw.EntryRow(title="Heard As (e.g. omarchi)")
             self._vocab_dst_entry = Adw.EntryRow(title="Replace With (e.g. Omarchy)")
             add_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
@@ -575,36 +881,79 @@ def run_app(argv: list[str]) -> int:
             add_btn.connect("clicked", lambda _b: self._add_vocab_replacement())
             self._vocab_dst_entry.add_suffix(add_btn)
             self._vocab_dst_entry.connect("entry-activated", lambda _r: self._add_vocab_replacement())
-            self._vocab_reps_group.add(self._vocab_src_entry)
-            self._vocab_reps_group.add(self._vocab_dst_entry)
-            page.add(self._vocab_reps_group)
+            self._vocab_reps_exp.add_row(self._vocab_src_entry)
+            self._vocab_reps_exp.add_row(self._vocab_dst_entry)
             self._rebuild_vocab_rep_rows()
+            self._external_reload_hooks.append(self._sync_vocab_from_cfg)
 
-            g_test = Adw.PreferencesGroup(title="Live Preview &amp; Tester")
-            self._vocab_hint_row = Adw.ActionRow(
-                title="Effective Whisper Hint",
-                subtitle=self.fogg.build_stt_hint(self.cfg, self.fogg.subtitles_settings(self.cfg)["hint"]) or "(none)",
-            )
-            self._vocab_test_entry = Adw.EntryRow(title="Test Phrase (e.g. submit to omarchi on hyperland)")
-            self._vocab_test_result = Adw.ActionRow(title="Corrected Output", subtitle="Type a phrase above to test")
-            self._vocab_test_entry.connect("changed", lambda _r: self._refresh_vocab_preview())
-            for r in (self._vocab_hint_row, self._vocab_test_entry, self._vocab_test_result):
-                g_test.add(r)
-            page.add(g_test)
+            def _sync_vocab_deps(on: bool):
+                vocab_words_row.set_visible(bool(on))
+                self._vocab_reps_exp.set_visible(bool(on))
+
+            g_speech.add(self._switch_row(
+                "Custom Vocabulary", "Bias recognition for your names, projects, and apps",
+                "vocabulary", "enabled", True, extra_cb=_sync_vocab_deps, initial=vocab_on,
+            ))
+            g_speech.add(vocab_words_row)
+            g_speech.add(self._vocab_reps_exp)
+            _sync_vocab_deps(vocab_on)
+            page.add(g_speech)
+
+            g_adv = Adw.PreferencesGroup()
+            exp_stt = self._expander_row("Speech &amp; Subtitles Advanced", "Streaming, Whisper, and microphone")
+            self._add_rows(exp_stt, [
+                ("switch", "Stream Speech Recognition", "Finalize transcripts from local Whisper", "speech", "stream", True),
+                ("switch", "Stream Replies Live", "Show answer words as the model writes", "speech", "stream_replies", True),
+                ("switch", "Early Clause Streaming", "Start speaking long opening clauses early", "speech", "stream_clauses", True),
+                ("switch", "GPU Acceleration", "Restart Whisper after changing", "subtitles", "gpu", True),
+                ("slider", "Refresh Interval", "", "subtitles", "interval_ms", 75, 50, 500, 25, lambda v: f"{int(v)} ms", True, [(50, "50"), (150, "150"), (300, "300"), (500, "500 ms")]),
+                ("slider", "Minimum Audio Length", "", "subtitles", "min_audio_ms", 160, 120, 800, 20, lambda v: f"{int(v)} ms", True),
+                ("slider", "VAD Threshold", "Higher filters more background noise", "subtitles", "vad_threshold", 0.35, 0.05, 0.95, 0.05, lambda v: f"{float(v):.2f}"),
+                ("spin", "Max Displayed Characters", "", "subtitles", "max_chars", 280, 60, 800, 20),
+                ("entry", "Language", "subtitles", "language", "en"),
+                ("entry", "Spelling Hint", "subtitles", "hint", "Fogg."),
+                ("entry", "Microphone Device", "subtitles", "device", "@DEFAULT_SOURCE@"),
+                ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin"),
+                ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference"),
+                ("entry", "Secondary STT URL (optional)", "subtitles", "lt_url", ""),
+                ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5),
+            ])
+            g_adv.add(exp_stt)
+
+            exp_wake = self._expander_row("Wake Word Tuning", "Words, sensitivity, and turn timings")
+            self._add_rows(exp_wake, [
+                ("entry", "Wake Words (comma-separated)", "wake", "words", "fogg, fog", True),
+                ("entry", "Wake Language", "wake", "language", "en"),
+                ("entry", "Wake Spelling Hint", "wake", "hint", "Assistant name: Fogg. Commands start with Fogg or Hey Fogg."),
+                ("entry", "Wake Microphone Device", "wake", "device", "auto"),
+                ("slider", "Speech Loudness Threshold", "Lower if missed; raise if noise wakes it", "wake", "loudness", 2.0, 1.0, 5.0, 0.1, lambda v: f"{float(v):.1f}x"),
+                ("slider", "End-of-Speech Pause", "", "wake", "pause_s", 0.6, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f} s"),
+                ("slider", "Unfinished Phrase Allowance", "", "wake", "unfinished_s", 1.6, 0.0, 5.0, 0.1, lambda v: f"{float(v):.1f} s"),
+                ("spin", "Follow-Up Wait (s)", 'Wait after saying "fogg" alone', "wake", "follow_s", 6, 1, 30, 1),
+                ("spin", "Question Reply Window (s)", "", "wake", "ask_s", 10, 0, 600, 5),
+                ("spin", "Stay-With-Me Timeout (s)", "", "wake", "stay_s", 120, 10, 600, 10),
+            ])
+            g_adv.add(exp_wake)
+            page.add(g_adv)
             return page
+
+        def _vocab_reps_summary(self) -> str:
+            n = len(self._vocab_reps)
+            return f"{n} rule" if n == 1 else (f"{n} rules" if n else "No custom replacements")
 
         def _rebuild_vocab_rep_rows(self) -> None:
             for old in self._vocab_rep_rows:
-                self._vocab_reps_group.remove(old)
+                self._vocab_reps_exp.remove(old)
             self._vocab_rep_rows.clear()
             for src, dst in sorted(self._vocab_reps.items()):
-                row = Adw.ActionRow(title=f"{src}  →  {dst}")
-                rm_btn = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+                row = Adw.ActionRow(title=GLib.markup_escape_text(f"{src}  →  {dst}"))
+                rm_btn = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove")
                 rm_btn.add_css_class("flat")
                 rm_btn.connect("clicked", lambda _b, k=src: self._remove_vocab_replacement(k))
                 row.add_suffix(rm_btn)
-                self._vocab_reps_group.add(row)
+                self._vocab_reps_exp.add_row(row)
                 self._vocab_rep_rows.append(row)
+            self._vocab_reps_exp.set_subtitle(self._vocab_reps_summary())
 
         def _add_vocab_replacement(self) -> None:
             src, dst = self._vocab_src_entry.get_text().strip(), self._vocab_dst_entry.get_text().strip()
@@ -615,51 +964,57 @@ def run_app(argv: list[str]) -> int:
             self._vocab_dst_entry.set_text("")
             self._save_now("vocabulary", "replacements", dict(self._vocab_reps))
             self._rebuild_vocab_rep_rows()
-            self._refresh_vocab_preview()
+            self._refresh_vocab_test()
 
         def _remove_vocab_replacement(self, src: str) -> None:
             if self._vocab_reps.pop(src, None) is not None:
                 self._save_now("vocabulary", "replacements", dict(self._vocab_reps))
                 self._rebuild_vocab_rep_rows()
-                self._refresh_vocab_preview()
+                self._refresh_vocab_test()
 
-        def _refresh_vocab_preview(self) -> None:
-            if hasattr(self, "_vocab_hint_row"):
-                self._vocab_hint_row.set_subtitle(
-                    self.fogg.build_stt_hint(self.cfg, self.fogg.subtitles_settings(self.cfg)["hint"]) or "(none)"
-                )
+        def _sync_vocab_from_cfg(self) -> None:
+            fresh = dict(self.fogg.vocabulary_settings(self.cfg)["replacements"])
+            if fresh != self._vocab_reps:
+                self._vocab_reps = fresh
+                self._rebuild_vocab_rep_rows()
+            self._refresh_vocab_test()
+
+        def _refresh_vocab_test(self) -> None:
             if hasattr(self, "_vocab_test_entry") and hasattr(self, "_vocab_test_result"):
                 sample = self._vocab_test_entry.get_text().strip()
-                self._vocab_test_result.set_subtitle(
-                    self.fogg.apply_vocabulary(self.cfg, sample) if sample else "Type a phrase above to test"
-                )
+                self._vocab_test_result.set_visible(bool(sample))
+                if sample:
+                    self._vocab_test_result.set_subtitle(GLib.markup_escape_text(self.fogg.apply_vocabulary(self.cfg, sample)))
 
-        def _build_safety_page(self) -> Adw.PreferencesPage:
-            return self._spec_page("Safety", "security-high-symbolic", [
-                ('Spoken "Yes" Confirmation Gate', 'Require an explicit spoken "yes" before destructive or risky commands run.', [
-                    ("switch", "Require Spoken Confirmation", "Intercept destructive deletes, sudo, git reset, locking, and risky routes", "safety", "confirm_destructive", True, lambda val: self._save_now("harness", "confirm_destructive", val)),
-                    ("slider", "Confirmation Window", "Seconds a pending confirmation stays active before auto-cancelling", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")]),
-                ]),
-                ("Protected Routes &amp; Patterns", "Built-in destructive shell/task detection is always active when confirmation is on.", [
-                    ("entry", "Always-Confirm Routes (comma-separated)", "safety", "confirm_routes", "lock", True),
-                    ("entry", "Always-Confirm Actions (route:arg, comma-separated)", "safety", "confirm_actions", "window:close", True),
-                    ("entry", "Extra Risky Regex Patterns (comma-separated)", "safety", "extra_patterns", "", True),
-                ]),
-            ])
+        def _on_wake_toggled(self, row, _p) -> None:
+            if self._loading:
+                return
+            want_on = row.get_active()
+            row.set_subtitle("Starting listener…" if want_on else "Stopping listener…")
+
+            def _worker():
+                subprocess.run([FOGG_BIN, "wake", "on" if want_on else "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        # ------------------------------------------- Page 3: Model & Agent --
 
         def _build_model_page(self) -> Adw.PreferencesPage:
-            page = Adw.PreferencesPage(title="Model", icon_name="system-run-symbolic")
+            page = Adw.PreferencesPage(title="Model & Agent", icon_name="system-run-symbolic")
             self._model_syncing = False
             self._model_prov_opts = provider_combo_options(include_inherit=False)
             self._active_model_prov = self.fogg.provider_of(self.cfg)
             self._model_preset_opts: list[tuple[str, str]] = []
 
-            g_main = Adw.PreferencesGroup(
-                title="Base LLM Provider",
-                description="Choose any cloud or local provider for routing, answers, vision, clipboard, logs, and harness.",
-            )
+            g_main = Adw.PreferencesGroup(title="Model")
+            self._model_test_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+            self._model_test_btn.add_css_class("flat")
+            self._model_test_btn.connect("clicked", lambda _b: self._test_model_connection())
+            g_main.set_header_suffix(self._model_test_btn)
+
             self._model_prov_row = Adw.ComboRow(
-                title="Active Provider",
+                title="Provider",
                 subtitle=self.fogg.provider_spec(self._active_model_prov)["description"],
                 model=Gtk.StringList.new([lbl for lbl, _ in self._model_prov_opts]),
             )
@@ -668,98 +1023,131 @@ def run_app(argv: list[str]) -> int:
             self._model_prov_row.connect("notify::selected", self._on_model_provider_selected)
             g_main.add(self._model_prov_row)
 
-            self._model_preset_row = Adw.ComboRow(
-                title="Model Preset",
-                subtitle="Pick a curated model or type any custom model ID below",
-            )
+            self._model_preset_row = Adw.ComboRow(title="Model")
             self._model_preset_row.connect("notify::selected", self._on_model_preset_selected)
             g_main.add(self._model_preset_row)
 
-            self._model_id_row = Adw.EntryRow(title="Model ID (preset or custom)")
+            self._model_id_row = Adw.EntryRow(title="Custom Model ID")
             self._model_id_row.connect("changed", lambda _r: self._on_model_field_changed("model", self._model_id_row.get_text().strip(), False))
             self._model_id_row.connect("entry-activated", lambda _r: self._on_model_field_changed("model", self._model_id_row.get_text().strip(), True))
             g_main.add(self._model_id_row)
 
+            self._model_key_row = Adw.PasswordEntryRow(title="API Key")
+            self._model_key_badge = Gtk.Label(valign=Gtk.Align.CENTER)
+            self._model_key_badge.add_css_class("fogg-value-pill")
+            key_save_btn = Gtk.Button(label="Save", valign=Gtk.Align.CENTER)
+            key_save_btn.add_css_class("suggested-action")
+            key_clear_btn = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
+            key_clear_btn.add_css_class("flat")
+            key_save_btn.connect("clicked", lambda _b: self._save_api_key(self._active_model_prov))
+            key_clear_btn.connect("clicked", lambda _b: self._clear_api_key(self._active_model_prov))
+            self._model_key_row.connect("entry-activated", lambda _r: self._save_api_key(self._active_model_prov))
+            self._model_key_row.add_suffix(self._model_key_badge)
+            self._model_key_row.add_suffix(key_save_btn)
+            self._model_key_row.add_suffix(key_clear_btn)
+            g_main.add(self._model_key_row)
+
+            self._model_local_endpoint_row = Adw.EntryRow(title="API Endpoint URL")
+            self._model_local_endpoint_row.connect("changed", lambda _r: self._on_model_field_changed("endpoint", self._model_local_endpoint_row.get_text().strip(), False))
+            self._model_local_endpoint_row.connect("entry-activated", lambda _r: self._on_model_field_changed("endpoint", self._model_local_endpoint_row.get_text().strip(), True))
+            g_main.add(self._model_local_endpoint_row)
+
             self._model_effort_row = Adw.ComboRow(
-                title="Thinking / Reasoning Effort",
-                subtitle="Low keeps route decisions fast and responsive",
+                title="Reasoning Effort",
+                subtitle="Low keeps routing fast",
                 model=Gtk.StringList.new([lbl for lbl, _ in EFFORT_OPTS]),
             )
             self._model_effort_row.connect("notify::selected", self._on_model_effort_selected)
             g_main.add(self._model_effort_row)
+            page.add(g_main)
 
-            self._model_endpoint_row = Adw.EntryRow(title="API Endpoint URL")
-            self._model_endpoint_row.connect("changed", lambda _r: self._on_model_field_changed("endpoint", self._model_endpoint_row.get_text().strip(), False))
-            self._model_endpoint_row.connect("entry-activated", lambda _r: self._on_model_field_changed("endpoint", self._model_endpoint_row.get_text().strip(), True))
-            g_main.add(self._model_endpoint_row)
+            g_agent = Adw.PreferencesGroup(title="Agent &amp; Safety")
+            g_agent.add(self._switch_row(
+                "Voice Agent Harness", "Handle open-ended shell, file, and system tasks",
+                "harness", "enabled", True,
+            ))
+            g_agent.add(self._switch_row(
+                "Confirm Risky Actions", 'Require spoken "yes" before destructive commands',
+                "safety", "confirm_destructive", True,
+                extra_cb=lambda val: self._save_now("harness", "confirm_destructive", val),
+            ))
+            page.add(g_agent)
+
+            g_adv = Adw.PreferencesGroup()
+            exp_model = self._expander_row("Model &amp; Memory Advanced", "Endpoint, parameters, timeout, and context")
+            self._model_cloud_endpoint_row = Adw.EntryRow(title="API Endpoint URL")
+            self._model_cloud_endpoint_row.connect("changed", lambda _r: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row.get_text().strip(), False))
+            self._model_cloud_endpoint_row.connect("entry-activated", lambda _r: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row.get_text().strip(), True))
+            exp_model.add_row(self._model_cloud_endpoint_row)
 
             self._model_temp_row = Adw.SpinRow(
                 title="Temperature",
-                subtitle="0.00 gives deterministic routing decisions",
                 adjustment=Gtk.Adjustment(value=0.0, lower=0.0, upper=2.0, step_increment=0.05, page_increment=0.2),
                 digits=2,
             )
+            disable_scroll_wheel(self._model_temp_row, Gtk)
             self._model_temp_row.connect("notify::value", lambda r, _p: self._on_model_field_changed("temperature", round(r.get_value(), 2), False))
-            g_main.add(self._model_temp_row)
+            exp_model.add_row(self._model_temp_row)
 
             self._model_max_tok_row = Adw.SpinRow(
                 title="Max Output Tokens",
-                subtitle="Maximum tokens per model response",
                 adjustment=Gtk.Adjustment(value=1024, lower=64, upper=32768, step_increment=64, page_increment=256),
                 digits=0,
             )
+            disable_scroll_wheel(self._model_max_tok_row, Gtk)
             self._model_max_tok_row.connect("notify::value", lambda r, _p: self._on_model_field_changed("max_tokens", int(round(r.get_value())), False))
-            g_main.add(self._model_max_tok_row)
+            exp_model.add_row(self._model_max_tok_row)
 
             self._model_prewarm_row = Adw.SwitchRow(
                 title="Prewarm Prompt",
-                subtitle="Send instructions while speaking (for local servers with KV cache)",
+                subtitle="Send instructions while speaking (local KV cache)",
             )
             self._model_prewarm_row.connect("notify::active", lambda r, _p: self._on_model_field_changed("prewarm", r.get_active(), True))
-            g_main.add(self._model_prewarm_row)
+            exp_model.add_row(self._model_prewarm_row)
 
-            g_main.add(self._spin_row("Decision Timeout (s)", "Give up on the model after this many seconds", "model", "timeout_s", 20, 5, 120, 1))
+            self._add_rows(exp_model, [
+                ("spin", "Decision Timeout (s)", "", "model", "timeout_s", 20, 5, 120, 1),
+                ("spin", "Memory Window (s)", "Keep recent exchanges in context (0 = off)", "conversation", "memory_s", 180, 0, 3600, 15),
+                ("spin", "Remembered Turns", "", "conversation", "turns", 4, 0, 20, 1),
+                ("entry", "Fallback Route (empty = none)", "fallback", "route", ""),
+            ])
+            g_adv.add(exp_model)
 
-            self._model_test_row = Adw.ActionRow(
-                title="Test Model Connection",
-                subtitle="Send a quick live routing check to the active provider",
-            )
-            test_model_btn = Gtk.Button(label="Test Model", valign=Gtk.Align.CENTER)
-            test_model_btn.add_css_class("suggested-action")
-            test_model_btn.connect("clicked", lambda _b: self._test_model_connection())
-            self._model_test_row.add_suffix(test_model_btn)
-            g_main.add(self._model_test_row)
-            page.add(g_main)
-
-            g_keys = Adw.PreferencesGroup(
-                title="API Keys (Per Provider)",
-                description="Saved locally in ~/.config/fogg/keys/ (mode 0600, separate from config.toml). Environment variables are also detected automatically.",
-            )
-            self._api_key_widgets: dict[str, tuple[Adw.PasswordEntryRow, Gtk.Label]] = {}
-            for spec in self.fogg.provider_list():
-                pid = spec["id"]
-                if pid == "claude":
-                    continue
-                krow = Adw.PasswordEntryRow(title=f"{spec['label']} API Key")
-                badge = Gtk.Label(valign=Gtk.Align.CENTER)
-                badge.add_css_class("fogg-value-pill")
-                save_btn = Gtk.Button(label="Save", valign=Gtk.Align.CENTER)
-                save_btn.add_css_class("suggested-action")
-                clear_btn = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
-                clear_btn.add_css_class("flat")
-                save_btn.connect("clicked", lambda _b, p=pid: self._save_api_key(p))
-                clear_btn.connect("clicked", lambda _b, p=pid: self._clear_api_key(p))
-                krow.connect("entry-activated", lambda _r, p=pid: self._save_api_key(p))
-                krow.add_suffix(badge)
-                krow.add_suffix(save_btn)
-                krow.add_suffix(clear_btn)
-                g_keys.add(krow)
-                self._api_key_widgets[pid] = (krow, badge)
-            page.add(g_keys)
+            exp_agent = self._expander_row("Harness &amp; Safety Rules", "Overrides, permissions, and protected actions")
+            self._add_rows(exp_agent, [
+                ("combo", "Harness Provider", "Inherit follows the main provider", "harness", "provider", provider_combo_options(include_inherit=True), ""),
+                ("entry", "Harness Model Override", "harness", "model", ""),
+                ("combo", "Harness Reasoning Effort", "", "harness", "effort", EFFORT_OPTS, "medium"),
+                ("combo", "Permission Mode", "Claude Code tool permission policy", "harness", "permission_mode", [
+                    ("Bypass Permissions", "bypassPermissions"), ("Auto", "auto"),
+                    ("Accept Edits", "acceptEdits"), ("Don't Ask", "dontAsk"), ("Plan Only", "plan"),
+                ], "bypassPermissions"),
+                ("entry", "Working Directory", "harness", "cwd", "~"),
+                ("spin", "Task Timeout (s)", "", "harness", "timeout_s", 120, 15, 600, 15),
+                ("spin", "Session Keep-Alive (s)", "", "harness", "session_ttl_s", 600, 0, 3600, 30),
+                ("spin", "Max Tool Steps (API / Local)", "", "harness", "max_steps", 8, 1, 25, 1),
+                ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")]),
+                ("entry", "Always-Confirm Routes (comma-separated)", "safety", "confirm_routes", "lock", True),
+                ("entry", "Always-Confirm Actions (route:arg)", "safety", "confirm_actions", "window:close", True),
+                ("entry", "Extra Risky Regex Patterns", "safety", "extra_patterns", "", True),
+            ])
+            g_adv.add(exp_agent)
+            page.add(g_adv)
 
             self._sync_model_provider_widgets(self._active_model_prov)
-            self._refresh_api_key_badges()
+            self._external_reload_hooks.append(self._sync_model_page_from_cfg)
             return page
+
+        def _sync_model_page_from_cfg(self) -> None:
+            new_prov = self.fogg.provider_of(self.cfg)
+            idx = next((i for i, (_, pid) in enumerate(self._model_prov_opts) if pid == new_prov), 0)
+            self._model_syncing = True
+            try:
+                if self._model_prov_row.get_selected() != idx:
+                    self._model_prov_row.set_selected(idx)
+            finally:
+                self._model_syncing = False
+            self._sync_model_provider_widgets(new_prov)
 
         def _sync_model_provider_widgets(self, prov: str) -> None:
             self._model_syncing = True
@@ -775,7 +1163,16 @@ def run_app(argv: list[str]) -> int:
                 cur_model = ps["model"]
                 match_idx = next((i for i, (_, mid) in enumerate(presets) if mid == cur_model), len(presets) - 1)
                 self._model_preset_row.set_selected(match_idx)
+                is_custom = presets[match_idx][1] == "__custom__"
                 self._model_id_row.set_text(cur_model)
+                self._model_id_row.set_visible(is_custom)
+
+                show_key = prov != "claude"
+                self._model_key_row.set_visible(show_key)
+                if show_key:
+                    self._model_key_row.set_title(f"{spec['short_label']} API Key")
+                    self._model_key_row.set_text("")
+                    self._refresh_active_api_key_badge()
 
                 show_effort = bool(spec.get("supports_effort"))
                 self._model_effort_row.set_visible(show_effort)
@@ -785,17 +1182,28 @@ def run_app(argv: list[str]) -> int:
                     self._model_effort_row.set_selected(e_idx)
 
                 is_http = bool(spec.get("supports_endpoint"))
-                self._model_endpoint_row.set_visible(is_http)
+                is_local = prov == "local"
+                self._model_local_endpoint_row.set_visible(is_http and is_local)
+                self._model_cloud_endpoint_row.set_visible(is_http and not is_local)
                 self._model_temp_row.set_visible(is_http)
                 self._model_max_tok_row.set_visible(is_http)
                 self._model_prewarm_row.set_visible(bool(spec.get("supports_prewarm")))
                 if is_http:
-                    self._model_endpoint_row.set_text(ps["endpoint"])
+                    self._model_local_endpoint_row.set_text(ps["endpoint"])
+                    self._model_cloud_endpoint_row.set_text(ps["endpoint"])
                     self._model_temp_row.set_value(max(0.0, min(2.0, float(ps["temperature"]))))
                     self._model_max_tok_row.set_value(max(64, min(32768, int(ps["max_tokens"]))))
                     self._model_prewarm_row.set_active(bool(ps.get("prewarm", False)))
             finally:
                 self._model_syncing = False
+
+        def _refresh_active_api_key_badge(self) -> None:
+            if not hasattr(self, "_model_key_badge") or self._active_model_prov == "claude":
+                return
+            ks = self.fogg.provider_key_status(self.cfg, self._active_model_prov)
+            txt, tip = format_key_status(ks)
+            self._model_key_badge.set_text(txt)
+            self._model_key_badge.set_tooltip_text(tip)
 
         def _on_model_provider_selected(self, row, _p) -> None:
             if self._loading or self._model_syncing:
@@ -815,10 +1223,13 @@ def run_app(argv: list[str]) -> int:
                 return
             mid = self._model_preset_opts[idx][1]
             if mid == "__custom__":
+                self._model_id_row.set_visible(True)
+                self._model_id_row.grab_focus()
                 return
             self._model_syncing = True
             try:
                 self._model_id_row.set_text(mid)
+                self._model_id_row.set_visible(False)
             finally:
                 self._model_syncing = False
             self._save_now(f"model.{self._active_model_prov}", "model", mid)
@@ -833,52 +1244,37 @@ def run_app(argv: list[str]) -> int:
         def _on_model_field_changed(self, key: str, value, immediate: bool) -> None:
             if self._loading or self._model_syncing:
                 return
-            if key == "model":
-                if not value:
-                    return
-                match_idx = next((i for i, (_, mid) in enumerate(self._model_preset_opts) if mid == value), len(self._model_preset_opts) - 1)
-                self._model_syncing = True
-                try:
-                    self._model_preset_row.set_selected(match_idx)
-                finally:
-                    self._model_syncing = False
+            if key == "model" and not value:
+                return
             sec = f"model.{self._active_model_prov}"
             (self._save_now if immediate else self._save_debounced)(sec, key, value)
 
-        def _refresh_api_key_badges(self) -> None:
-            for pid, (_row, badge) in self._api_key_widgets.items():
-                ks = self.fogg.provider_key_status(self.cfg, pid)
-                txt, tip = format_key_status(ks)
-                badge.set_text(txt)
-                badge.set_tooltip_text(tip)
-
         def _save_api_key(self, prov: str) -> None:
-            krow, _badge = self._api_key_widgets[prov]
-            raw = krow.get_text().strip()
+            raw = self._model_key_row.get_text().strip()
             if not raw:
                 self._flash_saved("Enter an API key first", is_error=True)
                 return
             try:
                 self.fogg.set_provider_api_key(prov, raw)
-                krow.set_text("")
-                self._refresh_api_key_badges()
+                self._model_key_row.set_text("")
+                self._refresh_active_api_key_badge()
                 self._flash_saved(f"Saved {self.fogg.provider_spec(prov)['short_label']} API key")
             except Exception as e:
                 self._flash_saved(f"Key save failed: {e}", is_error=True)
 
         def _clear_api_key(self, prov: str) -> None:
-            krow, _badge = self._api_key_widgets[prov]
             try:
                 self.fogg.set_provider_api_key(prov, "")
-                krow.set_text("")
-                self._refresh_api_key_badges()
+                self._model_key_row.set_text("")
+                self._refresh_active_api_key_badge()
                 self._flash_saved(f"Cleared {self.fogg.provider_spec(prov)['short_label']} key")
             except Exception as e:
                 self._flash_saved(f"Key clear failed: {e}", is_error=True)
 
         def _test_model_connection(self) -> None:
             self._flush_pending()
-            self._model_test_row.set_subtitle("Testing active model connection…")
+            self._model_test_btn.set_sensitive(False)
+            self._model_test_btn.set_label("Testing…")
 
             def _worker():
                 try:
@@ -887,92 +1283,48 @@ def run_app(argv: list[str]) -> int:
                     msg = lines[0] if lines else ("OK" if r.returncode == 0 else "Model test failed")
                 except Exception as e:
                     msg = f"Test failed: {e}"
-                GLib.idle_add(self._model_test_row.set_subtitle, msg[:160])
+
+                def _done():
+                    self._model_test_btn.set_sensitive(True)
+                    self._model_test_btn.set_label("Test")
+                    self._toast(msg[:140], timeout=4)
+                    return False
+
+                GLib.idle_add(_done)
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        def _build_audio_page(self) -> Adw.PreferencesPage:
-            return self._spec_page("Audio & Sounds", "audio-volume-high-symbolic", [
-                ("Media Ducking &amp; Pausing", "Automatically pause music, video, and other apps while talking to fogg.", [
-                    ("switch", "Pause Other Audio While Talking", "Pause MPRIS players and mute other PipeWire streams", "audio", "pause_other", True),
-                    ("switch", "Resume Audio When Done", "Automatically resume/unmute after fogg finishes speaking", "audio", "resume", True),
-                    ("entry", "Ignored Players / Apps (comma-separated)", "audio", "ignore", "", True),
-                ]),
-                ("Sound Cues", "Soft chimes for wake-word activation, completion, and errors.", [
-                    ("switch", "Enable Sound Cues", "Play soft cues when called by wake word (push-to-talk stays silent)", "sounds", "enabled", True),
-                    ("slider", "Cue Volume", "Relative to system speaker volume", "sounds", "volume", 0.5, 0.0, 1.0, 0.05, lambda v: f"{int(round(float(v) * 100))}%", False, [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")]),
-                ]),
-                ("Keys &amp; Typing", "", [
-                    ("spin", "Tap-to-Latch Threshold (ms)", "Presses shorter than this stay latched until tapped again", "keys", "tap_ms", 250, 50, 1000, 25),
-                    ("spin", "Double-Tap Window (ms)", "Two taps within this window trigger the double-tap action", "keys", "double_ms", 400, 100, 1500, 25),
-                    ("spin", "Typing Character Delay (ms)", "Delay between characters in the type route", "typing", "delay_ms", 1, 0, 50, 1),
-                ]),
-            ])
-
-        def _build_wake_page(self) -> Adw.PreferencesPage:
-            page = Adw.PreferencesPage(title="Wake Word", icon_name="audio-input-microphone-symbolic")
-            g_srv = Adw.PreferencesGroup(
-                title="Hands-Free Listener",
-                description='Say "fogg" with no key. Listener settings take effect after restarting the listener.',
-            )
-            self._wake_switch = Adw.SwitchRow(title='Wake Word Listener ("fogg")', subtitle="Checking fogg-listen.service…")
-            self._wake_switch.connect("notify::active", self._on_wake_toggled)
-            g_srv.add(self._wake_switch)
-            g_srv.add(self._service_row("Apply Wake Settings", "Restart fogg-listen.service to pick up edited wake settings", "Restart Listener", self.fogg.WAKE_UNIT, "Wake listener"))
-            page.add(g_srv)
-
-            for gtitle, specs in (
-                ("Detection &amp; Sensitivity", [
-                    ("entry", "Wake Words (comma-separated)", "wake", "words", "fogg, fog", True),
-                    ("entry", "Language", "wake", "language", "en"),
-                    ("entry", "Spelling Hint", "wake", "hint", "Assistant name: Fogg. Commands start with Fogg or Hey Fogg."),
-                    ("entry", "Microphone Device", "wake", "device", "auto"),
-                    ("slider", "Speech Loudness Threshold", "Lower if fogg misses you; raise if typing wakes it", "wake", "loudness", 2.0, 1.0, 5.0, 0.1, lambda v: f"{float(v):.1f}x"),
-                    ("combo", "Voice Barge-In", "Allow speaking over fogg's voice to interrupt it", "wake", "barge_in", [("Auto (echo-cancelled mic only)", "auto"), ("Always On (headphones)", True), ("Off (talk key only)", False)], "auto"),
-                ]),
-                ("Turn-Taking Timings", [
-                    ("slider", "End-of-Speech Pause", "Silence duration before processing your utterance", "wake", "pause_s", 0.6, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f} s"),
-                    ("slider", "Unfinished Phrase Allowance", "Extra wait when your sentence trails off mid-thought", "wake", "unfinished_s", 1.6, 0.0, 5.0, 0.1, lambda v: f"{float(v):.1f} s"),
-                    ("spin", "Follow-Up Wait (s)", 'Time to speak after saying "fogg" alone', "wake", "follow_s", 6, 1, 30, 1),
-                    ("spin", "Follow-Up Listening Window (s)", "Keep listening after each reply without the wake word (0 = off)", "wake", "converse_s", 20, 0, 600, 5),
-                    ("spin", "Question Reply Window (s)", "Minimum follow-up window when fogg asks a question", "wake", "ask_s", 20, 0, 600, 5),
-                    ("spin", "Stay-With-Me Timeout (s)", 'How long "fogg, stay with me" stays open in silence', "wake", "stay_s", 120, 10, 600, 10),
-                ]),
-            ):
-                g = Adw.PreferencesGroup(title=gtitle)
-                self._add_rows(g, specs)
-                page.add(g)
-            return page
-
-        def _on_wake_toggled(self, row, _p) -> None:
-            if self._loading:
-                return
-            want_on = row.get_active()
-            row.set_subtitle("Starting listener…" if want_on else "Stopping listener…")
-
-            def _worker():
-                subprocess.run([FOGG_BIN, "wake", "on" if want_on else "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                GLib.idle_add(self._refresh_server_statuses_async)
-
-            threading.Thread(target=_worker, daemon=True).start()
+        # ------------------------------------------------ Page 4: Overlay --
 
         def _build_overlay_page(self) -> Adw.PreferencesPage:
-            page = self._spec_page("Overlay", "preferences-desktop-display-symbolic", [
-                ("Spark Orb Appearance", "The animated plasma spark and caption bubble shown while listening and speaking.", [
-                    ("slider", "Orb Diameter", "Size of the on-screen spark in pixels", "overlay", "size", 180, 80, 360, 10, lambda v: f"{int(v)} px", True, [(80, "80"), (180, "180"), (280, "280"), (360, "360")]),
-                    ("slider", "Bottom Margin", "Distance from the bottom edge of the screen", "overlay", "bottom", 56, 0, 240, 4, lambda v: f"{int(v)} px", True),
-                    ("slider", "Voice Reactivity", "How strongly the spark pulses in response to your voice", "overlay", "sensitivity", 1.0, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f}x"),
-                    ("switch", "Show What Was Heard", "Display your transcript while deciding and keep it small above the answer", "overlay", "show_heard", True),
-                    ("spin", "Result Hold Duration (ms)", "How long a completed action stays visible", "overlay", "done_ms", 1300, 300, 10000, 100),
-                    ("spin", "Reading Time per Character (ms)", "Extra display time scaled by answer length", "overlay", "answer_ms_per_char", 55, 10, 200, 5),
-                ]),
+            page = Adw.PreferencesPage(title="Overlay", icon_name="preferences-desktop-display-symbolic")
+
+            g_main = Adw.PreferencesGroup(title="Spark &amp; Captions")
+            self._add_rows(g_main, [
+                ("combo", "Top-Bar Icon", "Monochrome adapts to the active Omarchy theme", "overlay", "tray_icon", [
+                    ("Monochrome (Theme-adaptive)", "monochrome"),
+                    ("Color (Spark Orb)", "color"),
+                ], "monochrome"),
+                ("slider", "Orb Size", "", "overlay", "size", 180, 80, 360, 10, lambda v: f"{int(v)} px", True, [(80, "80"), (180, "180"), (280, "280"), (360, "360")]),
+                ("switch", "Show What Was Heard", "Display your transcript above the reply", "overlay", "show_heard", True),
+                ("switch", "Keep Caption While Active", "Keep text visible until fogg hides", "overlay", "keep_caption", True),
             ])
-            g_colors = Adw.PreferencesGroup(title="Orb Color Palette", description="Four hex colors blended across the spark shader.")
+            page.add(g_main)
+
+            g_more = Adw.PreferencesGroup()
             defaults = ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
-            cur = list(self._get("overlay", "colors", defaults))
-            cur = (cur + defaults)[:4]
+            cur = (list(self._get("overlay", "colors", defaults)) + defaults)[:4]
+            exp_colors = self._expander_row("Orb Colors", "Four shader palette colors")
+            preview_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
             self._color_entries = []
+            self._color_dots = []
             for idx, lbl in enumerate(("Primary Glow", "Secondary Glow", "Accent Swirl", "Highlight Warmth")):
+                dot = Gtk.DrawingArea(content_width=12, content_height=12, valign=Gtk.Align.CENTER)
+                dot._hex_color = str(cur[idx])
+                dot.set_draw_func(self._draw_swatch)
+                preview_box.append(dot)
+                self._color_dots.append(dot)
+
                 erow = Adw.EntryRow(title=lbl)
                 erow.set_text(str(cur[idx]))
                 swatch = Gtk.DrawingArea(content_width=22, content_height=22, valign=Gtk.Align.CENTER)
@@ -981,18 +1333,29 @@ def run_app(argv: list[str]) -> int:
                 erow.add_prefix(swatch)
                 self._color_entries.append((erow, swatch))
                 erow.connect("changed", lambda _r, i=idx: self._on_color_changed(i))
-                g_colors.add(erow)
-            page.add(g_colors)
+                exp_colors.add_row(erow)
+            exp_colors.add_suffix(preview_box)
+            self._bound_syncers[("overlay", "colors")] = self._sync_colors
+            g_more.add(exp_colors)
 
-            g_render = Adw.PreferencesGroup(title="Rendering")
-            g_render.add(self._switch_row("Software Rendering (CPU)", "Draw the spark on CPU if GPU VRAM is full. Restart overlay to apply.", "overlay", "software", False))
-            g_render.add(self._service_row("Overlay Service", "Restart fogg-overlay.service if rendering mode changed", "Restart Overlay", self.fogg.UNIT, "Overlay"))
-            page.add(g_render)
+            exp_adv = self._expander_row("Timing, Rendering &amp; Keys", "Position, reactivity, CPU mode, and tap timings")
+            self._add_rows(exp_adv, [
+                ("slider", "Bottom Margin", "", "overlay", "bottom", 56, 0, 240, 4, lambda v: f"{int(v)} px", True),
+                ("slider", "Voice Reactivity", "", "overlay", "sensitivity", 1.0, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f}x"),
+                ("spin", "Result Hold Duration (ms)", "", "overlay", "done_ms", 1300, 300, 10000, 100),
+                ("spin", "Reading Time per Char (ms)", "", "overlay", "answer_ms_per_char", 55, 10, 200, 5),
+                ("switch", "Software Rendering (CPU)", "Restart overlay after changing", "overlay", "software", False),
+                ("spin", "Tap-to-Latch Threshold (ms)", "Shorter presses stay latched", "keys", "tap_ms", 250, 50, 1000, 25),
+                ("spin", "Double-Tap Window (ms)", "", "keys", "double_ms", 400, 100, 1500, 25),
+                ("spin", "Typing Character Delay (ms)", "", "typing", "delay_ms", 1, 0, 50, 1),
+            ])
+            g_more.add(exp_adv)
+            page.add(g_more)
             return page
 
         def _draw_swatch(self, area, cr, w, h) -> None:
             r, g, b = (c / 255.0 for c in parse_hex_rgb(getattr(area, "_hex_color", "#7aa2f7"), (122, 162, 247)))
-            rad = 5.0
+            rad = min(5.0, min(w, h) / 2.0)
             cr.new_sub_path()
             for cx, cy, a1, a2 in ((w - rad, rad, -1.5708, 0.0), (w - rad, h - rad, 0.0, 1.5708), (rad, h - rad, 1.5708, 3.14159), (rad, rad, 3.14159, 4.71239)):
                 cr.arc(cx, cy, rad, a1, a2)
@@ -1007,171 +1370,286 @@ def run_app(argv: list[str]) -> int:
             if self._loading:
                 return
             erow, swatch = self._color_entries[idx]
-            swatch._hex_color = erow.get_text().strip()
+            val = erow.get_text().strip()
+            swatch._hex_color = val
             swatch.queue_draw()
+            if idx < len(self._color_dots):
+                self._color_dots[idx]._hex_color = val
+                self._color_dots[idx].queue_draw()
             vals = [r.get_text().strip() for r, _ in self._color_entries]
             if all(len(v) == 7 and v.startswith("#") for v in vals):
                 self._save_debounced("overlay", "colors", vals, delay_ms=300)
 
-        def _build_conversation_page(self) -> Adw.PreferencesPage:
-            return self._spec_page("Conversation", "user-available-symbolic", [
-                ("Short-Term Memory", 'Lets fogg understand follow-ups like "and in miles?" or "louder".', [
-                    ("spin", "Memory Window (seconds)", "How long recent exchanges stay in context (0 = fresh)", "conversation", "memory_s", 180, 0, 3600, 15),
-                    ("spin", "Remembered Turns", "Maximum recent exchanges kept in context", "conversation", "turns", 4, 0, 20, 1),
-                ]),
-                ("Speech &amp; Fallback", "", [
-                    ("spin", "Speech Recognizer Timeout (s)", "How long to wait for voxtype after you stop speaking", "speech", "timeout_s", 60, 5, 300, 5),
-                    ("entry", "Fallback Route (empty = none)", "fallback", "route", ""),
-                ]),
-            ])
+        def _sync_colors(self, new_val) -> None:
+            if not isinstance(new_val, (list, tuple)) or len(new_val) < 4:
+                return
+            for idx, (erow, swatch) in enumerate(self._color_entries):
+                if erow.has_focus():
+                    continue
+                val = str(new_val[idx]).strip()
+                if erow.get_text() != val:
+                    erow.set_text(val)
+                swatch._hex_color = val
+                swatch.queue_draw()
+                if idx < len(self._color_dots):
+                    self._color_dots[idx]._hex_color = val
+                    self._color_dots[idx].queue_draw()
 
-        def _build_harness_page(self) -> Adw.PreferencesPage:
-            return self._spec_page("Harness", "utilities-terminal-symbolic", [
-                ("Voice Agent Harness", "Full computer-control agent (shell, files, logs, multi-step tasks) with spoken answers.", [
-                    ("switch", "Enable Voice Harness", "Allow fogg to handle open-ended system tasks and diagnostics", "harness", "enabled", True),
-                    ("combo", "Provider Override", "Leave Inherit to follow the main [model] provider", "harness", "provider", provider_combo_options(include_inherit=True), ""),
-                    ("entry", "Model Override (empty = inherit)", "harness", "model", ""),
-                    ("combo", "Reasoning Effort", "Effort level for multi-step agent tasks", "harness", "effort", EFFORT_OPTS, "medium"),
-                    ("combo", "Permission Mode", "Claude Code tool permission policy for voice tasks", "harness", "permission_mode", [
-                        ("Bypass Permissions", "bypassPermissions"), ("Auto", "auto"),
-                        ("Accept Edits", "acceptEdits"), ("Don't Ask", "dontAsk"), ("Plan Only", "plan"),
-                    ], "bypassPermissions"),
-                    ("switch", "Confirm Destructive Actions", "Ask verbally before running irreversible commands", "harness", "confirm_destructive", True),
-                ]),
-                ("Execution &amp; Session", "", [
-                    ("entry", "Default Working Directory", "harness", "cwd", "~"),
-                    ("spin", "Task Timeout (s)", "Maximum runtime for a single harness task", "harness", "timeout_s", 120, 15, 600, 15),
-                    ("spin", "Session Keep-Alive (s)", "Reuse session for follow-ups (0 = fresh)", "harness", "session_ttl_s", 600, 0, 3600, 30),
-                    ("spin", "Max Tool Steps (API / Local)", "Maximum tool loop iterations on non-Claude-CLI providers", "harness", "max_steps", 8, 1, 25, 1),
-                ]),
-            ])
+        # ------------------------------------------------- Page 5: System --
 
-        def _cmd_entry_row(self, title: str, section: str, key: str):
-            import shlex
-            row = Adw.EntryRow(title=title)
-            val = self._get(section, key, [])
-            if isinstance(val, (list, tuple)):
-                text = " ".join(shlex.quote(str(x)) for x in val if str(x).strip())
-            else:
-                text = str(val or "")
-            row.set_text(text)
+        def _build_system_page(self) -> Adw.PreferencesPage:
+            page = Adw.PreferencesPage(title="System", icon_name="preferences-system-symbolic")
 
-            def _commit(immediate=False):
-                raw = row.get_text().strip()
-                try:
-                    out = shlex.split(raw) if raw else []
-                except ValueError:
-                    out = [raw] if raw else []
-                (self._save_now if immediate else self._save_debounced)(section, key, out)
+            self._learned_group = Adw.PreferencesGroup(title="Learned Preferences")
+            self._learned_clear_btn = Gtk.Button(label="Clear All", valign=Gtk.Align.CENTER)
+            self._learned_clear_btn.add_css_class("flat")
+            self._learned_clear_btn.connect("clicked", lambda _b: self._on_clear_learned_rules())
+            self._learned_group.set_header_suffix(self._learned_clear_btn)
 
-            row.connect("changed", lambda _r: _commit(False))
-            row.connect("entry-activated", lambda _r: _commit(True))
-            return row
+            self._learned_add_row = Adw.EntryRow(title="Add a preference rule…")
+            add_rule_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
+            add_rule_btn.add_css_class("suggested-action")
+            add_rule_btn.connect("clicked", lambda _b: self._on_add_learned_rule())
+            self._learned_add_row.connect("entry-activated", lambda _r: self._on_add_learned_rule())
+            self._learned_add_row.add_suffix(add_rule_btn)
+            self._learned_group.add(self._learned_add_row)
+            self._learned_rule_rows: list[Adw.ActionRow] = []
+            self._rebuild_learned_rules_rows()
+            self._external_reload_hooks.append(self._rebuild_learned_rules_rows)
+            page.add(self._learned_group)
 
-        def _build_evolve_page(self) -> Adw.PreferencesPage:
-            page = Adw.PreferencesPage(title="Self-Upgrades", icon_name="software-update-available-symbolic")
-            self._t3_status = self.fogg.t3_code_status(self.cfg)
-            rec = self.fogg.t3_code_recommendation(self.cfg, status=self._t3_status)
-
-            g_t3 = Adw.PreferencesGroup(
-                title="T3 Code Companion (Recommended)",
-                description=rec["summary"],
+            core_rules = tuple(getattr(self.fogg, "CORE_BEHAVIOR_RULES", ()))
+            g_core = Adw.PreferencesGroup()
+            exp_core = self._expander_row(
+                "Built-in Core Behavior",
+                f"{len(core_rules)} always-active rules",
             )
-            self._t3_status_row = Adw.ActionRow(title="T3 Code", subtitle="Checking T3 Code installation…")
+            for rule in core_rules:
+                crow = Adw.ActionRow(title=GLib.markup_escape_text(rule))
+                crow.set_title_lines(4)
+                crow.set_activatable(False)
+                exp_core.add_row(crow)
+            g_core.add(exp_core)
+
+            self._services_exp = self._expander_row("Background Services", "Checking status…")
+            self._voice_status_row = self._service_row("Voice TTS", "Checking…", "Restart", self.fogg.VOICE_UNIT, "Voice server")
+            self._stt_status_row = self._service_row("Whisper Live STT", "Checking…", "Restart", self.fogg.STT_UNIT, "Subtitles server")
+            self._wake_status_row = self._service_row("Wake Listener", "Checking…", "Restart", self.fogg.WAKE_UNIT, "Wake listener")
+            self._overlay_status_row = self._service_row("Spark Overlay", "Checking…", "Restart", self.fogg.UNIT, "Overlay")
+            for srow in (self._voice_status_row, self._stt_status_row, self._wake_status_row, self._overlay_status_row):
+                self._services_exp.add_row(srow)
+            g_core.add(self._services_exp)
+            page.add(g_core)
+
+            self._t3_status = self.fogg.t3_code_status(self.cfg)
+            si = self.fogg.self_improve_settings(self.cfg)
+            evolve_on = bool(self.fogg.self_improve_enabled(self.cfg))
+
+            g_dev = Adw.PreferencesGroup(title="Self-Upgrades (Dev)")
+            self._t3_status_row = Adw.ActionRow(title="T3 Code", subtitle="Checking…")
             self._t3_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
             self._t3_badge.add_css_class("fogg-value-pill")
             self._t3_status_row.add_suffix(self._t3_badge)
 
             self._t3_action_btn = Gtk.Button(label="Open T3 Code", valign=Gtk.Align.CENTER)
-            self._t3_action_btn.add_css_class("suggested-action")
+            self._t3_action_btn.add_css_class("flat")
             self._t3_action_btn.connect("clicked", self._on_t3_action)
             self._t3_status_row.add_suffix(self._t3_action_btn)
 
-            self._t3_site_btn = Gtk.Button(label="t3.codes", valign=Gtk.Align.CENTER)
-            self._t3_site_btn.add_css_class("flat")
-            self._t3_site_btn.connect("clicked", lambda _b: open_url(self._t3_status.get("url") or "https://t3.codes"))
-            self._t3_status_row.add_suffix(self._t3_site_btn)
+            self._deploy_status = self.fogg.deploy_status(self.cfg, check_changes=False)
+            self._deploy_status_row = Adw.ActionRow(title="Live Environment", subtitle="Checking…")
+            self._deploy_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+            self._deploy_badge.add_css_class("fogg-value-pill")
+            self._deploy_status_row.add_suffix(self._deploy_badge)
 
-            recheck_btn = Gtk.Button(label="Re-check", valign=Gtk.Align.CENTER)
-            recheck_btn.add_css_class("flat")
-            recheck_btn.connect("clicked", lambda _b: self._refresh_server_statuses_async())
-            self._t3_status_row.add_suffix(recheck_btn)
-            g_t3.add(self._t3_status_row)
+            self._deploy_btn = Gtk.Button(label="Deploy Now", valign=Gtk.Align.CENTER)
+            self._deploy_btn.add_css_class("flat")
+            self._deploy_btn.connect("clicked", self._on_deploy_action)
+            self._deploy_status_row.add_suffix(self._deploy_btn)
 
-            g_t3.add(Adw.ActionRow(
-                title="Why pair fogg with T3 Code?",
-                subtitle="Background threads, persistent follow-ups, clean diff review, multi-model choice, and spoken announcements — without interrupting your active window.",
-            ))
-            page.add(g_t3)
+            self._rollback_btn = Gtk.Button(label="Roll Back", valign=Gtk.Align.CENTER)
+            self._rollback_btn.add_css_class("flat")
+            self._rollback_btn.connect("clicked", self._on_rollback_action)
+            self._deploy_status_row.add_suffix(self._rollback_btn)
 
-            si = self.fogg.self_improve_settings(self.cfg)
-            g_fb = Adw.PreferencesGroup(
-                title="Voice Self-Upgrades &amp; Terminal Fallback",
-                description=rec["fallback_note"],
+            exp_evolve = self._expander_row("Self-Upgrade Options", "Auto-promote, fallback terminal, thread mode, and overrides")
+            self._auto_promote_switch = self._switch_row(
+                "Auto-Promote After Tests",
+                "Automatically promote verified dev changes to the live worktree",
+                "self_improve", "auto_promote", True,
+                extra_cb=lambda _on: self._refresh_server_statuses_async(),
+                initial=bool(si.get("auto_promote", True)),
             )
-            g_fb.add(self._switch_row(
-                "Enable Voice Self-Upgrades (Dev Mode)",
-                "Allow saying improvements aloud (`evolve` &amp; `learn` routes); stays off if FOGG_PRODUCTION=1",
-                "self_improve", "enabled", False,
-                initial=self.fogg.self_improve_enabled(self.cfg),
-            ))
-            g_fb.add(self._combo_row(
-                "When T3 Code Is Unavailable",
-                "Automatically launch a coding agent CLI in a new terminal (Foot / default) if T3 Code is missing or unreachable",
-                "self_improve", "fallback",
-                [("Open in Terminal (Recommended)", "terminal"), ("Disabled (Error only)", "none")],
-                si["fallback"],
-            ))
+            exp_evolve.add_row(self._auto_promote_switch)
+            self._deploy_paths_row = Adw.ActionRow(
+                title="Dev Repo & Live Worktree",
+                subtitle=GLib.markup_escape_text(f"Dev: {si['repo']}  ·  Live: {si['live_dir']}"),
+            )
+            exp_evolve.add_row(self._deploy_paths_row)
+            self._add_rows(exp_evolve, [
+                ("combo", "When T3 Code Is Unavailable", "", "self_improve", "fallback", [
+                    ("Open in Terminal", "terminal"), ("Disabled (Error only)", "none"),
+                ], si["fallback"]),
+            ])
             self._t3_fallback_row = Adw.ActionRow(title="Detected Terminal Fallback", subtitle="Checking…")
-            g_fb.add(self._t3_fallback_row)
-            g_fb.add(self._combo_row(
-                "T3 Code Thread Mode",
-                "Reuse one active thread for follow-ups or open a fresh thread per request",
-                "self_improve", "thread_mode",
-                [("Persistent (reuse thread)", "persistent"), ("Fresh thread per request", "per_request")],
-                si["thread_mode"],
-            ))
-            g_fb.add(self._cmd_entry_row("Terminal Command Override (empty = auto-detect foot)", "self_improve", "terminal_command"))
-            g_fb.add(self._cmd_entry_row("Agent CLI Override (empty = auto-detect claude/codex/opencode)", "self_improve", "agent_command"))
-            page.add(g_fb)
+            exp_evolve.add_row(self._t3_fallback_row)
+            self._add_rows(exp_evolve, [
+                ("combo", "T3 Code Thread Mode", "", "self_improve", "thread_mode", [
+                    ("Persistent (reuse thread)", "persistent"), ("Fresh thread per request", "per_request"),
+                ], si["thread_mode"]),
+                ("spin", "Context Log Turns", "Recent dialogue turns attached to T3 prompts (0 = minimal)", "self_improve", "context_turns", 0, 0, 12, 1),
+                ("cmd", "Terminal Command Override", "self_improve", "terminal_command"),
+                ("cmd", "Agent CLI Override", "self_improve", "agent_command"),
+            ])
 
+            g_dev.add(self._switch_row(
+                "Enable Voice Self-Upgrades", "Dev mode · speak upgrades aloud",
+                "self_improve", "enabled", False,
+                extra_cb=lambda on: exp_evolve.set_visible(bool(on)),
+                initial=evolve_on,
+            ))
+            g_dev.add(self._deploy_status_row)
+            g_dev.add(self._t3_status_row)
+            g_dev.add(exp_evolve)
+            exp_evolve.set_visible(evolve_on)
+            page.add(g_dev)
+
+            self._apply_deploy_status(self._deploy_status)
             self._apply_t3_status(self._t3_status)
             return page
+
+        def _rebuild_learned_rules_rows(self) -> None:
+            if not hasattr(self, "_learned_group"):
+                return
+            for old in self._learned_rule_rows:
+                self._learned_group.remove(old)
+            self._learned_rule_rows.clear()
+            rules = self.fogg.learned_rules(self.cfg)
+            if hasattr(self, "_learned_clear_btn"):
+                self._learned_clear_btn.set_visible(bool(rules))
+            if not rules:
+                empty = Adw.ActionRow(
+                    title="No learned preferences yet",
+                    subtitle="Teach preferences by voice or add one above",
+                )
+                self._learned_group.add(empty)
+                self._learned_rule_rows.append(empty)
+                return
+            for rule in rules:
+                row = Adw.ActionRow(title=GLib.markup_escape_text(rule))
+                row.set_title_lines(3)
+                rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove preference")
+                rm.add_css_class("flat")
+                rm.connect("clicked", lambda _b, r_txt=rule: self._on_remove_learned_rule(r_txt))
+                row.add_suffix(rm)
+                self._learned_group.add(row)
+                self._learned_rule_rows.append(row)
+
+        def _on_add_learned_rule(self) -> None:
+            text = self._learned_add_row.get_text().strip()
+            if not text:
+                return
+            try:
+                self.fogg.learned_apply(self.cfg, "add", text)
+                self._learned_add_row.set_text("")
+                self._rebuild_learned_rules_rows()
+                self._flash_saved("Saved · learned.md")
+            except Exception as e:
+                self._flash_saved(f"Error: {e}", is_error=True)
+
+        def _on_remove_learned_rule(self, rule_text: str) -> None:
+            try:
+                rules = [r for r in self.fogg.learned_rules(self.cfg) if r != rule_text]
+                self.fogg.learned_save(self.cfg, rules)
+                self._rebuild_learned_rules_rows()
+                self._flash_saved("Removed preference")
+            except Exception as e:
+                self._flash_saved(f"Error: {e}", is_error=True)
+
+        def _on_clear_learned_rules(self) -> None:
+            try:
+                self.fogg.learned_apply(self.cfg, "clear", "")
+                self._rebuild_learned_rules_rows()
+                self._flash_saved("Cleared learned preferences")
+            except Exception as e:
+                self._flash_saved(f"Error: {e}", is_error=True)
 
         def _apply_t3_status(self, st: dict) -> None:
             self._t3_status = st or {}
             fmt = format_t3_status_summary(self._t3_status)
             if hasattr(self, "_t3_status_row"):
-                self._t3_status_row.set_title(fmt["title"])
-                self._t3_status_row.set_subtitle(fmt["subtitle"])
+                self._t3_status_row.set_title(GLib.markup_escape_text(fmt["title"]))
+                self._t3_status_row.set_subtitle(GLib.markup_escape_text(fmt["subtitle"]))
                 self._t3_badge.set_text(fmt["badge"])
                 self._t3_action_btn.set_label(fmt["action_label"])
-                self._t3_site_btn.set_visible(not bool(self._t3_status.get("installed")))
             if hasattr(self, "_t3_fallback_row"):
                 if self._t3_status.get("fallback_ready"):
                     term = self._t3_status.get("fallback_terminal") or "terminal"
-                    agent = self._t3_status.get("fallback_agent") or "interactive shell (no agent CLI found)"
-                    self._t3_fallback_row.set_subtitle(f"{term}  ·  {agent}")
+                    agent = self._t3_status.get("fallback_agent") or "interactive shell"
+                    self._t3_fallback_row.set_subtitle(GLib.markup_escape_text(f"{term} · {agent}"))
                 else:
-                    self._t3_fallback_row.set_subtitle("No terminal detected — install foot or set Terminal Command Override")
+                    self._t3_fallback_row.set_subtitle("No terminal detected")
 
         def _on_t3_action(self, _btn) -> None:
             kind, argv = build_t3_action_argv(self._t3_status)
             if argv:
                 run_bg(argv)
-                self._flash_saved("Opening T3 Code…" if kind == "open" else "Launching T3 Code installer…")
+                self._toast("Opening T3 Code…" if kind == "open" else "Launching T3 Code installer…")
             else:
                 open_url(self._t3_status.get("url") or "https://t3.codes")
+
+        def _apply_deploy_status(self, ds: dict) -> None:
+            self._deploy_status = ds or {}
+            fmt = format_deploy_status_summary(self._deploy_status)
+            if hasattr(self, "_deploy_status_row"):
+                self._deploy_status_row.set_subtitle(GLib.markup_escape_text(fmt["subtitle"]))
+                self._deploy_badge.set_text(fmt["badge"])
+                self._deploy_btn.set_label(fmt["deploy_label"])
+                self._deploy_btn.set_sensitive(bool(fmt["deploy_sensitive"]))
+                self._rollback_btn.set_visible(bool(fmt["rollback_visible"]))
+                self._rollback_btn.set_sensitive(bool(fmt["rollback_visible"]))
+            if hasattr(self, "_deploy_paths_row") and ds:
+                self._deploy_paths_row.set_subtitle(
+                    GLib.markup_escape_text(f"Dev: {ds.get('repo', '')}  ·  Live: {ds.get('live_dir', '')}")
+                )
+
+        def _on_deploy_action(self, _btn) -> None:
+            isolated = bool(self._deploy_status.get("isolated"))
+            subcmd = "promote" if isolated else "init"
+            self._deploy_btn.set_sensitive(False)
+            self._toast("Running tests and promoting to live…" if isolated else "Initializing live git worktree…", timeout=4)
+
+            def _worker():
+                r = subprocess.run([FOGG_BIN, "deploy", subcmd], capture_output=True, text=True, timeout=240)
+                out = (r.stdout or r.stderr or "").strip()
+                msg = out.splitlines()[0][:120] if out else ("Deploy complete" if r.returncode == 0 else "Deploy failed")
+                GLib.idle_add(self._toast, msg, 4)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_rollback_action(self, _btn) -> None:
+            self._rollback_btn.set_sensitive(False)
+            self._toast("Rolling back live worktree…", timeout=3)
+
+            def _worker():
+                r = subprocess.run([FOGG_BIN, "deploy", "rollback"], capture_output=True, text=True, timeout=60)
+                out = (r.stdout or r.stderr or "").strip()
+                msg = out.splitlines()[0][:120] if out else ("Rolled back live" if r.returncode == 0 else "Rollback failed")
+                GLib.idle_add(self._toast, msg, 4)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         # ---------------------------------------- background status ops --
 
         def _restart_service(self, unit: str, label: str) -> None:
-            self._flash_saved(f"Restarting {label}…")
+            self._toast(f"Restarting {label}…", timeout=2)
 
             def _worker():
                 r = subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True, text=True)
                 msg = f"{label} restarted" if r.returncode == 0 else (r.stderr or "restart failed").strip().splitlines()[-1]
-                GLib.idle_add(self._flash_saved, msg, r.returncode != 0)
+                GLib.idle_add(self._toast, msg, 3)
                 GLib.idle_add(self._refresh_server_statuses_async)
 
             threading.Thread(target=_worker, daemon=True).start()
@@ -1183,33 +1661,45 @@ def run_app(argv: list[str]) -> int:
                     self.fogg.voice_health(self.cfg, timeout=1.0),
                     self.fogg.subtitles_endpoint(self.cfg),
                     service_active(self.fogg.WAKE_UNIT),
+                    service_active(self.fogg.UNIT),
                     self.fogg.t3_code_status(self.cfg, check_running=True),
+                    self.fogg.deploy_status(self.cfg, check_changes=True),
                 )
 
             threading.Thread(target=_probe, daemon=True).start()
             return False
 
-        def _apply_server_statuses(self, voice_info, stt_ep, wake_active: bool, t3_status=None) -> bool:
+        def _apply_server_statuses(self, voice_info, stt_ep, wake_active: bool, overlay_active: bool, t3_status=None, deploy_st=None) -> bool:
+            voice_ready = bool(voice_info and voice_info.get("ready"))
+            stt_ready = bool(stt_ep)
+            if hasattr(self, "_services_exp"):
+                self._services_exp.set_subtitle(
+                    format_services_summary(voice_ready, stt_ready, wake_active, overlay_active)
+                )
             if hasattr(self, "_voice_status_row"):
-                if voice_info and voice_info.get("ready"):
+                if voice_ready:
                     self._voice_status_row.set_subtitle(
-                        f"Ready · {voice_info.get('backend') or 'kokoro'} · {voice_info.get('speaker', '')} · {voice_info.get('sample_rate', 24000)} Hz"
+                        f"Ready · {voice_info.get('backend') or 'kokoro'} · {voice_info.get('speaker', '')}"
                     )
                 elif voice_info:
                     self._voice_status_row.set_subtitle(f"Status: {voice_info.get('status', 'starting')}")
                 else:
-                    self._voice_status_row.set_subtitle("Stopped (run `fogg voice start` or click Restart)")
+                    self._voice_status_row.set_subtitle("Stopped")
             if hasattr(self, "_stt_status_row"):
-                self._stt_status_row.set_subtitle(
-                    f"Running · {stt_ep[0]}" if stt_ep else "Stopped (run `fogg subtitles start` or click Restart)"
-                )
+                self._stt_status_row.set_subtitle(f"Running · {stt_ep[0]}" if stt_ready else "Stopped")
+            if hasattr(self, "_wake_status_row"):
+                self._wake_status_row.set_subtitle("Active" if wake_active else "Stopped")
+            if hasattr(self, "_overlay_status_row"):
+                self._overlay_status_row.set_subtitle("Running" if overlay_active else "Stopped")
             if hasattr(self, "_wake_switch"):
                 prev, self._loading = self._loading, True
                 self._wake_switch.set_active(wake_active)
-                self._wake_switch.set_subtitle('Active · listening for "fogg"' if wake_active else "Off · press talk key or enable here")
+                self._wake_switch.set_subtitle('Active · listening for "fogg"' if wake_active else "Off · press talk key or enable")
                 self._loading = prev
             if t3_status is not None:
                 self._apply_t3_status(t3_status)
+            if deploy_st is not None:
+                self._apply_deploy_status(deploy_st)
             return False
 
     class FoggSettingsApp(Adw.Application):
@@ -1221,8 +1711,10 @@ def run_app(argv: list[str]) -> int:
             if self._win is None:
                 self._win = FoggSettingsWindow(self, page=page)
                 self._win.connect("destroy", lambda _w: setattr(self, "_win", None))
-            elif force_select:
-                self._win._select_page(page)
+            else:
+                self._win._reload_external_config()
+                if force_select:
+                    self._win._select_page(page)
             self._win.present()
 
         def do_activate(self) -> None:

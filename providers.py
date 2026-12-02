@@ -14,9 +14,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
 import shutil
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -446,6 +448,225 @@ def provider_key_status(cfg: dict, provider: str, config_dir: str) -> dict:
     }
 
 
+_SPOKEN_PROVIDER_ALIASES = {
+    **PROVIDER_ALIASES,
+    "claude code": "claude",
+    "claude cli": "claude",
+    "claude api": "anthropic",
+    "anthropic api": "anthropic",
+    "google gemini": "gemini",
+    "open ai": "openai",
+    "chatgpt": "openai",
+    "open router": "openrouter",
+    "lm studio": "local",
+    "lmstudio": "local",
+    "llama cpp": "local",
+    "llama.cpp": "local",
+    "vllm": "local",
+    "self hosted": "local",
+    "self-hosted": "local",
+    "local model": "local",
+}
+
+_PROVIDER_PREFIXES = tuple(
+    sorted(
+        set(PROVIDERS.keys()) | set(_SPOKEN_PROVIDER_ALIASES.keys()),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _compact_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+
+
+def _match_provider_name(text: str) -> str:
+    """Return canonical provider ID if `text` names a known provider, else ''."""
+    raw = " ".join(re.sub(r"[^a-z0-9._-]+", " ", str(text or "").lower()).split()).strip()
+    if not raw:
+        return ""
+    if raw in PROVIDERS:
+        return raw
+    if raw in _SPOKEN_PROVIDER_ALIASES:
+        return _SPOKEN_PROVIDER_ALIASES[raw]
+    comp = _compact_token(raw)
+    for alias, pid in _SPOKEN_PROVIDER_ALIASES.items():
+        if _compact_token(alias) == comp:
+            return pid
+    for pid, spec in PROVIDERS.items():
+        if comp in (_compact_token(pid), _compact_token(spec["label"]), _compact_token(spec["short_label"])):
+            return pid
+    return ""
+
+
+def _split_provider_prefix(text: str) -> tuple[str, str]:
+    """Split strings like 'openai gpt-4.1' or 'claude sonnet' into (provider, rest)."""
+    low = " ".join(str(text or "").strip().split())
+    low_l = low.lower()
+    for pref in _PROVIDER_PREFIXES:
+        if low_l.startswith(pref + " "):
+            prov = _match_provider_name(pref)
+            rest = low[len(pref):].strip()
+            if prov and rest:
+                return prov, rest
+    return "", ""
+
+
+def _match_model_for_provider(cfg: dict, prov: str, query: str) -> str:
+    """Match a spoken/preset model name against `prov`'s presets, configured model, or family aliases."""
+    q = str(query or "").strip()
+    if not q:
+        return ""
+    q_low = " ".join(q.lower().split())
+    q_comp = _compact_token(q_low)
+    spec = PROVIDERS[prov]
+    cur_model = provider_settings(cfg, prov)["model"]
+
+    # 1) Exact match against configured model or preset IDs.
+    candidates = [cur_model] + [mid for _, mid in spec["presets"]]
+    for mid in candidates:
+        if mid and q_low == mid.lower():
+            return mid
+
+    # 2) Compact match against configured model, preset IDs, or preset labels.
+    for mid in candidates:
+        if mid and q_comp and q_comp == _compact_token(mid):
+            return mid
+    for lbl, mid in spec["presets"]:
+        lbl_core = re.sub(r"\([^)]*\)", "", lbl).strip()
+        if q_comp and q_comp in (_compact_token(lbl), _compact_token(lbl_core)):
+            return mid
+
+    # 3) Prefix token match on configured custom model (e.g. "inkling" -> "inkling-2-mini").
+    if cur_model:
+        cur_first = re.split(r"[-_:/\s]+", cur_model.lower())[0]
+        if len(q_comp) >= 4 and q_comp == _compact_token(cur_first):
+            return cur_model
+
+    # 4) Family / spoken shorthand matching per provider (keep explicit custom IDs intact).
+    if prov == "claude":
+        for fam in ("opus", "sonnet", "haiku"):
+            if re.match(rf"^(?:claude\s+)?{fam}(?:\s+\d+(?:\.\d+)*)?$", q_low):
+                return fam
+    elif prov == "anthropic":
+        for fam, preset in (("opus", "claude-opus-4-5"), ("sonnet", "claude-sonnet-4-5"), ("haiku", "claude-haiku-4-5")):
+            if re.match(rf"^(?:claude\s+)?{fam}(?:\s+\d+(?:\.\d+)*)?$", q_low):
+                return preset
+    elif prov == "gemini":
+        if re.match(r"^(?:gemini(?:\s+2\.?5)?\s+)?flash[\s-]*lite$", q_low):
+            return "gemini-2.5-flash-lite"
+        if re.match(r"^(?:gemini(?:\s+2\.?5)?\s+)?pro$", q_low):
+            return "gemini-2.5-pro"
+        if re.match(r"^(?:gemini(?:\s+2\.?5)?\s+)?flash$", q_low):
+            return "gemini-2.5-flash"
+    elif prov == "openai":
+        if re.match(r"^o4[\s-]*mini$", q_low):
+            return "o4-mini"
+        if re.match(r"^(?:gpt[\s-]*)?4\.?1[\s-]*mini$", q_low):
+            return "gpt-4.1-mini"
+        if re.match(r"^(?:gpt[\s-]*)?4\.?1$", q_low):
+            return "gpt-4.1"
+        if re.match(r"^(?:gpt[\s-]*)?4o[\s-]*mini$", q_low):
+            return "gpt-4o-mini"
+        if re.match(r"^(?:gpt[\s-]*)?4o$", q_low):
+            return "gpt-4o"
+    elif prov == "openrouter":
+        if re.match(r"^deepseek(?:\s+v3)?$", q_low):
+            return "deepseek/deepseek-chat-v3-0324"
+        if re.match(r"^(?:claude\s+)?sonnet(?:\s+\d+(?:\.\d+)*)?$", q_low):
+            return "anthropic/claude-sonnet-4.5"
+        if re.match(r"^(?:claude\s+)?opus(?:\s+\d+(?:\.\d+)*)?$", q_low):
+            return "anthropic/claude-opus-4.5"
+        if re.match(r"^gemini(?:\s+2\.?5)?\s+pro$", q_low):
+            return "google/gemini-2.5-pro"
+        if re.match(r"^gemini(?:\s+2\.?5)?\s+flash$", q_low):
+            return "google/gemini-2.5-flash"
+        if re.match(r"^(?:gpt[\s-]*)?4\.?1[\s-]*mini$", q_low):
+            return "openai/gpt-4.1-mini"
+    elif prov == "local":
+        for alias, preset in (("llama", "llama3.2"), ("qwen", "qwen2.5:7b"), ("gemma", "gemma3:4b")):
+            if re.match(rf"^{alias}$", q_low):
+                return preset
+
+    return ""
+
+
+def resolve_provider_and_model(cfg: dict, provider: str = "", model: str = "", config_dir: str = "") -> dict:
+    """Resolve spoken provider/model inputs into a target provider + optional model override.
+
+    Returns:
+      - {'ok': True, 'provider': str, 'model': str, 'effective_model': str}
+      - {'ok': False, 'error': 'missing'|'unknown', 'query': str}
+    """
+    raw_prov = str(provider or "").strip()
+    raw_model = str(model or "").strip()
+    active_prov = provider_of(cfg)
+
+    explicit_prov = _match_provider_name(raw_prov) if raw_prov else ""
+    if raw_prov and not explicit_prov:
+        pref_prov, pref_rest = _split_provider_prefix(raw_prov)
+        if pref_prov:
+            explicit_prov = pref_prov
+            if not raw_model:
+                # Keep full string for families like "gemini 2.5 pro", strip pure provider word for "openai gpt-4.1".
+                raw_model = raw_prov if pref_prov == "gemini" else pref_rest
+        elif not raw_model:
+            raw_model = raw_prov
+            raw_prov = ""
+
+    if not explicit_prov and raw_model:
+        as_prov = _match_provider_name(raw_model)
+        if as_prov:
+            explicit_prov = as_prov
+            raw_model = ""
+        else:
+            pref_prov, pref_rest = _split_provider_prefix(raw_model)
+            if pref_prov and pref_prov not in ("claude", "gemini"):
+                explicit_prov = pref_prov
+                raw_model = pref_rest
+
+    if not explicit_prov and not raw_model:
+        return {"ok": False, "error": "missing", "query": ""}
+
+    if explicit_prov:
+        if not raw_model:
+            return {
+                "ok": True,
+                "provider": explicit_prov,
+                "model": "",
+                "effective_model": provider_settings(cfg, explicit_prov)["model"],
+            }
+        matched = _match_model_for_provider(cfg, explicit_prov, raw_model)
+        chosen = matched or raw_model
+        return {
+            "ok": True,
+            "provider": explicit_prov,
+            "model": chosen,
+            "effective_model": chosen,
+        }
+
+    # No explicit provider: infer from the model name, preferring active/ready providers.
+    def _is_ready(pid: str) -> bool:
+        ks = provider_key_status(cfg, pid, config_dir)
+        return (not ks["needs_key"]) or ks["configured"]
+
+    ordered = [active_prov] + [pid for pid in PROVIDER_ORDER if pid != active_prov]
+    ready_first = [pid for pid in ordered if _is_ready(pid)] + [pid for pid in ordered if not _is_ready(pid)]
+
+    for pid in ready_first:
+        matched = _match_model_for_provider(cfg, pid, raw_model)
+        if matched:
+            return {
+                "ok": True,
+                "provider": pid,
+                "model": matched,
+                "effective_model": matched,
+            }
+
+    return {"ok": False, "error": "unknown", "query": raw_model or raw_prov}
+
+
 # ------------------------------------------------ prompts & message utils --
 
 
@@ -535,6 +756,130 @@ def _is_openai_reasoning_model(model: str) -> bool:
     if "/" in low:
         low = low.rsplit("/", 1)[-1]
     return bool(re.match(r"^(?:o[134](?:-|$)|gpt-5(?:-|$))", low))
+
+
+def _call_interruptible(fn, *, stop=None, talked_on_cls=RuntimeError, on_cancel=None, poll_s=0.05):
+    """Run blocking `fn()` so `stop()` aborts promptly within `poll_s`."""
+    if stop is None:
+        return fn()
+    if stop():
+        raise talked_on_cls()
+    done = threading.Event()
+    box: dict = {}
+
+    def _run():
+        try:
+            box["val"] = fn()
+        except BaseException as exc:
+            box["err"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    while not done.wait(timeout=poll_s):
+        if stop():
+            if on_cancel is not None:
+                try:
+                    on_cancel()
+                except Exception:
+                    pass
+            raise talked_on_cls()
+    if "err" in box:
+        raise box["err"]
+    return box["val"]
+
+
+def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeError, poll_s=0.05):
+    """Open `req` via urllib.request.urlopen, aborting promptly if `stop()` fires."""
+    if stop is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    if stop():
+        raise talked_on_cls()
+    done = threading.Event()
+    cancelled = threading.Event()
+    box: dict = {}
+
+    def _open():
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+            if cancelled.is_set():
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return
+            box["resp"] = resp
+        except BaseException as exc:
+            if not cancelled.is_set():
+                box["err"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_open, daemon=True).start()
+    while not done.wait(timeout=poll_s):
+        if stop():
+            cancelled.set()
+            raise talked_on_cls()
+    if "err" in box:
+        raise box["err"]
+    return box["resp"]
+
+
+def _iter_resp_lines_interruptible(resp, *, stop=None, talked_on_cls=RuntimeError, poll_s=0.05):
+    """Iterate response lines while polling `stop()` even between stalled chunks."""
+    if stop is None:
+        yield from resp
+        return
+    if stop():
+        raise talked_on_cls()
+    q: queue.Queue = queue.Queue()
+    cancelled = threading.Event()
+
+    def _pump():
+        try:
+            for raw_line in resp:
+                if cancelled.is_set():
+                    break
+                q.put(("line", raw_line))
+        except BaseException as exc:
+            if not cancelled.is_set():
+                q.put(("err", exc))
+        finally:
+            q.put(("done", None))
+
+    threading.Thread(target=_pump, daemon=True).start()
+    try:
+        while True:
+            if stop():
+                cancelled.set()
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise talked_on_cls()
+            try:
+                kind, payload = q.get(timeout=poll_s)
+            except queue.Empty:
+                continue
+            if kind == "line":
+                yield payload
+            elif kind == "err":
+                raise payload
+            else:
+                return
+    finally:
+        cancelled.set()
+
+
+def _json_load_interruptible(resp, *, stop=None, talked_on_cls=RuntimeError):
+    if stop is None:
+        return json.load(resp)
+    return _call_interruptible(
+        lambda: json.load(resp),
+        stop=stop,
+        talked_on_cls=talked_on_cls,
+        on_cancel=getattr(resp, "close", None),
+    )
 
 
 # -------------------------------------------------------- Base & Adapters --
@@ -708,12 +1053,13 @@ class AnthropicAdapter(BaseAdapter):
         url = self.settings["endpoint"].rstrip("/") + "/messages"
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self._effective_timeout(timeout_s)) as r:
+            with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
+                                        stop=stop, talked_on_cls=self.client.talked_on_cls) as r:
                 ctype = (r.headers.get("Content-Type") or "").lower()
                 if streaming and "text/event-stream" in ctype:
                     parts: list[str] = []
                     in_tok = out_tok = None
-                    for raw_line in r:
+                    for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                         if stop and stop():
                             raise self.client.talked_on_cls()
                         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -746,15 +1092,19 @@ class AnthropicAdapter(BaseAdapter):
                             raise RuntimeError(_redact(str(err.get("message") or err)))
                     facts = {"tokens": [in_tok, out_tok]} if (in_tok is not None or out_tok is not None) else {}
                     return "".join(parts), facts
-                reply = json.load(r)
+                reply = _json_load_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"Anthropic API error ({_format_http_error(e)})") from None
 
-        text_parts = [
-            str(b.get("text") or "")
-            for b in (reply.get("content") or [])
-            if isinstance(b, dict) and b.get("type") == "text"
-        ]
+        blocks = [b for b in (reply.get("content") or []) if isinstance(b, dict)]
+        last_search_idx = -1
+        for idx, b in enumerate(blocks):
+            if b.get("type") == "web_search_tool_result":
+                last_search_idx = idx
+        answer_blocks = blocks[last_search_idx + 1:] if last_search_idx >= 0 else blocks
+        text_parts = [str(b.get("text") or "") for b in answer_blocks if b.get("type") == "text"]
+        if not text_parts and last_search_idx >= 0:
+            text_parts = [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
         usage = reply.get("usage") or {}
         facts = ({"tokens": [usage.get("input_tokens"), usage.get("output_tokens")]}
                  if usage else {})
@@ -762,6 +1112,33 @@ class AnthropicAdapter(BaseAdapter):
         if streaming and text:
             on_delta(text)
         return text, facts
+
+    def web_search(self, system_prompt: str, user_prompt: str, *, timeout_s=None, stop=None, on_delta=None):
+        """Use Anthropic's native server-side web_search tool."""
+        try:
+            text, facts = self.chat(
+                [{"role": "user", "content": user_prompt}],
+                system_prompt=system_prompt,
+                json_mode=False,
+                max_tokens=400,
+                timeout_s=timeout_s,
+                extra={
+                    "tools": [{
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "max_uses": 3,
+                    }],
+                },
+                stop=stop,
+                on_delta=on_delta,
+            )
+            if text.strip():
+                return text, {**facts, "source": "anthropic_search"}
+        except self.client.talked_on_cls:
+            raise
+        except Exception:
+            return None
+        return None
 
     def check(self) -> tuple[bool, str, str]:
         ks = provider_key_status(self.cfg, self.provider_id, self.client.config_dir)
@@ -873,12 +1250,13 @@ class GeminiAdapter(BaseAdapter):
             "x-goog-api-key": key,
         }
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req, timeout=self._effective_timeout(timeout_s)) as r:
+        with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
+                                    stop=stop, talked_on_cls=self.client.talked_on_cls) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             if streaming and "text/event-stream" in ctype:
                 chunks: list[str] = []
                 usage: dict = {}
-                for raw_line in r:
+                for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                     if stop and stop():
                         raise self.client.talked_on_cls()
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -900,7 +1278,7 @@ class GeminiAdapter(BaseAdapter):
                 facts = ({"tokens": [usage.get("promptTokenCount"), usage.get("candidatesTokenCount")]}
                          if usage else {})
                 return "".join(chunks), facts
-            reply = json.load(r)
+            reply = _json_load_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls)
         usage = reply.get("usageMetadata") or {}
         text = self._extract_parts_text(reply)
         if streaming and text:
@@ -1015,12 +1393,13 @@ class OpenAICompatAdapter(BaseAdapter):
         streaming = on_delta is not None
         url = self.settings["endpoint"].rstrip("/") + "/chat/completions"
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req, timeout=self._effective_timeout(timeout_s)) as r:
+        with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
+                                    stop=stop, talked_on_cls=self.client.talked_on_cls) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             if streaming and "text/event-stream" in ctype:
                 parts: list[str] = []
                 usage: dict = {}
-                for raw_line in r:
+                for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                     if stop and stop():
                         raise self.client.talked_on_cls()
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1040,7 +1419,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         parts.append(delta)
                         on_delta(delta)
                 return "".join(parts), ({"tokens": [usage.get("prompt_tokens"), usage.get("completion_tokens")]} if usage else {})
-            reply = json.load(r)
+            reply = _json_load_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls)
         usage = reply.get("usage") or {}
         msg = ((reply.get("choices") or [{}])[0].get("message") or {})
         text = msg.get("content") or ""
@@ -1094,6 +1473,144 @@ class OpenAICompatAdapter(BaseAdapter):
                         err_msg = _format_http_error(e2)
             label = PROVIDERS[self.provider_id]["label"]
             raise RuntimeError(f"{label} API error ({err_msg})") from None
+
+    @staticmethod
+    def _extract_responses_text(reply: dict) -> str:
+        direct = reply.get("output_text")
+        if isinstance(direct, str) and direct.strip():
+            return direct
+        parts: list[str] = []
+        for item in reply.get("output") or []:
+            if not isinstance(item, dict) or item.get("type") != "message":
+                continue
+            for block in item.get("content") or []:
+                if isinstance(block, dict) and block.get("type") in ("output_text", "text") and block.get("text"):
+                    parts.append(str(block["text"]))
+        return "".join(parts)
+
+    def _send_responses(self, body: dict, headers: dict, *, timeout_s=None, stop=None, on_delta=None) -> tuple[str, dict]:
+        streaming = on_delta is not None
+        url = self.settings["endpoint"].rstrip("/") + "/responses"
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
+        with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
+                                    stop=stop, talked_on_cls=self.client.talked_on_cls) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if streaming and "text/event-stream" in ctype:
+                parts: list[str] = []
+                usage: dict = {}
+                completed_text = ""
+                for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
+                    if stop and stop():
+                        raise self.client.talked_on_cls()
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if not payload or payload == "[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(payload)
+                    except ValueError:
+                        continue
+                    etype = ev.get("type")
+                    if etype == "response.output_text.delta":
+                        delta = str(ev.get("delta") or "")
+                        if delta:
+                            parts.append(delta)
+                            on_delta(delta)
+                    elif etype == "response.completed":
+                        resp_obj = ev.get("response") or {}
+                        if isinstance(resp_obj, dict):
+                            if resp_obj.get("usage"):
+                                usage = resp_obj["usage"]
+                            if not parts:
+                                completed_text = self._extract_responses_text(resp_obj)
+                    elif etype in ("response.failed", "error"):
+                        err = ev.get("error") or (ev.get("response") or {}).get("error") or ev
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        raise RuntimeError(_redact(str(msg or "OpenAI Responses error")))
+                text = "".join(parts) or completed_text
+                if not parts and text:
+                    on_delta(text)
+                facts = ({"tokens": [usage.get("input_tokens"), usage.get("output_tokens")]} if usage else {})
+                return text, facts
+            reply = _json_load_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls)
+        text = self._extract_responses_text(reply)
+        usage = reply.get("usage") or {}
+        facts = ({"tokens": [usage.get("input_tokens"), usage.get("output_tokens")]} if usage else {})
+        if streaming and text:
+            on_delta(text)
+        return text, facts
+
+    def web_search(self, system_prompt: str, user_prompt: str, *, timeout_s=None, stop=None, on_delta=None):
+        """Use native OpenAI Responses web_search or OpenRouter web search when available."""
+        if self.provider_id == "local" or is_local_endpoint(self.settings["endpoint"]):
+            return None
+        model = self._effective_model()
+        try:
+            headers = self._headers()
+            if self.provider_id == "openai":
+                body: dict = {
+                    "model": model,
+                    "input": user_prompt,
+                    "tools": [{"type": "web_search", "search_context_size": "low"}],
+                    "max_output_tokens": 400,
+                }
+                if system_prompt:
+                    body["instructions"] = system_prompt
+                if _is_openai_reasoning_model(model):
+                    eff = self._effective_effort()
+                    if eff in ("low", "medium", "high"):
+                        body["reasoning"] = {"effort": eff}
+                if on_delta is not None:
+                    body["stream"] = True
+                try:
+                    text, facts = self._send_responses(body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
+                except urllib.error.HTTPError as e:
+                    if e.code != 400:
+                        return None
+                    retry_body = dict(body)
+                    retry_body["tools"] = [{"type": "web_search"}]
+                    retry_body.pop("reasoning", None)
+                    text, facts = self._send_responses(retry_body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
+                if text.strip():
+                    return text, {**facts, "source": "openai_search"}
+                return None
+
+            if self.provider_id == "openrouter":
+                api_msgs = self._build_messages([{"role": "user", "content": user_prompt}], system_prompt)
+                body = {
+                    "model": model,
+                    "messages": api_msgs,
+                    "temperature": self.settings["temperature"],
+                    "max_tokens": 400,
+                    "tools": [{"type": "openrouter:web_search", "parameters": {"max_results": 5}}],
+                }
+                if on_delta is not None:
+                    body["stream"] = True
+                try:
+                    text, facts = self._send(body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
+                except urllib.error.HTTPError as e:
+                    if e.code not in (400, 404, 422):
+                        return None
+                    fallback_body = {
+                        "model": model,
+                        "messages": api_msgs,
+                        "temperature": self.settings["temperature"],
+                        "max_tokens": 400,
+                        "plugins": [{"id": "web", "max_results": 5}],
+                    }
+                    if on_delta is not None:
+                        fallback_body["stream"] = True
+                    text, facts = self._send(fallback_body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
+                if text.strip():
+                    return text, {**facts, "source": "openrouter_search"}
+                return None
+        except self.client.talked_on_cls:
+            raise
+        except Exception:
+            return None
+        return None
 
     def prepare(self, system_prompt: str, settle: float = 0.0):
         if self.settings.get("prewarm", False):

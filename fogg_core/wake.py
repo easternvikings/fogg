@@ -1,0 +1,2294 @@
+# ------------------------------------------------------------------- wake --
+#
+# `fogg listen` keeps the microphone open and waits for the wake word. Loudness
+# alone decides when someone starts and stops speaking; fogg's own whisper
+# server then writes down the first moment of it, and only speech that begins
+# with the wake word goes any further. Everything else is dropped unsaved.
+
+WAKE_UNIT = "fogg-listen.service"
+RATE = 16000
+FRAME = 480             # samples: 30 ms
+FRAME_S = FRAME / RATE
+
+
+AEC_SOURCE = "fogg-echo-cancel-source"
+
+
+def aec_device():
+    """Return PipeWire's echo-cancelled source when present, else @DEFAULT_SOURCE@."""
+    import subprocess
+    try:
+        out = subprocess.run(["pactl", "list", "sources", "short"],
+                             capture_output=True, text=True, timeout=2).stdout
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1] == AEC_SOURCE:
+                return AEC_SOURCE
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "@DEFAULT_SOURCE@"
+
+
+def default_wake_hint(words):
+    """Build a Whisper initial_prompt that biases toward the wake word without
+    making Whisper think the wake word was already spoken and should be skipped."""
+    primary = ""
+    for word in words or ():
+        s = str(word).strip()
+        if s:
+            primary = s[:1].upper() + s[1:]
+            break
+    if not primary:
+        primary = "Fogg"
+    return f"Assistant name: {primary}. Commands start with {primary} or Hey {primary}."
+
+
+def normalize_pcm(pcm, target=0.35, max_gain=32.0, min_peak=0.0002):
+    """Boost quiet 16-bit mono PCM (e.g. WebRTC AEC attenuated mic) so Whisper
+    and Silero VAD hear soft speech reliably instead of dropping it."""
+    import array
+    if not pcm:
+        return pcm
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return pcm
+    a = array.array("h")
+    a.frombytes(pcm[:usable])
+    peak = max(abs(min(a)), abs(max(a)))
+    peak_norm = peak / 32768.0
+    target = min(float(target), 0.95)
+    if peak_norm < min_peak or peak_norm >= target:
+        return pcm
+    gain = min(float(max_gain), target / peak_norm)
+    if gain <= 1.05:
+        return pcm
+    scaled = array.array("h", (int(x * gain) for x in a))
+    return scaled.tobytes()
+
+
+def wake_whisper_url(cfg, w):
+    """Return a reachable HTTP /inference URL for wake-word STT, reusing the
+    warm local subtitles whisper-server (GPU) when compatible, or None to spawn
+    a dedicated local whisper-server."""
+    import urllib.parse
+    raw_wake = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    explicit_url = str(w.get("url") or "").strip()
+    if explicit_url:
+        p = urllib.parse.urlsplit(explicit_url)
+        if p.scheme in ("http", "https") and p.hostname and p.port and _tcp_open(p.hostname, p.port):
+            return explicit_url
+        return None
+    if not w.get("reuse_stt", True):
+        return None
+    # Honor explicit local-server overrides in [wake].
+    if any(k in raw_wake for k in ("model", "port", "threads")) or raw_wake.get("gpu") is False:
+        return None
+    ss = subtitles_settings(cfg)
+    if not ss["url"]:
+        return None
+    if ss["language"] != w["language"]:
+        return None
+    if os.path.realpath(ss["model"]) != os.path.realpath(w["model"]):
+        return None
+    p = urllib.parse.urlsplit(ss["url"])
+    if p.scheme in ("http", "https") and p.hostname and p.port and _tcp_open(p.hostname, p.port):
+        return ss["url"]
+    return None
+
+
+def _barge_in_active(cfg, device):
+    """Whether voice barge-in is currently active for `device`."""
+    w = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    raw = w.get("barge_in", "auto")
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("", "auto"):
+        return device == AEC_SOURCE
+    return s in ("true", "1", "yes", "on")
+
+
+def wake_settings(cfg):
+    w = cfg.get("wake", {})
+    models = os.path.expanduser("~/.local/share/voxtype/models/")
+    base_model = os.path.join(models, "ggml-base.en.bin")
+    turbo_model = os.path.join(models, "ggml-large-v3-turbo.bin")
+    if "model" in w:
+        model = os.path.expanduser(w["model"])
+        default_gpu = True
+        default_threads = 0
+    elif os.path.exists(base_model):
+        # Lightweight English model: reuses warm GPU subtitles server when running,
+        # otherwise falls back to CPU (0 MB extra VRAM).
+        model = base_model
+        default_gpu = False
+        default_threads = 8
+    else:
+        model = turbo_model
+        default_gpu = True
+        default_threads = 0
+    if "source" in w:
+        source = expand(w["source"])
+        device = w.get("device", "")
+    else:
+        device = w.get("device", "auto")
+        if device == "auto":
+            device = aec_device()
+        source = ["parec", f"--device={device}", f"--rate={RATE}",
+                  "--channels=1", "--format=s16le", "--raw",
+                  "--latency-msec=30", "--client-name=fogg"]
+    words = w.get("words", ["fogg", "fog"])
+    base_hint = str(w.get("hint") or "").strip() or default_wake_hint(words)
+    hint = build_stt_hint(cfg, base_hint)
+    default_min_level = 0.0003 if device == AEC_SOURCE else 0.001
+    return {
+        "words": words,
+        "language": w.get("language", "en"),
+        "hint": hint,
+        "url": str(w.get("url") or "").strip(),
+        "reuse_stt": bool(w.get("reuse_stt", True)),
+        "model": model,
+        "vad_model": os.path.expanduser(w.get("vad_model", os.path.join(models, "ggml-silero-vad.bin"))),
+        "vad_threshold": float(w.get("vad_threshold", 0.35)),
+        "gpu": bool(w.get("gpu", default_gpu)),
+        "threads": int(w.get("threads", default_threads)),
+        "port": int(w.get("port", 0)),   # 0: whichever is free
+        "device": device,
+        "source": source,
+        "loudness": float(w.get("loudness", 2.0)),
+        "min_level": float(w.get("min_level", default_min_level)),
+        "check_s": float(w.get("check_s", 0.65)),
+        "check_pause_s": float(w.get("check_pause_s", 0.18)),
+        "check_step_s": float(w.get("check_step_s", 0.30)),
+        "over_s": float(w.get("over_s", 0.50)),
+        "max_check_s": float(w.get("max_check_s", 4.5)),
+        "pause_s": float(w.get("pause_s", 0.6)),
+        "unfinished_s": float(w.get("unfinished_s", 1.6)),
+        "barge_in": _barge_in_active(cfg, device),
+        "barge_x": float(w.get("barge_x", 1.8)),
+        "follow_s": float(w.get("follow_s", 6)),
+        "converse_s": float(w.get("converse_s", 10)),
+        "ask_s": float(w.get("ask_s", 10)),
+        "stay_s": float(w.get("stay_s", 120)),
+        "max_s": float(w.get("max_s", 30)),
+    }
+
+
+def wake_pattern(words):
+    """Matches the wake word at the start of what was heard. A greeting may
+    come before it ("hey fogg"), and its letters may be written apart
+    ("F.O.G.G")."""
+    import re
+    spelled = ["".join(c for c in w.lower() if c.isalnum()) for w in words]
+    alts = "|".join(r"[\W_]*".join(map(re.escape, w)) for w in sorted(filter(None, spelled), key=len, reverse=True))
+    return re.compile(r"[\W_]*(?:(?:hey|hi|ok|okay|yo|um|uh)[\W_]+)?(?:" + alts + r")(?![^\W_]|[-'’][^\W_])[\W_]*", re.I)
+
+
+def split_wake(text, pattern):
+    """(was the wake word said first, what was said after it)."""
+    m = pattern.match(text)
+    return (True, text[m.end():].strip()) if m else (False, text.strip())
+
+
+def frame_levels(frame, last):
+    """Loudness of one frame of 16-bit samples, 0 to 1, two ways: as it is,
+    and with the low rumble taken out (each sample less most of the one before
+    it; `last` carries the previous frame's final sample, and comes back
+    updated). A fan or a hum is nearly all rumble and it wavers; a voice is
+    not, so the second measure is the one that tells speech from the room."""
+    import array
+    a = array.array("h")
+    a.frombytes(frame)
+    total = squares = sharp = 0
+    for x in a:
+        total += x
+        squares += x * x
+        d = x - 0.95 * last
+        sharp += d * d
+        last = x
+    count = len(a)
+    plain = max(squares / count - (total / count) ** 2, 0) ** 0.5 / 32768
+    return plain, (sharp / count) ** 0.5 / 32768, last
+
+
+# Words that need another after them. A pause on one of these is a breath,
+# not the end; the list is short on purpose (English ends sentences on "it",
+# "to" and "for" all the time).
+UNFINISHED = {
+    "en": "a an the and or but because my your our their um uh er",
+    "lt": "ir bet arba kad nes jei jeigu į iš su be ant po prie per apie už iki nuo dėl pas "
+          "kažkoks kažkokia kažkokį pavyzdžiui",
+}
+
+
+def unfinished(text, language="en"):
+    """Whether what was heard breaks off where no sentence ends: on a comma
+    or on dots, or on a word that needs another after it ("search for the")."""
+    import re
+    text = text.strip()
+    if text.endswith((",", "...", "…", "-", "–", "—")):
+        return True
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    known = UNFINISHED.get(language) or " ".join(UNFINISHED.values())
+    return bool(words) and words[-1] in known.split()
+
+
+def echo_of(heard, said):
+    """Whether what was heard over fogg's voice is that voice itself, come back
+    through the microphone: two words or more, of which at least three in four
+    are words of what is being said, in the same order."""
+    import difflib
+    import re
+    h, s = re.findall(r"\w+", heard.lower()), re.findall(r"\w+", said.lower())
+    if len(h) < 2 or not s:
+        return False
+    same = sum(b.size for b in difflib.SequenceMatcher(None, h, s, autojunk=False).get_matching_blocks())
+    return same / len(h) >= 0.75
+
+
+def listener_alive():
+    """Is `fogg listen` running?"""
+    try:
+        with open(f"/proc/{int(read('listening'))}/cmdline", "rb") as f:
+            return b"listen" in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def _speaking_info():
+    """Return (pid_str, kind, words) from the `speaking` state file."""
+    raw = read("speaking")
+    if not raw:
+        return "", "", ""
+    head, _, words = raw.partition("\n")
+    parts = head.split(None, 1)
+    pid = parts[0] if parts else ""
+    kind = parts[1].strip() if len(parts) > 1 else ""
+    return pid, kind, words
+
+
+def speaking_now():
+    """Whether `fogg speak` or fogg's own voice is currently playing."""
+    pid, _, _ = _speaking_info()
+    return pid.isdigit() and os.path.exists(f"/proc/{pid}")
+
+
+def speaking_words():
+    """The words of the reply or recording that is playing, if it came with any."""
+    return _speaking_info()[2]
+
+
+def speaking_kind():
+    """'answer' for fogg's own spoken replies/announcements, 'recording' for external `fogg speak`."""
+    return _speaking_info()[1]
+
+
+def _whisper_server_argv(bin_path, host, port, model, language, gpu, threads, vad_model, vad_threshold):
+    argv = [bin_path, "--host", host, "--port", str(port), "-m", model,
+            "-l", language, "-nt", "-nf", "-sns", "-bs", "1", "-bo", "1"]
+    if not gpu:
+        argv.append("--no-gpu")
+    if threads > 0:
+        argv += ["-t", str(threads)]
+    if os.path.exists(vad_model):
+        argv += ["--vad", "-vm", vad_model, "--vad-min-speech-duration-ms", "100",
+                 "--vad-speech-pad-ms", "150", "--vad-threshold", str(vad_threshold)]
+    return argv
+
+
+_HALLUCINATION_EXACT = frozenset({
+    "background music", "background music playing", "music playing", "music",
+    "soft music", "upbeat music", "dramatic music", "instrumental music",
+    "rock music", "punk music", "guitar music", "singing", "applause",
+    "laughter", "cheering", "silence", "no speech", "blank audio",
+    "static", "beep", "ringing", "inaudible", "unintelligible",
+    "foreign", "speaking in foreign language",
+    "thanks for watching", "thank you for watching",
+    "thanks for listening", "thank you for listening",
+    "please subscribe", "subscribe", "like and subscribe",
+    "don't forget to subscribe", "see you next time",
+    "see you in the next video", "amara org", "mbc news",
+})
+_HALLUCINATION_PREFIXES = (
+    "subtitles by ", "transcribed by ", "captioning by ",
+    "captions by ", "translated by ", "copyright ",
+)
+_FOLLOWUP_NOISE_WORDS = frozenset({
+    "a", "ah", "ahh", "an", "and", "are", "as", "at", "be", "but", "by", "eh",
+    "end", "er", "for", "from", "he", "hm", "hmm", "hmmm", "i", "if", "in",
+    "is", "it", "mm", "mmm", "o", "of", "oh", "ohh", "on", "or", "she", "so",
+    "the", "they", "to", "uh", "uhh", "um", "umm", "was", "we", "with", "you",
+})
+
+
+def is_whisper_hallucination(text):
+    """True when `text` is a known Whisper silence/music hallucination."""
+    import re
+    s = (text or "").strip()
+    if not s:
+        return True
+    bare = s.rstrip(".,!?;:")
+    if re.fullmatch(r"(?:https?://)?www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/?", bare, re.I):
+        return True
+    words = re.findall(r"[^\W_]+(?:'[^\W_]+)?", s.lower())
+    if not words:
+        return True
+    norm = " ".join(words)
+    if norm in _HALLUCINATION_EXACT or any(norm.startswith(p) for p in _HALLUCINATION_PREFIXES):
+        return True
+    if len(words) >= 4 and len(set(words)) == 1:
+        return True
+    return False
+
+
+def is_noise_transcript(text, followup=False, confirm=False):
+    """True when `text` should be treated as ambient noise rather than speech."""
+    import re
+    if is_whisper_hallucination(text):
+        return True
+    if followup and not confirm:
+        words = re.findall(r"[^\W_]+(?:'[^\W_]+)?", (text or "").lower())
+        if len(words) == 1 and words[0] in _FOLLOWUP_NOISE_WORDS:
+            return True
+    return False
+
+
+def whisper_text(w, pcm, timeout=30):
+    """What fogg's whisper server hears in these samples ('' for no speech)."""
+    url = w.get("url") or f"http://127.0.0.1:{w['port']}/inference"
+    return whisper_infer_url(url, normalize_pcm(bytes(pcm)), hint=w["hint"], timeout=timeout, pad_s=0.25)
+
+
+def start_whisper(w):
+    """fogg's own whisper server: started with the listener, gone with it."""
+    import socket
+    import subprocess
+    import urllib.request
+    if not os.path.exists(w["model"]):
+        raise Problem(f"No speech model at {w['model']}")
+    if not w.get("port"):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            w["port"] = probe.getsockname()[1]
+    argv = _whisper_server_argv(
+        "whisper-server", "127.0.0.1", w["port"], w["model"], w["language"],
+        w.get("gpu", True), w.get("threads", 0), w["vad_model"], w.get("vad_threshold", 0.35),
+    )
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        with open(os.path.join(STATE_DIR, "whisper.log"), "wb") as log:
+            server = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT, stdout=log)
+    except FileNotFoundError:
+        raise Problem("whisper-server is not installed") from None
+    for _ in range(600):
+        if server.poll() is not None:
+            raise Problem("The whisper server stopped (see ~/.local/state/fogg/whisper.log)")
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{w['port']}/", timeout=1).close()
+            return server
+        except OSError:
+            time.sleep(0.1)
+    server.terminate()
+    raise Problem("The whisper server did not come up")
+
+
+class Spark:
+    """A line to the overlay that stays open, for the many small messages
+    that make the spark move with a voice."""
+
+    def __init__(self):
+        self.sock = None
+
+    def send(self, msg):
+        import json
+        import socket
+        for _ in (1, 2):
+            try:
+                if self.sock is None:
+                    self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    self.sock.settimeout(0.3)
+                    self.sock.connect(SOCK)
+                self.sock.sendall((json.dumps(msg) + "\n").encode())
+                return True
+            except OSError:
+                if self.sock is not None:
+                    try:
+                        self.sock.close()
+                    except OSError:
+                        pass
+                self.sock = None
+        return False
+
+    def close(self):
+        """Ask the overlay to close this connection cleanly."""
+        if self.sock is None:
+            return
+        try:
+            self.sock.sendall(b'{"state": "ping", "close": true}\n')
+            self.sock.recv(1)
+        except OSError:
+            pass
+        finally:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+FOLLOWUP_ANSWER_ACTIONS = (
+    "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
+    "harness", "model", "followup_window", "caption_bubble", "tray_icon", "barge_in",
+    "media_check", "audio_duck", "bug_report",
+)
+# Conversational, Q&A, and fogg-setting replies (never start external media playback):
+# keep the follow-up listening window open even while background audio/music is playing.
+# Command-running routes like `harness` (which may launch music players) only keep the
+# window open over background audio when their reply asks a question ending with "?".
+FOLLOWUP_CONVERSATIONAL_ACTIONS = (
+    "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
+    "notes", "timer", "watch", "model",
+    "followup_window", "caption_bubble", "tray_icon", "barge_in", "media_check", "audio_duck", "bug_report",
+)
+
+
+def _parse_followup_seconds(raw):
+    """Parse a follow-up timeout value in seconds (integer, float, '0', 'off', or duration like '1m'/'15s')."""
+    import re
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise Problem(f"Invalid follow-up window: {raw}")
+    if isinstance(raw, (int, float)):
+        secs = int(round(float(raw)))
+        if secs < 0:
+            raise Problem("Follow-up window cannot be negative.")
+        return secs
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    if s in ("off", "none", "disabled", "disable", "zero"):
+        return 0
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        secs = int(round(float(s)))
+        if secs < 0:
+            raise Problem("Follow-up window cannot be negative.")
+        return secs
+    if re.fullmatch(r"0+(?:\.0+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)", s):
+        return 0
+    try:
+        return parse_duration_s(s)
+    except Problem as e:
+        raise Problem(f"Invalid follow-up window: {raw}") from e
+
+
+def followup_window_run(cfg, op="", seconds=None, dry=False):
+    """Report or adjust fogg's post-reply follow-up listening window (`wake.converse_s` & `wake.ask_s`)."""
+    w_cfg = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    cur_converse = int(round(float(w_cfg.get("converse_s", 10))))
+    cur_ask = int(round(float(w_cfg.get("ask_s", 10))))
+    act = str(op or "").strip().lower()
+    secs = _parse_followup_seconds(seconds)
+
+    if not act:
+        act = "set" if secs is not None else "status"
+
+    if act in ("status", "get", "check", "show"):
+        if cur_converse <= 0 and cur_ask <= 0:
+            return _ans("Follow-up listening is off.")
+        if cur_converse <= 0 and cur_ask > 0:
+            return _ans(f"Follow-up listening is off, except {format_duration(cur_ask)} for questions.")
+        if cur_ask > cur_converse:
+            return _ans(f"Follow-up window is {format_duration(cur_converse)}, or {format_duration(cur_ask)} for questions.")
+        return _ans(f"Follow-up window is {format_duration(cur_converse)}.")
+
+    if act in ("off", "disable", "disabled", "none"):
+        target = 0
+    elif act == "set":
+        if secs is None:
+            raise Problem("Specify how many seconds for the follow-up window.")
+        target = normalize_setting("wake", "converse_s", secs)
+    elif act in ("increase", "up", "longer", "add", "raise"):
+        delta = 5 if secs is None else secs
+        target = normalize_setting("wake", "converse_s", cur_converse + delta)
+    elif act in ("decrease", "down", "shorter", "reduce", "lower", "sub", "subtract"):
+        delta = 5 if secs is None else secs
+        target = normalize_setting("wake", "converse_s", max(0, cur_converse - delta))
+    else:
+        raise Problem(f"Unknown follow-up window operation: {op}")
+
+    if dry:
+        desc = "turn off follow-up listening" if target == 0 else f"set follow-up window to {format_duration(target)}"
+        return _ans(f"Would {desc}.")
+
+    applied = update_config({("wake", "converse_s"): target, ("wake", "ask_s"): target})
+    target = int(applied[("wake", "converse_s")])
+    if isinstance(cfg, dict):
+        wake_tbl = cfg.setdefault("wake", {})
+        if isinstance(wake_tbl, dict):
+            wake_tbl["converse_s"] = target
+            wake_tbl["ask_s"] = target
+    if target == 0:
+        return _ans("Follow-up listening turned off.")
+    return _ans(f"Follow-up window set to {format_duration(target)}.")
+
+
+def caption_bubble_run(cfg, mode="", dry=False):
+    """Report or toggle whether the subtitle/transcription bubble stays visible while fogg is active."""
+    o_cfg = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+    cur = bool(o_cfg.get("keep_caption", True))
+    act = str(mode or "").strip().lower()
+
+    if not act or act in ("status", "get", "check", "show"):
+        if cur:
+            return _ans("Captions stay visible until fogg hides.")
+        return _ans("Captions auto-fade early.")
+
+    if act in ("persist", "keep", "stay", "on", "true", "enable", "enabled"):
+        target = True
+    elif act in ("fade", "auto", "timeout", "off", "false", "disable", "disabled"):
+        target = False
+    elif act == "toggle":
+        target = not cur
+    else:
+        raise Problem(f"Unknown caption bubble mode: {mode}")
+
+    if dry:
+        return _ans("Would keep captions until fogg hides." if target else "Would auto-fade captions early.")
+
+    applied = update_config({("overlay", "keep_caption"): target})
+    target = bool(applied[("overlay", "keep_caption")])
+    if isinstance(cfg, dict):
+        ov_tbl = cfg.setdefault("overlay", {})
+        if isinstance(ov_tbl, dict):
+            ov_tbl["keep_caption"] = target
+    if target:
+        return _ans("Captions will stay visible while fogg is on screen.")
+    return _ans("Captions will auto-fade early.")
+
+
+def _parse_tray_icon(raw):
+    """Normalize overlay.tray_icon to 'monochrome' or 'color'."""
+    s = str(raw or "monochrome").strip().lower()
+    if s in ("monochrome", "mono", "symbolic", "theme", "adaptive", "themed"):
+        return "monochrome"
+    if s in ("color", "colour", "orb", "full", "rainbow"):
+        return "color"
+    raise Problem(f"Invalid tray icon style: {raw!r} (expected 'monochrome' or 'color').")
+
+
+def tray_icon_run(cfg, style="", dry=False):
+    """Report or switch fogg's top-bar tray icon between theme-adaptive monochrome and color."""
+    o_cfg = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+    try:
+        cur = _parse_tray_icon(o_cfg.get("tray_icon", "monochrome"))
+    except Problem:
+        cur = "monochrome"
+    act = str(style or "").strip().lower()
+
+    if not act or act in ("status", "get", "check", "show"):
+        if cur == "monochrome":
+            return _ans("Top-bar icon is monochrome, adapting to the active theme.")
+        return _ans("Top-bar icon is using the full-color spark orb.")
+
+    if act == "toggle":
+        target = "color" if cur == "monochrome" else "monochrome"
+    else:
+        target = _parse_tray_icon(act)
+
+    if dry:
+        return _ans(f"Would switch top-bar icon to {target}.")
+
+    applied = update_config({("overlay", "tray_icon"): target})
+    target = str(applied[("overlay", "tray_icon")])
+    if isinstance(cfg, dict):
+        ov_tbl = cfg.setdefault("overlay", {})
+        if isinstance(ov_tbl, dict):
+            ov_tbl["tray_icon"] = target
+    if target == "monochrome":
+        return _ans("Top-bar icon switched to monochrome.")
+    return _ans("Top-bar icon switched to color.")
+
+
+def barge_in_run(cfg, state="", dry=False):
+    """Report or toggle voice barge-in (`wake.barge_in`: on, off, auto, toggle, status)."""
+    w_cfg = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    raw = w_cfg.get("barge_in", "auto")
+    raw_norm = normalize_setting("wake", "barge_in", raw) if raw is not None else "auto"
+    device_cfg = str(w_cfg.get("device", "auto") or "auto").strip()
+    effective_dev = aec_device() if device_cfg == "auto" else device_cfg
+    active_now = _barge_in_active(cfg, effective_dev)
+    act = str(state or "").strip().lower()
+
+    if not act or act in ("status", "get", "check", "show"):
+        if raw_norm is False:
+            return _ans("Voice interruption is off.")
+        if raw_norm == "auto":
+            if active_now:
+                return _ans("Voice interruption is on, auto with echo cancellation.")
+            return _ans("Voice interruption is off, no echo-cancelled mic detected.")
+        return _ans("Voice interruption is on.")
+
+    if act in ("on", "true", "enable", "enabled", "yes", "always"):
+        target = True
+    elif act in ("off", "false", "disable", "disabled", "no"):
+        target = False
+    elif act == "auto":
+        target = "auto"
+    elif act == "toggle":
+        target = False if active_now else True
+    else:
+        raise Problem(f"Unknown barge-in state: {state}")
+
+    if dry:
+        if target == "auto":
+            return _ans("Would set voice interruption to auto.")
+        return _ans("Would turn voice interruption on." if target else "Would turn voice interruption off.")
+
+    applied = update_config({("wake", "barge_in"): target})
+    target = applied[("wake", "barge_in")]
+    if isinstance(cfg, dict):
+        wake_tbl = cfg.setdefault("wake", {})
+        if isinstance(wake_tbl, dict):
+            wake_tbl["barge_in"] = target
+    if target == "auto":
+        return _ans("Voice interruption set to auto.")
+    if target:
+        return _ans("Voice interruption turned on.")
+    return _ans("Voice interruption turned off.")
+
+
+def followup_outcome(cfg, event):
+    """Classify a completed wake turn for the follow-up listening window.
+
+    Returns a dict with:
+      mode: 'answer' | 'action' | 'stay' | 'ignore' | 'end' | 'error' | 'none'
+      text: answer or action confirmation text to display while listening
+      kind: 'answer' | 'action' | ''
+      spoken: whether the answer was spoken aloud
+      barged_in: whether the user interrupted playback
+    """
+    empty = {"mode": "none", "text": "", "kind": "", "spoken": False, "barged_in": False, "expect_reply": False}
+    if not event:
+        return empty
+    spoken = bool(event.get("spoken"))
+    barged_in = bool(event.get("barged_in"))
+    if barged_in:
+        return {**empty, "spoken": spoken, "barged_in": True}
+    if event.get("confirmation_pending"):
+        did = event.get("did") or []
+        last = did[-1] if did else {}
+        prompt = str(
+            event.get("bug_report_prompt")
+            or last.get("confirm_prompt")
+            or last.get("answer")
+            or "Say yes to confirm."
+        ).strip()
+        return {
+            "mode": "confirm",
+            "text": prompt,
+            "kind": "answer",
+            "spoken": spoken,
+            "barged_in": False,
+            "confirm": True,
+            "confirm_timeout_s": int(event.get("confirm_timeout_s") or safety_settings(cfg)["confirm_timeout_s"]),
+            "bug_id": str(event.get("bug_report_id") or ""),
+        }
+    if event.get("confirmation_cancelled"):
+        return {
+            "mode": "action",
+            "text": "Cancelled.",
+            "kind": "action",
+            "spoken": spoken,
+            "barged_in": False,
+        }
+    did = event.get("did") or []
+    if not did:
+        return {**empty, "spoken": spoken}
+    if any(d.get("error") for d in did):
+        return {**empty, "mode": "error", "spoken": spoken}
+
+    routes = routes_of(cfg)
+    if all(routes.get(d.get("route") or "", {}).get("action") == "none" for d in did):
+        return {**empty, "mode": "ignore", "spoken": spoken}
+    if all(d.get("silent") or (routes.get(d.get("route") or "", {}).get("silent") and not d.get("answer")) for d in did):
+        return {**empty, "mode": "silent", "spoken": spoken}
+
+    last = did[-1]
+    name = last.get("route") or ""
+    route = routes.get(name, {})
+    action = route.get("action") or ""
+    args = last.get("args") or {}
+
+    if (action == "stay" and str(args.get("state") or "on").strip().lower() == "off") \
+            or (name == "wake_word" and str(args.get("state") or "").strip().lower() == "off") \
+            or name == "lock":
+        return {**empty, "mode": "end", "spoken": spoken}
+
+    if action == "stay":
+        return {
+            "mode": "stay",
+            "text": 'Staying · say "that\'s all" to end',
+            "kind": "action",
+            "spoken": spoken,
+            "barged_in": False,
+        }
+
+    if action in FOLLOWUP_ANSWER_ACTIONS or last.get("answer"):
+        text = str(last.get("answer") or args.get("text") or args.get("reply") or "").strip()
+        conversational = (action in FOLLOWUP_CONVERSATIONAL_ACTIONS) or (action == "" and name == "answer")
+        return {
+            "mode": "answer",
+            "text": text,
+            "kind": "answer" if text else "",
+            "spoken": spoken,
+            "barged_in": False,
+            "expect_reply": conversational or text.rstrip().endswith("?"),
+        }
+
+    # Regular action route (screenshot, volume, open_app, media, etc.): keep the
+    # follow-up window open so the user can chain follow-up requests naturally.
+    label_tpl = route.get("label") or ""
+    text = fill(label_tpl, args, event.get("heard") or "") if label_tpl else ""
+    if not text and action == "voice":
+        text = "Voice on" if str(args.get("state") or "on").strip().lower() == "on" else "Voice off"
+    return {
+        "mode": "action",
+        "text": text,
+        "kind": "action" if text else "",
+        "spoken": spoken,
+        "barged_in": False,
+    }
+
+
+def followup_window_s(cfg, result, staying=False, fallback_wake=None):
+    """Compute (window_s, clear_ms, label) for the post-turn follow-up window.
+
+    Returns (0.0, 0, '') when no new follow-up window should be started.
+    """
+    mode = result.get("mode", "none")
+    if mode in ("none", "end", "ignore", "error", "silent") or result.get("barged_in"):
+        return 0.0, 0, ""
+
+    w_cfg = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    fb = fallback_wake or {}
+    converse_s = float(w_cfg.get("converse_s", fb.get("converse_s", 10)))
+    ask_s = float(w_cfg.get("ask_s", fb.get("ask_s", 10)))
+    stay_s = float(w_cfg.get("stay_s", fb.get("stay_s", 120)))
+
+    o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+    done_ms = int(o.get("done_ms", 1300))
+    keep_caption = bool(o.get("keep_caption", True))
+    text = result.get("text") or ""
+    spoken = bool(result.get("spoken"))
+
+    if mode == "confirm":
+        timeout_s = float(result.get("confirm_timeout_s") or safety_settings(cfg)["confirm_timeout_s"])
+        return max(5.0, timeout_s), 0, "Say yes to confirm"
+    if mode == "stay" or staying:
+        window_s = stay_s
+        label = "Staying"
+        if keep_caption:
+            clear_ms = 0
+        elif mode == "answer" and text:
+            clear_ms = (min(max(done_ms + 2000, 3500), 6000) if spoken
+                        else reading_ms(cfg, text))
+        else:
+            clear_ms = done_ms if text else 0
+    elif mode == "answer":
+        more = max(converse_s, ask_s) if text.rstrip().endswith("?") else converse_s
+        if more <= 0:
+            return 0.0, 0, ""
+        reading_s = 0.0 if (spoken or not text) else reading_ms(cfg, text) / 1000.0
+        window_s = reading_s + more
+        label = "Listening"
+        if keep_caption:
+            clear_ms = 0
+        elif text:
+            clear_ms = (min(max(done_ms + 2000, 3500), 6000) if spoken
+                        else int(reading_s * 1000))
+        else:
+            clear_ms = 0
+    elif mode == "action":
+        if converse_s <= 0:
+            return 0.0, 0, ""
+        window_s = converse_s
+        label = "Listening"
+        clear_ms = 0 if keep_caption else (done_ms if text else 0)
+    else:
+        return 0.0, 0, ""
+
+    window_ms = int(window_s * 1000)
+    if clear_ms >= window_ms:
+        clear_ms = 0
+    return window_s, clear_ms, label
+
+
+def _followup_msg(cfg, remaining_s, total_s=0.0, label="Listening", text="", kind="",
+                  heard="", clear_ms=0, confirm=False, bug_id=""):
+    total = total_s if total_s > 0 else remaining_s
+    msg = {
+        "state": "listening",
+        "style": style_of(cfg),
+        "followup": True,
+        "followup_ms": max(1, int(remaining_s * 1000)),
+        "followup_total_ms": max(1, int(total * 1000)),
+        "followup_label": label or "Listening",
+        "hold": int((remaining_s + 30) * 1000),
+    }
+    if confirm:
+        msg["confirm"] = True
+    if bug_id:
+        msg["bug_id"] = str(bug_id)
+    if text:
+        msg["text"] = text
+        msg["kind"] = kind or "answer"
+    if heard:
+        msg["heard"] = heard
+    if text and clear_ms > 0:
+        msg["clear"] = int(clear_ms)
+    return msg
+
+
+def _handoff_followup_from_key(cfg, event, will_resume_mpris=False):
+    """Hand a completed talk-key turn off to the wake listener's follow-up window."""
+    import json
+    if not event or read("recording"):
+        return False
+    res = followup_outcome(cfg, event)
+    if res["mode"] == "end":
+        remove("followup_handoff.json")
+        remove("followup")
+        remove("stay")
+        return False
+    if res["mode"] == "silent" and not os.path.exists(path("stay")):
+        remove("followup_handoff.json")
+        remove("followup")
+        return False
+    if not listener_alive():
+        return False
+    stay = os.path.exists(path("stay"))
+    window_s, clear_ms, f_label = followup_window_s(cfg, res, staying=stay)
+    if window_s <= 0:
+        return False
+    is_confirm = bool(res.get("confirm"))
+    expect_reply = bool(res.get("expect_reply"))
+    media_playing = (not is_confirm) and (will_resume_mpris or other_audio_playing(cfg))
+    if media_playing and not stay and not is_confirm and not expect_reply:
+        return False
+    o = cfg.get("overlay", {})
+    heard_line = (event.get("heard") if (o.get("show_heard", True) and res["mode"] in ("answer", "confirm", "action")) else "") or ""
+    bug_id = str(res.get("bug_id") or "")
+    payload = {
+        "window_s": float(window_s),
+        "clear_ms": int(clear_ms),
+        "label": f_label,
+        "text": res["text"],
+        "kind": res["kind"],
+        "heard": heard_line,
+        "confirm": is_confirm,
+        "expect_reply": expect_reply,
+        "bug_id": bug_id,
+        "at": time.time(),
+    }
+    write("followup_handoff.json", json.dumps(payload))
+    if not stay:
+        write("followup")
+    overlay_send(_followup_msg(
+        cfg, window_s, total_s=window_s, label=f_label, text=res["text"],
+        kind=res["kind"], heard=heard_line, clear_ms=clear_ms, confirm=is_confirm, bug_id=bug_id,
+    ))
+    return True
+
+
+def cmd_listen(cfg, argv):
+    """Wait for the wake word, for as long as this runs.
+
+    -v  print what was heard and what was made of it (nothing is kept otherwise)
+    -n  do not act: print what would be done
+    """
+    import collections
+    import queue
+    import signal
+    import subprocess
+    import threading
+    dry = "-n" in argv
+    verbose = dry or "-v" in argv
+    w = wake_settings(cfg)
+    pattern = wake_pattern(w["words"])
+
+    def say(*parts):
+        if verbose:
+            print(time.strftime("%H:%M:%S"), *parts, flush=True)
+
+    def stop(*_):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    server = source = None
+    spark = Spark()
+    state = {"brain": None, "cfg": cfg}
+
+    def let_go():
+        if state["brain"]:
+            state["brain"].close(wait=True)
+            state["brain"] = None
+
+    whisper_lock = threading.Lock()
+    partial_lock = threading.Lock()
+    partial_wakeup = threading.Event()
+    partial_stop = threading.Event()
+    partial_state = {"job": None, "gen": 0, "text": "", "raw": "", "audio_len": 0,
+                     "sent": "", "busy": False, "last_len": 0, "last_at": 0.0}
+    infer_stats = {"last_s": 0.0, "shared_fails": 0}
+
+    def hear(pcm):
+        nonlocal server
+        t0 = time.monotonic()
+        try:
+            with whisper_lock:
+                text = whisper_text(w, pcm)
+            text = apply_vocabulary(state["cfg"], text)
+            infer_stats["last_s"] = time.monotonic() - t0
+            infer_stats["shared_fails"] = 0
+            return text
+        except Exception as e:
+            note(f"the recognizer failed: {e}")
+            if server is None and w.get("url"):
+                infer_stats["shared_fails"] += 1
+                if infer_stats["shared_fails"] >= 3:
+                    try:
+                        w["url"] = ""
+                        server = start_whisper(w)
+                        write("whisper_port", str(w["port"]))
+                        infer_stats["shared_fails"] = 0
+                        note(f"shared recognizer unavailable; started local whisper on port {w['port']}")
+                    except Exception as e2:
+                        note(f"could not start fallback recognizer: {e2}")
+            return ""
+
+    def partial_worker():
+        while not partial_stop.is_set():
+            partial_wakeup.wait(timeout=0.5)
+            partial_wakeup.clear()
+            with partial_lock:
+                job = partial_state["job"]
+                partial_state["job"] = None
+                if job is None:
+                    continue
+                partial_state["busy"] = True
+            gen, snap, snap_len = job
+            text = ""
+            if whisper_lock.acquire(blocking=False):
+                try:
+                    text = whisper_text(w, snap, timeout=4)
+                    text = apply_vocabulary(state["cfg"], text)
+                except Exception:
+                    text = ""
+                finally:
+                    whisper_lock.release()
+            _, rest = split_wake(text, pattern)
+            if is_whisper_hallucination(rest):
+                rest = ""
+            if is_whisper_hallucination(text):
+                text = ""
+            with partial_lock:
+                partial_state["busy"] = False
+                if partial_state["gen"] == gen:
+                    if rest:
+                        partial_state["text"] = rest
+                    if text:
+                        partial_state["raw"] = text
+                        partial_state["audio_len"] = snap_len
+
+    def clear_partial():
+        with partial_lock:
+            partial_state["gen"] += 1
+            partial_state["job"] = None
+            partial_state["text"] = ""
+            partial_state["raw"] = ""
+            partial_state["audio_len"] = 0
+            partial_state["sent"] = ""
+            partial_state["last_len"] = 0
+            partial_state["last_at"] = 0.0
+
+    def wake_up():
+        """The wake word was said: show it, sound it, and get the model ready."""
+        remove("followup")
+        write("awake", str(os.getpid()))
+        try:
+            state["cfg"] = load_config()
+            base_h = str(state["cfg"].get("wake", {}).get("hint") or "").strip() or default_wake_hint(w["words"])
+            w["hint"] = build_stt_hint(state["cfg"], base_h)
+        except Problem:
+            pass
+        style = style_of(state["cfg"])
+        if not spark.send({"state": "listening", "style": style}) and not dry:
+            if overlay_start():
+                spark.send({"state": "listening", "style": style})
+        if not dry:
+            cue(state["cfg"], "awake")
+            audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+        get_ready()
+
+    def get_ready():
+        if not state["brain"]:
+            state["brain"] = ready_brain(state["cfg"], routes_of(state["cfg"]))
+
+    def take_turn(text, via="wake"):
+        """Hand what was said to the same path the talk key takes, in a thread
+        of its own, so that the microphone is still listened to meanwhile: if
+        the user goes on speaking before anything is done, it is taken back
+        (take_back) and goes again with the rest."""
+        remove("awake")
+        write("stage_heard", text)
+        brain, state["brain"] = state["brain"], None
+        wake_session = f"wake-{now_ms()}"
+        t = {"stage": "deciding", "dropped": False, "interrupted": False, "event": None,
+             "session": wake_session, "lock": threading.Lock(), "done": threading.Event()}
+
+        def taken_back(final=False):
+            with t["lock"]:
+                if _is_interrupted(wake_session):
+                    t["interrupted"] = True
+                    return True
+                if final and not t["dropped"]:
+                    t["stage"] = "acting"
+                    write("stage", "acting " + wake_session)
+                return t["dropped"] or t["interrupted"]
+
+        def run():
+            try:
+                if not read("recording"):
+                    with locked("busy", wait=False) as probe:
+                        already_free = probe.held
+                    if not already_free:
+                        st_kind, _, whose = read("stage").partition(" ")
+                        if st_kind != "deciding":
+                            _request_interrupt(whose, cutoff_ms=_session_ms(wake_session))
+                with locked("busy", wait=5) as busy:
+                    if not busy.held:
+                        if brain:
+                            brain.close(wait=True)
+                        if not read("recording"):
+                            msg = "Still busy with the previous task — try again"
+                            overlay("error", text=msg, hold=2600)
+                            log_event(heard=text, did=[], wake=True, via=via, error=msg)
+                        return
+                    write("stage", "deciding " + wake_session)
+                    try:
+                        t["event"] = handle(state["cfg"], text, dry=dry, facts={"wake": True, "via": via},
+                                            brain=brain, taken_back=taken_back)
+                        if (not dry and isinstance(t["event"], dict)
+                                and any(d.get("model_switched") for d in (t["event"].get("did") or []))):
+                            try:
+                                state["cfg"] = load_config()
+                                if state["brain"]:
+                                    state["brain"].close()
+                                    state["brain"] = None
+                            except Problem:
+                                pass
+                    except TalkedOn:
+                        if t["interrupted"] and not t["dropped"]:
+                            log_event(heard=text, did=[], wake=True, via=via, interrupted=True)
+                    except Exception as e:   # the listener must outlive any one mishap
+                        t["event"] = _recover_from_crash(
+                            state["cfg"], e, heard=text, window=focused_window(), by_voice=True,
+                            facts={"wake": True, "via": via},
+                        )
+                    finally:
+                        if read("stage").endswith(" " + wake_session):
+                            remove("stage")
+                        _clear_interrupt(wake_session)
+            finally:
+                t["done"].set()
+
+        threading.Thread(target=run, daemon=True).start()
+        return t
+
+    def take_back(t):
+        """Whether the turn could still be taken back: nothing was done yet."""
+        with t["lock"]:
+            if t["stage"] == "deciding":
+                t["dropped"] = True
+            return t["dropped"]
+
+    def outcome(t):
+        """Classify the finished turn for the follow-up listening window."""
+        event = t["event"]
+        if event and dry:
+            say("would do:", [(d["route"], d["args"]) for d in (event.get("did") or [])])
+        return followup_outcome(state["cfg"], event)
+
+    try:
+        shared_url = wake_whisper_url(cfg, w)
+        if shared_url:
+            w["url"] = shared_url
+            remove("whisper_port")
+            backend_desc = f"shared {shared_url}"
+        else:
+            w["url"] = ""
+            server = start_whisper(w)
+            write("whisper_port", str(w["port"]))
+            mode = "GPU" if w["gpu"] else f"CPU/{w['threads']}t"
+            backend_desc = f"local :{w['port']} ({os.path.basename(w['model'])}, {mode})"
+        threading.Thread(target=partial_worker, daemon=True).start()
+        try:
+            source = subprocess.Popen(w["source"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise Problem(f"Command not found: {w['source'][0]}") from None
+        frames = queue.Queue()
+
+        def read_microphone():
+            size = FRAME * 2
+            while True:
+                data = source.stdout.read(size)
+                frames.put(data if len(data) == size else None)
+                if len(data) < size:
+                    return
+
+        threading.Thread(target=read_microphone, daemon=True).start()
+        say(f"listening for {', '.join(w['words'])} on {w['device']} via {backend_desc}")
+
+        # idle: silence.  heard: someone is speaking, not yet known to whom.
+        # passing: speech that is not for fogg; wait for it to end.
+        # awake: what is being said is for fogg.
+        # turn: it was handed to the model; fogg decides, acts or answers.
+        # follow: the wake word was said alone, fogg has just answered, or it
+        #         was asked to stay; whatever comes next is for fogg, with or
+        #         without its name.
+        phase, seg, quiet, checked_at, follow_left, n = "idle", bytearray(), 0, 0, 0, 0
+        follow_total_s, follow_window, follow_label, had_partial = 0.0, False, "Listening", False
+        follow_confirm, follow_expect_reply, consecutive_ignores, media_playing = False, False, 0, False
+        follow_text, follow_kind, follow_heard = "", "", ""
+        prev_follow = (0, 0.0, False, "Listening", False, False, "", "", "")
+        floor, key_has_it, last, peak, relight_at, soft_noted = w["min_level"], False, 0, 0.0, 0, 0
+        loud_since_check, checked_quiet = False, False
+        recent = collections.deque(maxlen=5)
+        lead = collections.deque(maxlen=12)   # 0.36 s kept from before speech is noticed
+        soft = collections.deque(maxlen=33)   # the last second: was there sound just under the bar?
+        # The turn fogg is taking, the pause that ends what is being said, and
+        # what the recognizer last made of it if nothing was said since.
+        turn, hold_s, looked = None, w["pause_s"], None
+        on = collections.deque(maxlen=8)      # going on speaking while fogg decides
+        act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
+        # A voice playing through fogg: whose (a process id), its kind
+        # ('answer' vs external 'recording'), and any speech the user makes over it.
+        voice, voice_kind, hushed, false_stops, deaf_until = "", "", False, 0, 0
+        over = collections.deque(maxlen=7)
+        seg_over, quiet_over = bytearray(), 0
+        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+
+        def _cfg_mtime():
+            try:
+                return os.stat(config_path()).st_mtime_ns
+            except OSError:
+                return 0
+
+        cfg_mtime = _cfg_mtime()
+
+        def sync_live_wake():
+            nonlocal cfg_mtime
+            mt = _cfg_mtime()
+            reloaded = False
+            if mt and mt != cfg_mtime:
+                cfg_mtime = mt
+                try:
+                    state["cfg"] = load_config()
+                    reloaded = True
+                except Problem:
+                    pass
+            wc = state["cfg"].get("wake", {}) if isinstance(state["cfg"], dict) else {}
+            w["barge_in"] = _barge_in_active(state["cfg"], w["device"])
+            if "barge_x" in wc:
+                w["barge_x"] = float(wc["barge_x"])
+            if "loudness" in wc:
+                w["loudness"] = float(wc["loudness"])
+            if "pause_s" in wc:
+                w["pause_s"] = float(wc["pause_s"])
+            if "unfinished_s" in wc:
+                w["unfinished_s"] = float(wc["unfinished_s"])
+            if reloaded:
+                base_h = str(wc.get("hint") or "").strip() or default_wake_hint(w["words"])
+                w["hint"] = build_stt_hint(state["cfg"], base_h)
+
+        remove("stay")
+        remove("followup")
+        remove("awake")
+        remove("followup_handoff.json")
+        write("listening", os.getpid())
+        if not dry:
+            audio_recover(state["cfg"])
+
+        def note(what):
+            """Keep the last things heard and what was made of them, for
+            `fogg wake heard`. In the runtime folder only: gone at logout."""
+            line = time.strftime("%H:%M:%S") + "  " + what
+            if verbose:
+                print(line, flush=True)
+            try:
+                with open(path("wake.log"), encoding="utf-8") as f:
+                    kept = f.read().splitlines()[-99:]
+            except OSError:
+                kept = []
+            fd = os.open(path("wake.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(kept + [line]) + "\n")
+
+        note(f"listening for {', '.join(w['words'])} on {w['device']} via {backend_desc} "
+             f"(loudness {w['loudness']}x, min_level {w['min_level']}, check {w['check_s']} s)")
+
+        def heard_as(text, woke, whole=False, ms=None):
+            timing = f", {ms} ms" if ms is not None else ""
+            note(f"heard{' in full' if whole else ''} {text[:70]!r} ({len(seg) / (RATE * 2):.1f} s, "
+                 f"{peak / bar:.1f}x the bar{timing}) -> {'for fogg' if woke else 'not for fogg'}")
+
+        def reset():
+            nonlocal phase, seg, quiet, checked_at, follow_left, peak, hold_s, looked
+            nonlocal loud_since_check, checked_quiet
+            nonlocal follow_total_s, follow_window, follow_label, had_partial, prev_follow
+            nonlocal follow_confirm, follow_expect_reply, consecutive_ignores, media_playing
+            nonlocal follow_text, follow_kind, follow_heard
+            phase, seg, quiet, checked_at, follow_left, peak = "idle", bytearray(), 0, 0, 0, 0.0
+            follow_total_s, follow_window, follow_label, had_partial = 0.0, False, "Listening", False
+            follow_confirm, follow_expect_reply, consecutive_ignores, media_playing = False, False, 0, False
+            follow_text, follow_kind, follow_heard = "", "", ""
+            prev_follow = (0, 0.0, False, "Listening", False, False, "", "", "")
+            hold_s, looked = w["pause_s"], None
+            loud_since_check, checked_quiet = False, False
+            remove("followup")
+            remove("awake")
+            clear_partial()
+            recent.clear()
+            lead.clear()
+            if not dry and not staying():
+                audio_release(state["cfg"], "fogg-wake")
+
+        def staying():
+            return os.path.exists(path("stay"))
+
+        def keep_caption_enabled():
+            return bool(state["cfg"].get("overlay", {}).get("keep_caption", True))
+
+        def live_stay_s():
+            return float(state["cfg"].get("wake", {}).get("stay_s", w["stay_s"]))
+
+        def live_follow_s():
+            return float(state["cfg"].get("wake", {}).get("follow_s", w["follow_s"]))
+
+        def followup_msg(remaining_s, total_s=0.0, label="Listening", text="", kind="",
+                         heard="", clear_ms=0, confirm=False, bug_id=""):
+            return _followup_msg(state["cfg"], remaining_s, total_s=total_s, label=label,
+                                 text=text, kind=kind, heard=heard, clear_ms=clear_ms,
+                                 confirm=confirm, bug_id=bug_id)
+
+        def wait_for_more(seconds, keep_audio=False, is_followup=False, total_s=0.0, label="Listening",
+                          confirm=False, expect_reply=False, text="", kind="", heard=""):
+            """Whatever is said in the next `seconds` is for fogg."""
+            nonlocal phase, seg, quiet, follow_left, hold_s, looked
+            nonlocal follow_total_s, follow_window, follow_label, had_partial, follow_confirm, follow_expect_reply
+            nonlocal follow_text, follow_kind, follow_heard
+            phase, seg, quiet, follow_left = "follow", bytearray(), 0, max(1, int(seconds / FRAME_S))
+            follow_window = bool(is_followup)
+            follow_total_s = (total_s if total_s > 0 else seconds) if follow_window else 0.0
+            follow_label = label or "Listening"
+            follow_confirm = bool(confirm)
+            follow_expect_reply = bool(expect_reply) if follow_window else False
+            follow_text = str(text or "") if follow_window else ""
+            follow_kind = str(kind or "") if follow_window else ""
+            follow_heard = str(heard or "") if follow_window else ""
+            had_partial = False
+            hold_s, looked = w["pause_s"], None
+            remove("awake")
+            if follow_window and not staying():
+                write("followup", f"{follow_total_s:.2f}")
+            else:
+                remove("followup")
+            clear_partial()
+            recent.clear()
+            lead.clear()
+            if not dry:
+                if keep_audio:
+                    audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                else:
+                    audio_release(state["cfg"], "fogg-wake")
+
+        def shown_for():
+            """How long the result of an action stays on screen, in frames."""
+            return int(state["cfg"].get("overlay", {}).get("done_ms", 1300) / 1000 / FRAME_S) + 3
+
+        while True:
+            frame = frames.get()
+            if frame is None:
+                raise Problem("The microphone stopped")
+            n += 1
+            if n % 15 == 0:
+                sync_live_wake()
+            if n % 2 == 0:
+                # A voice fogg is playing is not the user speaking. (Once told
+                # to stop, it is as good as over.)
+                sp_pid, sp_kind, _ = _speaking_info()
+                sp_alive = sp_pid.isdigit() and os.path.exists(f"/proc/{sp_pid}")
+                who = sp_pid if (sp_alive and read("hush") != "stop") else ""
+                if who != voice:
+                    if voice and not who:
+                        if hushed and (voice_kind in ("answer", "guide") or turn is not None or staying()):
+                            # Fogg finished speaking right as the user began talking over it:
+                            # keep the captured audio and transition seamlessly to listening.
+                            remove("hush")
+                            remove("followup")
+                            remove("followup_handoff.json")
+                            write("awake", str(os.getpid()))
+                            voice, voice_kind, hushed, turn = "", "", False, None
+                            phase, seg, quiet, checked_at, peak = "awake", seg_over, quiet_over, 0, w["min_level"]
+                            follow_left, follow_total_s, follow_window = 0, 0.0, False
+                            follow_confirm, follow_expect_reply = False, False
+                            follow_text, follow_kind, follow_heard = "", "", ""
+                            had_partial = False
+                            clear_partial()
+                            hold_s, looked = w["pause_s"], None
+                            if not dry:
+                                audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                            spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                            get_ready()
+                        else:
+                            deaf_until = n + 10   # the room rings on for a moment
+                            voice, voice_kind, hushed, false_stops = "", "", False, 0
+                            over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                            over.clear()
+                    else:
+                        sync_live_wake()
+                        if turn is None and phase != "idle":
+                            let_go()
+                            reset()
+                        voice, voice_kind, hushed, false_stops = who, sp_kind, False, 0
+                        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                        over.clear()
+                        lead.clear()
+            if n % 5 == 0:
+                # The talk key, for dictation or for fogg, has the floor.
+                rec_sess = read("recording")
+                vt_state = voxtype_state()
+                if rec_sess and vt_state in ("", "idle"):
+                    rec_ms = _session_ms(rec_sess)
+                    if rec_ms and (now_ms() - rec_ms) > 5000 and not worker_alive(rec_sess):
+                        # Self-heal a stale `recording` marker left by a hard-killed worker.
+                        remove("recording")
+                        if read("release") == rec_sess:
+                            remove("release")
+                        if read("claimed") == rec_sess:
+                            remove("claimed")
+                        if not dry:
+                            audio_release(state["cfg"], "fogg-key")
+                        with locked("busy", wait=False) as probe:
+                            if probe.held:
+                                spark.send({"state": "idle"})
+                        rec_sess = ""
+                key_has_it = vt_state not in ("", "idle") or bool(rec_sess)
+                if turn is None and not key_has_it and not voice and not read("stage"):
+                    if phase == "idle" and not dry and n % 100 == 0 and audio_has_saved_state():
+                        if not staying():
+                            audio_release(state["cfg"], "fogg-wake")
+                        else:
+                            audio_recover(state["cfg"])
+                    if phase in ("idle", "heard", "passing", "follow"):
+                        handoff_raw = read("followup_handoff.json")
+                        if handoff_raw:
+                            remove("followup_handoff.json")
+                            try:
+                                import json as _json
+                                ho = _json.loads(handoff_raw)
+                            except ValueError:
+                                ho = None
+                            if isinstance(ho, dict):
+                                win_s = float(ho.get("window_s") or 0)
+                                age = max(0.0, time.time() - float(ho.get("at") or 0))
+                                rem_s = win_s - age
+                                ho_confirm = bool(ho.get("confirm"))
+                                if rem_s > 0.2 and age <= 5.0:
+                                    try:
+                                        state["cfg"] = load_config()
+                                    except Problem:
+                                        pass
+                                    ho_expect = bool(ho.get("expect_reply"))
+                                    media_playing = (not dry) and (not ho_confirm) and other_audio_playing(state["cfg"])
+                                    if staying() or ho_confirm or ho_expect or not media_playing:
+                                        ho_label = str(ho.get("label") or ("Staying" if staying() else "Listening"))
+                                        wait_for_more(rem_s, keep_audio=ho_confirm, is_followup=True,
+                                                      total_s=win_s, label=ho_label, confirm=ho_confirm,
+                                                      expect_reply=ho_expect,
+                                                      text=ho.get("text") or "", kind=ho.get("kind") or "",
+                                                      heard=ho.get("heard") or "")
+                                        note(f"continuing after talk key ({rem_s:.1f} s, {ho_label})")
+                                    else:
+                                        remove("followup")
+                                        spark.send({"state": "idle"})
+                                        note("other audio is playing; skipping talk-key follow-up window")
+                        elif phase == "idle" and staying():
+                            # Asked to stay through the talk key.
+                            st = live_stay_s()
+                            wait_for_more(st, is_followup=True, total_s=st, label="Staying")
+                            relight_at = n + shown_for()
+            if key_has_it:
+                if turn is not None:
+                    if not take_back(turn):
+                        with turn["lock"]:
+                            turn["interrupted"] = True
+                        _request_interrupt(turn.get("session", ""))
+                    turn = None
+                    act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
+                if phase != "idle":
+                    say("the talk key took over")
+                    let_go()
+                    reset()
+                relight_at = 0
+                continue
+            plain, level, last = frame_levels(frame, last)
+            bar = max(floor * w["loudness"], w["min_level"])
+            loud = level > bar
+            recent.append(loud)
+
+            if voice:
+                # fogg is speaking, or a program is, through it. That is not
+                # the user; but the user may speak over it.
+                if not w["barge_in"]:
+                    if turn is None and phase != "idle":
+                        let_go()
+                        reset()
+                    continue
+                if not hushed:
+                    lead.append(frame)
+                    over.append(level > bar * w["barge_x"])
+                    # ~150 ms of voice within a 210 ms window: catches normal
+                    # conversational speech (even short words) while rejecting
+                    # brief clicks/keystrokes.
+                    if false_stops < 3 and len(over) == over.maxlen and sum(over) >= 5:
+                        hushed, seg_over, quiet_over = True, bytearray(b"".join(lead)), 0
+                        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                        write("hush", "pause")
+                        note("a sound over fogg's voice: the voice waits")
+                    continue
+                seg_over += frame
+                hush_frames += 1
+                quiet_over = 0 if loud else quiet_over + 1
+                if hush_frames > 5 and loud:
+                    loud_after_pause += 1
+                if n % 2 == 0:
+                    spark.send({"state": "level", "rms": plain})
+                seg_s = len(seg_over) / (RATE * 2)
+                paused_enough = quiet_over * FRAME_S >= 0.35
+                if paused_enough or seg_s >= over_check_s:
+                    text = hear(seg_over)
+                    woke, rest_over = split_wake(text, pattern)
+                    # Over fogg's own answer (whether started by wake word,
+                    # talk key, or announcement) any words are a reply; over
+                    # an external `fogg speak` recording it takes fogg's name.
+                    is_own_answer = (voice_kind in ("answer", "guide")) or (speaking_kind() in ("answer", "guide")) or (turn is not None)
+                    user_spoke_in_silence = loud_after_pause >= 4
+                    is_echo = (not user_spoke_in_silence) and echo_of(text, speaking_words())
+                    for_fogg = bool(text) and not is_echo \
+                        and (woke or not is_noise_transcript(rest_over, followup=True)) \
+                        and (woke or is_own_answer or staying())
+                    if not for_fogg and not paused_enough and quiet_over < 4 and seg_s < 1.35 and not is_echo:
+                        # Still actively speaking (e.g. opened with "So..." / "Um..."):
+                        # wait one more slice before resuming fogg's voice.
+                        over_check_s = seg_s + 0.35
+                        continue
+                    if for_fogg:
+                        note(f"said over fogg's voice: {text[:70]!r} -> the voice stops")
+                        write("hush", "stop")
+                        remove("followup")
+                        remove("followup_handoff.json")
+                        write("awake", str(os.getpid()))
+                        sync_live_wake()
+                        voice, voice_kind, hushed, turn = "", "", False, None   # the turn's thread ends by itself
+                        phase, seg, quiet, checked_at, peak = "awake", seg_over, quiet_over, 0, level
+                        follow_left, follow_total_s, follow_window = 0, 0.0, False
+                        follow_confirm, follow_expect_reply = False, False
+                        follow_text, follow_kind, follow_heard = "", "", ""
+                        had_partial = False
+                        clear_partial()
+                        hold_s, looked = w["pause_s"], (text if quiet_over else None)
+                        if not dry:
+                            audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                        spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                        initial_over = rest_over if woke else text
+                        if initial_over and subtitles_enabled(state["cfg"]) \
+                                and state["cfg"].get("overlay", {}).get("show_heard", True):
+                            shown = subtitles_display_text(initial_over, subtitles_settings(state["cfg"])["max_chars"])
+                            spark.send({"state": "partial", "text": shown})
+                            had_partial = True
+                            with partial_lock:
+                                partial_state["sent"] = shown
+                                partial_state["last_len"] = len(seg)
+                                partial_state["last_at"] = time.monotonic()
+                        get_ready()
+                    else:
+                        note(f"a sound over fogg's voice, not words for fogg ({text[:40]!r}) -> the voice goes on")
+                        write("hush", "go")
+                        hushed, false_stops = False, false_stops + 1
+                        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                        over.clear()
+                        lead.clear()
+                continue
+            if n < deaf_until:
+                continue
+
+            if turn is not None:
+                if turn["done"].is_set():
+                    act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
+                    res = outcome(turn)
+                    done, turn, stay = turn, None, staying()
+                    pf_left, pf_total, pf_window, pf_label, pf_confirm, pf_expect, pf_text, pf_kind, pf_heard = prev_follow
+                    prev_follow = (0, 0.0, False, "Listening", False, False, "", "", "")
+                    if res["mode"] == "end":
+                        remove("stay")
+                        remove("followup")
+                        if dry:
+                            spark.send({"state": "idle"})
+                        let_go()
+                        reset()
+                        continue
+                    if res["mode"] == "ignore":
+                        consecutive_ignores += 1
+                        if not dry and not pf_confirm:
+                            audio_release(state["cfg"], "fogg-wake")
+                        media_playing = (not dry) and (not pf_confirm) and other_audio_playing(state["cfg"])
+                        if pf_window and pf_left > 0 and (stay or pf_confirm or ((pf_expect or not media_playing) and consecutive_ignores < 2)):
+                            rem_s = pf_left * FRAME_S
+                            keep_prev = keep_caption_enabled() or pf_confirm
+                            spark.send(followup_msg(
+                                rem_s, total_s=pf_total, label=pf_label,
+                                text=pf_text if keep_prev else "",
+                                kind=pf_kind if keep_prev else "",
+                                heard=pf_heard if keep_prev else "",
+                                confirm=pf_confirm,
+                            ))
+                            wait_for_more(
+                                rem_s, keep_audio=pf_confirm, is_followup=True,
+                                total_s=pf_total, label=pf_label, confirm=pf_confirm,
+                                expect_reply=pf_expect,
+                                text=pf_text if keep_prev else "",
+                                kind=pf_kind if keep_prev else "",
+                                heard=pf_heard if keep_prev else "",
+                            )
+                        else:
+                            if media_playing and not stay and not pf_expect:
+                                note("other audio is playing; ending follow-up window")
+                            elif pf_window and consecutive_ignores >= 2 and not stay:
+                                note("repeated unrelated speech; ending follow-up window")
+                            if dry or pf_window:
+                                spark.send({"state": "idle"})
+                            let_go()
+                            reset()
+                        continue
+                    consecutive_ignores = 0
+                    window_s, clear_ms, f_label = followup_window_s(
+                        state["cfg"], res, staying=stay, fallback_wake=w)
+                    is_confirm = bool(res.get("confirm"))
+                    expect_reply = bool(res.get("expect_reply"))
+                    will_resume = (not dry) and (not is_confirm) and audio_will_resume_mpris(state["cfg"])
+                    if not dry and not is_confirm:
+                        audio_release(state["cfg"], "fogg-wake")
+                    media_playing = (not dry) and (not is_confirm) and (will_resume or other_audio_playing(state["cfg"]))
+                    if window_s > 0 and (stay or is_confirm or expect_reply or not media_playing):
+                        o = state["cfg"].get("overlay", {})
+                        heard_text_line = (done["event"].get("heard")
+                                           if (done["event"] and o.get("show_heard", True)
+                                               and res["mode"] in ("answer", "confirm", "action")) else "")
+                        spark.send(followup_msg(
+                            window_s,
+                            total_s=window_s,
+                            label=f_label,
+                            text=res["text"],
+                            kind=res["kind"],
+                            heard=heard_text_line,
+                            clear_ms=clear_ms,
+                            confirm=is_confirm,
+                            bug_id=str(res.get("bug_id") or ""),
+                        ))
+                        wait_for_more(window_s, keep_audio=is_confirm, is_followup=True,
+                                      total_s=window_s, label=f_label, confirm=is_confirm,
+                                      expect_reply=expect_reply,
+                                      text=res["text"], kind=res["kind"], heard=heard_text_line)
+                    elif stay and not res["barged_in"]:
+                        st = live_stay_s()
+                        wait_for_more(st, is_followup=True, total_s=st, label="Staying")
+                        relight_at = n + (int(2.6 / FRAME_S) if res["mode"] == "error" else shown_for())
+                    else:
+                        if media_playing and window_s > 0:
+                            note("other audio is playing; skipping follow-up window")
+                        if dry or res["mode"] == "silent":
+                            spark.send({"state": "idle"})
+                        let_go()
+                        reset()
+                    continue
+                # fogg has not answered yet. While deciding, the user can keep
+                # speaking to amend the prompt; once acting (e.g. a slow harness
+                # task), explicitly saying the wake word interrupts it cleanly.
+                if prev_follow[2] and prev_follow[0] > 0:
+                    prev_follow = (max(0, prev_follow[0] - 1), *prev_follow[1:])
+                with turn["lock"]:
+                    turn_stage = turn["stage"]
+                if turn_stage == "deciding":
+                    if len(seg) < w["max_s"] * RATE * 2:
+                        seg += frame
+                    on.append(loud)
+                    quiet = 0 if loud else quiet + 1
+                    if sum(on) >= 6 and take_back(turn):
+                        note("went on speaking before anything was done: all of it goes again")
+                        turn, phase, hold_s, looked = None, "awake", w["pause_s"], None
+                        act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
+                        on.clear()
+                        spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                        get_ready()
+                else:
+                    if not act_active:
+                        lead.append(frame)
+                        if not loud:
+                            floor += (level - floor) * (0.2 if level < floor else 0.02)
+                        if sum(recent) >= 3:
+                            act_active, act_seg, act_quiet, act_checked_at = True, bytearray(b"".join(lead)), 0, 0
+                    else:
+                        act_seg += frame
+                        act_quiet = 0 if loud else act_quiet + 1
+                        act_s = len(act_seg) / (RATE * 2)
+                        act_paused = act_quiet * FRAME_S >= 0.35 and act_s >= 0.35
+                        act_over = act_quiet * FRAME_S >= 0.45
+                        step_b = int(max(w["check_step_s"], infer_stats["last_s"] * 2.0) * RATE * 2)
+                        should_chk = (
+                            (not act_checked_at and (act_s >= w["check_s"] or act_paused))
+                            or (act_checked_at and (act_paused or act_s >= 2.5 or len(act_seg) - act_checked_at >= step_b))
+                        )
+                        if should_chk:
+                            act_checked_at = len(act_seg)
+                            text_act = hear(act_seg)
+                            woke_act, rest_act = split_wake(text_act, pattern)
+                            if woke_act:
+                                note(f"wake word while acting: {text_act[:70]!r} -> interrupting previous task")
+                                with turn["lock"]:
+                                    turn["interrupted"] = True
+                                _request_interrupt(turn.get("session", ""))
+                                turn = None
+                                phase, seg, quiet, checked_at, peak = "awake", act_seg, act_quiet, 0, level
+                                act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
+                                follow_left, follow_total_s, follow_window = 0, 0.0, False
+                                follow_confirm, follow_expect_reply = False, False
+                                follow_text, follow_kind, follow_heard = "", "", ""
+                                had_partial = False
+                                clear_partial()
+                                hold_s, looked = w["pause_s"], (text_act if quiet else None)
+                                if not dry:
+                                    audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                                spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                                if rest_act and subtitles_enabled(state["cfg"]) \
+                                        and state["cfg"].get("overlay", {}).get("show_heard", True):
+                                    shown = subtitles_display_text(rest_act, subtitles_settings(state["cfg"])["max_chars"])
+                                    spark.send({"state": "partial", "text": shown})
+                                    had_partial = True
+                                    with partial_lock:
+                                        partial_state["sent"] = shown
+                                        partial_state["last_len"] = len(seg)
+                                        partial_state["last_at"] = time.monotonic()
+                                get_ready()
+                            elif act_over or act_s >= 2.5:
+                                act_active, act_seg, act_quiet, act_checked_at = False, bytearray(), 0, 0
+                continue
+
+            if relight_at and n >= relight_at:
+                # The result of an action or error has been on screen long enough;
+                # fogg is still in its follow-up / staying window, so bring the spark back.
+                relight_at = 0
+                if phase in ("follow", "awake") and follow_left > 0:
+                    rem_s = follow_left * FRAME_S
+                    if follow_window:
+                        spark.send(followup_msg(rem_s, total_s=follow_total_s, label=follow_label))
+                    else:
+                        spark.send({"state": "listening", "style": style_of(state["cfg"]),
+                                    "hold": int((rem_s + 30) * 1000)})
+
+            if phase in ("idle", "follow"):
+                lead.append(frame)
+                if not loud:
+                    floor += (level - floor) * (0.2 if level < floor else 0.02)
+                if phase == "idle":
+                    soft.append(not loud and level > bar * 0.80)
+                    if sum(soft) >= 8 and n - soft_noted > 1000:
+                        soft_noted = n
+                        soft.clear()
+                        note("a sound just too quiet to count as speech (lower `loudness` if that was you)")
+                if phase == "follow":
+                    follow_left -= 1
+                    if n % 2 == 0:
+                        spark.send({"state": "level", "rms": plain})
+                    if follow_window and not follow_confirm and not follow_expect_reply and not dry and n % 20 == 0:
+                        media_playing = other_audio_playing(state["cfg"])
+                        if media_playing and not staying():
+                            note("other audio started playing; ending follow-up window")
+                            remove("followup")
+                            spark.send({"state": "idle"})
+                            let_go()
+                            reset()
+                            continue
+                    if follow_left <= 0:
+                        note("nothing followed; no longer listening")
+                        remove("stay")
+                        remove("followup")
+                        spark.send({"state": "idle", "reason": "timeout"})
+                        let_go()
+                        reset()
+                        continue
+                if sum(recent) >= 3:
+                    seg, quiet, checked_at, peak = bytearray(b"".join(lead)), 0, 0, level
+                    loud_since_check, checked_quiet = True, False
+                    soft.clear()
+                    if phase == "follow":
+                        if follow_window and not follow_confirm and not follow_expect_reply and not dry:
+                            media_playing = other_audio_playing(state["cfg"])
+                            if media_playing and not staying():
+                                note("other audio started playing; ending follow-up window")
+                                remove("followup")
+                                spark.send({"state": "idle"})
+                                let_go()
+                                reset()
+                                continue
+                        if follow_window and media_playing and staying():
+                            # Other audio is actively playing while staying: require the wake
+                            # word so lyrics/speaker bleed never pause playback or trigger actions.
+                            phase = "heard"
+                        else:
+                            # Maybe a reply, maybe a keystroke: do NOT pause playing audio
+                            # speculatively on raw loudness in a follow-up window.
+                            phase = "awake"
+                            write("awake", str(os.getpid()))
+                            had_partial = False
+                            if not dry and not follow_window:
+                                audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                            get_ready()
+                    else:
+                        phase = "heard"
+                continue
+
+            quiet = 0 if loud else quiet + 1
+            peak = max(peak, level)
+            if phase == "passing":
+                # Noise that never stops (a fan, music) becomes the new silence.
+                floor += (level - floor) * 0.002
+                if follow_window and follow_left > 0:
+                    follow_left = max(0, follow_left - 1)
+                if quiet * FRAME_S >= 0.30:
+                    if follow_window and staying() and follow_left > 0:
+                        wait_for_more(follow_left * FRAME_S, keep_audio=False, is_followup=True,
+                                      total_s=follow_total_s, label=follow_label,
+                                      expect_reply=follow_expect_reply,
+                                      text=follow_text, kind=follow_kind, heard=follow_heard)
+                    else:
+                        reset()
+                continue
+            seg += frame
+            seconds = len(seg) / (RATE * 2)
+
+            if phase == "heard":
+                if follow_window and follow_left > 0:
+                    follow_left = max(0, follow_left - 1)
+                if loud:
+                    loud_since_check = True
+                    checked_quiet = False
+                short_pause = quiet * FRAME_S >= w["check_pause_s"]
+                over_ = quiet * FRAME_S >= w["over_s"]
+                new_bytes = len(seg) - checked_at
+                step_bytes = int(max(w["check_step_s"], infer_stats["last_s"] * 2.0) * RATE * 2)
+                min_recheck_bytes = int(0.18 * RATE * 2)
+                should_check = False
+                if not checked_at:
+                    if seconds >= w["check_s"] or (short_pause and seconds >= 0.42) or over_:
+                        should_check = True
+                elif over_ or seconds >= w["max_check_s"]:
+                    if (loud_since_check and new_bytes >= min_recheck_bytes) or (not checked_quiet and quiet > 0):
+                        should_check = True
+                elif short_pause and not checked_quiet and (loud_since_check or new_bytes >= min_recheck_bytes):
+                    should_check = True
+                elif loud_since_check and new_bytes >= step_bytes:
+                    should_check = True
+
+                if should_check:
+                    checked_at = len(seg)
+                    loud_since_check = False
+                    checked_quiet = quiet > 0
+                    t0 = time.monotonic()
+                    text = hear(seg)
+                    infer_ms = int((time.monotonic() - t0) * 1000)
+                    woke, initial_rest = split_wake(text, pattern)
+                    heard_as(text, woke, whole=over_, ms=infer_ms)
+                    if woke:
+                        phase = "awake"
+                        had_partial = False
+                        clear_partial()
+                        wake_up()
+                        if quiet > 0:
+                            looked = text
+                        if initial_rest and subtitles_enabled(state["cfg"]) \
+                                and state["cfg"].get("overlay", {}).get("show_heard", True):
+                            shown = subtitles_display_text(initial_rest, subtitles_settings(state["cfg"])["max_chars"])
+                            spark.send({"state": "partial", "text": shown})
+                            had_partial = True
+                            with partial_lock:
+                                partial_state["sent"] = shown
+                                partial_state["last_len"] = len(seg)
+                                partial_state["last_at"] = time.monotonic()
+
+                if phase != "awake":
+                    if over_:
+                        if follow_window and staying() and follow_left > 0:
+                            wait_for_more(follow_left * FRAME_S, keep_audio=False, is_followup=True,
+                                          total_s=follow_total_s, label=follow_label,
+                                          expect_reply=follow_expect_reply,
+                                          text=follow_text, kind=follow_kind, heard=follow_heard)
+                        else:
+                            reset()
+                    elif seconds >= w["max_check_s"]:
+                        phase, seg = "passing", bytearray()
+                    continue
+
+            # awake
+            if follow_window and follow_left > 0 and not loud and not had_partial:
+                follow_left = max(0, follow_left - 1)
+            if n % 2 == 0:
+                spark.send({"state": "level", "rms": plain})
+            want_wake_partials = (subtitles_enabled(state["cfg"]) and state["cfg"].get("overlay", {}).get("show_heard", True))
+            want_wake_stream = speech_settings(state["cfg"])["stream"]
+            if want_wake_partials or want_wake_stream:
+                ss = subtitles_settings(state["cfg"])
+                now_t = time.monotonic()
+                to_send = None
+                with partial_lock:
+                    if want_wake_partials and partial_state["text"]:
+                        cand = subtitles_display_text(partial_state["text"], ss["max_chars"])
+                        if cand != partial_state["sent"]:
+                            partial_state["sent"] = cand
+                            to_send = cand
+                    min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
+                    if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
+                            and len(seg) - partial_state["last_len"] >= min_step
+                            and (now_t - partial_state["last_at"]) * 1000.0 >= ss["interval_ms"]):
+                        snap = bytes(seg[-26 * RATE * 2:]) if len(seg) > 28 * RATE * 2 else bytes(seg)
+                        partial_state["last_len"] = len(seg)
+                        partial_state["last_at"] = now_t
+                        partial_state["job"] = (partial_state["gen"], snap, len(seg))
+                        partial_wakeup.set()
+                if to_send:
+                    spark.send({"state": "partial", "text": to_send})
+                    write("stage_heard", to_send)
+                    had_partial = True
+            if loud:
+                hold_s, looked = w["pause_s"], None   # still speaking: nothing is settled
+            if quiet * FRAME_S >= hold_s or seconds >= w["max_s"]:
+                stream_reuse = None
+                if looked is None and want_wake_stream:
+                    # Reuse the latest streamed partial if it already covered up to the silence tail.
+                    silence_tail_bytes = int((quiet * FRAME_S + 0.12) * RATE * 2)
+                    with partial_lock:
+                        if (partial_state["raw"] and partial_state["audio_len"] > 0
+                                and (len(seg) - partial_state["audio_len"]) <= silence_tail_bytes):
+                            stream_reuse = partial_state["raw"]
+                text = looked if looked is not None else (stream_reuse if stream_reuse is not None else hear(seg))
+                looked = text
+                woke, rest = split_wake(text, pattern)
+                if not woke and is_noise_transcript(rest, followup=follow_window, confirm=follow_confirm):
+                    if text:
+                        note(f"ignored ambient/hallucinated transcript: {text[:70]!r}")
+                    rest = ""
+                elif woke and rest and is_whisper_hallucination(rest):
+                    note(f"ignored hallucinated tail after wake word: {rest[:70]!r}")
+                    rest = ""
+                if rest and hold_s < w["unfinished_s"] and seconds < w["max_s"] \
+                        and unfinished(rest, w["language"]):
+                    # It breaks off where no sentence ends: a longer pause is
+                    # allowed before it is taken as said.
+                    hold_s = w["unfinished_s"]
+                    note(f"so far: {text[:70]!r} -> sounds unfinished, waiting a little longer")
+                    continue
+                note(f"said to fogg: {text[:70]!r}" if (rest or woke) else "a noise, not words")
+                hold_s, looked = w["pause_s"], None
+                if rest:
+                    # fogg starts on it at once, and goes on listening: if the
+                    # user speaks on before anything is done, it starts over
+                    # with all of it (see `turn` above).
+                    turn_via = "follow" if (follow_window and not woke) else "wake"
+                    if woke:
+                        remove("followup")
+                    prev_follow = (follow_left, follow_total_s, follow_window, follow_label, follow_confirm,
+                                   follow_expect_reply, follow_text, follow_kind, follow_heard)
+                    clear_partial()
+                    spark.send({"state": "thinking", "text": rest})
+                    turn, phase = take_turn(rest, via=turn_via), "turn"
+                    on.clear()
+                    continue
+                if woke:
+                    # Just the name. Keep listening: the next thing said is for fogg.
+                    remove("followup")
+                    if staying():
+                        st = live_stay_s()
+                        spark.send(followup_msg(st, total_s=st, label="Staying"))
+                        wait_for_more(st, keep_audio=True, is_followup=True, total_s=st, label="Staying")
+                    else:
+                        spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                        wait_for_more(live_follow_s(), keep_audio=True, is_followup=False)
+                    continue
+                # Neither: a noise, not words. Gently adapt floor toward steady ambient noise
+                # so continuous background sound doesn't keep re-triggering follow-up mode.
+                if follow_window and peak > floor:
+                    floor += (min(peak, bar * 1.5) - floor) * 0.08
+                if follow_left > 0:
+                    rem_s = follow_left * FRAME_S
+                    keep_cur = keep_caption_enabled() or follow_confirm
+                    if follow_window and had_partial:
+                        spark.send(followup_msg(
+                            rem_s, total_s=follow_total_s, label=follow_label,
+                            text=follow_text if keep_cur else "",
+                            kind=follow_kind if keep_cur else "",
+                            heard=follow_heard if keep_cur else "",
+                            confirm=follow_confirm,
+                        ))
+                    wait_for_more(rem_s, keep_audio=(not follow_window or follow_confirm),
+                                  is_followup=follow_window, total_s=follow_total_s,
+                                  label=follow_label, confirm=follow_confirm,
+                                  expect_reply=follow_expect_reply,
+                                  text=follow_text if keep_cur else "",
+                                  kind=follow_kind if keep_cur else "",
+                                  heard=follow_heard if keep_cur else "")
+                    continue
+                spark.send({"state": "idle"})
+                let_go()
+                reset()
+    except Problem as e:
+        print(e, file=sys.stderr)
+        overlay("error", text=str(e), hold=3000)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if turn is not None:
+            turn["done"].wait(timeout=0.5)
+        partial_stop.set()
+        partial_wakeup.set()
+        if not dry:
+            audio_release(state["cfg"], "fogg-wake")
+        let_go()
+        spark.close()
+        remove("stay")
+        remove("followup")
+        remove("awake")
+        remove("followup_handoff.json")
+        remove("listening")
+        remove("whisper_port")
+        for p in (source, server):
+            if p and p.poll() is None:
+                p.terminate()
+    return 0
+
+
+def cmd_wake(argv, cfg=None):
+    """fogg wake on | off | status | heard | barge-in [on|off|auto|toggle|status]"""
+    what = argv[0] if argv else "status"
+    if what in ("barge-in", "barge_in", "interrupt"):
+        c = cfg if isinstance(cfg, dict) else load_config()
+        st = argv[1] if len(argv) >= 2 else "status"
+        res = barge_in_run(c, state=st)
+        print(res["answer"])
+        return 0
+    if what == "on":
+        _install_and_start_unit(
+            WAKE_UNIT, _unit_path(WAKE_UNIT), 'fogg wake word: listens for "fogg"',
+            f"{os.path.join(HERE, 'fogg')} listen", restart_mode="always", restart_sec=3,
+            after="graphical-session.target fogg-stt.service", err_label="the listener",
+        )
+        print('Listening for "fogg". Stop with: fogg wake off')
+    elif what == "off":
+        if _systemctl("is-active", WAKE_UNIT).stdout.strip() == "active":
+            overlay("done", text='No longer listening for "fogg"', hold=1800)
+        _systemctl("disable", "--now", WAKE_UNIT)
+        print('No longer listening for "fogg".')
+    elif what == "heard":
+        try:
+            with open(path("wake.log"), encoding="utf-8") as f:
+                print(f.read().rstrip() or "Nothing heard yet.")
+        except OSError:
+            print("Nothing heard yet.")
+    elif what == "status":
+        active = _systemctl("is-active", WAKE_UNIT).stdout.strip()
+        enabled = _systemctl("is-enabled", WAKE_UNIT).stdout.strip()
+        if active == "active":
+            extra = "starts at login" if enabled == "enabled" else enabled or "manual"
+            print(f"Wake word: on (active, {extra})")
+        elif enabled == "enabled":
+            print("Wake word: off (inactive, but enabled at login — run `fogg wake off` to disable)")
+        else:
+            print(f'Wake word: off ({enabled or active or "not installed"})')
+    else:
+        print("Usage: fogg wake on|off|status|heard|barge-in [on|off|auto|toggle|status]", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_say(cfg, argv):
+    import json
+    dry = bool(argv) and argv[0] in ("-n", "--dry-run")
+    words = " ".join(argv[1:] if dry else argv).strip()
+    if not words:
+        print("Usage: fogg say [-n] WORDS...", file=sys.stderr)
+        return 1
+    if dry:
+        event = handle(cfg, words, dry=True)
+    else:
+        with audio_paused(cfg, "fogg-say"):
+            event = handle(cfg, words, dry=False)
+    if dry:
+        for d in event["did"]:
+            line = f"{d['route']}  {json.dumps(d['args'], ensure_ascii=False)}"
+            if d.get("command"):
+                line += f"\n    would run: {d['command']}"
+            if d.get("error"):
+                line += f"\n    problem: {d['error']}"
+            print(line)
+        note = f"{event.get('model_ms')} ms"
+        if event.get("model_error"):
+            note += f", model unreachable ({event['model_error']})"
+        elif event.get("fallback"):
+            note += f", no usable reply ({event.get('model_said', '')!r})"
+        if event.get("fallback") and not event["did"]:
+            note += ", nothing would be done"
+        print(f"  ({note})", file=sys.stderr)
+    return 0
+
+
+def cmd_do(cfg, argv):
+    dry = bool(argv) and argv[0] in ("-n", "--dry-run")
+    argv = argv[1:] if dry else argv
+    routes = routes_of(cfg)
+    if not argv or argv[0] not in routes:
+        print("Usage: fogg do [-n] ROUTE [NAME=VALUE...]\nRoutes: " + ", ".join(routes), file=sys.stderr)
+        return 1
+    args = dict(a.split("=", 1) for a in argv[1:] if "=" in a)
+    result = perform(cfg, routes[argv[0]], args, args.get("heard", ""), dry=dry)
+    for key in ("command", "typed", "label"):
+        if result.get(key):
+            print(f"{key}: {result[key]}")
+    if not dry and result["kind"] != "none":
+        overlay_start()
+        overlay("done", text=result["label"], kind=result["kind"], hold=1300)
+    return 0
+
+
+def cmd_routes(cfg):
+    for name, route in routes_of(cfg).items():
+        args = ", ".join(arg_specs(route)) or "-"
+        how = route.get("action") and f"[{route['action']}]" or " ".join(route.get("run", []))
+        print(f"{name:20} args: {args}\n{'':20} {how}\n{'':20} {route.get('description', '')}\n")
+    return 0
+
+
+def cmd_check(cfg):
+    import json
+    import shutil
+    import urllib.request
+    ok = True
+
+    def line(good, what, hint=""):
+        nonlocal ok
+        ok = ok and good
+        print(("  ok   " if good else "  FAIL ") + what + (f"\n         {hint}" if hint and not good else ""))
+
+    print(f"config: {cfg['_path']}")
+    if cfg.get("_routes_d"):
+        print("routes.d: " + ", ".join(os.path.basename(p) for p in cfg["_routes_d"]))
+    routes = routes_of(cfg)
+    line(bool(routes), f"{len(routes)} routes")
+    line(voxtype_state() != "", f"voxtype daemon ({voxtype_state() or 'not running'})",
+         "systemctl --user start voxtype")
+    line(bool(shutil.which("wtype")), "wtype (types text)", "omarchy pkg add wtype")
+    client = model_client(cfg)
+    if client.provider == "claude":
+        ok_cli, label, hint = client.check()
+        if not ok_cli:
+            line(False, label, hint)
+        else:
+            # Ask it for real: the only way to know the sign-in still holds.
+            calls, facts = decide(cfg, routes, "testing, one two three", {}, ready_brain(cfg, routes, 1.5))
+            good = not facts.get("model_error") and not facts.get("fallback")
+            cmd = claude_command(cfg)[0]
+            line(good, f"Claude ({client.model}) through {cmd}: answered in {facts['model_ms']} ms",
+                 (facts.get("model_error") or f"unusable reply: {facts.get('model_said', '')!r}")
+                 + ". Until it answers, fogg can only say that it could not reach the model.")
+    else:
+        ok_m, label, hint = client.check()
+        line(ok_m, label, hint)
+    line(
+        overlay_send({"state": "ping"}),
+        "overlay (the spark)",
+        f"omarchy plugin enable suns.fogg (or systemctl --user start {UNIT})",
+    )
+    if voice_enabled(cfg):
+        vs = voice_settings(cfg)
+        if vs["url"]:
+            info = voice_health(cfg, timeout=2)
+            if info and info.get("ready"):
+                line(True, f"voice ({info.get('model', vs['url'])}, speaker {info.get('speaker', vs['speaker'])})")
+            elif info:
+                line(False, f"voice server ({info.get('status', 'starting')})",
+                     info.get("error") or f"Wait a moment or check: journalctl --user -u {VOICE_UNIT}")
+            else:
+                line(False, f"voice server ({vs['url']})", "fogg voice start")
+        elif vs["command"]:
+            cmd = os.path.expanduser(vs["command"][0] if isinstance(vs["command"], list) else vs["command"])
+            line(bool(shutil.which(cmd)), f"voice command ({cmd})", "command not found")
+        else:
+            line(False, "voice (unconfigured)", "Set url or command under [voice] in config.toml")
+    if subtitles_enabled(cfg):
+        ss = subtitles_settings(cfg)
+        ep = subtitles_endpoint(cfg)
+        if ep:
+            stream_note = " + fast streaming STT" if speech_settings(cfg)["stream"] else ""
+            line(True, f"live subtitles ({ep[0]}{stream_note})")
+        else:
+            line(False, f"live subtitles server ({ss['url']})", "fogg subtitles start")
+    vb = vocabulary_settings(cfg)
+    if vb["enabled"]:
+        line(True, f"custom vocabulary ({len(vb['words'])} words, {len(vb['replacements'])} replacements"
+             + (", +apps)" if vb["include_apps"] else ")"))
+    sf = safety_settings(cfg)
+    line(True, f"spoken confirmation ({'on' if sf['confirm_destructive'] else 'off'}, timeout {sf['confirm_timeout_s']}s)")
+    if vision_enabled(cfg):
+        vs = vision_settings(cfg)
+        line(bool(shutil.which("grim")),
+             f"screen vision (grim, {vs['provider']}/{vs['model'] or 'default'}, scope {vs['default_scope']})",
+             "Install grim for Hyprland screen capture")
+    if self_improve_enabled(cfg):
+        si = self_improve_settings(cfg)
+        t3s = t3_code_status(cfg)
+        fb_desc = f"{t3s['fallback_terminal']}" + (f" + {t3s['fallback_agent']}" if t3s["fallback_agent"] else "") if t3s["fallback_ready"] else "none"
+        if t3s["cli_installed"]:
+            fb_note = f", terminal fallback: {fb_desc}" if si["fallback"] == "terminal" else ", fallback off"
+            line(True, f"self-improve dev mode (T3 Code via {t3s['cli_path']}{fb_note}, repo {si['repo']})")
+        elif si["fallback"] == "terminal" and t3s["fallback_ready"]:
+            line(True, f"self-improve dev mode (terminal fallback: {fb_desc}; install T3 Code for background threads, repo {si['repo']})")
+        else:
+            line(False, f"self-improve dev mode (repo {si['repo']})",
+                 f"Install T3 Code ({t3s['install_hint']}) or a terminal (foot/kitty/alacritty) for fallback")
+        ds = deploy_status(cfg, check_changes=False)
+        if ds["isolated"]:
+            ap = "auto-promote on" if ds["auto_promote"] else "auto-promote off"
+            line(True, f"live worktree ({ds['live_dir']} @ {ds['live_short']}, {ap})")
+        else:
+            line(True, f"live environment (direct from {HERE} · run `fogg deploy init` to isolate)")
+    for name, route in routes.items():
+        if "run" in route:
+            cmd = os.path.expanduser(route["run"][0])
+            line(bool(shutil.which(cmd)), f"route {name}: {route['run'][0]}", "command not found")
+    return 0 if ok else 1
+
+
+def _format_did_items(did, err_fmt=" !{err}", ans_fmt=" => {ans}"):
+    import json
+    parts = []
+    for d in did or ():
+        route = d.get("route", "?")
+        args = d.get("args") or {}
+        s = route + (f" {json.dumps(args, ensure_ascii=False)}" if args else "")
+        if d.get("answer") and route != "answer":
+            s += ans_fmt.format(ans=d["answer"])
+        if d.get("error"):
+            s += err_fmt.format(err=d["error"])
+        parts.append(s)
+    return "; ".join(parts)
+
+
+def cmd_log(argv):
+    import json
+    n = int(argv[0]) if argv and argv[0].isdigit() else 15
+    try:
+        with open(LOG) as f:
+            lines = f.readlines()[-n:]
+    except OSError:
+        print("Nothing heard yet.")
+        return 0
+    flags = (
+        ("model_error", "  (model unreachable)"), ("cancelled", "  (taken back)"),
+        ("joined", "  (said in two parts)"), ("confirmed_action", "  (confirmed)"),
+        ("confirmation_cancelled", "  (confirm cancelled)"), ("confirmation_pending", "  (awaiting yes)"),
+        ("stream_stt", "  (stream stt)"),
+    )
+    for raw in lines:
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if "heard" not in e:
+            print(f"{e.get('time')}  ERROR {e.get('error')}")
+            continue
+        speed = f"{e.get('heard_ms', '-')}+{e.get('model_ms', '-')} ms" + (f" +{e['voice_ms']} ms voice" if "voice_ms" in e else "")
+        note = "".join(lbl for k, lbl in flags if e.get(k))
+        if e.get("barged_in"):
+            note += f"  (cut in after: {e.get('said', '')!r})"
+        print(f"{e.get('time')}  \"{e['heard']}\"\n    -> {_format_did_items(e.get('did'))}   [{speed}]{note}")
+    return 0
+
+
+# --------------------------------------------- programs through fogg --
+#
+# A route's command may want to say something back, or to speak. These let it
+# use fogg's own spark for that, so nothing else has to draw one.
+
+def reading_ms(cfg, text):
+    """How long a line of this length stays up when nobody says how long."""
+    o = cfg.get("overlay", {})
+    return int(min(o.get("done_ms", 1300) + len(text) * o.get("answer_ms_per_char", 55), 20000))
+
+
+def cmd_show(cfg, argv):
+    how, hold, words, it = "speaking", 0.0, [], iter(argv)
+    for a in it:
+        if words:
+            words.append(a)
+        elif a in ("--heard", "--done", "--error"):
+            how = {"--heard": "thinking", "--done": "done", "--error": "error"}[a]
+        elif a == "--for":
+            try:
+                hold = float(next(it, ""))
+            except ValueError:
+                words = []
+                break
+        else:
+            words.append(a)
+    text = " ".join(words).strip()
+    if not text:
+        print("Usage: fogg show [--heard | --done | --error] [--for SECONDS] TEXT...", file=sys.stderr)
+        return 1
+    msg = {"state": how, "text": text, "style": style_of(cfg),
+           "hold": int(hold * 1000) if hold > 0 else reading_ms(cfg, text)}
+    if how == "speaking":
+        msg["kind"] = "answer"
+        record_last_reply(text, source="show")
+    if not overlay_send(msg) and not (overlay_start() and overlay_send(msg)):
+        raise Problem("The spark is not running (fogg check)")
+    return 0
+
+
+def cmd_note(argv):
+    import json
+    hold, words = 600.0, list(argv)
+    if words[:1] == ["--for"]:
+        try:
+            hold, words = float(words[1]), words[2:]
+        except (IndexError, ValueError):
+            print("Usage: fogg note [--for SECONDS] TEXT...", file=sys.stderr)
+            return 1
+    text = " ".join(words).strip()
+    if text:
+        write("note", json.dumps({"text": text, "until": time.time() + hold}))
+    else:
+        remove("note")
+    return 0
+
+

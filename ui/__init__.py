@@ -8,7 +8,10 @@ import tomllib
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 FOGG_BIN = os.path.join(HERE, "fogg")
-THEME_COLORS_PATH = os.path.expanduser("~/.local/state/omarchy/current/theme/colors.toml")
+THEME_CURRENT_DIR = os.path.expanduser("~/.local/state/omarchy/current")
+THEME_DIR = os.path.join(THEME_CURRENT_DIR, "theme")
+THEME_COLORS_PATH = os.path.join(THEME_DIR, "colors.toml")
+THEME_SHELL_PATH = os.path.join(THEME_DIR, "shell.toml")
 
 DEFAULT_THEME = {
     "mode": "dark",
@@ -55,6 +58,24 @@ def read_omarchy_theme(path: str = THEME_COLORS_PATH) -> dict[str, str]:
     except Exception:
         pass
     return theme
+
+
+def read_omarchy_bar_foreground(
+    shell_path: str = THEME_SHELL_PATH,
+    colors_path: str = THEME_COLORS_PATH,
+) -> str:
+    """Read Omarchy's active top-bar foreground hex color (shell.toml [bar].text, else colors.toml foreground)."""
+    try:
+        with open(shell_path, "rb") as f:
+            bar_cfg = tomllib.load(f).get("bar")
+            if isinstance(bar_cfg, dict):
+                txt = bar_cfg.get("text")
+                if isinstance(txt, str) and len(txt.strip().lstrip("#")) == 6:
+                    return "#" + txt.strip().lstrip("#")
+    except Exception:
+        pass
+    theme = read_omarchy_theme(colors_path)
+    return theme.get("foreground") or DEFAULT_THEME["foreground"]
 
 
 def build_theme_css(theme: dict[str, str]) -> str:
@@ -107,6 +128,25 @@ def apply_gtk_theme(Adw, Gdk, Gtk, css_provider, extra_css_fn=None) -> dict[str,
             display, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
     return theme
+
+
+def disable_scroll_wheel(widget, Gtk) -> None:
+    """Strip Gtk.EventControllerScroll from a control and its children so mouse-wheel
+    scrolling over sliders and spin rows scrolls the page instead of changing values."""
+    def _strip(w):
+        ctrls = w.observe_controllers()
+        to_remove = [
+            ctrls.get_item(i)
+            for i in range(ctrls.get_n_items())
+            if isinstance(ctrls.get_item(i), Gtk.EventControllerScroll)
+        ]
+        for c in to_remove:
+            w.remove_controller(c)
+        child = w.get_first_child()
+        while child is not None:
+            _strip(child)
+            child = child.get_next_sibling()
+    _strip(widget)
 
 
 def bind_close_shortcuts(window, Gdk, Gtk) -> None:

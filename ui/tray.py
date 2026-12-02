@@ -12,8 +12,18 @@ HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from ui import FOGG_BIN, load_fogg, parse_hex_rgb, run_bg, service_active  # noqa: E402
+from ui import (  # noqa: E402
+    FOGG_BIN,
+    THEME_CURRENT_DIR,
+    THEME_DIR,
+    load_fogg,
+    parse_hex_rgb,
+    read_omarchy_bar_foreground,
+    run_bg,
+    service_active,
+)
 
+ICONS_DIR = os.path.join(HERE, "assets", "icons")
 SPEED_PRESETS = (0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
 SNI_IFACE = "org.kde.StatusNotifierItem"
@@ -34,6 +44,7 @@ SNI_XML = """<node><interface name="org.kde.StatusNotifierItem">
   <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
   <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
   <property name="WindowId" type="u" access="read"/><property name="IconName" type="s" access="read"/>
+  <property name="IconThemePath" type="s" access="read"/>
   <property name="IconPixmap" type="a(iiay)" access="read"/><property name="OverlayIconName" type="s" access="read"/>
   <property name="OverlayIconPixmap" type="a(iiay)" access="read"/><property name="AttentionIconName" type="s" access="read"/>
   <property name="AttentionIconPixmap" type="a(iiay)" access="read"/><property name="AttentionMovieName" type="s" access="read"/>
@@ -55,6 +66,126 @@ MENU_XML = """<node><interface name="com.canonical.dbusmenu">
   <property name="Version" type="u" access="read"/><property name="TextDirection" type="s" access="read"/>
   <property name="Status" type="s" access="read"/><property name="IconThemePath" type="as" access="read"/>
 </interface></node>"""
+
+
+def symbolic_icon_name(voice_on: bool = True, wake_on: bool = False) -> str:
+    """Return the freedesktop symbolic icon name for the current fogg tray state."""
+    return "fogg-symbolic" if voice_on else "fogg-muted-symbolic"
+
+
+def normalize_tray_icon(raw: object) -> str:
+    s = str(raw or "monochrome").strip().lower()
+    if s in ("color", "colour", "orb", "full", "rainbow"):
+        return "color"
+    return "monochrome"
+
+
+def _render_monochrome_svg_rsvg(svg_text: str, size: int, rgb: tuple[int, int, int]) -> bytes | None:
+    """Rasterize a monochrome SVG via librsvg + Cairo into SNI network-order ARGB32."""
+    try:
+        import cairo
+        import gi
+        gi.require_version("Rsvg", "2.0")
+        from gi.repository import Rsvg
+    except Exception:
+        return None
+    try:
+        hex_color = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+        data = svg_text.replace("currentColor", hex_color).encode("utf-8")
+        handle = Rsvg.Handle.new_from_data(data)
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        ctx = cairo.Context(surf)
+        rect = Rsvg.Rectangle()
+        rect.x = 0.0
+        rect.y = 0.0
+        rect.width = float(size)
+        rect.height = float(size)
+        handle.render_document(ctx, rect)
+        surf.flush()
+        pixels = memoryview(surf.get_data()).cast("I")
+        buf = bytearray(size * size * 4)
+        r, g, b = rgb
+        idx = 0
+        for px in pixels:
+            a = (px >> 24) & 0xFF
+            if a:
+                buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = a, r, g, b
+            idx += 4
+        return bytes(buf)
+    except Exception:
+        return None
+
+
+def _render_monochrome_fallback(
+    size: int,
+    rgb: tuple[int, int, int],
+    voice_on: bool = True,
+    wake_on: bool = False,
+) -> bytes:
+    """Pure-Python fallback matching fogg's monochrome Sowulo-rune-in-circle icon."""
+    buf = bytearray(size * size * 4)
+    r, g, b = rgb
+    scale = 24.0 / max(float(size), 1.0)
+    aa = max(0.55, scale * 0.75)
+    clamp = lambda v: max(0, min(255, int(round(v))))
+    pts, hw = (
+        (((14.3, 6.2), (9.3, 10.6), (14.7, 13.4), (9.7, 17.8)), 1.2)
+        if voice_on
+        else (((13.8, 7.4), (9.8, 10.9), (14.2, 13.1), (10.2, 16.6)), 0.95)
+    )
+    segs = list(zip(pts, pts[1:]))
+
+    def seg_dist(px: float, py: float, a: tuple[float, float], b_: tuple[float, float]) -> float:
+        ax, ay = a
+        bx, by = b_
+        vx, vy = bx - ax, by - ay
+        l2 = vx * vx + vy * vy
+        t = 0.0 if l2 <= 1e-9 else max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
+        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+    idx = 0
+    for py in range(size):
+        vy = (py + 0.5) * scale
+        dy = vy - 12.0
+        for px in range(size):
+            vx = (px + 0.5) * scale
+            dx = vx - 12.0
+            dist = math.hypot(dx, dy)
+            outer = max(0.0, min(1.0, (9.0 - dist) / aa))
+            rd = min(seg_dist(vx, vy, a, b_) for a, b_ in segs)
+            in_rune = max(0.0, min(1.0, (hw - rd) / aa))
+            if voice_on:
+                alpha = outer * (1.0 - in_rune)
+            else:
+                inner = max(0.0, min(1.0, (7.0 - dist) / aa))
+                alpha = max(max(0.0, outer - inner), in_rune)
+            a_u = clamp(alpha * 255.0)
+            if a_u:
+                buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = a_u, r, g, b
+            idx += 4
+    return bytes(buf)
+
+
+def render_monochrome_icon(
+    size: int = 48,
+    color: str = "#cacccc",
+    voice_on: bool = True,
+    wake_on: bool = False,
+    icons_dir: str = ICONS_DIR,
+) -> bytes:
+    """Render fogg's monochrome symbolic Spark Orb tinted to `color` as ARGB32."""
+    rgb = parse_hex_rgb(color, (202, 204, 204))
+    svg_path = os.path.join(icons_dir, f"{symbolic_icon_name(voice_on, wake_on)}.svg")
+    try:
+        with open(svg_path, encoding="utf-8") as f:
+            svg_text = f.read()
+    except OSError:
+        svg_text = ""
+    if svg_text:
+        rendered = _render_monochrome_svg_rsvg(svg_text, size, rgb)
+        if rendered is not None:
+            return rendered
+    return _render_monochrome_fallback(size, rgb, voice_on=voice_on, wake_on=wake_on)
 
 
 def render_spark_icon(
@@ -117,12 +248,25 @@ def render_spark_icon(
     return bytes(buf)
 
 
+def _preview_reply(text: str, max_chars: int = 38) -> str:
+    one = " ".join(str(text or "").split())
+    if len(one) <= max_chars:
+        return one
+    return one[: max(1, max_chars - 1)].rstrip() + "…"
+
+
 def build_menu_spec(state: dict) -> list[dict]:
-    """Build the declarative tray menu tree from live fogg state."""
+    """Build the minimal declarative tray menu tree from live fogg state."""
     voice_on = bool(state.get("voice_on", True))
     subtitles_on = bool(state.get("subtitles_on", True))
     wake_on = bool(state.get("wake_on", False))
     speed = float(state.get("speed", 1.25))
+    raw_replies = state.get("recent_replies") or ()
+    replies = [
+        (r.get("text") if isinstance(r, dict) else str(r)).strip()
+        for r in raw_replies
+    ]
+    replies = [r for r in replies if r]
 
     speed_children = [
         {
@@ -135,22 +279,35 @@ def build_menu_spec(state: dict) -> list[dict]:
         for idx, preset in enumerate(SPEED_PRESETS, start=100)
     ]
 
-    return [
-        {"id": 1, "action": "settings", "label": "Settings…"},
-        {"id": 14, "action": "setup", "label": "Setup Wizard…"},
-        {"id": 2, "type": "separator"},
+    items: list[dict] = [
         {"id": 3, "action": "toggle_voice", "label": "Voice Output", "toggle-type": "checkmark", "toggle-state": int(voice_on)},
         {"id": 4, "action": "toggle_subtitles", "label": "Live Subtitles", "toggle-type": "checkmark", "toggle-state": int(subtitles_on)},
-        {"id": 5, "action": "toggle_wake", "label": 'Wake Word ("fogg")', "toggle-type": "checkmark", "toggle-state": int(wake_on)},
+        {"id": 5, "action": "toggle_wake", "label": "Wake Word", "toggle-type": "checkmark", "toggle-state": int(wake_on)},
         {"id": 6, "label": f"Voice Speed ({speed:g}x)", "children-display": "submenu", "children": speed_children},
-        {"id": 7, "type": "separator"},
-        {"id": 8, "action": "test_voice", "label": "Test Voice"},
-        {"id": 9, "type": "separator"},
-        {"id": 10, "action": "restart_overlay", "label": "Restart Overlay"},
-        {"id": 11, "action": "restart_voice", "label": "Restart Voice Server"},
-        {"id": 12, "type": "separator"},
-        {"id": 13, "action": "quit", "label": "Quit Tray"},
     ]
+
+    if replies:
+        items.append({"id": 16, "type": "separator"})
+        items.append({"id": 15, "action": "copy_reply:0", "label": f'Copy Last Reply · "{_preview_reply(replies[0], 34)}"'})
+        if len(replies) > 1:
+            recent_children = [
+                {
+                    "id": 200 + idx,
+                    "action": f"copy_reply:{idx}",
+                    "label": f"{idx + 1}. {_preview_reply(txt, 46)}",
+                }
+                for idx, txt in enumerate(replies[:6])
+            ]
+            items.append({"id": 17, "label": "Recent Replies", "children-display": "submenu", "children": recent_children})
+
+    items.append({"id": 12, "type": "separator"})
+    if state.get("has_open_bug"):
+        items.append({"id": 18, "action": "bug_report", "label": "Report Last Bug…"})
+    items.extend([
+        {"id": 1, "action": "settings", "label": "Settings…"},
+        {"id": 13, "action": "quit", "label": "Quit Tray"},
+    ])
+    return items
 
 
 def format_tooltip(state: dict) -> tuple[str, str]:
@@ -175,6 +332,8 @@ class FoggTrayDaemon:
         self._revision = 1
         self._state: dict = {}
         self._icon_cache_key = None
+        self._icon_name: str = ""
+        self._icon_theme_path: str = ""
         self._icon_pixmaps: list[tuple[int, int, bytes]] = []
         self._menu_items: list[dict] = []
         self._action_by_id: dict[int, str] = {}
@@ -201,6 +360,14 @@ class FoggTrayDaemon:
                 self._monitors.append(mon)
             except Exception:
                 pass
+        for p in (THEME_CURRENT_DIR, THEME_DIR):
+            try:
+                if os.path.isdir(p):
+                    mon = Gio.File.new_for_path(p).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                    mon.connect("changed", lambda *_: self._refresh_state(emit=True))
+                    self._monitors.append(mon)
+            except Exception:
+                pass
         GLib.timeout_add_seconds(5, lambda: (self._refresh_state(emit=True), True)[1])
 
     def _read_state(self) -> dict:
@@ -209,13 +376,28 @@ class FoggTrayDaemon:
         except Exception:
             cfg = {}
         vs = self.fogg.voice_settings(cfg) if cfg else {"speed": 1.25}
-        colors = tuple(cfg.get("overlay", {}).get("colors") or ("#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"))
+        overlay_cfg = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+        colors = tuple(overlay_cfg.get("colors") or ("#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"))
+        tray_icon = normalize_tray_icon(overlay_cfg.get("tray_icon", "monochrome"))
+        theme_fg = read_omarchy_bar_foreground()
+        try:
+            replies = tuple(r["text"] for r in self.fogg.recent_replies(limit=6) if r.get("text"))
+        except Exception:
+            replies = ()
+        try:
+            has_open_bug = bool(self.fogg.latest_bug_report(only_open=True))
+        except Exception:
+            has_open_bug = False
         return {
             "voice_on": bool(self.fogg.voice_enabled(cfg)) if cfg else True,
             "subtitles_on": bool(self.fogg.subtitles_enabled(cfg)) if cfg else True,
             "wake_on": service_active(self.fogg.WAKE_UNIT),
             "speed": float(vs.get("speed", 1.25)),
             "colors": colors,
+            "tray_icon": tray_icon,
+            "theme_fg": theme_fg,
+            "recent_replies": replies,
+            "has_open_bug": has_open_bug,
         }
 
     def _refresh_state(self, emit: bool = True) -> bool:
@@ -223,14 +405,30 @@ class FoggTrayDaemon:
         changed = new_state != self._state
         self._state = new_state
 
-        key = (new_state["colors"], new_state["voice_on"], new_state["wake_on"])
+        tray_icon = new_state["tray_icon"]
+        if tray_icon == "color":
+            key = ("color", new_state["colors"], new_state["voice_on"], new_state["wake_on"])
+        else:
+            key = ("monochrome", new_state["theme_fg"], new_state["voice_on"])
         icon_changed = key != self._icon_cache_key
         if icon_changed:
             self._icon_cache_key = key
-            self._icon_pixmaps = [
-                (sz, sz, render_spark_icon(sz, new_state["colors"], new_state["voice_on"], new_state["wake_on"]))
-                for sz in (32, 64)
-            ]
+            if tray_icon == "color":
+                self._icon_name = ""
+                self._icon_theme_path = ""
+                self._icon_pixmaps = [
+                    (sz, sz, render_spark_icon(sz, new_state["colors"], new_state["voice_on"], new_state["wake_on"]))
+                    for sz in (32, 64)
+                ]
+            else:
+                name = symbolic_icon_name(new_state["voice_on"], new_state["wake_on"])
+                has_svg = os.path.isfile(os.path.join(ICONS_DIR, f"{name}.svg"))
+                self._icon_name = name if has_svg else ""
+                self._icon_theme_path = ICONS_DIR if has_svg else ""
+                self._icon_pixmaps = [
+                    (sz, sz, render_monochrome_icon(sz, new_state["theme_fg"], new_state["voice_on"], new_state["wake_on"]))
+                    for sz in (32, 64)
+                ]
 
         self._menu_items = build_menu_spec(self._state)
         self._action_by_id.clear()
@@ -275,12 +473,16 @@ class FoggTrayDaemon:
             "Category": V("s", "ApplicationStatus"), "Id": V("s", "fogg"),
             "Title": V("s", "fogg"), "Status": V("s", "Active"),
             "WindowId": V("u", 0), "ItemIsMenu": V("b", True), "Menu": V("o", MENU_PATH),
-            "IconName": V("s", ""), "OverlayIconName": V("s", ""),
+            "OverlayIconName": V("s", ""),
             "AttentionIconName": V("s", ""), "AttentionMovieName": V("s", ""),
             "OverlayIconPixmap": V("a(iiay)", []), "AttentionIconPixmap": V("a(iiay)", []),
         }
         if prop_name in static:
             return static[prop_name]
+        if prop_name == "IconName":
+            return V("s", self._icon_name)
+        if prop_name == "IconThemePath":
+            return V("s", self._icon_theme_path)
         if prop_name == "IconPixmap":
             return V("a(iiay)", self._icon_pixmaps)
         if prop_name == "ToolTip":
@@ -363,8 +565,10 @@ class FoggTrayDaemon:
             invocation.return_value(None)
 
     def _handle_action(self, action: str) -> None:
-        if action in ("settings", "setup"):
-            run_bg([FOGG_BIN, action])
+        if action == "settings":
+            run_bg([FOGG_BIN, "settings"])
+        elif action == "bug_report":
+            run_bg([FOGG_BIN, "bug", "open"])
         elif action in ("toggle_voice", "toggle_subtitles"):
             sec, key = ("voice", "voice_on") if action == "toggle_voice" else ("subtitles", "subtitles_on")
             try:
@@ -384,12 +588,23 @@ class FoggTrayDaemon:
             except Exception:
                 pass
             self._refresh_state(emit=True)
-        elif action == "test_voice":
-            run_bg([FOGG_BIN, "voice", "test", f"Testing fogg voice at {float(self._state.get('speed', 1.25)):g}x speed."])
-        elif action == "restart_overlay":
-            run_bg(["systemctl", "--user", "restart", self.fogg.UNIT])
-        elif action == "restart_voice":
-            run_bg(["systemctl", "--user", "restart", self.fogg.VOICE_UNIT])
+        elif action.startswith("copy_reply:"):
+            try:
+                idx = int(action.split(":", 1)[1])
+            except ValueError:
+                return
+            replies = self._state.get("recent_replies") or ()
+            text = replies[idx] if 0 <= idx < len(replies) else self.fogg.last_reply(idx + 1)
+            if not text:
+                return
+            def _copy():
+                try:
+                    self.fogg.write_clipboard(text)
+                    if not self.fogg.read("recording"):
+                        self.fogg.overlay("done", text="Copied", hold=1100, quiet=True)
+                except Exception:
+                    pass
+            threading.Thread(target=_copy, daemon=True).start()
         elif action == "quit":
             self.quit()
 

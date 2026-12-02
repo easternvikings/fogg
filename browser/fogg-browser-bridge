@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Native messaging bridge between Chromium's fogg Media Bridge extension and fogg.
+
+Opened by Chromium via `chrome.runtime.connectNative("com.fogg.media_bridge")`.
+Listens on a per-instance Unix domain socket under `$XDG_RUNTIME_DIR/fogg/browser_bridge/`
+so fogg can send `ping`, `duck`, and `restore` requests directly to the browser's
+YouTube and HTML5 media players with sub-20ms latency.
+"""
+
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+import threading
+import uuid
+
+
+def _detect_browser_info():
+    """Walk parent processes to identify the owning browser binary and PID."""
+    pid = os.getppid()
+    fallback_pid, fallback_bin = pid, "chromium"
+    seen = set()
+    known = ("chromium", "chrome", "google-chrome", "brave", "vivaldi", "opera", "msedge", "firefox", "zen")
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                comm = f.read().strip().lower()
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                stat = f.read()
+            rparen = stat.rfind(")")
+            ppid = int(stat[rparen + 2:].split()[1]) if rparen > 0 else 1
+        except (OSError, ValueError, IndexError):
+            break
+        if any(k in comm for k in known):
+            fallback_pid, fallback_bin = pid, comm
+        pid = ppid
+    return fallback_pid, fallback_bin
+
+
+def _socket_path():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    bridge_dir = os.path.join(runtime, "fogg", "browser_bridge")
+    os.makedirs(bridge_dir, mode=0o700, exist_ok=True)
+    return os.path.join(bridge_dir, f"bridge-{os.getpid()}.sock")
+
+
+class NativeBridge:
+    def __init__(self, sock_path):
+        self.sock_path = sock_path
+        self.browser_pid, self.browser_binary = _detect_browser_info()
+        self.stdin = sys.stdin.buffer
+        self.stdout = sys.stdout.buffer
+        self.write_lock = threading.Lock()
+        self.pending_lock = threading.Lock()
+        self.pending = {}  # req_id -> (threading.Event, [response])
+        self.stop_event = threading.Event()
+        self.server = None
+
+    def send_native(self, obj):
+        payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        header = struct.pack("<I", len(payload))
+        with self.write_lock:
+            self.stdout.write(header)
+            self.stdout.write(payload)
+            self.stdout.flush()
+
+    def _read_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.stdin.read(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _stdin_loop(self):
+        try:
+            while not self.stop_event.is_set():
+                hdr = self._read_exact(4)
+                if not hdr:
+                    break
+                (length,) = struct.unpack("<I", hdr)
+                if length <= 0 or length > 8 * 1024 * 1024:
+                    break
+                raw = self._read_exact(length)
+                if not raw:
+                    break
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                req_id = msg.get("id")
+                if not req_id:
+                    continue
+                with self.pending_lock:
+                    waiter = self.pending.get(req_id)
+                if waiter is not None:
+                    ev, box = waiter
+                    box.append(msg)
+                    ev.set()
+        finally:
+            self.shutdown()
+
+    def _handle_client(self, conn):
+        try:
+            conn.settimeout(2.0)
+            data = b""
+            while b"\n" not in data and len(data) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            line = data.split(b"\n", 1)[0].strip()
+            if not line:
+                return
+            try:
+                req = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                conn.sendall(b'{"ok":false,"error":"invalid json"}\n')
+                return
+            if not isinstance(req, dict):
+                conn.sendall(b'{"ok":false,"error":"expected object"}\n')
+                return
+            req_id = str(req.get("id") or uuid.uuid4().hex)
+            req["id"] = req_id
+            ev = threading.Event()
+            box = []
+            with self.pending_lock:
+                self.pending[req_id] = (ev, box)
+            try:
+                self.send_native(req)
+                if not ev.wait(timeout=2.0):
+                    resp = {"id": req_id, "ok": False, "error": "timeout"}
+                elif box:
+                    resp = dict(box[0])
+                else:
+                    resp = {"id": req_id, "ok": False, "error": "closed"}
+            finally:
+                with self.pending_lock:
+                    self.pending.pop(req_id, None)
+            resp.setdefault("browser_pid", self.browser_pid)
+            resp.setdefault("browser_binary", self.browser_binary)
+            resp.setdefault("bridge_sock", self.sock_path)
+            conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def shutdown(self):
+        if self.stop_event.is_set():
+            return
+        self.stop_event.set()
+        with self.pending_lock:
+            for ev, _ in self.pending.values():
+                ev.set()
+        if self.server is not None:
+            try:
+                self.server.close()
+            except OSError:
+                pass
+        try:
+            if os.path.exists(self.sock_path):
+                os.unlink(self.sock_path)
+        except OSError:
+            pass
+
+    def run(self):
+        try:
+            if os.path.exists(self.sock_path):
+                os.unlink(self.sock_path)
+        except OSError:
+            pass
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o600)
+        self.server.listen(16)
+        self.server.settimeout(0.5)
+
+        t_in = threading.Thread(target=self._stdin_loop, daemon=True)
+        t_in.start()
+
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    conn, _ = self.server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+        finally:
+            self.shutdown()
+
+
+def main():
+    bridge = NativeBridge(_socket_path())
+
+    def _on_sig(_signum, _frame):
+        bridge.shutdown()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+    bridge.run()
+
+
+if __name__ == "__main__":
+    main()

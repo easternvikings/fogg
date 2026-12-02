@@ -1,0 +1,1928 @@
+# ----------------------------------------------------------- voice harness --
+
+HARNESS_BASE_PROMPT = """You are fogg, the voice-driven general computer agent running on the user's Linux desktop \
+(Arch/Omarchy, Hyprland/Wayland, systemd, PipeWire). You have full agentic tools to do virtually anything on this \
+computer: run shell commands and read their output, read and edit files, inspect logs, diagnose crashes or games, \
+control apps/windows/services, and chain multiple steps to complete open-ended tasks.
+
+Rules:
+- Execute tools directly without preamble narration. Write text ONLY for your final spoken response to the user \
+(or a confirmation question before deleting files, notes, or data).
+- Silent completion for visible results: when you complete a task whose result is already visibly apparent on screen \
+(e.g. opening or focusing a window, app, note, file, or URL, closing/moving a window, switching workspaces, or typing \
+visible text), do NOT say "Done" or any confirmation — reply with ONLY `[SILENT]` so fogg disappears quietly. \
+The exception is when there is something the user should know about the result — such as an error, partial failure, \
+caveat, warning, confirmation question, or an important detail not obvious on screen — in which case briefly say it. \
+For non-visible background tasks (e.g. saving or editing a file in the background, running a silent command, changing \
+a hidden setting) or when answering a question, keep a brief spoken reply.
+- Your final response is spoken aloud and shown above a compact on-screen spark. Use plain, neutral spoken words: \
+no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and no "As an AI".
+- Keep responses maximally efficient, short, concise, neutral, and to the point (usually 1 short sentence, at most 2 \
+when strictly necessary). State only what was asked — no extra figures, background, source lists, apologies, \
+filler, parenthetical pauses, commentary, or unsolicited follow-up offers. Answer in the language the user spoke.
+- For structured log inspection (including Steam/Proton with automatic AppID lookup, compacted journalctl, and \
+fogg's own runtime logs), you can run `fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T]` \
+or inspect logs directly (`journalctl`, `~/.local/share/Steam/logs/`, `~/steam-*.log`, `~/.local/state/fogg/`).
+- When you need to visually see what is on the user's screen (such as an error dialog, UI layout, browser page, \
+or chart), capture it with `fogg vision capture [--scope window|screen|all] --out /tmp/fogg-screen.jpg` and inspect \
+the image with the Read tool. Only capture when visual context is actually needed.
+- User-visible, adjustable changes (system-wide): whenever you change any system, desktop, app, or fogg setting \
+(volume, ducking, brightness, theme, night light, Bluetooth, Wi-Fi/network, notifications, audio outputs or app \
+streams, media playback, or app/desktop preferences), ALWAYS apply it through the actual user-visible UI, official \
+desktop controls, or persisted settings reflected in the UI (e.g. `omarchy-*` commands with OSD, `omarchy-shell` \
+indicators/panels, PipeWire mixer streams shown in the Audio Panel, player UI/MPRIS, app/desktop config files, or \
+`fogg` config reflected live in `fogg Settings`) — never hidden internal or ephemeral backend overrides — so the \
+user immediately sees what changed and can manually adjust or customize it if your judgment isn't quite right.
+- Keep shell commands fast and bounded: never run backtracking regexes (like `.{N}` context patterns) against huge \
+or binary files (such as `.asar` archives or binaries) — use fixed-string search (`grep -aFb`), `rg`, or a brief \
+`python3` byte-offset script instead, and avoid broad `find /` scans.
+- Never invent command output or file contents; inspect first."""
+
+HARNESS_SAFETY_RULE = """Safety — confirmation required ONLY for actual deletions:
+- Do NOT ask for confirmation for normal actions such as reading, creating, editing, rewriting, reformatting, or \
+updating files or notes, running commands, changing settings, or controlling apps/windows — carry those out directly.
+- ONLY before actually deleting files, folders, notes, or data (e.g. `rm`, `unlink`, `shred`, `rmdir`, moving to \
+trash, `git clean -fd`, dropping database tables/records, or wiping data/disks) — DO NOT delete yet unless the user \
+has ALREADY explicitly confirmed that deletion in this session, in the earlier conversation, or via a Confirmation \
+note below.
+- When confirmation is needed for a deletion, inspect what would be deleted and ask one brief spoken confirmation \
+question stating the exact target (e.g., "That will permanently delete 3 files in Downloads. Want me to go ahead?"). \
+Once the user confirms, carry it out immediately without asking again."""
+
+
+def harness_session_path():
+    return os.path.join(STATE_DIR, "harness_session.json")
+
+
+def harness_log_path():
+    return os.path.join(STATE_DIR, "harness.jsonl")
+
+
+def harness_enabled(cfg):
+    return _cfg_enabled(cfg, "harness", True)
+
+
+def harness_settings(cfg):
+    h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
+    raw_prov = str(h.get("provider") or "").strip().lower()
+    prov = normalize_provider(raw_prov, default=provider_of(cfg)) if raw_prov else provider_of(cfg)
+    raw_tools = h.get("tools", "default")
+    tools = (",".join(str(t).strip() for t in raw_tools if str(t).strip()) or "default") if isinstance(raw_tools, list) else str(raw_tools or "default").strip()
+    cwd = os.path.expanduser(str(h.get("cwd") or "~"))
+    cwd = cwd if os.path.isdir(cwd) else os.path.expanduser("~")
+    perm = str(h.get("permission_mode") or "bypassPermissions").strip()
+    perm = perm if perm in ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan") else "bypassPermissions"
+    default_model = provider_default_model(cfg, prov)
+    return {
+        "enabled": bool(h.get("enabled", True)), "provider": prov,
+        "model": str(h.get("model") or default_model).strip(),
+        "effort": str(h.get("effort") or "medium").strip(),
+        "permission_mode": perm, "tools": tools,
+        "disallowed_tools": _as_str_list(h.get("disallowed_tools") or []),
+        "cwd": cwd, "timeout_s": max(10.0, float(h.get("timeout_s", 120))),
+        "session_ttl_s": max(0.0, float(h.get("session_ttl_s", 600))),
+        "confirm_destructive": bool(h.get("confirm_destructive", True)),
+        "max_steps": max(1, int(h.get("max_steps", 8))),
+    }
+
+
+def _harness_system_prompt(cfg):
+    parts = [HARNESS_BASE_PROMPT] + ([HARNESS_SAFETY_RULE] if harness_settings(cfg)["confirm_destructive"] else [])
+    _append_core_behavior(parts)
+    _append_learned_rules(cfg, parts)
+    return "\n\n".join(parts)
+
+
+def _harness_load_session(cfg):
+    hs = harness_settings(cfg)
+    if hs["session_ttl_s"] <= 0:
+        return {}
+    data = _read_json(harness_session_path(), default={})
+    if not isinstance(data, dict) or not data.get("session_id"):
+        return {}
+    try:
+        age = time.time() - float(data.get("updated_at") or 0)
+    except (ValueError, TypeError):
+        return {}
+    return data if 0 <= age <= hs["session_ttl_s"] else {}
+
+
+def _harness_save_session(session_id, cwd, prev_turns=0):
+    if session_id:
+        _write_json_atomic(harness_session_path(), {
+            "session_id": session_id, "cwd": cwd, "updated_at": time.time(),
+            "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"), "turns": int(prev_turns) + 1,
+        }, indent=2)
+
+
+def _harness_clear_session():
+    try:
+        os.unlink(harness_session_path())
+    except OSError:
+        pass
+
+
+def _harness_log_append(entry):
+    _append_jsonl(harness_log_path(), entry)
+
+
+def _format_tool_progress(name, inp):
+    """Short human-friendly status line for the spark while the harness uses a tool."""
+    inp, low = (inp if isinstance(inp, dict) else {}), (name or "").lower()
+    if low == "bash":
+        if desc := str(inp.get("description") or "").strip():
+            return desc[:64] + ("…" if len(desc) > 64 else "")
+        cmd = " ".join(str(inp.get("command") or "").split())
+        return (f"Running: {cmd[:52]}…" if len(cmd) > 52 else f"Running: {cmd}") if cmd else "Running command…"
+    if low in ("read", "edit", "multiedit", "write"):
+        verb = {"read": "Reading", "write": "Writing"}.get(low, "Editing")
+        p = str(inp.get("file_path") or inp.get("path") or "").strip()
+        return f"{verb} {os.path.basename(p) or p}…" if p else f"{verb} file…"
+    if low in ("grep", "glob"):
+        pat, verb = str(inp.get("pattern") or "").strip(), ("Searching" if low == "grep" else "Finding")
+        return f"{verb}: {pat[:45]}…" if len(pat) > 45 else (f"{verb}: {pat}" if pat else f"{verb} files…")
+    if low == "websearch":
+        q = str(inp.get("query") or "").strip()
+        return f"Searching web: {q[:45]}" if q else "Searching web…"
+    if low == "webfetch":
+        return "Fetching web page…"
+    if low == "inspect_logs":
+        return _logs_status_label(str(inp.get("source") or "auto"), str(inp.get("query") or ""))
+    if low == "see_screen":
+        return _vision_status_label(_normalize_vision_scope(inp.get("scope"), "window"))
+    return f"Using {name}…" if name else "Working…"
+
+
+def _harness_user_prompt(task, heard="", window=None, history="", confirmed=False):
+    earlier = f"Earlier fogg conversation:\n{history}\n\n" if history else ""
+    spoken = f"Exact spoken words: {heard}\n" if heard and heard != task else ""
+    conf = ("Confirmation: The user already explicitly confirmed this action with a spoken 'yes'. "
+            "Carry it out now without asking again.\n") if confirmed else ""
+    return f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\nFocused window: {_window_label(window)}\n{spoken}{conf}Task: {task}"
+
+
+_SILENT_MARKERS = ("[silent]", "<silent>")
+_BARE_ACK_WORDS = ("done", "all done", "opened", "focused", "switched", "launched", "closed")
+
+
+def _norm_ack(text):
+    return " ".join((text or "").strip().lower().split())
+
+
+def _is_silent_reply(text):
+    """True when a harness reply intentionally requests silent dismissal."""
+    s = _norm_ack(text).rstrip(".!?").strip()
+    if not s:
+        return True
+    if s.startswith("[") and s.endswith("]"):
+        return s[1:-1].strip() == "silent"
+    if s.startswith("<") and s.endswith(">"):
+        return s[1:-1].strip() == "silent"
+    return False
+
+
+def _is_bare_ack_reply(text):
+    """True when a reply is only a generic completion word like 'Done.' with no info."""
+    s = _norm_ack(text)
+    if not s:
+        return False
+    return s.rstrip(".!?").strip() in _BARE_ACK_WORDS
+
+
+def _could_be_silent_or_bare_ack(text):
+    """True while a streamed prefix could still turn out to be `[SILENT]` or a bare ack."""
+    raw = (text or "").lstrip()
+    if not raw:
+        return True
+    low = raw.lower()
+    if _is_silent_reply(low) or _is_bare_ack_reply(low):
+        core = low.rstrip(" \t\r\n.!?")
+        return len(low) - len(core) <= 2
+    return any(t.startswith(low) for t in (_SILENT_MARKERS + _BARE_ACK_WORDS))
+
+
+class _HarnessDeltaGate:
+    """Buffer leading harness deltas while they could still be `[SILENT]` or a bare
+    completion ack like `Done.`, so silent visible-result tasks never flash text
+    on the overlay or trigger streaming TTS."""
+
+    def __init__(self, on_delta, on_reset=None):
+        self._on_delta = on_delta
+        self._on_reset = on_reset
+        self._buf = ""
+        self._passthrough = False
+
+    def feed(self, chunk):
+        if not chunk or self._on_delta is None:
+            return
+        if self._passthrough:
+            self._on_delta(chunk)
+            return
+        self._buf += chunk
+        if _could_be_silent_or_bare_ack(self._buf):
+            return
+        self._passthrough = True
+        out, self._buf = self._buf, ""
+        self._on_delta(out)
+
+    def reset_buffered(self):
+        was_passthrough = self._passthrough
+        self._buf = ""
+        self._passthrough = False
+        if was_passthrough and self._on_reset is not None:
+            self._on_reset()
+
+    def flush(self):
+        if self._on_delta is not None and self._buf:
+            out, self._buf = self._buf, ""
+            self._passthrough = True
+            self._on_delta(out)
+
+
+def _window_snapshot():
+    """Lightweight live snapshot of focused window and open window addresses."""
+    win = focused_window()
+    clients = _hypr_clients()
+    addrs = {str(c.get("address") or "") for c in clients if isinstance(c, dict) and c.get("address")}
+    ws = win.get("workspace") if isinstance(win, dict) else None
+    return {
+        "address": str((win or {}).get("address") or ""),
+        "class": str((win or {}).get("class") or ""),
+        "workspace": ws.get("id") if isinstance(ws, dict) else None,
+        "addrs": addrs,
+    }
+
+
+def _visible_window_changed(before, after):
+    """True when a window opened, closed, focused, or switched workspace."""
+    if not before or not after:
+        return False
+    if before.get("addrs") != after.get("addrs") and (before.get("addrs") or after.get("addrs")):
+        return True
+    for k in ("address", "class", "workspace"):
+        b, a = before.get(k), after.get(k)
+        if (b or a) and b != a:
+            return True
+    return False
+
+
+def _harness_claude_env(timeout_s):
+    """Build subprocess env for Claude Code voice harness runs.
+
+    Caps Bash tool timeouts well below the harness timeout so one hung command
+    cannot exhaust the entire turn, and restores system `grep` over Claude Code's
+    embedded `ugrep` wrapper (which can stall >100s on regexes over large/binary files).
+    """
+    import shlex
+    import shutil
+    env = dict(os.environ)
+    default_ms = min(25_000, max(10_000, int(timeout_s * 250)))
+    max_ms = min(60_000, max(default_ms, int(timeout_s * 500)))
+    for key, cap in (("BASH_DEFAULT_TIMEOUT_MS", default_ms), ("BASH_MAX_TIMEOUT_MS", max_ms)):
+        raw = str(env.get(key) or "").strip()
+        try:
+            cur = int(raw)
+        except ValueError:
+            cur = 0
+        if cur <= 0 or cur > cap:
+            env[key] = str(cap)
+    if shutil.which("grep"):
+        try:
+            os.makedirs(RUN, exist_ok=True)
+            env_path = os.path.join(RUN, "harness_env.sh")
+            prev = str(env.get("CLAUDE_ENV_FILE") or "").strip()
+            lines = []
+            if prev and os.path.abspath(prev) != os.path.abspath(env_path):
+                lines.append(f"[ -r {shlex.quote(prev)} ] && . {shlex.quote(prev)}")
+            lines.append("unset -f grep 2>/dev/null || true")
+            content = "\n".join(lines) + "\n"
+            existing = ""
+            try:
+                with open(env_path, encoding="utf-8") as f:
+                    existing = f.read()
+            except OSError:
+                pass
+            if existing != content:
+                tmp_path = f"{env_path}.{os.getpid()}.tmp"
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.replace(tmp_path, env_path)
+            env["CLAUDE_ENV_FILE"] = env_path
+        except OSError:
+            pass
+    return env
+
+
+def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=None, on_delta=None,
+                        on_tool_reset=None):
+    hs = harness_settings(cfg)
+    argv = claude_command(cfg) + [
+        "--print", "--model", hs["model"], "--effort", hs["effort"],
+        "--system-prompt", _harness_system_prompt(cfg),
+        "--tools", hs["tools"], "--permission-mode", hs["permission_mode"],
+        "--permission-prompts", "none", "--strict-mcp-config", "--setting-sources", "",
+        "--disable-slash-commands", "--no-chrome",
+        "--output-format", "stream-json", "--include-partial-messages", "--verbose",
+    ]
+    if hs["permission_mode"] == "bypassPermissions":
+        argv.append("--allow-dangerously-skip-permissions")
+    if hs["session_ttl_s"] <= 0:
+        argv.append("--no-session-persistence")
+    if hs["disallowed_tools"]:
+        argv += ["--disallowed-tools", *hs["disallowed_tools"]]
+    if resume_id:
+        argv += ["--resume", resume_id]
+    argv.append(user_prompt)
+
+    st = {"session_id": resume_id, "tools": [], "last": "", "turns": 0,
+          "cur_prog": "", "prog_at": time.monotonic(), "hb_step": 0}
+
+    def _on_ev(ev):
+        etype = ev.get("type")
+        if etype == "stream_event" and on_delta is not None:
+            sev = ev.get("event") or {}
+            if sev.get("type") == "content_block_delta":
+                delta = sev.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    st["cur_prog"] = ""
+                    st["hb_step"] = 0
+                    on_delta(str(delta["text"]))
+        elif etype == "system" and ev.get("session_id"):
+            st["session_id"] = str(ev["session_id"])
+        elif etype == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use":
+                    if on_tool_reset is not None:
+                        on_tool_reset()
+                    tname = str(b.get("name") or "")
+                    prog = _format_tool_progress(tname, b.get("input") or {})
+                    st["tools"].append(f"{tname}: {prog}" if tname else prog)
+                    st["cur_prog"] = prog
+                    st["prog_at"] = time.monotonic()
+                    st["hb_step"] = 0
+                    if on_progress:
+                        on_progress(prog)
+                elif b.get("type") == "text" and b.get("text"):
+                    st["last"] = str(b["text"])
+        elif etype == "result":
+            if ev.get("session_id"):
+                st["session_id"] = str(ev["session_id"])
+            st["turns"] = int(ev.get("num_turns") or 0)
+            if ev.get("is_error") or ev.get("subtype") != "success":
+                raise RuntimeError(str(ev.get("result") or ev.get("subtype") or "harness error")[:240])
+            raw_ans = str(ev.get("result") or "") or st["last"]
+            if _is_silent_reply(raw_ans):
+                return {"answer": "", "silent": True,
+                        "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
+            return {"answer": _clean_spoken_text(raw_ans), "silent": False,
+                    "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
+        return None
+
+    def _on_wait(total_s, idle_elapsed):
+        if not on_progress:
+            return
+        if st["cur_prog"]:
+            elapsed = int(time.monotonic() - st["prog_at"])
+            if elapsed >= 8:
+                step = elapsed // 5
+                if step > st["hb_step"]:
+                    st["hb_step"] = step
+                    on_progress(f"{st['cur_prog']} ({elapsed}s)")
+        elif idle_elapsed >= 10:
+            elapsed = int(idle_elapsed)
+            step = elapsed // 5
+            if step > st["hb_step"]:
+                st["hb_step"] = step
+                on_progress(f"Working on it… ({elapsed}s)")
+
+    base_s = hs["timeout_s"]
+    if base_s >= 30:
+        idle_s = min(base_s, 75.0)
+        hard_s = base_s + min(60.0, base_s * 0.5)
+    else:
+        idle_s = base_s
+        hard_s = base_s
+
+    res = _run_claude_stream(argv, cwd=hs["cwd"], log_name="harness.stderr.log", timeout_s=hard_s,
+                             stop=stop, timeout_label="Voice harness", on_event=_on_ev,
+                             env=_harness_claude_env(base_s), idle_timeout_s=idle_s,
+                             idle_timeout_msg=f"Voice harness timed out (no progress for {int(idle_s)} s)",
+                             on_wait=_on_wait)
+    if res is not None:
+        return res
+    if st["last"] and _is_silent_reply(st["last"]):
+        return {"answer": "", "silent": True, "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
+    return {"answer": _clean_spoken_text(st["last"]) or "Done.", "silent": False,
+            "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
+
+
+def _harness_openai_exec_tool(cfg, name, args, cwd, confirmed=False, stop=None):
+    """Built-in tool executor for OpenAI-compatible harness fallback."""
+    import subprocess
+    import threading
+    args = args if isinstance(args, dict) else {}
+    low = (name or "").lower()
+    if low == "inspect_logs":
+        b = collect_logs(cfg, source=str(args.get("source") or "auto"),
+                         query=str(args.get("query") or ""),
+                         since=str(args.get("since") or ""))
+        return b["text"] or "(no matching log entries)"
+    if low == "see_screen":
+        if not vision_enabled(cfg):
+            return "error: screen vision is disabled"
+        try:
+            cap = capture_screen(cfg, scope=str(args.get("scope") or "auto"))
+            q = str(args.get("question") or "Describe what is shown on screen.")
+            ans, _ = ask_vision(cfg, cap, heard=q, question_text=q, window=cap.get("window"), stop=stop)
+            return ans
+        except Problem as e:
+            return f"error: {e}"
+    if low == "shell":
+        cmd = str(args.get("command") or "").strip()
+        if not cmd:
+            return "error: empty command"
+        if (not confirmed and safety_settings(cfg)["confirm_destructive"]
+                and harness_settings(cfg)["confirm_destructive"]
+                and _matches_deletion_shell(cfg, cmd)):
+            return ("CONFIRMATION_REQUIRED: That shell command deletes files or data. "
+                    "Do not execute it yet; ask the user for explicit spoken confirmation.")
+        if stop and stop():
+            raise TalkedOn()
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-lc", cmd], cwd=cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            )
+        except OSError as e:
+            return f"error: {e}"
+        bufs = {"out": b"", "err": b""}
+
+        def _drain(stream, key):
+            try:
+                bufs[key] = stream.read()
+            except OSError:
+                pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, "out"), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, "err"), daemon=True)
+        t_out.start()
+        t_err.start()
+        deadline = time.monotonic() + 30.0
+        try:
+            while proc.poll() is None:
+                if stop and stop():
+                    raise TalkedOn()
+                if time.monotonic() >= deadline:
+                    _kill_pg(proc, wait=True, sigterm_timeout=1)
+                    return "error: command timed out after 30s"
+                time.sleep(0.05)
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            stdout = bufs["out"].decode("utf-8", errors="replace")
+            stderr = bufs["err"].decode("utf-8", errors="replace")
+            out = stdout + (("\nSTDERR:\n" + stderr) if stderr else "")
+            return f"exit={proc.returncode}\n{out.strip()}"[:8000]
+        finally:
+            _kill_pg(proc, wait=True, sigterm_timeout=1)
+            for s in (proc.stdout, proc.stderr):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+    if low == "read_file":
+        p = os.path.expanduser(str(args.get("path") or ""))
+        if not p:
+            return "error: missing path"
+        if not os.path.isabs(p):
+            p = os.path.join(cwd, p)
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            start = max(1, int(args.get("start_line") or 1))
+            end = min(len(lines), int(args.get("end_line") or (start + 199)))
+            return "".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))[:8000]
+        except OSError as e:
+            return f"error: {e}"
+    if low == "write_file":
+        p = os.path.expanduser(str(args.get("path") or ""))
+        if not p:
+            return "error: missing path"
+        if not os.path.isabs(p):
+            p = os.path.join(cwd, p)
+        try:
+            os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(str(args.get("content") or ""))
+            return f"wrote {p}"
+        except OSError as e:
+            return f"error: {e}"
+    return f"error: unknown tool {name}"
+
+
+def _parse_json_object(raw):
+    import json
+    import re
+    s = re.sub(r"<think>.*?</think>", "", str(raw or ""), flags=re.S)
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", s):
+        try:
+            obj, _ = dec.raw_decode(s, m.start())
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return None
+
+
+def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_delta=None, confirmed=False):
+    """Provider-agnostic multi-step JSON tool loop (Anthropic API, Gemini, OpenAI, OpenRouter, Local)."""
+    hs = harness_settings(cfg)
+    tool_guide = (
+        _harness_system_prompt(cfg)
+        + "\n\nTo use a tool, reply with ONLY JSON: {\"tool\": \"shell\"|\"read_file\"|\"write_file\"|\"inspect_logs\"|\"see_screen\", \"args\": {...}}.\n"
+        "- shell(command): run a bash command and read stdout/stderr.\n"
+        "- read_file(path, start_line?, end_line?): read a text file.\n"
+        "- write_file(path, content): write a file.\n"
+        "- inspect_logs(source?, query?, since?): inspect Steam/Proton, journalctl, or fogg logs.\n"
+        "- see_screen(scope?, question?): capture the focused window or screen (window|screen|all) and inspect it visually.\n"
+        "When ready to answer the user (or report a caveat, partial failure, important detail, error, or confirmation question), "
+        "reply with ONLY JSON: {\"answer\": \"plain spoken text\"}, or {\"silent\": true} when the task has a visible "
+        "on-screen result and nothing extra needs to be reported."
+    )
+    client = model_client(cfg, provider=hs["provider"], model=hs["model"], effort=hs["effort"])
+    messages = [{"role": "user", "content": user_prompt}]
+    tools_used = []
+    for step in range(hs["max_steps"]):
+        if stop and stop():
+            raise TalkedOn()
+        raw, _ = client.chat(
+            messages, system_prompt=tool_guide, json_mode=True,
+            max_tokens=800, timeout_s=min(hs["timeout_s"], 45), stop=stop,
+        )
+        obj = _parse_json_object(raw)
+        if not isinstance(obj, dict):
+            if _is_silent_reply(raw):
+                return {"answer": "", "silent": True, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+            return {"answer": _clean_spoken_text(raw) or "Done.", "silent": False, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+        if obj.get("silent") is True:
+            return {"answer": "", "silent": True, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+        if "answer" in obj:
+            raw_ans = str(obj.get("answer") or "")
+            if _is_silent_reply(raw_ans):
+                return {"answer": "", "silent": True, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+            ans_clean = _clean_spoken_text(raw_ans)
+            if on_delta and ans_clean:
+                on_delta(ans_clean)
+            return {"answer": ans_clean, "silent": False, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+        tname, targs = str(obj.get("tool") or ""), obj.get("args") or {}
+        if not tname:
+            return {"answer": _clean_spoken_text(raw) or "Done.", "silent": False, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+        prog = _format_tool_progress("Bash" if tname == "shell" else tname, targs)
+        tools_used.append(f"{tname}: {prog}")
+        if on_progress:
+            on_progress(prog)
+        out = _harness_openai_exec_tool(cfg, tname, targs, hs["cwd"], confirmed=confirmed, stop=stop)
+        messages.append({"role": "assistant", "content": raw})
+        messages.append({"role": "user", "content": f"Tool {tname} output:\n{_redact_log_text(out)}"})
+    return {"answer": "I ran out of steps before finishing. Ask me to continue if you'd like me to keep going.",
+            "session_id": "", "tools": tools_used, "num_turns": hs["max_steps"]}
+
+
+_harness_run_openai = _harness_run_tool_loop
+
+
+def harness_run(cfg, task, heard="", window=None, history="", new_session=False, stop=None,
+                on_progress=None, on_delta=None, on_reset=None, confirmed=False):
+    """Execute an open-ended computer task via the configured voice harness."""
+    hs = harness_settings(cfg)
+    t0 = time.monotonic()
+    user_prompt = _harness_user_prompt(task, heard=heard, window=window, history=history, confirmed=confirmed)
+    saved = {} if new_session else _harness_load_session(cfg)
+    resume_id = str(saved.get("session_id") or "")
+    win_before = _window_snapshot()
+    reset_cb = on_reset if on_reset is not None else getattr(on_delta, "_on_reset", None)
+    gate = _HarnessDeltaGate(on_delta, on_reset=reset_cb) if on_delta is not None else None
+    delta_cb = gate.feed if gate is not None else None
+    tool_reset_cb = gate.reset_buffered if gate is not None else None
+
+    try:
+        if hs["provider"] == "claude":
+            try:
+                res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
+                                          on_progress=on_progress, on_delta=delta_cb,
+                                          on_tool_reset=tool_reset_cb)
+            except RuntimeError:
+                if resume_id:
+                    # Saved session may have been purged or belong to another dir: retry fresh once.
+                    _harness_clear_session()
+                    if gate is not None:
+                        gate.reset_buffered()
+                    res = _harness_run_claude(cfg, user_prompt, resume_id="", stop=stop,
+                                              on_progress=on_progress, on_delta=delta_cb,
+                                              on_tool_reset=tool_reset_cb)
+                else:
+                    raise
+        else:
+            res = _harness_run_openai(cfg, user_prompt, stop=stop, on_progress=on_progress,
+                                      on_delta=delta_cb, confirmed=confirmed)
+    except TalkedOn:
+        _harness_log_append({
+            "ok": False, "interrupted": True, "task": task, "heard": heard,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        })
+        raise
+    except Exception as e:
+        _harness_log_append({
+            "ok": False, "task": task, "heard": heard,
+            "error": f"{type(e).__name__}: {e}"[:240],
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        })
+        msg = str(e)
+        raise Problem(msg if msg.startswith("Voice harness ") else f"Voice harness failed: {msg}") from None
+
+    # Safety net: if a task visibly opened/closed/focused a window and the model
+    # only replied with a generic ack like "Done.", dismiss silently anyway.
+    if (not res.get("silent") and res.get("tools") and _is_bare_ack_reply(res.get("answer"))
+            and _visible_window_changed(win_before, _window_snapshot())):
+        res = {**res, "answer": "", "silent": True}
+    elif not res.get("silent") and gate is not None:
+        gate.flush()
+
+    if res.get("session_id") and hs["session_ttl_s"] > 0:
+        _harness_save_session(res["session_id"], hs["cwd"], prev_turns=saved.get("turns") or 0)
+    _harness_log_append({
+        "ok": True,
+        "task": task,
+        "heard": heard,
+        "answer": res.get("answer", ""),
+        **({"silent": True} if res.get("silent") else {}),
+        "tools": res.get("tools", []),
+        "session_id": res.get("session_id", ""),
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+    })
+    return res
+
+
+def cmd_harness(cfg, argv):
+    """fogg harness status | reset | run [-n] [--new] TASK... | log [N]"""
+    import json
+    what = argv[0] if argv else "status"
+    rest = argv[1:]
+    if what == "status":
+        hs = harness_settings(cfg)
+        saved = _harness_load_session(cfg)
+        print(f"Voice harness: {'on' if hs['enabled'] else 'off'} "
+              f"(provider={hs['provider']}, model={hs['model']}, mode={hs['permission_mode']}, cwd={hs['cwd']})")
+        print(f"Tools: {hs['tools']}  |  confirm_destructive={hs['confirm_destructive']}  |  timeout={int(hs['timeout_s'])}s")
+        if saved.get("session_id"):
+            print(f"Active session: {saved['session_id']} (turns={saved.get('turns', 1)}, updated={saved.get('updated_str', '-')})")
+        else:
+            print("Active session: none")
+        return 0
+    if what == "reset":
+        _harness_clear_session()
+        print("Cleared saved voice harness session.")
+        return 0
+    if what == "log":
+        n = int(rest[0]) if rest and rest[0].isdigit() else 15
+        try:
+            with open(harness_log_path(), encoding="utf-8") as f:
+                lines = f.readlines()[-n:]
+        except OSError:
+            print("No voice harness runs yet.")
+            return 0
+        for raw in lines:
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            status = "OK" if e.get("ok") else f"ERR ({e.get('error', '')})"
+            tools = f" [{len(e.get('tools') or [])} tools]" if e.get("tools") else ""
+            print(f"{e.get('time')}  {status}{tools} ({e.get('duration_ms', '-')} ms)\n"
+                  f"    task: {e.get('task')}\n"
+                  + (f"    said: {e.get('answer')}\n" if e.get("answer") else ""))
+        return 0
+    if what == "run":
+        dry, new_sess, words = False, False, []
+        for a in rest:
+            if not words and a in ("-n", "--dry-run"):
+                dry = True
+            elif not words and a == "--new":
+                new_sess = True
+            else:
+                words.append(a)
+        task = " ".join(words).strip()
+        if not task:
+            print("Usage: fogg harness run [-n] [--new] TASK...", file=sys.stderr)
+            return 1
+        if dry:
+            hs = harness_settings(cfg)
+            print(f"Would run voice harness ({hs['provider']}/{hs['model']}, mode={hs['permission_mode']}): {task}")
+            return 0
+        res = harness_run(cfg, task=task, heard=task, window=focused_window(), new_session=new_sess,
+                          on_progress=lambda s: print(f"  [harness] {s}", file=sys.stderr, flush=True))
+        if res.get("answer"):
+            print(res["answer"])
+        return 0
+    print("Usage: fogg harness status|reset|run|log", file=sys.stderr)
+    return 1
+
+
+def _tray_unit_path():
+    return _unit_path(TRAY_UNIT)
+
+
+def cmd_tray(argv):
+    """fogg tray [run | start | stop | restart | status | icon [monochrome|color|toggle|status]]"""
+    what = argv[0] if argv else "run"
+    if what == "run":
+        tray_script = os.path.join(HERE, "ui", "tray.py")
+        if not os.path.isfile(tray_script):
+            raise Problem(f"Tray script missing: {tray_script}")
+        os.execv(sys.executable, [sys.executable, tray_script, *argv[1:]])
+    if what == "icon":
+        cfg = load_config()
+        res = tray_icon_run(cfg, style=(argv[1] if len(argv) > 1 else "status"))
+        print(res.get("answer") or "")
+        return 0
+    if what in ("start", "restart"):
+        _install_and_start_unit(
+            TRAY_UNIT, _tray_unit_path(), "fogg tray: persistent top-bar icon and menu",
+            f"{os.path.join(HERE, 'fogg')} tray run", restart=(what == "restart"), err_label="tray service",
+        )
+        print(f"Tray service {'started' if what == 'start' else 'restarted'} ({TRAY_UNIT}).")
+        return 0
+    if what == "stop":
+        _systemctl("disable", "--now", TRAY_UNIT)
+        print("Tray service stopped.")
+        return 0
+    if what == "status":
+        print(f"Tray: {_systemctl('is-active', TRAY_UNIT).stdout.strip() or 'inactive'} "
+              f"({_systemctl('is-enabled', TRAY_UNIT).stdout.strip() or 'disabled'})")
+        return 0
+    print("Usage: fogg tray [run|start|stop|restart|status|icon [monochrome|color|toggle|status]]", file=sys.stderr)
+    return 1
+
+
+def cmd_settings(argv):
+    """fogg settings [--page NAME]: open the graphical fogg settings window."""
+    settings_script = os.path.join(HERE, "ui", "settings.py")
+    if not os.path.isfile(settings_script):
+        raise Problem(f"Settings UI missing: {settings_script}")
+    os.execv(sys.executable, [sys.executable, settings_script, *argv])
+
+
+def onboarding_state_path():
+    return os.path.join(STATE_DIR, "onboarding.json")
+
+
+def onboarding_completed():
+    data = _read_json(onboarding_state_path(), default={})
+    return bool(isinstance(data, dict) and data.get("completed"))
+
+
+def mark_onboarding_completed(summary=None):
+    payload = {"completed": True, "completed_at": time.strftime("%Y-%m-%d %H:%M:%S"), "version": 1}
+    if isinstance(summary, dict):
+        payload.update(summary)
+    _write_json_atomic(onboarding_state_path(), payload, indent=2)
+    return payload
+
+
+def reset_onboarding():
+    try:
+        os.unlink(onboarding_state_path())
+    except OSError:
+        pass
+
+
+def system_readiness(cfg):
+    """Collect a structured readiness snapshot for onboarding & diagnostics."""
+    import shutil
+    ss, vs, sp, vb, sf = (
+        subtitles_settings(cfg), voice_settings(cfg), speech_settings(cfg),
+        vocabulary_settings(cfg), safety_settings(cfg),
+    )
+    stt_ep = subtitles_endpoint(cfg)
+    voice_info = voice_health(cfg, timeout=1.0) if vs["url"] else None
+    return {
+        "config_path": user_config_path(create=False),
+        "onboarding_completed": onboarding_completed(),
+        "voxtype": voxtype_state() or "",
+        "wtype": bool(shutil.which("wtype")),
+        "grim": bool(shutil.which("grim")),
+        "whisper_server": bool(shutil.which("whisper-server")),
+        "whisper_model_exists": os.path.exists(ss["model"]),
+        "overlay": overlay_send({"state": "ping"}),
+        "tray_active": _svc_active(TRAY_UNIT),
+        "wake_active": _svc_active(WAKE_UNIT),
+        "stt_ready": bool(stt_ep),
+        "stt_url": stt_ep[0] if stt_ep else ss["url"],
+        "voice_ready": bool(voice_info and voice_info.get("ready")),
+        "voice_backend": (voice_info or {}).get("backend") or vs["backend"],
+        "aec_available": aec_device() == AEC_SOURCE,
+        "provider": provider_of(cfg),
+        "model": provider_default_model(cfg),
+        "model_label": model_client(cfg).describe(),
+        "model_key_status": provider_key_status(cfg, provider_of(cfg)),
+        "claude_installed": bool(shutil.which(claude_command(cfg)[0])),
+        "stream_stt": sp["stream"],
+        "stream_replies": sp["stream_replies"],
+        "vocab_words": len(vb["words"]),
+        "vocab_replacements": len(vb["replacements"]),
+        "vocab_apps": len(_vocab_app_names(cfg, limit=100)) if vb["include_apps"] else 0,
+        "confirm_destructive": sf["confirm_destructive"],
+        "t3_code": t3_code_status(cfg),
+    }
+
+
+def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
+    """Interactive terminal fallback for first-run setup when GUI is unavailable or --cli is passed."""
+    def ask(prompt, default=""):
+        suffix = f" [{default}]" if default != "" else ""
+        try:
+            ans = input_fn(f"{prompt}{suffix}: ").strip()
+        except EOFError:
+            ans = ""
+        return ans if ans else default
+
+    def ask_yn(prompt, default=True):
+        d = "Y/n" if default else "y/N"
+        ans = ask(prompt, d).lower()
+        if ans in ("y", "yes", "true", "1", "y/n"):
+            return True
+        if ans in ("n", "no", "false", "0"):
+            return False
+        return default
+
+    output_fn("\n=== fogg First-Run Setup ===\n")
+    updates = {}
+    cur_prov = provider_of(cfg)
+    prov_choices = " / ".join(_providers().PROVIDER_ORDER)
+    raw_prov = ask(f"Model provider ({prov_choices})", cur_prov).lower()
+    prov = normalize_provider(raw_prov, default=cur_prov)
+    updates[("model", "provider")] = prov
+    if prov == "claude":
+        cur_m = str(get_setting(cfg, "model.claude", "model", "opus"))
+        updates[("model.claude", "model")] = ask("Claude model (opus / sonnet / haiku)", cur_m)
+    else:
+        ps = provider_settings(cfg, prov)
+        spec = provider_spec(prov)
+        if prov in ("openai", "local"):
+            updates[(f"model.{prov}", "endpoint")] = ask(f"{spec['label']} endpoint URL", ps["endpoint"])
+        updates[(f"model.{prov}", "model")] = ask(f"{spec['label']} model", ps["model"])
+        ks = provider_key_status(cfg, prov)
+        if spec["needs_api_key"] or prov == "local":
+            hint = f"keep existing ({ks['source']})" if ks["configured"] else ("optional" if not spec["needs_api_key"] else f"or set {ks['env_var']}")
+            new_key = ask(f"{spec['label']} API key ({hint})", "")
+            if new_key:
+                set_provider_api_key(prov, new_key)
+
+    updates[("voice", "enabled")] = ask_yn("Speak replies aloud?", voice_enabled(cfg))
+    updates[("speech", "stream")] = ask_yn("Enable fast streaming speech recognition?", speech_settings(cfg)["stream"])
+    updates[("speech", "stream_replies")] = ask_yn("Stream replies live as they generate?", speech_settings(cfg)["stream_replies"])
+    updates[("subtitles", "enabled")] = ask_yn("Show live subtitles while speaking?", subtitles_enabled(cfg))
+
+    vb = vocabulary_settings(cfg)
+    raw_words = ask("Custom vocabulary words (comma-separated names/projects/apps)", ", ".join(vb["words"]))
+    updates[("vocabulary", "enabled")] = True
+    updates[("vocabulary", "include_apps")] = ask_yn("Include installed desktop app names in vocabulary?", vb["include_apps"])
+    updates[("vocabulary", "words")] = [p.strip() for p in raw_words.split(",") if p.strip()]
+
+    sf = safety_settings(cfg)
+    updates[("safety", "confirm_destructive")] = ask_yn(
+        "Require spoken 'yes' confirmation before destructive/risky commands?", sf["confirm_destructive"]
+    )
+    updates[("harness", "confirm_destructive")] = updates[("safety", "confirm_destructive")]
+
+    update_config(updates)
+    mark_onboarding_completed({"mode": "cli"})
+    output_fn(f"\nSaved settings to {user_config_path(create=False)}.")
+    t3s = t3_code_status(cfg)
+    if t3s["installed"]:
+        fb_note = f" (terminal fallback: {t3s['fallback_terminal']})" if t3s["fallback_ready"] else ""
+        output_fn(f"Companion: T3 Code detected — ready for background voice self-upgrades{fb_note}.")
+    else:
+        fb_desc = t3s["fallback_terminal"] + (f" + {t3s['fallback_agent']}" if t3s["fallback_agent"] else "") if t3s["fallback_ready"] else "a terminal"
+        output_fn(
+            f"Recommended companion: T3 Code ({t3s['url']}) — pairs with fogg for background voice "
+            f"self-upgrades in organized threads. Install with `{t3s['install_hint']}` "
+            f"(otherwise upgrades fall back to {fb_desc})."
+        )
+    output_fn("Run `fogg settings` anytime to fine-tune, or `fogg check` to verify services.")
+    return 0
+
+
+def _onboarding_wizard_mod():
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from ui import onboarding_wizard as mod
+    return mod
+
+
+def setup_wizard_ipc():
+    return _onboarding_wizard_mod().WizardIPC(RUN)
+
+
+def _match_live_wizard_fast_path(cfg, heard, window=None):
+    """If the Setup Wizard window is alive, fast-match concise wizard voice commands."""
+    try:
+        ipc = setup_wizard_ipc()
+        if not ipc.is_alive():
+            return None
+        st = ipc.read_state() or {}
+        wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
+        cls = str((window or {}).get("class") or "").strip().lower()
+        wizard_focused = (cls == "dev.fogg.setup") if window else True
+        return _onboarding_wizard_mod().match_wizard_command(
+            heard,
+            wake_words,
+            allow_yes_for_wake=bool(st.get("offering_wake")),
+            wizard_focused=wizard_focused,
+            current_check=str(st.get("pending_check") or ""),
+        )
+    except Exception:
+        return None
+
+
+def setup_wizard_run(cfg, command="", target="", dry=False, source="voice", window=None):
+    """Launch or voice-control fogg's Setup Wizard."""
+    cmd = str(command or "open").strip().lower()
+    tgt = str(target or "").strip()
+    ipc = setup_wizard_ipc()
+    alive = ipc.is_alive()
+
+    if not alive:
+        if cmd in ("open", "goto"):
+            argv = [os.path.join(HERE, "fogg"), "setup"]
+            if tgt:
+                argv.append(tgt)
+            if dry:
+                return _act(f"Would launch Setup Wizard ({tgt or 'welcome'})")
+            spawn(argv)
+            return _act("Setup Wizard" + (f" · {tgt}" if tgt else ""))
+        return _ans("The setup wizard isn't open. Say 'open setup wizard'.")
+
+    if dry:
+        return _act(f"Would send '{cmd}' to Setup Wizard")
+    ipc.append_command(cmd, tgt, source=source)
+    return _act(f"Setup Wizard · {cmd}" + (f" ({tgt})" if tgt else ""))
+
+
+def cmd_setup(cfg, argv):
+    """fogg setup [STEP] [--cli] [--reset] [--status] | cmd CMD [TARGET]:
+    launch or control fogg's voice-guided Setup Wizard."""
+    if argv and argv[0] == "cmd":
+        if len(argv) < 2:
+            print("Usage: fogg setup cmd <command> [target...]", file=sys.stderr)
+            return 1
+        cmd = argv[1].strip().lower()
+        tgt = " ".join(argv[2:]).strip()
+        res = setup_wizard_run(cfg, command=cmd, target=tgt, dry=False, source="cli")
+        if res.get("answer"):
+            print(res["answer"])
+        elif res.get("label"):
+            print(res["label"])
+        return 0
+    if "--status" in argv:
+        done = onboarding_completed()
+        ipc = setup_wizard_ipc()
+        live = "running" if ipc.is_alive() else "closed"
+        print(f"Onboarding: {'completed' if done else 'pending'} ({onboarding_state_path()}) · wizard {live}")
+        return 0
+    if "--reset" in argv:
+        reset_onboarding()
+        for fname in ("setup_progress.json", "first_light.json"):
+            try:
+                os.unlink(os.path.join(STATE_DIR, fname))
+            except OSError:
+                pass
+        if len(argv) == 1:
+            print("Reset onboarding state. Run `fogg setup` to launch the wizard again.")
+            return 0
+    want_cli = "--cli" in argv or (not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"))
+    if not want_cli:
+        onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
+        if os.path.isfile(onboarding_script):
+            try:
+                import gi
+                gi.require_version("Gtk", "4.0")
+                gi.require_version("Adw", "1")
+                os.execv(sys.executable, [sys.executable, onboarding_script, *argv])
+            except Exception:
+                pass
+    return run_onboarding_cli(cfg)
+
+
+def cmd_vocab(cfg, argv):
+    """fogg vocab [list | add WORD... | remove WORD... | replace MISHEARD CANONICAL | unreplace MISHEARD | test TEXT...]"""
+    what, rest = (argv[0], argv[1:]) if argv else ("list", [])
+    vs = vocabulary_settings(cfg)
+    if what == "list":
+        apps = _vocab_app_names(cfg, limit=25) if vs["include_apps"] else []
+        print(f"Custom vocabulary: {'on' if vs['enabled'] else 'off'} (include_apps={'on' if vs['include_apps'] else 'off'})")
+        print("Words:", ", ".join(vs["words"]) if vs["words"] else "(none)")
+        if vs["replacements"]:
+            print("Replacements:\n" + "\n".join(f"  {k!r} -> {v!r}" for k, v in sorted(vs["replacements"].items())))
+        else:
+            print("Replacements: (none)")
+        if apps:
+            print(f"Auto-included apps ({len(apps)}): {', '.join(apps[:12])}" + ("…" if len(apps) > 12 else ""))
+        print(f"Effective STT hint: {build_stt_hint(cfg, subtitles_settings(cfg)['hint'])!r}")
+        return 0
+    if what == "add" and rest:
+        words, seen, added = list(vs["words"]), {w.lower() for w in vs["words"]}, []
+        for s in _as_str_list(",".join(rest)):
+            if s.lower() not in seen:
+                seen.add(s.lower())
+                words.append(s)
+                added.append(s)
+        apply_setting("vocabulary", "words", words)
+        print("Added:", ", ".join(added) if added else "(already present)")
+        return 0
+    if what == "remove" and rest:
+        drop = set(_as_str_list(",".join(rest), lower=True))
+        words = [w for w in vs["words"] if w.lower() not in drop]
+        apply_setting("vocabulary", "words", words)
+        print(f"Vocabulary now has {len(words)} words.")
+        return 0
+    if what == "replace" and len(rest) >= 2:
+        src, dst = rest[0].strip(), " ".join(rest[1:]).strip()
+        reps = {**vs["replacements"], src: dst}
+        apply_setting("vocabulary", "replacements", reps)
+        print(f"Replacement saved: {src!r} -> {dst!r}")
+        return 0
+    if what == "unreplace" and rest:
+        target_low = " ".join(rest).strip().lower()
+        reps = {k: v for k, v in vs["replacements"].items() if k.lower() != target_low}
+        apply_setting("vocabulary", "replacements", reps)
+        print(f"Replacements now has {len(reps)} entries.")
+        return 0
+    if what == "test" and rest:
+        sample = " ".join(rest).strip()
+        print(f"Input:  {sample}\nOutput: {apply_vocabulary(cfg, sample)}")
+        return 0
+    print("Usage: fogg vocab [list|add|remove|replace|unreplace|test]", file=sys.stderr)
+    return 1
+
+
+def _split_setting_key(spec):
+    if "." not in spec:
+        raise Problem(f"Expected SECTION.KEY (e.g. voice.speed), got: {spec!r}")
+    section, key = spec.rsplit(".", 1)
+    if not section or not key:
+        raise Problem(f"Expected SECTION.KEY (e.g. voice.speed), got: {spec!r}")
+    return section, key
+
+
+def cmd_config(cfg, argv):
+    """fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | reset"""
+    import json
+    what = argv[0] if argv else "path"
+    if what == "path":
+        print(user_config_path(create=False))
+        return 0
+    if what == "reset":
+        info = reset_config()
+        bak = f" (backup: {info['backup']})" if info.get("backup") else ""
+        print(f"Reset {info['path']} to defaults{bak}")
+        return 0
+    if what == "get" and len(argv) >= 2:
+        section, key = _split_setting_key(argv[1])
+        val = get_setting(cfg, section, key)
+        if val is None:
+            return 1
+        if isinstance(val, (dict, list, bool)):
+            print(json.dumps(val, ensure_ascii=False))
+        else:
+            print(val)
+        return 0
+    if what == "set" and len(argv) >= 3:
+        section, key = _split_setting_key(argv[1])
+        raw = " ".join(argv[2:])
+        if (section, key) not in SETTING_RULES:
+            # Allow basic JSON-like literals for untyped keys; fall back to string.
+            low = raw.strip().lower()
+            if low in ("true", "false"):
+                val = low == "true"
+            else:
+                try:
+                    val = json.loads(raw)
+                except Exception:
+                    val = raw
+        else:
+            val = raw
+        applied = apply_setting(section, key, val)
+        print(f"{section}.{key} = {_toml_format_value(applied)}")
+        return 0
+    print("Usage: fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | reset", file=sys.stderr)
+    return 1
+
+
+def cmd_model(cfg, argv):
+    """fogg model [status | list | use PROVIDER [MODEL] | key status|set|clear [PROVIDER] | test]"""
+    import getpass
+    p = _providers()
+    what = (argv[0].lower() if argv else "status")
+    rest = argv[1:]
+    if what in ("-h", "--help", "help"):
+        print("Usage: fogg model [status | list | use PROVIDER [MODEL] | key status [PROVIDER] | key set PROVIDER [KEY] | key clear PROVIDER | test]")
+        return 0
+    if what == "status":
+        client = model_client(cfg)
+        ps = provider_settings(cfg, client.provider)
+        ks = provider_key_status(cfg, client.provider)
+        print(f"Active model: {client.describe()}")
+        print(f"Provider:     {client.provider}  |  model: {client.model}  |  timeout: {int(ps['timeout_s'])}s")
+        if provider_spec(client.provider)["supports_endpoint"]:
+            print(f"Endpoint:     {ps['endpoint']}")
+        if ks["configured"]:
+            print(f"API key:      configured ({ks['source']}, {ks['masked']})")
+        elif ks["needs_key"]:
+            print(f"API key:      NOT SET (run `fogg model key set {client.provider}` or export {ks['env_var']})")
+        else:
+            print("API key:      not required")
+        return 0
+    if what == "list":
+        active = provider_of(cfg)
+        for pid in p.PROVIDER_ORDER:
+            spec = p.PROVIDERS[pid]
+            ps = provider_settings(cfg, pid)
+            ks = provider_key_status(cfg, pid)
+            mark = "*" if pid == active else " "
+            key_info = (f"key: {ks['source']}" if ks["configured"]
+                        else ("key: missing" if ks["needs_key"] else "no key needed"))
+            presets = ", ".join(m for _, m in spec["presets"][:4])
+            print(f"{mark} {pid:11} {spec['label']:26} model={ps['model']} ({key_info})")
+            print(f"              presets: {presets}")
+        return 0
+    if what == "use":
+        if not rest:
+            print(f"Usage: fogg model use <{'|'.join(p.PROVIDER_ORDER)}> [MODEL]", file=sys.stderr)
+            return 1
+        raw_p = rest[0].strip().lower()
+        prov = p.PROVIDER_ALIASES.get(raw_p, raw_p)
+        if prov not in p.PROVIDERS:
+            raise Problem(f"Unknown provider {rest[0]!r}. Choose one of: {', '.join(p.PROVIDER_ORDER)}")
+        updates = {("model", "provider"): prov}
+        if len(rest) >= 2 and rest[1].strip():
+            updates[(f"model.{prov}", "model")] = rest[1].strip()
+        update_config(updates)
+        new_cfg = load_config()
+        print(f"Switched model to {model_client(new_cfg).describe()}.")
+        ks = provider_key_status(new_cfg, prov)
+        if ks["needs_key"] and not ks["configured"]:
+            print(f"Note: no API key found yet. Run `fogg model key set {prov}` or open `fogg settings --page model`.")
+        return 0
+    if what == "key":
+        sub = rest[0].lower() if rest else "status"
+        if sub == "status":
+            targets = [normalize_provider(rest[1])] if len(rest) >= 2 else [pid for pid in p.PROVIDER_ORDER if pid != "claude"]
+            for pid in targets:
+                ks = provider_key_status(cfg, pid)
+                state = f"configured ({ks['source']}, {ks['masked']})" if ks["configured"] else ("not set" if ks["needs_key"] else "optional (not set)")
+                print(f"{pid:11} {state}")
+            return 0
+        if sub == "set":
+            if len(rest) < 2:
+                print("Usage: fogg model key set PROVIDER [KEY]", file=sys.stderr)
+                return 1
+            raw_p = rest[1].strip().lower()
+            prov = p.PROVIDER_ALIASES.get(raw_p, raw_p)
+            if prov not in p.PROVIDERS or prov == "claude":
+                raise Problem(f"Provider {rest[1]!r} does not use an API key.")
+            key_val = rest[2].strip() if len(rest) >= 3 else getpass.getpass(f"Enter API key for {p.PROVIDERS[prov]['label']}: ").strip()
+            if not key_val:
+                raise Problem("Empty API key; use `fogg model key clear` to remove a saved key.")
+            fp = set_provider_api_key(prov, key_val)
+            print(f"Saved {p.PROVIDERS[prov]['label']} API key to {fp} ({p.mask_api_key(key_val)}).")
+            return 0
+        if sub == "clear":
+            if len(rest) < 2:
+                print("Usage: fogg model key clear PROVIDER", file=sys.stderr)
+                return 1
+            raw_p = rest[1].strip().lower()
+            prov = p.PROVIDER_ALIASES.get(raw_p, raw_p)
+            if prov not in p.PROVIDERS:
+                raise Problem(f"Unknown provider: {rest[1]!r}")
+            set_provider_api_key(prov, "")
+            print(f"Cleared saved API key for {p.PROVIDERS[prov]['label']}.")
+            return 0
+        print("Usage: fogg model key status|set|clear [PROVIDER]", file=sys.stderr)
+        return 1
+    if what == "test":
+        routes = routes_of(cfg)
+        client = model_client(cfg)
+        calls, facts = decide(cfg, routes, "hello", {}, ready_brain(cfg, routes, 1.0))
+        if facts.get("model_error"):
+            print(f"FAIL {client.describe()}: {facts['model_error']}", file=sys.stderr)
+            return 1
+        if facts.get("fallback"):
+            print(f"FAIL {client.describe()}: unusable reply {facts.get('model_said', '')!r}", file=sys.stderr)
+            return 1
+        print(f"OK {client.describe()} answered in {facts['model_ms']} ms -> {calls[0][0]}")
+        return 0
+    print("Usage: fogg model [status|list|use|key|test]", file=sys.stderr)
+    return 1
+
+
+# ------------------------------------------------------------ bug reports --
+
+BUG_REPORT_REPO_URL = "https://github.com/sunsakis/fogg"
+
+
+def bug_reports_path():
+    return os.path.join(STATE_DIR, "bugs.jsonl")
+
+
+def last_bug_path():
+    return os.path.join(STATE_DIR, "last_bug.json")
+
+
+def _bug_repo_url():
+    """Return fogg's GitHub HTTPS URL from git remote origin, falling back to default."""
+    import re
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-C", HERE, "remote", "get-url", "origin"],
+                           capture_output=True, text=True, timeout=2)
+        raw = (r.stdout or "").strip()
+        if raw:
+            m = re.match(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", raw)
+            if m:
+                return f"https://github.com/{m.group(1)}"
+            if raw.startswith(("https://github.com/", "http://github.com/")):
+                return raw[:-4] if raw.endswith(".git") else raw
+    except Exception:
+        pass
+    return BUG_REPORT_REPO_URL
+
+
+def _bug_git_commit():
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=2)
+        if r.returncode == 0:
+            return (r.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _bug_recent_logs(limit=5):
+    """Compact, redacted tail of recent fogg events for bug diagnostics."""
+    import json
+    rows = []
+    try:
+        with open(LOG, encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-max(1, int(limit)):]
+    except OSError:
+        return rows
+    for line in tail:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        routes = [str(x.get("route") or "") for x in (d.get("did") or []) if isinstance(x, dict)]
+        err = str(d.get("error") or "") or next(
+            (str(x.get("error") or "") for x in (d.get("did") or []) if isinstance(x, dict) and x.get("error")),
+            "",
+        )
+        rows.append({
+            "time": str(d.get("time") or ""),
+            "routes": [r for r in routes if r],
+            **({"error": _redact_log_text(err)[:180]} if err else {}),
+        })
+    return rows
+
+
+def record_bug_report(cfg, *, kind="bug", error="", error_type="", heard="", window=None,
+                      route="", traceback_text="", extra=None):
+    """Persist a redacted crash, timeout, or error report for easy voice/UI submission."""
+    k = str(kind or "bug").strip().lower()
+    if k not in ("bug", "timeout", "error"):
+        k = "bug"
+    clean_err = _redact_log_text(str(error or "").strip())[:600]
+    clean_tb = _redact_log_text(str(traceback_text or "").strip())[:4000]
+    clean_heard = _redact_log_text(str(heard or "").strip())[:240]
+    first_line = (clean_err.splitlines() or [error_type or "Unknown error"])[0][:120]
+    prefix = "Timeout" if k == "timeout" else ("Crash" if k == "bug" else "Error")
+    summary = f"{prefix}: {first_line}" if not first_line.lower().startswith(prefix.lower()) else first_line
+
+    prov, mod = "", ""
+    try:
+        if isinstance(cfg, dict) and cfg:
+            prov = provider_of(cfg)
+            mod = provider_default_model(cfg, prov)
+    except Exception:
+        pass
+    win = window if isinstance(window, dict) else {}
+    report = {
+        "id": f"bug-{now_ms()}",
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "kind": k,
+        "summary": summary,
+        "error_type": str(error_type or "").strip(),
+        "error": clean_err,
+        "traceback": clean_tb,
+        "heard": clean_heard,
+        "window": {k2: str(win.get(k2) or "")[:120] for k2 in ("class", "title") if win.get(k2)},
+        "route": str(route or "").strip(),
+        "status": "open",
+        "context": {
+            "provider": prov,
+            "model": mod,
+            "python": sys.version.split()[0],
+            "commit": _bug_git_commit(),
+            "recent_logs": _bug_recent_logs(5),
+        },
+    }
+    if isinstance(extra, dict) and extra:
+        report["extra"] = extra
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        _append_jsonl(bug_reports_path(), report)
+        _write_json_atomic(last_bug_path(), report, mode=0o600, indent=2)
+    except OSError:
+        pass
+    return report
+
+
+def load_bug_reports(limit=20):
+    """Return recent saved bug reports, newest first."""
+    import json
+    items = []
+    try:
+        with open(bug_reports_path(), encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()[-max(1, int(limit) * 2):]
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("id"):
+            items.append(d)
+    last = _read_json(last_bug_path(), default=None)
+    if isinstance(last, dict) and last.get("id"):
+        if not any(x.get("id") == last["id"] for x in items):
+            items.append(last)
+        else:
+            items = [last if x.get("id") == last["id"] else x for x in items]
+    items.reverse()
+    return items[:max(1, int(limit))]
+
+
+def latest_bug_report(only_open=False):
+    """Return the most recent saved bug report (or None)."""
+    last = _read_json(last_bug_path(), default=None)
+    if isinstance(last, dict) and last.get("id"):
+        if not only_open or last.get("status", "open") != "reported":
+            return last
+    for item in load_bug_reports(limit=10):
+        if not only_open or item.get("status", "open") != "reported":
+            return item
+    return None
+
+
+def find_bug_report(bug_id=""):
+    """Look up a specific bug report by ID, falling back to the latest report."""
+    bid = str(bug_id or "").strip()
+    if bid:
+        for item in load_bug_reports(limit=50):
+            if str(item.get("id") or "") == bid:
+                return item
+    return latest_bug_report()
+
+
+def mark_bug_reported(bug_id, via=""):
+    """Mark a saved bug report as reported so tray/UI reflects it."""
+    import json
+    bid = str(bug_id or "").strip()
+    if not bid:
+        return False
+    updated = False
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    last = _read_json(last_bug_path(), default=None)
+    if isinstance(last, dict) and str(last.get("id") or "") == bid:
+        last["status"] = "reported"
+        last["reported_via"] = str(via or "").strip()
+        last["reported_at"] = now_str
+        try:
+            _write_json_atomic(last_bug_path(), last, mode=0o600, indent=2)
+            updated = True
+        except OSError:
+            pass
+    bp = bug_reports_path()
+    try:
+        with open(bp, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return updated
+    out_lines = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and str(d.get("id") or "") == bid:
+            d["status"] = "reported"
+            d["reported_via"] = str(via or "").strip()
+            d["reported_at"] = now_str
+            updated = True
+        out_lines.append(json.dumps(d, ensure_ascii=False) + "\n")
+    try:
+        tmp = f"{bp}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(out_lines)
+        os.replace(tmp, bp)
+    except OSError:
+        pass
+    return updated
+
+
+def clear_bug_reports():
+    for p in (bug_reports_path(), last_bug_path()):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def format_bug_report_markdown(report=None, *, notes="", summary_override="", include_diagnostics=True):
+    """Build a clean, redacted Markdown bug report for GitHub, clipboard, or T3 Code."""
+    rep = report if isinstance(report, dict) else {}
+    summary = _redact_log_text(str(summary_override or rep.get("summary") or "Bug report").strip())
+    clean_notes = _redact_log_text(str(notes or "").strip())
+    parts = [f"## {summary}"]
+    if clean_notes:
+        parts.append(f"### What happened\n{clean_notes}")
+    if rep:
+        details = []
+        if rep.get("time"):
+            details.append(f"- **Time:** {rep['time']}")
+        if rep.get("kind"):
+            details.append(f"- **Kind:** {rep['kind']}")
+        if rep.get("route"):
+            details.append(f"- **Route:** `{rep['route']}`")
+        if rep.get("heard"):
+            details.append(f"- **Spoken input:** `{rep['heard']}`")
+        if rep.get("error_type") or rep.get("error"):
+            err_line = rep.get("error") or rep.get("error_type")
+            details.append(f"- **Error:** `{err_line}`")
+        if details:
+            parts.append("### Details\n" + "\n".join(details))
+    if include_diagnostics and rep:
+        tb = str(rep.get("traceback") or "").strip()
+        if tb:
+            parts.append(f"### Traceback\n```text\n{tb}\n```")
+        ctx = rep.get("context") if isinstance(rep.get("context"), dict) else {}
+        env_lines = []
+        if ctx.get("provider") or ctx.get("model"):
+            env_lines.append(f"- **Model:** `{ctx.get('provider', '')}` / `{ctx.get('model', '')}`")
+        if ctx.get("commit"):
+            env_lines.append(f"- **fogg commit:** `{ctx['commit']}`")
+        if ctx.get("python"):
+            env_lines.append(f"- **Python:** `{ctx['python']}`")
+        win = rep.get("window") if isinstance(rep.get("window"), dict) else {}
+        if win.get("class") or win.get("title"):
+            env_lines.append(f"- **Focused window:** `{win.get('class', '')}` | `{win.get('title', '')}`")
+        if env_lines:
+            parts.append("### Environment\n" + "\n".join(env_lines))
+        rlogs = ctx.get("recent_logs") or []
+        if rlogs:
+            log_lines = [
+                f"- `{r.get('time', '')}` routes={r.get('routes', [])}"
+                + (f" error=`{r['error']}`" if r.get("error") else "")
+                for r in rlogs if isinstance(r, dict)
+            ]
+            if log_lines:
+                parts.append("### Recent fogg events\n" + "\n".join(log_lines))
+    return "\n\n".join(parts).strip() + "\n"
+
+
+def build_github_issue_url(report=None, *, notes="", summary_override="", include_diagnostics=True, repo_url=None):
+    """Build a browser-safe pre-filled GitHub new-issue URL for a bug report."""
+    import urllib.parse
+    rep = report if isinstance(report, dict) else {}
+    base = (repo_url or _bug_repo_url()).rstrip("/")
+    title = _redact_log_text(str(summary_override or rep.get("summary") or "Bug report from fogg").strip())[:120]
+    body = format_bug_report_markdown(
+        rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
+    )
+    if len(body) > 4800:
+        body = body[:4760].rstrip() + "\n\n*(truncated for URL length)*\n"
+    qs = urllib.parse.urlencode({"title": title, "body": body})
+    return f"{base}/issues/new?{qs}"
+
+
+def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include_diagnostics=True):
+    """Send a captured (or manual) bug report directly to T3 Code via evolve_enqueue."""
+    rep = report if isinstance(report, dict) else {}
+    md = format_bug_report_markdown(
+        rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
+    )
+    summary = str(summary_override or rep.get("summary") or "Investigate fogg bug").strip()
+    short = summary.replace("Crash: ", "").replace("Timeout: ", "").replace("Error: ", "").strip()[:42]
+    req = (
+        f"Investigate and fix this fogg bug report, add a regression test, and verify the fix:\n\n{md}"
+    )
+    pfile = evolve_enqueue(
+        cfg,
+        request=req,
+        heard=str(notes or rep.get("heard") or summary),
+        window=rep.get("window") if isinstance(rep.get("window"), dict) else {},
+        new_thread=True,
+        title=f"fogg · Fix: {short or 'bug'}",
+        is_bug_report=True,
+    )
+    if rep.get("id"):
+        mark_bug_reported(rep["id"], via="t3")
+    return pfile
+
+
+def open_bug_report_ui(bug_id=""):
+    """Launch fogg's graphical Bug Report window in the background."""
+    script = os.path.join(HERE, "ui", "bug_report.py")
+    if not os.path.isfile(script):
+        raise Problem(f"Bug Report UI missing: {script}")
+    argv = [sys.executable, script]
+    if bug_id:
+        argv += ["--bug", str(bug_id)]
+    spawn(argv, "bug_report.log")
+    return argv
+
+
+def _bug_report_route_spec():
+    return {
+        "name": "bug_report",
+        "action": "bug_report",
+        "args": {
+            "op": {"optional": True},
+            "notes": {"optional": True},
+            "target": {"optional": True},
+            "bug_id": {"optional": True},
+        },
+    }
+
+
+def _classify_bug_offer_reply(text, wake_words=None):
+    """Extra natural voice replies after fogg asks 'Want to report it?'."""
+    import re
+    raw = str(text or "").strip()
+    if not raw:
+        return "other"
+    if wake_words:
+        _, rest = split_wake(raw, wake_pattern(wake_words))
+        if rest:
+            raw = rest
+    s = " ".join(re.sub(r"[^\w\s']", " ", raw.lower()).split()).strip("'")
+    if not s:
+        return "other"
+    if re.search(r"\b(t3|t3 code|fix it|fix that|send to t3|send it to t3)\b", s):
+        return "t3"
+    if re.search(r"\b(report|report it|report that|open it|open bug|file it|bug report|submit)\b", s):
+        return "yes"
+    if re.search(r"\b(skip|ignore|forget it|never mind|leave it|dismiss|not now)\b", s):
+        return "no"
+    return "other"
+
+
+def _classify_reportable_failure(failed_msg, *, route_name="", is_crash=False):
+    """Return (kind, spoken_offer) when a failure should speak gracefully & offer bug reporting."""
+    if is_crash:
+        return ("bug", "Sorry, I hit a bug. Want to report it?")
+    low = str(failed_msg or "").strip().lower()
+    if not low:
+        return (None, "")
+    if "timed out" in low or "took too long" in low:
+        return ("timeout", "That timed out before I could finish. Want to report it?")
+    if route_name == "harness" and "disabled" not in low:
+        return ("error", "Sorry, something went wrong with that command. Want to report it?")
+    return (None, "")
+
+
+def _deliver_failure_gracefully(cfg, event, report, spoken_msg, *, said_line=None, by_voice=False):
+    """Speak a friendly crash/timeout explanation, arm spoken 'yes' confirmation, and show Report button."""
+    bid = str((report or {}).get("id") or "")
+    try:
+        saved = save_pending_confirmation(
+            cfg,
+            [("bug_report", {"op": "open", "bug_id": bid})],
+            str(event.get("heard") or ""),
+            event.get("window") if isinstance(event.get("window"), dict) else {},
+            {"prompt": spoken_msg, "summary": (report or {}).get("summary", "bug"), "reason": "bug_report"},
+        )
+        timeout_s = int(saved.get("timeout_s") or safety_settings(cfg)["confirm_timeout_s"])
+    except Exception:
+        timeout_s = 30
+    event.update(
+        bug_report_id=bid,
+        bug_report_offer=True,
+        bug_report_prompt=spoken_msg,
+        confirmation_pending=True,
+        confirm_timeout_s=timeout_s,
+    )
+    hold_ms = max(timeout_s * 1000, reading_ms(cfg, spoken_msg))
+    try:
+        _deliver_answer(cfg, event, spoken_msg, said_line, hold_ms=hold_ms,
+                        confirm=True, by_voice=by_voice, bug_id=bid)
+    except Exception:
+        try:
+            overlay("error", text=spoken_msg, heard=said_line, hold=4500, bug_id=bid or None)
+        except Exception:
+            pass
+
+
+def _recover_from_crash(cfg, exc, *, heard="", window=None, route="", by_voice=False, facts=None):
+    """Catch an unhandled runtime exception cleanly without crashing fogg."""
+    import traceback
+    err_str = f"{type(exc).__name__}: {exc}"
+    tb_txt = traceback.format_exc()
+    report = record_bug_report(
+        cfg, kind="bug", error=err_str, error_type=type(exc).__name__,
+        heard=heard, window=window, route=route, traceback_text=tb_txt,
+    )
+    event = {
+        "heard": heard,
+        "window": window if isinstance(window, dict) else {},
+        "did": [{"route": route or "error", "error": err_str}],
+        "error": err_str,
+        **(facts or {}),
+    }
+    _deliver_failure_gracefully(
+        cfg, event, report, "Sorry, I hit a bug. Want to report it?",
+        said_line=_said_line(cfg, heard) if isinstance(cfg, dict) else None,
+        by_voice=by_voice,
+    )
+    try:
+        log_event(**event)
+    except Exception:
+        pass
+    return event
+
+
+def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
+    """Voice & CLI handler for reporting bugs/crashes via GUI, T3 Code, GitHub, or clipboard."""
+    import shutil
+    act = str(op or "").strip().lower()
+    tgt = str(target or "").strip().lower()
+    if not act:
+        act = tgt if tgt in ("t3", "github", "copy", "status", "clear", "open") else "open"
+    if act in ("fix", "evolve", "t3code", "t3_code") or tgt in ("t3", "t3code", "t3_code"):
+        act = "t3"
+    elif act in ("issue", "gh") or tgt in ("github", "issue", "gh"):
+        act = "github"
+    elif act in ("last", "latest", "check", "list"):
+        act = "status"
+    elif act in ("reset", "delete"):
+        act = "clear"
+
+    rep = find_bug_report(bug_id)
+    clean_notes = str(notes or "").strip()
+
+    if act == "status":
+        if not rep:
+            return _ans("No recent bugs or timeouts recorded.")
+        st = " (already reported)" if rep.get("status") == "reported" else ""
+        return _ans(f"Last issue at {rep.get('time', 'recently')}: {rep.get('summary', 'unknown error')}{st}.",
+                    bug_report_id=rep.get("id", ""), bug_report_action="status")
+
+    if act == "clear":
+        if not dry:
+            clear_bug_reports()
+        return _ans("Would clear saved bug reports." if dry else "Cleared saved bug reports.",
+                    bug_report_action="clear")
+
+    if act == "copy":
+        if not rep and not clean_notes:
+            return _ans("No recent bug report to copy.")
+        md = format_bug_report_markdown(rep, notes=clean_notes)
+        if not dry:
+            write_clipboard(md)
+            if rep and rep.get("id"):
+                mark_bug_reported(rep["id"], via="clipboard")
+        return _ans("Would copy the bug report." if dry else "Copied the bug report to your clipboard.",
+                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="copy")
+
+    if act == "t3":
+        if not rep and not clean_notes:
+            return _ans("No recent bug recorded. Say what went wrong or open the bug report window.")
+        if dry:
+            return _ans(f"Would send bug report to T3 Code: {(rep or {}).get('summary') or clean_notes}",
+                        bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
+        submit_bug_to_t3(cfg, rep, notes=clean_notes,
+                         summary_override="" if rep else clean_notes[:90])
+        return _ans("Sent the bug report to T3 Code to investigate and fix.",
+                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
+
+    if act == "github":
+        url = build_github_issue_url(rep, notes=clean_notes,
+                                     summary_override="" if rep else (clean_notes[:90] or "Bug report"))
+        if dry:
+            return _ans(f"Would open GitHub issue: {url[:80]}",
+                        bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+        browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
+        if not browser:
+            write_clipboard(url)
+            return _ans("No browser found; copied the GitHub issue link to your clipboard.",
+                        bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+        spawn([browser, url])
+        if rep and rep.get("id"):
+            mark_bug_reported(rep["id"], via="github")
+        return _act("", silent=True, bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+
+    # Default: open graphical Bug Report UI pre-filled with latest captured bug.
+    if dry:
+        return _ans("Would open the fogg Bug Report window.",
+                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="open")
+    open_bug_report_ui(bug_id=(rep or {}).get("id", ""))
+    return _act("", silent=True, bug_report_id=(rep or {}).get("id", ""), bug_report_action="open")
+
+
+def cmd_bug(argv):
+    """fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]"""
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    has_sub = bool(argv) and (argv[0] in ("-h", "--help") or not argv[0].startswith("-"))
+    what = argv[0].lower() if has_sub else "open"
+    rest = argv[1:] if has_sub else list(argv)
+    if what in ("-h", "--help", "help"):
+        print("Usage: fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]")
+        return 0
+    if what == "open":
+        script = os.path.join(HERE, "ui", "bug_report.py")
+        if not os.path.isfile(script):
+            raise Problem(f"Bug Report UI missing: {script}")
+        os.execv(sys.executable, [sys.executable, script, *rest])
+    if what == "list":
+        n = int(rest[0]) if rest and rest[0].isdigit() else 10
+        items = load_bug_reports(limit=n)
+        if not items:
+            print("No saved bug reports.")
+            return 0
+        for item in items:
+            st = item.get("status", "open")
+            print(f"{item.get('id', '-')}  [{item.get('kind', 'bug'):7}]  {item.get('time', '')}  ({st})  {item.get('summary', '')}")
+        return 0
+    if what == "show":
+        bid = rest[0] if rest else ""
+        rep = find_bug_report(bid)
+        if not rep:
+            print("No saved bug reports.")
+            return 0
+        print(format_bug_report_markdown(rep))
+        return 0
+    if what in ("copy", "t3", "github", "clear", "status"):
+        bid = rest[0] if rest and rest[0].startswith("bug-") else ""
+        notes = " ".join(rest[1:] if bid else rest).strip()
+        res = bug_report_run(cfg, op=what, bug_id=bid, notes=notes)
+        if res.get("label"):
+            print(res["label"])
+        return 0
+    print("Usage: fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]", file=sys.stderr)
+    return 1
+
+
+def status_snapshot(cfg):
+    """Fast local status snapshot for the Omarchy bar widget and CLI."""
+    lr = last_reply(1)
+    reply_text = str(lr.get("text") or "").strip() if isinstance(lr, dict) else ""
+    audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
+    return {
+        "wake_active": _svc_active(WAKE_UNIT),
+        "voice_enabled": voice_enabled(cfg),
+        "voice_active": _svc_active(VOICE_UNIT),
+        "subtitles_enabled": subtitles_enabled(cfg),
+        "subtitles_active": _svc_active(STT_UNIT),
+        "duck_enabled": bool(audio_cfg.get("duck", True)),
+        "overlay_live": overlay_send({"state": "ping"}),
+        "onboarding_completed": onboarding_completed(),
+        "model_label": model_client(cfg).describe(),
+        "last_reply": reply_text[:160],
+        "has_last_reply": bool(reply_text),
+    }
+
+
+def cmd_status(cfg, argv):
+    """fogg status [--json]"""
+    import json
+    snap = status_snapshot(cfg)
+    if "--json" in argv:
+        print(json.dumps(snap))
+        return 0
+    print(f"overlay:   {'live' if snap['overlay_live'] else 'off'}")
+    print(f"wake word: {'on' if snap['wake_active'] else 'off'}")
+    print(f"voice:     {'on' if snap['voice_enabled'] else 'off'} (service {'active' if snap['voice_active'] else 'inactive'})")
+    print(f"subtitles: {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
+    print(f"ducking:   {'on' if snap['duck_enabled'] else 'off'}")
+    print(f"model:     {snap['model_label']}")
+    return 0
+
+
+def cmd_overlay():
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    try:
+        os.unlink(SOCK)  # left over from a previous run
+    except OSError:
+        pass
+    try:
+        software = load_config().get("overlay", {}).get("software", False)
+    except Problem:
+        software = False
+    if software:
+        # Draw on the CPU, so the spark still appears when the graphics card's
+        # memory is full (a large local model can leave none for a new window).
+        os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+        if os.path.exists(mesa):
+            os.environ["__EGL_VENDOR_LIBRARY_FILENAMES"] = mesa
+    os.execvp("qs", ["qs", "-p", os.path.join(HERE, "overlay")])
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    no_cfg = {
+        "overlay": lambda _: cmd_overlay(),
+        "tray": cmd_tray,
+        "settings": cmd_settings,
+        "bug": cmd_bug,
+        "log": cmd_log,
+        "copy": cmd_copy,
+    }
+    if cmd in no_cfg:
+        return no_cfg[cmd](rest)
+    try:
+        cfg = load_config()
+    except Problem as e:
+        print(e, file=sys.stderr)
+        overlay("error", text=str(e), hold=3000)
+        return 1
+    dispatch = {
+        "down": lambda c, _: cmd_down(c),
+        "up": lambda c, _: cmd_up(c),
+        "toggle": lambda c, _: cmd_toggle(c),
+        "cancel": lambda c, _: cmd_cancel(c),
+        "_worker": lambda c, r: cmd_worker(c, r[0] if r else ""),
+        "listen": cmd_listen,
+        "wake": lambda c, r: cmd_wake(r, c),
+        "voice": cmd_voice,
+        "subtitles": cmd_subtitles,
+        "evolve": cmd_evolve,
+        "deploy": cmd_deploy,
+        "logs": cmd_logs,
+        "vision": cmd_vision,
+        "clipboard": cmd_clipboard,
+        "web": cmd_web,
+        "windows": cmd_windows,
+        "watch": cmd_watch,
+        "_watch": lambda c, r: _cmd_watch_daemon(c, r[0] if r else ""),
+        "device": cmd_device,
+        "notes": cmd_notes,
+        "timer": cmd_timer,
+        "_timer": lambda c, r: _cmd_timer_daemon(c, r[0] if r else ""),
+        "harness": cmd_harness,
+        "announce": cmd_announce,
+        "audio": cmd_audio,
+        "config": cmd_config,
+        "model": cmd_model,
+        "setup": cmd_setup,
+        "vocab": cmd_vocab,
+        "say": cmd_say,
+        "do": cmd_do,
+        "routes": lambda c, _: cmd_routes(c),
+        "check": lambda c, _: cmd_check(c),
+        "status": cmd_status,
+        "show": cmd_show,
+        "hide": lambda _c, _r: (overlay("idle"), 0)[1],
+        "speak": cmd_speak,
+        "note": lambda _, r: cmd_note(r),
+    }
+    handler = dispatch.get(cmd)
+    if handler is None:
+        print(f"Unknown command: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
+        return 1
+    if cmd not in ("audio", "down", "toggle", "_worker", "show", "hide", "note", "status"):
+        audio_recover(cfg)
+    try:
+        return handler(cfg, rest)
+    except Problem as e:
+        print(e, file=sys.stderr)
+        return 1
+
+

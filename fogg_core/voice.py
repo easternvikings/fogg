@@ -1,0 +1,1127 @@
+# ------------------------------------------------------------------ voice --
+#
+# Spoken voice for fogg's own `answer` replies. Uses either a streaming HTTP
+# TTS server (such as the bundled local Kokoro-82M daemon returning chunked
+# 16-bit PCM, or any endpoint returning audio/wav) or a local command
+# (e.g. Piper), playing through the same spark & barge-in path as `fogg speak`.
+# If TTS fails or is unavailable, replies degrade gracefully to text-only subtitles.
+
+VOICE_UNIT = "fogg-voice.service"
+DEFAULT_VOICE_BACKEND = "kokoro"
+DEFAULT_VOICE_MODEL = "hexgrad/Kokoro-82M"
+DEFAULT_VOICE_SPEAKER = "af_heart"
+DEFAULT_VOICE_LANGUAGE = "English"
+DEFAULT_VOICE_SPEED = 1.25
+DEFAULT_VOICE_TRIM_SILENCE = True
+DEFAULT_VOICE_MAX_PAUSE_MS = 35.0
+
+
+def voice_state_path():
+    return os.path.join(STATE_DIR, "voice")
+
+
+def voice_enabled(cfg):
+    return _read_toggle(voice_state_path(), cfg.get("voice", {}).get("enabled", False))
+
+
+def set_voice(on):
+    _write_toggle(voice_state_path(), on)
+
+
+def voice_settings(cfg):
+    import urllib.parse
+    v = cfg.get("voice", {})
+    url = str(v.get("url") or "").strip()
+    parsed = urllib.parse.urlsplit(url) if url else None
+    host = (parsed.hostname if parsed and parsed.hostname else None) or str(v.get("host") or "127.0.0.1")
+    port = (parsed.port if parsed and parsed.port else None) or int(v.get("port", 8177))
+    return {
+        "url": url,
+        "command": v.get("command"),
+        "host": host,
+        "port": port,
+        "backend": DEFAULT_VOICE_BACKEND,
+        "model": str(v.get("model") or DEFAULT_VOICE_MODEL).strip() or DEFAULT_VOICE_MODEL,
+        "speaker": str(v.get("speaker") or DEFAULT_VOICE_SPEAKER).strip() or DEFAULT_VOICE_SPEAKER,
+        "language": str(v.get("language") or DEFAULT_VOICE_LANGUAGE),
+        "speed": max(0.5, min(2.5, float(v.get("speed", DEFAULT_VOICE_SPEED)))),
+        "trim_silence": bool(v.get("trim_silence", DEFAULT_VOICE_TRIM_SILENCE)),
+        "max_pause_ms": max(0.0, float(v.get("max_pause_ms", DEFAULT_VOICE_MAX_PAUSE_MS))),
+        "device": str(v.get("device") or "cuda"),
+        "timeout_s": float(v.get("timeout_s", 20)),
+        "python": os.path.expanduser(str(v.get("python") or "~/.local/share/fogg/voice-venv/bin/python")),
+    }
+
+
+def voice_is_streaming(cfg):
+    return bool((cfg.get("voice") or {}).get("url"))
+
+
+def voice_headers(cfg, preempt=False):
+    v = cfg.get("voice", {})
+    headers = {"Content-Type": "text/plain; charset=utf-8"}
+    for key, hdr in (("speaker", "X-Voice-Speaker"), ("language", "X-Voice-Language")):
+        val = v.get(key)
+        if val is not None and str(val).strip():
+            clean = str(val).strip().encode("ascii", "ignore").decode("ascii")
+            if clean:
+                headers[hdr] = clean
+    if "speed" in v and v["speed"] is not None:
+        headers["X-Voice-Speed"] = f"{max(0.5, min(2.5, float(v['speed']))):.3g}"
+    if "trim_silence" in v:
+        headers["X-Voice-Trim-Silence"] = "1" if v["trim_silence"] else "0"
+    if "max_pause_ms" in v and v["max_pause_ms"] is not None:
+        headers["X-Voice-Max-Pause-Ms"] = f"{max(0.0, float(v['max_pause_ms'])):.3g}"
+    if preempt:
+        headers["X-Voice-Preempt"] = "1"
+    return headers
+
+
+def voice_health(cfg, timeout=1.5):
+    """Query GET /health on the configured voice HTTP server. Returns parsed
+    JSON dict (even on 503 while loading/warming), or None when unreachable."""
+    import json
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    vs = voice_settings(cfg)
+    if not vs["url"]:
+        return None
+    p = urllib.parse.urlsplit(vs["url"])
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return None
+    health_url = f"{p.scheme}://{p.netloc}/health"
+    try:
+        with urllib.request.urlopen(health_url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return {"ready": False, "status": f"http {e.code}"}
+    except Exception:
+        return None
+
+
+def _parse_pcm_params(resp):
+    import re
+    ctype = resp.getheader("Content-Type") or ""
+    rate = int(resp.getheader("X-Sample-Rate") or 0)
+    channels = int(resp.getheader("X-Channels") or 0)
+    width = int(resp.getheader("X-Sample-Width") or 2)
+    if not rate:
+        m = re.search(r"rate=(\d+)", ctype)
+        rate = int(m.group(1)) if m else 24000
+    if not channels:
+        m = re.search(r"channels=(\d+)", ctype)
+        channels = int(m.group(1)) if m else 1
+    return rate, channels, width
+
+
+def synthesize(cfg, text, wav_path):
+    """Turn `text` into a 16-bit WAV file at `wav_path` using [voice]."""
+    import subprocess
+    import urllib.request
+    import wave
+    v = cfg.get("voice", {})
+    timeout = float(v.get("timeout_s", 15))
+    if v.get("url"):
+        req = urllib.request.Request(
+            v["url"], data=text.encode("utf-8"),
+            headers=voice_headers(cfg),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read()
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                if "audio/pcm" in ctype:
+                    rate, channels, width = _parse_pcm_params(r)
+                else:
+                    rate = channels = width = 0
+        except Exception as e:
+            raise Problem(f"Voice server failed: {e}") from None
+        if not data:
+            raise Problem("Voice server returned empty audio")
+        if rate:
+            with wave.open(wav_path, "wb") as w:
+                w.setnchannels(channels)
+                w.setsampwidth(width)
+                w.setframerate(rate)
+                w.writeframes(data)
+        else:
+            with open(wav_path, "wb") as f:
+                f.write(data)
+        return wav_path
+    cmd = v.get("command")
+    if not cmd:
+        raise Problem("No voice command or URL configured under [voice]")
+    raw = [cmd] if isinstance(cmd, str) else list(cmd)
+    uses_text = any("{text}" in part for part in raw)
+    uses_wav = any("{wav}" in part for part in raw)
+    argv = expand([part.replace("{wav}", wav_path).replace("{text}", text) for part in raw])
+    try:
+        r = subprocess.run(
+            argv,
+            input=None if uses_text else (text + "\n").encode("utf-8"),
+            capture_output=True, timeout=timeout,
+        )
+    except FileNotFoundError:
+        raise Problem(f"Voice command not found: {argv[0]}") from None
+    except subprocess.TimeoutExpired:
+        raise Problem("Voice synthesis took too long") from None
+    if r.returncode != 0:
+        err = r.stderr.decode(errors="replace").strip().splitlines()
+        raise Problem(f"Voice failed: {(err or ['non-zero exit'])[-1][:120]}")
+    if not uses_wav:
+        with open(wav_path, "wb") as f:
+            f.write(r.stdout)
+    if not os.path.exists(wav_path) or os.path.getsize(wav_path) == 0:
+        raise Problem("Voice command produced no audio")
+    return wav_path
+
+
+def _find_audio_player():
+    import shutil
+    return next((p for p in ("pw-play", "paplay") if shutil.which(p)), None)
+
+
+def _player_argv(player, *, raw=False, rate=24000, channels=1, source="-"):
+    if player == "pw-play":
+        extra = ["--raw", "--rate", str(rate), "--channels", str(channels), "--format", "s16", "--latency", "30ms"] if raw else []
+        return ["pw-play", *extra, "-P", FOGG_PW_PROPS, source]
+    extra = ["--raw", f"--rate={rate}", f"--channels={channels}", "--format=s16le"] if raw else []
+    return ["paplay", *extra, "--property=application.id=fogg", "--property=application.name=fogg", source]
+
+
+def _wait_hush_pause(spark, get_said, stop_fn):
+    """Pause playback while wake listener checks a sound over fogg's voice.
+    Returns True if playback must abort/stop, False to resume."""
+    spark.send({"state": "level", "level": 0, "said": get_said()})
+    waited = last_ka = time.monotonic()
+    while read("hush") == "pause" and time.monotonic() - waited < 8:
+        if stop_fn():
+            return True
+        if time.monotonic() - last_ka >= 1.0:
+            spark.send({"state": "level", "level": 0, "said": get_said()})
+            last_ka = time.monotonic()
+        time.sleep(FRAME_S)
+    return stop_fn() or read("hush") == "stop"
+
+
+def _cut_to_word(text, pos):
+    end = min(max(0, pos), len(text))
+    while end < len(text) and not text[end].isspace():
+        end += 1
+    return text[:end].strip()
+
+
+class _SentenceAudio:
+    """In-flight PCM buffer for a single streamed sentence."""
+
+    def __init__(self, text, lit, index):
+        import threading
+        self.text, self.lit, self.index = text, lit, index
+        self.rate, self.channels = 24000, 1
+        self.pcm, self.error = bytearray(), None
+        self.lock = threading.Lock()
+        self.first_byte = threading.Event()
+        self.done = threading.Event()
+
+    def append(self, chunk):
+        with self.lock:
+            self.pcm.extend(chunk)
+        self.first_byte.set()
+
+    def length(self):
+        with self.lock:
+            return len(self.pcm)
+
+    def slice(self, start, end):
+        with self.lock:
+            return bytes(self.pcm[start:end])
+
+    def snapshot(self):
+        with self.lock:
+            return bytes(self.pcm)
+
+
+class VoiceStream:
+    """Streams sentences over HTTP (chunked PCM or WAV) directly into a single
+    low-latency PipeWire player with orb motion, word highlighting, and barge-in."""
+
+    def __init__(self, cfg, heard=None, dry=False, hold_audio=False, kind="answer", bug_id=None,
+                 show_overlay=True, on_level=None, on_progress=None):
+        import queue
+        import threading
+        self.cfg, self.heard, self.dry, self.hold_audio = cfg, heard, dry, bool(hold_audio)
+        self.kind = str(kind or "answer").strip() or "answer"
+        self.bug_id = str(bug_id or "").strip() or None
+        self.show_overlay = bool(show_overlay)
+        self.on_level = on_level
+        self.on_progress = on_progress
+        self._t0, self._began = time.monotonic(), now_ms()
+        self._lock, self._conn_lock = threading.Lock(), threading.Lock()
+        self._fetch_q, self._play_q = queue.Queue(), queue.Queue()
+        self._aborted = threading.Event()
+        self._barged = threading.Event()
+        self._finished, self._count, self._total_chars, self._said = False, 0, 0, 0
+        self._display_text, self._first_error, self._active_conn = "", None, None
+        self._facts = {"spoken": True}
+        self._fetcher = threading.Thread(target=self._fetch_loop, daemon=True)
+        self._player_thread = threading.Thread(target=self._play_loop, daemon=True)
+        self._fetcher.start()
+        self._player_thread.start()
+
+    def push(self, piece, full_text=None):
+        if not piece or not piece.strip():
+            return
+        with self._lock:
+            if self._finished or self._aborted.is_set():
+                return
+            start, end = self._total_chars, self._total_chars + len(piece)
+            self._total_chars = end
+            self._display_text = full_text if (full_text and len(full_text) >= end) else (self._display_text + piece)
+            item = _SentenceAudio(piece, (start, end), self._count)
+            self._count += 1
+        self._fetch_q.put(item)
+        self._play_q.put(item)
+
+    def finish(self, final_text=None):
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+            if final_text:
+                self._display_text = final_text
+        self._fetch_q.put(None)
+        self._play_q.put(None)
+
+    def abort(self):
+        self._aborted.set()
+        self._close_active_conn()
+        self.finish()
+        self._player_thread.join(timeout=2)
+        self._fetcher.join(timeout=1)
+
+    @property
+    def failed(self):
+        return self._first_error is not None or "voice_error" in self._facts
+
+    @property
+    def barged_in(self):
+        return self._barged.is_set() or bool(self._facts.get("barged_in"))
+
+    def wait(self):
+        self.finish()
+        self._player_thread.join()
+        self._fetcher.join(timeout=1)
+        if self._first_error is not None:
+            raise Problem(str(self._first_error))
+        return dict(self._facts)
+
+    def _display(self):
+        with self._lock:
+            return self._display_text
+
+    def _close_active_conn(self):
+        with self._conn_lock:
+            conn, self._active_conn = self._active_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _fetch_one(self, item):
+        import http.client
+        import io
+        import urllib.parse
+        import wave
+        vs = voice_settings(self.cfg)
+        if not vs["url"]:
+            item.error = Problem("No voice URL configured under [voice]")
+            item.done.set()
+            return
+        parsed = urllib.parse.urlsplit(vs["url"])
+        conn = (http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection)(
+            parsed.hostname, parsed.port, timeout=vs["timeout_s"]
+        )
+        with self._conn_lock:
+            self._active_conn = conn
+        try:
+            body = item.text.strip().encode("utf-8")
+            headers = {**voice_headers(self.cfg, preempt=(item.index == 0)),
+                       "Content-Length": str(len(body)), "Connection": "close"}
+            path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+            conn.request("POST", path_q, body=body, headers=headers)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                detail = resp.read(200).decode("utf-8", errors="replace").strip()
+                item.error = Problem(f"Voice server HTTP {resp.status}: {detail}" if detail else f"Voice server HTTP {resp.status}")
+                return
+            if "audio/pcm" in (resp.getheader("Content-Type") or "").lower():
+                rate, channels, width = _parse_pcm_params(resp)
+                if width != 2:
+                    item.error = Problem("Voice stream must be 16-bit PCM")
+                    return
+                item.rate, item.channels = rate, channels
+                fb, carry = channels * 2, b""
+                while not self._aborted.is_set():
+                    chunk = resp.read1(16384)
+                    if not chunk:
+                        break
+                    chunk = carry + chunk
+                    rem = len(chunk) % fb
+                    carry, chunk = (chunk[-rem:], chunk[:-rem]) if rem else (b"", chunk)
+                    if chunk:
+                        item.append(chunk)
+                if item.length() == 0 and not self._aborted.is_set():
+                    item.error = Problem("Voice server returned empty audio")
+            else:
+                data = resp.read()
+                if not data:
+                    item.error = Problem("Voice server returned empty audio")
+                    return
+                with wave.open(io.BytesIO(data), "rb") as w:
+                    if w.getsampwidth() != 2:
+                        item.error = Problem("Voice server must return 16-bit WAV")
+                        return
+                    item.rate, item.channels = w.getframerate(), w.getnchannels()
+                    pcm = w.readframes(w.getnframes())
+                if pcm:
+                    item.append(pcm)
+                else:
+                    item.error = Problem("Voice server returned empty audio")
+        except Exception as e:
+            if not self._aborted.is_set():
+                item.error = Problem(f"Voice server failed: {e}")
+        finally:
+            with self._conn_lock:
+                self._active_conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+            item.done.set()
+
+    def _fetch_loop(self):
+        while (item := self._fetch_q.get()) is not None:
+            if self._aborted.is_set():
+                item.done.set()
+            else:
+                self._fetch_one(item)
+
+    def _play_loop(self):
+        import queue
+        import subprocess
+        player_bin = _find_audio_player()
+        if not player_bin and not self.dry:
+            self._first_error = Problem("Neither pw-play nor paplay is installed")
+            self._aborted.set()
+            self._close_active_conn()
+            return
+
+        spark, proc, proc_fmt = Spark(), None, None
+        started_ui = barged = held_audio = False
+        last_disp = ""
+        cps = 15.0 * max(1.0, voice_settings(self.cfg)["speed"])
+        theirs = lambda: read_ms("down_at") >= self._began or voxtype_state() not in ("", "idle")
+
+        def kill_player():
+            nonlocal proc, proc_fmt
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            proc = proc_fmt = None
+
+        def ensure_player(rate, channels):
+            nonlocal proc, proc_fmt
+            if self.dry or (proc is not None and proc_fmt == (rate, channels) and proc.poll() is None):
+                return proc
+            kill_player()
+            proc = subprocess.Popen(_player_argv(player_bin, raw=True, rate=rate, channels=channels),
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc_fmt = (rate, channels)
+            return proc
+
+        try:
+            first_item = self._play_q.get()
+            if first_item is not None and not self._aborted.is_set():
+                while not first_item.first_byte.is_set() and not first_item.done.is_set():
+                    if self._aborted.is_set() or theirs() or (not self.dry and read("hush") == "stop"):
+                        barged = True
+                        self._barged.set()
+                        break
+                    first_item.first_byte.wait(timeout=FRAME_S)
+                if barged:
+                    self._aborted.set()
+                    self._close_active_conn()
+                elif first_item.error is not None or first_item.length() == 0:
+                    self._first_error = first_item.error or Problem("Voice server returned empty audio")
+                    self._aborted.set()
+                    self._close_active_conn()
+                else:
+                    started_ui = True
+                    self._facts["voice_ms"] = int((time.monotonic() - self._t0) * 1000)
+                    last_disp = disp = self._display()
+                    msg = {"state": "speaking", "text": disp, "kind": "answer", "style": style_of(self.cfg), "said": 0, "hold": 30000}
+                    if self.heard:
+                        msg["heard"] = self.heard
+                    if self.bug_id:
+                        msg["bug_id"] = self.bug_id
+                    if self.show_overlay:
+                        if not spark.send(msg) and overlay_start():
+                            spark.send(msg)
+                    if not self.dry:
+                        if self.hold_audio:
+                            audio_hold(self.cfg, "fogg-speak", pid=os.getpid())
+                            held_audio = True
+                        remove("hush")
+                        write("speaking", f"{os.getpid()} {self.kind}\n{disp}")
+
+                    rate, channels = first_item.rate, first_item.channels
+                    frame_bytes = channels * 2
+                    bytes_per_s = rate * frame_bytes
+                    step = int(rate * FRAME_S) * frame_bytes
+                    ensure_player(rate, channels)
+
+                    segments = [{"item": first_item, "start_s": 0.0, "written": 0, "end_s": None}]
+                    write_idx = play_idx = 0
+                    stream_written_s = stream_played_s = 0.0
+                    stream_base = time.monotonic() + (0.025 if not self.dry else 0.0)
+                    queue_done, top, last_keepalive = False, 0.16, time.monotonic()
+
+                    while True:
+                        if self._aborted.is_set() or theirs():
+                            barged = True
+                            self._barged.set()
+                            break
+                        hush = "" if self.dry else read("hush")
+                        if hush == "stop":
+                            barged = True
+                            self._barged.set()
+                            break
+                        if hush == "pause":
+                            kill_player()
+                            if _wait_hush_pause(spark, lambda: self._said, lambda: self._aborted.is_set() or theirs()):
+                                barged = True
+                                self._barged.set()
+                                break
+                            remove("hush")
+                            active_idx = min(play_idx, len(segments) - 1)
+                            aseg = segments[active_idx]
+                            resume_s = phrase_start(aseg["item"].snapshot(), rate, channels,
+                                                    max(0.0, stream_played_s - (aseg["start_s"] or 0.0)), top)
+                            aseg.update(start_s=0.0, written=int(resume_s * rate) * frame_bytes, end_s=None)
+                            for later in segments[active_idx + 1:]:
+                                later.update(start_s=None, written=0, end_s=None)
+                            write_idx = play_idx = active_idx
+                            stream_written_s = stream_played_s = aseg["written"] / bytes_per_s
+                            ensure_player(rate, channels)
+                            stream_base = time.monotonic() + 0.025 - stream_played_s
+                            continue
+
+                        while not queue_done:
+                            try:
+                                nxt = self._play_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if nxt is None:
+                                queue_done = True
+                            else:
+                                segments.append({"item": nxt, "start_s": None, "written": 0, "end_s": None})
+
+                        lead_target_s = stream_played_s + 0.12
+                        while write_idx < len(segments) and stream_written_s < lead_target_s:
+                            wseg = segments[write_idx]
+                            witem = wseg["item"]
+                            if not witem.first_byte.is_set() and not witem.done.is_set():
+                                break
+                            if witem.error is not None or (witem.done.is_set() and witem.length() == 0):
+                                self._facts["voice_error"] = str(witem.error or Problem("Voice server returned empty audio"))
+                                del segments[write_idx:]
+                                queue_done = True
+                                break
+                            if wseg["start_s"] is None:
+                                if (witem.rate, witem.channels) != (rate, channels):
+                                    if stream_played_s < stream_written_s - 0.005:
+                                        break
+                                    rate, channels = witem.rate, witem.channels
+                                    frame_bytes, bytes_per_s = channels * 2, rate * channels * 2
+                                    step = int(rate * FRAME_S) * frame_bytes
+                                    ensure_player(rate, channels)
+                                wseg["start_s"] = stream_written_s
+                            avail = witem.length()
+                            want_bytes = int(max(0.0, lead_target_s - stream_written_s) * bytes_per_s) // frame_bytes * frame_bytes
+                            if want_bytes < frame_bytes and not (witem.done.is_set() and wseg["written"] >= avail):
+                                break
+                            take_end = min(avail, wseg["written"] + want_bytes)
+                            if take_end > wseg["written"]:
+                                chunk = witem.slice(wseg["written"], take_end)
+                                if not self.dry and proc is not None and proc.stdin is not None:
+                                    try:
+                                        proc.stdin.write(chunk)
+                                        proc.stdin.flush()
+                                    except OSError:
+                                        self._facts["voice_error"] = f"{player_bin} stopped"
+                                        queue_done = True
+                                        break
+                                wseg["written"] = take_end
+                                stream_written_s += len(chunk) / bytes_per_s
+                            if witem.done.is_set() and wseg["written"] >= avail:
+                                wseg["end_s"] = stream_written_s
+                                write_idx += 1
+                            else:
+                                break
+
+                        now_s = max(0.0, time.monotonic() - stream_base)
+                        more_pending = (not queue_done) or (write_idx < len(segments))
+                        if now_s > stream_written_s and more_pending:
+                            stream_played_s = stream_written_s
+                            stream_base = time.monotonic() - stream_played_s
+                        else:
+                            stream_played_s = min(now_s, stream_written_s)
+
+                        while (play_idx < write_idx and segments[play_idx]["end_s"] is not None
+                               and stream_played_s >= segments[play_idx]["end_s"] - 0.002):
+                            self._said = max(self._said, segments[play_idx]["item"].lit[1])
+                            play_idx += 1
+
+                        if queue_done and write_idx >= len(segments) and stream_played_s >= stream_written_s - 0.005:
+                            if segments:
+                                self._said = max(self._said, segments[-1]["item"].lit[1])
+                            break
+
+                        if stream_played_s >= stream_written_s - 0.005 and more_pending:
+                            now_t = time.monotonic()
+                            if now_t - last_keepalive >= 1.0:
+                                spark.send({"state": "level", "level": 0, "said": self._said})
+                                last_keepalive = now_t
+                            if write_idx < len(segments):
+                                segments[write_idx]["item"].first_byte.wait(timeout=FRAME_S)
+                            else:
+                                try:
+                                    nxt = self._play_q.get(timeout=FRAME_S)
+                                except queue.Empty:
+                                    nxt = False
+                                if nxt is None:
+                                    queue_done = True
+                                elif nxt is not False:
+                                    segments.append({"item": nxt, "start_s": None, "written": 0, "end_s": None})
+                            stream_base = time.monotonic() - stream_played_s
+                            continue
+
+                        pseg = segments[min(play_idx, len(segments) - 1)]
+                        pitem = pseg["item"]
+                        local_s = max(0.0, stream_played_s - (pseg["start_s"] or 0.0))
+                        pos = int(local_s * rate) * frame_bytes
+                        window = pitem.slice(pos, pos + step)
+                        rms = frame_levels(window, 0)[0] if len(window) >= frame_bytes else 0.0
+                        top = max(top, rms)
+                        lit_start, lit_end = pitem.lit
+                        avail_p = pitem.length()
+                        est_dur = (avail_p / bytes_per_s) if pitem.done.is_set() else max(avail_p / bytes_per_s, len(pitem.text.strip()) / cps, 0.25)
+                        frac = min(1.0 if pitem.done.is_set() else 0.95, local_s / max(est_dur, 0.05))
+                        self._said = max(self._said, lit_start + int((lit_end - lit_start) * frac))
+
+                        disp = self._display()
+                        norm_lvl = round(min(1.0, (rms / max(top, 0.01)) ** 0.75), 3)
+                        if self.on_level is not None:
+                            try:
+                                self.on_level(norm_lvl)
+                            except Exception:
+                                pass
+                        if self.on_progress is not None:
+                            try:
+                                self.on_progress(self._said, disp)
+                            except Exception:
+                                pass
+                        lvl_msg = {"state": "level", "level": norm_lvl, "said": self._said}
+                        if disp != last_disp:
+                            lvl_msg["text"] = last_disp = disp
+                            if not self.dry:
+                                write("speaking", f"{os.getpid()} {self.kind}\n{disp}")
+                        if self.show_overlay:
+                            spark.send(lvl_msg)
+                        last_keepalive = time.monotonic()
+                        time.sleep(FRAME_S)
+
+                    if barged:
+                        self._barged.set()
+                        self._aborted.set()
+                        self._close_active_conn()
+
+            if barged:
+                self._barged.set()
+                kill_player()
+                self._facts.update(barged_in=True, said=_cut_to_word(self._display(), self._said))
+            elif started_ui:
+                if proc is not None:
+                    try:
+                        if proc.stdin:
+                            proc.stdin.close()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                    proc = proc_fmt = None
+                disp = self._display()
+                if "voice_error" in self._facts:
+                    if self.show_overlay:
+                        overlay("done", text=disp, kind="answer", heard=self.heard,
+                                hold=reading_ms(self.cfg, disp[self._said:]), bug_id=self.bug_id)
+                else:
+                    self._said = len(disp)
+                    if self.on_progress is not None:
+                        try:
+                            self.on_progress(self._said, disp)
+                        except Exception:
+                            pass
+                    end_msg = {"state": "speaking", "text": disp, "kind": "answer", "style": style_of(self.cfg), "said": self._said, "hold": 1500}
+                    if self.heard:
+                        end_msg["heard"] = self.heard
+                    if self.bug_id:
+                        end_msg["bug_id"] = self.bug_id
+                    if self.show_overlay:
+                        spark.send(end_msg)
+        finally:
+            kill_player()
+            if self.on_level is not None:
+                try:
+                    self.on_level(0.0)
+                except Exception:
+                    pass
+            if held_audio:
+                audio_release(self.cfg, "fogg-speak")
+            if started_ui and not barged and self.show_overlay:
+                spark.send({"state": "level", "level": 0, "said": self._said})
+            spark.close()
+            if _speaking_info()[0] == str(os.getpid()):
+                remove("speaking")
+                remove("hush")
+
+
+def _voice_unit_path():
+    return _unit_path(VOICE_UNIT)
+
+
+def _voice_server_argv(cfg):
+    import shlex
+    vs = voice_settings(cfg)
+    server_script = os.path.join(HERE, "voice", "server.py")
+    if not os.path.exists(server_script):
+        raise Problem(f"Voice server script not found: {server_script}")
+    if not os.path.exists(vs["python"]):
+        raise Problem(f"Voice runtime not installed: {vs['python']}")
+    argv = [
+        vs["python"], server_script,
+        "--host", vs["host"], "--port", str(vs["port"]),
+        "--model", vs["model"], "--speaker", vs["speaker"], "--language", vs["language"],
+        "--speed", f"{vs['speed']:.3g}", "--max-pause-ms", f"{vs['max_pause_ms']:.3g}",
+        "--trim-silence" if vs["trim_silence"] else "--no-trim-silence",
+        "--device", vs["device"],
+    ]
+    return argv, shlex.join(argv)
+
+
+def cmd_voice(cfg, argv):
+    """fogg voice on | off | start | stop | restart | status | test [-n] [TEXT...]"""
+    what = argv[0] if argv else "status"
+    if what in ("on", "off"):
+        set_voice(what == "on")
+        print(f"Voice: {what}")
+    elif what in ("start", "restart"):
+        vs = voice_settings(cfg)
+        _, exec_cmd = _voice_server_argv(cfg)
+        _install_and_start_unit(
+            VOICE_UNIT, _voice_unit_path(), "fogg voice: local streaming TTS server (Kokoro-82M)",
+            exec_cmd, restart_sec=3, restart=(what == "restart"), err_label="voice server",
+        )
+        print("Starting Kokoro voice server...", flush=True)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            info = voice_health(cfg, timeout=1.0)
+            if info and info.get("ready"):
+                bk = info.get("backend") or vs["backend"]
+                print(f"Voice server ready: {bk} · {info.get('model')} (speaker: {info.get('speaker')}, {info.get('sample_rate')} Hz)")
+                return 0
+            if info and info.get("status") == "error":
+                raise Problem(f"Voice server failed to start: {info.get('error')}")
+            time.sleep(0.5)
+        raise Problem(f"Voice server did not become ready in time (check: journalctl --user -u {VOICE_UNIT})")
+    elif what == "stop":
+        _systemctl("disable", "--now", VOICE_UNIT)
+        print("Voice server stopped.")
+    elif what == "status":
+        v = cfg.get("voice", {})
+        backend = v.get("url") or (v.get("command")[0] if isinstance(v.get("command"), list) and v.get("command") else v.get("command") or "unconfigured")
+        extra = ""
+        if v.get("url"):
+            info = voice_health(cfg, timeout=1.0)
+            if info and info.get("ready"):
+                bk = info.get("backend")
+                extra = f" · server ready ({(f'{bk}: ' if bk else '')}{info.get('model')}, speaker {info.get('speaker')})"
+            elif info:
+                extra = f" · server {info.get('status', 'starting')}"
+            else:
+                extra = " · server stopped"
+        print(f'Voice: {"on" if voice_enabled(cfg) else "off"} ({backend}){extra}')
+    elif what == "test":
+        import tempfile
+        rest = argv[1:]
+        dry = bool(rest) and rest[0] in ("-n", "--dry-run")
+        words = " ".join(rest[1:] if dry else rest).strip() or "Hello, this is fogg."
+        if voice_is_streaming(cfg):
+            def _run_stream():
+                vs = VoiceStream(cfg, dry=dry)
+                for part in (sentences_of(words) or [words]):
+                    vs.push(part, words)
+                vs.finish(words)
+                facts = vs.wait()
+                if "voice_ms" in facts:
+                    print(f"TTFA: {facts['voice_ms']} ms")
+                return 2 if facts.get("barged_in") else 0
+            if dry:
+                return _run_stream()
+            with audio_paused(cfg, "fogg-speak"):
+                return _run_stream()
+        fd, wav = tempfile.mkstemp(prefix="fogg-voice-", suffix=".wav", dir=RUN)
+        os.close(fd)
+        try:
+            synthesize(cfg, words, wav)
+            if dry:
+                return speak_wav(cfg, wav, text=words, dry=True)
+            with audio_paused(cfg, "fogg-speak"):
+                return speak_wav(cfg, wav, text=words, dry=False)
+        finally:
+            try:
+                os.unlink(wav)
+            except OSError:
+                pass
+    else:
+        print("Usage: fogg voice on|off|start|stop|restart|status|test [-n] [TEXT...]", file=sys.stderr)
+        return 1
+    return 0
+
+
+def sentences_of(text):
+    """`text` in the pieces it is spoken in: whole sentences, a very short one
+    kept with the next. Joined, the pieces give the text back."""
+    import re
+    parts, held = [], ""
+    for piece in re.findall(r".+?(?:[.!?…]+[\"'”’)\]]*\s+|$)", text, flags=re.S):
+        held += piece
+        if len(held.strip()) >= 12:
+            parts.append(held)
+            held = ""
+    if held.strip():
+        parts.append(held)
+    elif held and parts:
+        parts[-1] += held
+    return parts
+
+
+def speak_answer(cfg, answer, heard=None, bug_id=None):
+    """Say an answer of fogg's own aloud, sentence by sentence: the first is
+    heard as soon as it is made, and the rest are made while it plays. Returns
+    facts for the log: spoken, voice_ms (until there was something to hear),
+    and, when the user cut in, barged_in and `said`, the part that was heard.
+    Raises Problem when not even the first sentence could be made."""
+    parts = sentences_of(answer) or [answer]
+    if voice_is_streaming(cfg):
+        vs = VoiceStream(cfg, heard=heard, bug_id=bug_id)
+        for part in parts:
+            vs.push(part, answer)
+        vs.finish(answer)
+        return vs.wait()
+    import queue
+    import tempfile
+    import threading
+    ready, over, tidy = queue.Queue(), threading.Event(), threading.Lock()
+    # A sentence still being made when fogg was last cut short may have been
+    # left behind: clear away what is old.
+    for name in os.listdir(RUN):
+        if name.startswith(("fogg-voice-", "fogg-rest-")):
+            try:
+                if time.time() - os.path.getmtime(path(name)) > 120:
+                    os.unlink(path(name))
+            except OSError:
+                pass
+
+    def make():
+        for part in parts:
+            fd, wav = tempfile.mkstemp(prefix="fogg-voice-", suffix=".wav", dir=RUN)
+            os.close(fd)
+            try:
+                synthesize(cfg, part.strip(), wav)
+            except (Problem, OSError) as e:
+                wav, part = "", e
+            with tidy:
+                if not wav:
+                    ready.put(part)
+                    return
+                if over.is_set():   # nobody is waiting for it any more
+                    os.unlink(wav)
+                    return
+                ready.put(wav)
+
+    overlay("speaking", text=answer, kind="answer", heard=heard, style=style_of(cfg), hold=30000, said=0, bug_id=bug_id or None)
+    t0 = time.monotonic()
+    threading.Thread(target=make, daemon=True).start()
+    facts, at = {"spoken": True}, 0
+    try:
+        for i, part in enumerate(parts):
+            wav = ready.get()
+            if isinstance(wav, Exception):
+                if i == 0:
+                    raise Problem(str(wav))
+                # The voice gave out part of the way: the rest is on screen.
+                facts["voice_error"] = str(wav)
+                overlay("done", text=answer, kind="answer", heard=heard,
+                        hold=reading_ms(cfg, answer[at:]))
+                break
+            if i == 0:
+                facts["voice_ms"] = int((time.monotonic() - t0) * 1000)
+            told = {}
+            try:
+                code = speak_wav(cfg, wav, text=answer, heard=heard, lit=(at, at + len(part)),
+                                 last=i == len(parts) - 1, told=told)
+            finally:
+                os.unlink(wav)
+            if code == 2:
+                facts.update(barged_in=True, said=_cut_to_word(answer, told.get("said", at)))
+                break
+            at += len(part)
+    finally:
+        with tidy:
+            over.set()
+            while not ready.empty():
+                left = ready.get()
+                if isinstance(left, str):
+                    os.unlink(left)
+    return facts
+
+
+def phrase_start(pcm, rate, channels, at_s, top):
+    """Where to take a recording up again after it was stopped at `at_s`
+    seconds for a sound that turned out not to be words: the start of the
+    phrase it was in, which is where the last short silence before that point
+    ends (the very start, if there is none in the ten seconds before). What
+    was said in the half second before the stop was under the sound, so the
+    search begins there."""
+    step = int(rate * FRAME_S) * channels * 2
+    i = int(max(at_s - 0.45, 0) / FRAME_S)
+    still, ends, first = 0, 0, max(0, i - int(10 / FRAME_S))
+    while i > first:
+        i -= 1
+        if frame_levels(pcm[i * step:(i + 1) * step], 0)[0] < top * 0.12:
+            if not still:
+                ends = i + 1
+            still += 1
+        else:
+            if still >= 5:   # 150 ms of quiet: a comma, or a breath
+                return max(ends * FRAME_S - 0.06, 0.0)
+            still = 0
+    return 0.0 if first == 0 else max(at_s - 1.0, 0.0)
+
+
+def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, told=None, kind="answer"):
+    """Play a 16-bit WAV file, the spark moving with it. Returns 0 (finished) or 2 (barge-in)."""
+    import array
+    import signal
+    import subprocess
+    import tempfile
+    import threading
+    import wave
+    try:
+        with wave.open(file, "rb") as w:
+            width, rate, channels = w.getsampwidth(), w.getframerate(), w.getnchannels()
+            pcm = w.readframes(w.getnframes())
+    except (OSError, EOFError, wave.Error) as e:
+        raise Problem(f"Cannot read {file}: {e}") from None
+    if width != 2:
+        raise Problem("fogg speak plays 16-bit WAV files")
+    player = _find_audio_player()
+    if not player and not dry:
+        raise Problem("Neither pw-play nor paplay is installed")
+
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    top = max(max(samples, default=0), -min(samples, default=0), 1) / 32768 / 3
+    step = int(rate * FRAME_S) * channels * 2
+    seconds = len(pcm) / (rate * channels * 2)
+    began = now_ms()
+    lit = lit or (0, len(text))
+    told = told if told is not None else {}
+    told["said"] = lit[0]
+    theirs = lambda: read_ms("down_at") >= began or voxtype_state() not in ("", "idle")
+    if theirs():
+        return 2
+
+    spark, player_run, rest = Spark(), None, ""
+    msg = {"state": "speaking", "text": text, "kind": "answer", "style": style_of(cfg), "said": lit[0], "hold": 30000}
+    if heard:
+        msg["heard"] = heard
+    if not spark.send(msg) and overlay_start():
+        spark.send(msg)
+
+    def play(from_s):
+        nonlocal player_run, rest
+        if dry:
+            return
+        source = file
+        if from_s > 0:
+            if rest:
+                os.unlink(rest)
+            fd, rest = tempfile.mkstemp(prefix="fogg-rest-", suffix=".wav", dir=RUN)
+            with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as out:
+                out.setnchannels(channels)
+                out.setsampwidth(2)
+                out.setframerate(rate)
+                out.writeframes(pcm[int(from_s * rate) * channels * 2:])
+            source = rest
+        player_run = subprocess.Popen(_player_argv(player, source=source),
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def quiet():
+        nonlocal player_run
+        if player_run and player_run.poll() is None:
+            player_run.terminate()
+        player_run = None
+
+    main_t = threading.current_thread() is threading.main_thread()
+    prev_term = signal.getsignal(signal.SIGTERM) if main_t else None
+    if main_t:
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
+    kind_tag = str(kind or "answer").strip() or "answer"
+    barged = False
+    try:
+        if not dry:
+            remove("hush")
+            write("speaking", f"{os.getpid()} {kind_tag}\n{text}")
+        play(0)
+        offset, t0 = 0.0, time.monotonic() + 0.1
+        while (at := offset + time.monotonic() - t0) < seconds:
+            if theirs():
+                barged = True
+                return 2
+            said = "" if dry else read("hush")
+            if said == "stop":
+                barged = True
+                return 2
+            if said == "pause":
+                quiet()
+                if _wait_hush_pause(spark, lambda: told["said"], theirs):
+                    barged = True
+                    return 2
+                remove("hush")
+                offset = phrase_start(pcm, rate, channels, at, top)
+                play(offset)
+                t0 = time.monotonic() + 0.1
+                continue
+            if player_run and player_run.poll() not in (None, 0):
+                raise Problem(f"{player} could not play {file}")
+            i = int(max(at, 0) / FRAME_S) * step
+            rms = frame_levels(pcm[i:i + step], 0)[0] if i < len(pcm) else 0
+            told["said"] = lit[0] + int((lit[1] - lit[0]) * min(1, max(at, 0) / seconds))
+            spark.send({"state": "level", "level": round(min(1, (rms / top) ** 0.75), 3), "said": told["said"]})
+            time.sleep(FRAME_S)
+        told["said"] = lit[1]
+        if player_run:
+            try:
+                player_run.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if last:
+            end_msg = {"state": "speaking", "text": text, "kind": "answer", "style": style_of(cfg), "said": told["said"], "hold": 1500}
+            if heard:
+                end_msg["heard"] = heard
+            spark.send(end_msg)
+        return 0
+    finally:
+        if main_t:
+            signal.signal(signal.SIGTERM, prev_term)
+        if not barged:
+            spark.send({"state": "level", "level": 0, "said": told["said"]})
+        spark.close()
+        quiet()
+        if rest:
+            try:
+                os.unlink(rest)
+            except OSError:
+                pass
+        if _speaking_info()[0] == str(os.getpid()):
+            remove("speaking")
+            remove("hush")
+
+
+# Short soft sounds for moments the eyes may miss, when fogg was spoken to
+# without the key: (frequency in Hz, seconds) one after another.
+CUES = {
+    "awake": ((660, 0.07), (880, 0.09)),                            # it heard its name
+    "done": ((784, 0.08),),                                         # done, or an answer is on screen
+    "error": ((330, 0.10), (262, 0.14)),                            # it could not
+    "step": ((587, 0.05), (784, 0.07)),                             # D5 G5, mission/step advance
+    "mission_complete": ((784, 0.07), (988, 0.07), (1319, 0.14)),   # G5 B5 E6
+    "bonus": ((1319, 0.05), (1760, 0.09)),                          # E6 A6, flair earned
+    "hint": ((523, 0.09),),                                         # C5
+    "fanfare": ((523, 0.09), (659, 0.09), (784, 0.09), (1047, 0.16),
+                (0, 0.05), (784, 0.08), (1047, 0.30)),              # C E G C, rest, G C
+}
+_BELL_CUES = frozenset({"step", "mission_complete", "bonus", "hint", "fanfare"})
+
+
+def cue(cfg, name):
+    """Play one of CUES, unless [sounds] says not to. Never fails."""
+    import array
+    import math
+    import shutil
+    import wave
+    c = cfg.get("sounds", {})
+    if not c.get("enabled", True) or name not in CUES:
+        return
+    try:
+        file, rate = path(f"cue-{name}.wav"), 48000
+        if not os.path.exists(file):
+            out = array.array("h")
+            bell = name in _BELL_CUES
+            for hz, seconds in CUES[name]:
+                count = int(rate * seconds)
+                for i in range(count):
+                    if hz <= 0:
+                        out.append(0)
+                        continue
+                    # Eased in and out, so that there is no click.
+                    edge = min(1.0, i / (rate * 0.012), (count - i) / (rate * 0.03))
+                    if bell:
+                        decay = math.exp(-3.2 * i / max(1, count))
+                        phase = 2 * math.pi * hz * i / rate
+                        sample = (math.sin(phase) + 0.3 * math.sin(2 * phase)) / 1.3
+                        out.append(int(32767 * 0.22 * edge * decay * sample))
+                    else:
+                        out.append(int(32767 * 0.22 * edge * math.sin(2 * math.pi * hz * i / rate)))
+            with wave.open(file + ".part", "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(out.tobytes())
+            os.replace(file + ".part", file)
+        if shutil.which("pw-play"):
+            spawn(["pw-play", "--volume", str(float(c.get("volume", 0.5))), "-P", FOGG_PW_PROPS, file])
+        elif shutil.which("paplay"):
+            spawn(["paplay", "--property=application.id=fogg", "--property=application.name=fogg", file])
+    except (OSError, ValueError):
+        pass
+
+

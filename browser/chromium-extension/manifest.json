@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "fogg Media Bridge",
+  "version": "1.0",
+  "description": "Allows fogg to visibly lower and restore browser media player volume (YouTube and HTML5 players) while you talk.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkrZ4+OpaOGnbTCdLvA/KFUrLI4kuYu4XLzzHeW9yvTU2x7v+teRWye/qrQ5g3a48tVt6Ty0msG/JiI35iR4+6ATALWZkj54QgOUeEfzsd/ntjdjBSN5ehzdiTqMT0Z7sEZjowr/jVb2kk6AMa69q5c3PmsYD6h/B8nj10rx88J9QweZIPiLPpbsixEfUUr3/2FiGBsSJN9zGBkhiER0au6q1t8yiXo5qyw3xY1QYYWIr7WReuBZ3bBg8o/iF3CMMqqgR7hynAMIZcRCXkg2+P68A5X1ECPVdt4bp7CXt+8yh33nEOWhG+nIhdKGNjoFqh/2LXGjqpIHRnXKyOzeNlwIDAQAB",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "nativeMessaging",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background-1.js"
+  }
+}
