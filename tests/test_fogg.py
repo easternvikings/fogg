@@ -10394,5 +10394,355 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
         self.assertGreaterEqual(m_rel.call_count, 1)
 
 
+class ActivationKeyAndMuteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.config_dir = os.path.join(self.tmp.name, "config")
+        os.makedirs(self.run_dir)
+        os.makedirs(self.state_dir)
+        os.makedirs(self.config_dir)
+        self.sock_path = os.path.join(self.run_dir, "overlay.sock")
+        self.server = FakeOverlayServer(self.sock_path)
+        self.log_path = os.path.join(self.state_dir, "log.jsonl")
+        self.patcher = mock.patch.multiple(
+            fogg,
+            RUN=self.run_dir,
+            STATE_DIR=self.state_dir,
+            CONFIG_DIR=self.config_dir,
+            SOCK=self.sock_path,
+            LOG=self.log_path,
+            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
+            _mpris_pause_playing=mock.MagicMock(return_value=[]),
+            _mpris_resume=mock.MagicMock(),
+            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
+            _sink_inputs_restore=mock.MagicMock(return_value={}),
+        )
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.server.close()
+        self.tmp.cleanup()
+
+    def _cfg(self, **key_overrides):
+        keys = {
+            "tap_ms": 250,
+            "double_ms": 400,
+            "active_press": "deactivate",
+            "double_tap_action": "mute_voice",
+            "double_tap": [],
+        }
+        keys.update(key_overrides)
+        return {
+            "keys": keys,
+            "voice": {"enabled": True},
+            "overlay": {"size": 180, "done_ms": 1300},
+        }
+
+    def test_press_while_active_deactivates_across_all_active_states(self):
+        cfg = self._cfg()
+        # 1. Latched recording -> pressing activation button cancels/deactivates instead of finishing.
+        fogg.write("recording", "1000")
+        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "voxtype") as m_vox, \
+             mock.patch.object(fogg, "release") as m_rel, \
+             mock.patch.object(fogg, "start_recording") as m_start, \
+             mock.patch.object(fogg, "audio_release") as m_audio_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        m_rel.assert_not_called()
+        m_start.assert_not_called()
+        self.assertEqual(fogg.read("recording"), "")
+        self.assertEqual(fogg.read("mode"), "deactivated")
+        self.assertTrue(fogg.read_ms("cancel_at") > 0)
+        self.assertEqual(self.server.messages[-1]["state"], "idle")
+        self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
+        self.assertGreaterEqual(m_audio_rel.call_count, 1)
+
+        # 2. Speaking -> pressing activation button stops voice and deactivates without starting recording.
+        fogg.remove("mode")
+        fogg.remove("last_tap")
+        fogg.write("speaking", f"{os.getpid()} answer\nHello world")
+        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording") as m_start:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        m_start.assert_not_called()
+        self.assertEqual(fogg.read("hush"), "stop")
+        self.assertEqual(fogg.read("mode"), "deactivated")
+        fogg.remove("speaking")
+        fogg.remove("hush")
+
+        # 3. Busy (thinking/acting) -> interrupts and deactivates without starting recording.
+        fogg.remove("mode")
+        fogg.remove("last_tap")
+        fogg.write("stage", "acting 2000")
+        with fogg.locked("busy"), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording") as m_start:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        m_start.assert_not_called()
+        self.assertEqual(fogg.read("interrupt"), "2000")
+        self.assertEqual(fogg.read("hush"), "stop")
+        fogg.remove("stage")
+        fogg.remove("interrupt")
+        fogg.remove("hush")
+
+        # 4. Wake-word follow-up / staying / awake -> clears markers and writes cancel_at.
+        for marker in ("followup", "stay", "awake", "followup_handoff.json"):
+            fogg.remove("mode")
+            fogg.remove("last_tap")
+            fogg.write(marker, "1")
+            with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+                 mock.patch.object(fogg, "start_recording") as m_start:
+                self.assertEqual(fogg.cmd_down(cfg), 0)
+            m_start.assert_not_called()
+            self.assertEqual(fogg.read(marker), "")
+            self.assertEqual(fogg.read("mode"), "deactivated")
+
+    def test_push_to_talk_hold_and_release_still_submits(self):
+        cfg = self._cfg()
+        clock = [10_000]
+        started = []
+
+        def fake_start(sess):
+            started.append(sess)
+            fogg.write("recording", sess)
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            self.assertEqual(len(started), 1)
+            clock[0] += 800  # held >= tap_ms (250)
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        m_rel.assert_called_once_with(cfg)
+        self.assertEqual(fogg.read_ms("last_tap"), 0)
+
+    def test_double_tap_from_idle_mutes_and_unmutes_voice_with_visible_ui(self):
+        cfg = self._cfg()
+        fogg.set_voice_persisted(True, cfg)
+        clock = [50_000]
+
+        def fake_start(sess):
+            fogg.write("recording", sess)
+
+        # First double-tap: mutes spoken voice.
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype") as m_vox:
+            # Tap 1 down & up (< tap_ms)
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            self.assertEqual(fogg.read_ms("last_tap"), 50_080)
+            # Tap 2 down within double_ms (140ms < 400ms)
+            clock[0] += 140
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        self.assertFalse(fogg.voice_enabled(cfg))
+        self.assertFalse(cfg["voice"]["enabled"])
+        self.assertEqual(fogg.read("recording"), "")
+        last = self.server.messages[-1]
+        self.assertEqual(last["state"], "done")
+        self.assertEqual(last["text"], "Voice muted")
+        self.assertTrue(last["voice_muted"])
+        self.assertTrue(last["voice_toggle"])
+        self.assertTrue(last["style"]["voice_muted"])
+
+        # Second double-tap: unmutes spoken voice.
+        clock[0] += 1000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype"):
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            clock[0] += 120
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+
+        self.assertTrue(fogg.voice_enabled(cfg))
+        self.assertTrue(cfg["voice"]["enabled"])
+        last = self.server.messages[-1]
+        self.assertEqual(last["state"], "done")
+        self.assertEqual(last["text"], "Voice unmuted")
+        self.assertFalse(last["voice_muted"])
+        self.assertTrue(last["voice_toggle"])
+
+    def test_double_tap_while_speaking_stops_and_mutes_without_recording(self):
+        cfg = self._cfg()
+        fogg.set_voice_persisted(True, cfg)
+        fogg.write("speaking", f"{os.getpid()} answer\nTalking now")
+        clock = [90_000]
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording") as m_start:
+            # Tap 1 deactivates speaking
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            self.assertEqual(fogg.read("mode"), "deactivated")
+            self.assertEqual(fogg.read("hush"), "stop")
+            fogg.remove("speaking")
+            clock[0] += 70
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            self.assertEqual(fogg.read_ms("last_tap"), 90_070)
+            # Tap 2 within double_ms triggers mute without starting recording
+            clock[0] += 130
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 70
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+
+        m_start.assert_not_called()
+        self.assertFalse(fogg.voice_enabled(cfg))
+        last = self.server.messages[-1]
+        self.assertEqual(last["text"], "Voice muted")
+        self.assertTrue(last["voice_toggle"])
+
+    def test_double_tap_command_and_off_modes(self):
+        # Custom command mode
+        cfg_cmd = self._cfg(double_tap_action="command", double_tap=["echo", "hi"])
+        fogg.set_voice_persisted(True, cfg_cmd)
+        clock = [120_000]
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype"), \
+             mock.patch.object(fogg, "spawn") as m_spawn:
+            self.assertEqual(fogg.cmd_down(cfg_cmd), 0)
+            clock[0] += 60
+            self.assertEqual(fogg.cmd_up(cfg_cmd), 0)
+            clock[0] += 120
+            self.assertEqual(fogg.cmd_down(cfg_cmd), 0)
+        m_spawn.assert_called_once_with(["echo", "hi"])
+        self.assertTrue(fogg.voice_enabled(cfg_cmd))  # voice untouched
+
+        # Disabled double-tap mode: 2nd tap deactivates instead of muting
+        cfg_off = self._cfg(double_tap_action="off")
+        clock[0] += 2000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype"):
+            self.assertEqual(fogg.cmd_down(cfg_off), 0)
+            clock[0] += 60
+            self.assertEqual(fogg.cmd_up(cfg_off), 0)
+            clock[0] += 120
+            self.assertEqual(fogg.cmd_down(cfg_off), 0)
+        self.assertTrue(fogg.voice_enabled(cfg_off))
+        self.assertEqual(self.server.messages[-1]["state"], "idle")
+
+    def test_cmd_toggle_deactivate_and_double_tap_mute(self):
+        cfg = self._cfg()
+        fogg.set_voice_persisted(True, cfg)
+        clock = [200_000]
+
+        def fake_start(sess):
+            fogg.write("recording", sess)
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype") as m_vox:
+            # 1st press when idle -> activates
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+            self.assertTrue(bool(fogg.read("recording")))
+            # 2nd press after double_ms -> deactivates (toggle off)
+            clock[0] += 1000
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+            self.assertEqual(fogg.read("recording"), "")
+            self.assertEqual(self.server.messages[-1]["state"], "idle")
+            # 3rd press within double_ms of deactivation -> mutes voice!
+            clock[0] += 150
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+        self.assertFalse(fogg.voice_enabled(cfg))
+        self.assertEqual(self.server.messages[-1]["text"], "Voice muted")
+        self.assertGreaterEqual(m_vox.call_count, 1)
+
+    def test_activation_key_and_voice_routes_and_cli(self):
+        cfg = self._cfg()
+        # Shipped config.toml defaults & route presence
+        import tomllib
+        with open(os.path.join(fogg.HERE, "config.toml"), "rb") as f:
+            shipped = tomllib.load(f)
+        self.assertEqual(shipped["keys"]["active_press"], "deactivate")
+        self.assertEqual(shipped["keys"]["double_tap_action"], "mute_voice")
+        route_names = {r["name"] for r in shipped.get("route", [])}
+        self.assertIn("activation_key", route_names)
+
+        # Voice route: status & toggle
+        fogg.set_voice_persisted(True, cfg)
+        voice_route = next(r for r in shipped["route"] if r["name"] == "voice")
+        res_st = fogg.perform(cfg, voice_route, {"state": "status"}, "is voice muted?", dry=False)
+        self.assertEqual(res_st["kind"], "answer")
+        self.assertIn("on", res_st["label"].lower())
+        res_tg = fogg.perform(cfg, voice_route, {"state": "toggle"}, "toggle voice", dry=False)
+        self.assertEqual(res_tg["label"], "Voice off")
+        self.assertFalse(fogg.voice_enabled(cfg))
+        self.assertTrue(res_tg["voice_toggle"])
+
+        # activation_key route: status, active_press, double_tap, double_ms, tap_ms, dry-run
+        ak_route = next(r for r in shipped["route"] if r["name"] == "activation_key")
+        res = fogg.perform(cfg, ak_route, {"op": "status"}, "what does the activation button do?", dry=False)
+        self.assertIn("deactivates fogg", res["label"])
+        self.assertIn("mutes or unmutes", res["label"])
+
+        res_dry = fogg.perform(cfg, ak_route, {"op": "active_press", "value": "interrupt"}, "set active press to interrupt", dry=True)
+        self.assertIn("Would set", res_dry["label"])
+        self.assertEqual(cfg["keys"]["active_press"], "deactivate")
+
+        res_ap = fogg.perform(cfg, ak_route, {"op": "active_press", "value": "interrupt"}, "set active press to interrupt", dry=False)
+        self.assertEqual(cfg["keys"]["active_press"], "interrupt")
+        self.assertIn("interrupts", res_ap["label"])
+
+        res_dt = fogg.perform(cfg, ak_route, {"op": "double_tap", "value": "off"}, "disable double tap", dry=False)
+        self.assertEqual(cfg["keys"]["double_tap_action"], "off")
+        self.assertIn("disabled", res_dt["label"].lower())
+
+        res_ms = fogg.perform(cfg, ak_route, {"op": "double_ms", "value": "550ms"}, "set double tap window to 550ms", dry=False)
+        self.assertEqual(cfg["keys"]["double_ms"], 550)
+        self.assertIn("550", res_ms["label"])
+
+        res_tap = fogg.perform(cfg, ak_route, {"op": "tap_ms", "value": "300"}, "set tap threshold to 300", dry=False)
+        self.assertEqual(cfg["keys"]["tap_ms"], 300)
+        self.assertIn("300", res_tap["label"])
+
+        # CLI `fogg keys` & `fogg voice toggle` & status_snapshot
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", new=buf):
+            self.assertEqual(fogg.cmd_keys(cfg, ["active-press", "deactivate"]), 0)
+            self.assertEqual(fogg.cmd_keys(cfg, ["double-tap", "mute_voice"]), 0)
+            self.assertEqual(fogg.cmd_voice(cfg, ["on", "--osd"]), 0)
+        self.assertEqual(cfg["keys"]["active_press"], "deactivate")
+        self.assertEqual(cfg["keys"]["double_tap_action"], "mute_voice")
+        self.assertTrue(fogg.voice_enabled(cfg))
+        self.assertEqual(self.server.messages[-1]["text"], "Voice unmuted")
+
+        with mock.patch.object(fogg, "_svc_active", return_value=False):
+            snap = fogg.status_snapshot(cfg)
+        self.assertEqual(snap["active_press"], "deactivate")
+        self.assertEqual(snap["double_tap_action"], "mute_voice")
+
+        # UI settings page aliases
+        import ui.settings as ui_settings
+        self.assertEqual(ui_settings.resolve_page_id("activation"), "overlay")
+        self.assertEqual(ui_settings.resolve_page_id("button"), "overlay")
+        self.assertEqual(ui_settings.resolve_page_id("keys"), "overlay")
+
+
 if __name__ == "__main__":
     unittest.main()

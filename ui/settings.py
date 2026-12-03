@@ -1256,14 +1256,20 @@ def run_app(argv: list[str]) -> int:
             self._loading = True
             self._bound_syncers.clear()
             self._external_reload_hooks.clear()
+            self._page_shortcuts.clear()
             try:
                 for pid, _title, _icon, builder in self._pages:
                     old = self._stack.get_child_by_name(pid)
                     if old is not None:
                         self._stack.remove(old)
-                    self._stack.add_named(builder(), pid)
+                    self._building_page = pid
+                    try:
+                        self._stack.add_named(builder(), pid)
+                    finally:
+                        self._building_page = None
             finally:
                 self._loading = False
+            self._sync_voice_mute_ui(bool(self.fogg.voice_enabled(self.cfg)))
             self._select_page(cur_page)
             self._refresh_server_statuses_async()
             self._restart_active_services()
