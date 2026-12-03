@@ -504,7 +504,7 @@ optional = true
 [[route]]
 name = "wake_word"
 description = "Switch the wake word 'Fogg' itself off or on, so that calling its name does nothing: 'turn off the wake word', 'stop listening for your name', 'go to sleep'."
-run = ["~/.local/bin/fogg", "wake", "{state}"]
+run = ["fogg", "wake", "{state}"]
 label = "Wake word {state}"
 [route.args.state]
 map = { on = "on", off = "off" }
