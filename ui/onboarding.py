@@ -65,33 +65,39 @@ HYPR_BINDINGS_LUA_PATH = os.path.expanduser("~/.config/hypr/bindings.lua")
 
 
 def hyprland_binding_snippet() -> str:
-    """Recommended Hyprland keybindings for push-to-talk / tap-to-latch."""
+    """Recommended Hyprland keybindings for push-to-talk / tap-to-latch (either Alt key)."""
     return (
-        "# Fogg voice layer (hold = push-to-talk, tap = latch)\n"
-        "bind  = SUPER ALT, SPACE, exec, ~/.local/bin/fogg down\n"
-        "bindr = SUPER ALT, SPACE, exec, ~/.local/bin/fogg up\n"
+        "# Fogg voice layer (hold = push-to-talk, tap = latch; either Alt key)\n"
+        "bindi  = ALT, Alt_R, exec, ~/.local/bin/fogg down\n"
+        "bindri = ALT, Alt_R, exec, ~/.local/bin/fogg up\n"
+        "bindi  = ALT, Alt_L, exec, ~/.local/bin/fogg down\n"
+        "bindri = ALT, Alt_L, exec, ~/.local/bin/fogg up\n"
     )
 
 
 def hyprland_lua_binding_snippet() -> str:
-    """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua."""
+    """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua (either Alt key)."""
     return (
-        "-- Fogg voice layer (hold = push-to-talk, tap = latch)\n"
+        "-- Fogg voice layer (hold = push-to-talk, tap = latch; either Alt key)\n"
         "local fogg_bin = os.getenv(\"HOME\") .. \"/.local/bin/fogg\"\n"
-        "o.bind_hold(\"SUPER + CTRL + ALT + SHIFT + SPACE\", \"Fogg: speak to the computer (tap: latch, hold: push-to-talk)\",\n"
-        "            fogg_bin .. \" down\", \"Fogg: Layer + Talk released\", fogg_bin .. \" up\")\n"
+        "hl.unbind(\"ALT + Alt_R\")\n"
+        "o.bind_hold(\"ALT + Alt_R\", \"Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)\",\n"
+        "            fogg_bin .. \" down\", \"Fogg: Right Alt released\", fogg_bin .. \" up\", { ignore_mods = true })\n"
+        "o.bind_hold(\"ALT + Alt_L\", \"Fogg: Left Alt talk key (tap: latch, hold: push-to-talk)\",\n"
+        "            fogg_bin .. \" down\", \"Fogg: Left Alt released\", fogg_bin .. \" up\", { ignore_mods = true })\n"
     )
 
 
-def _decode_hypr_modmask(modmask: int) -> list[str]:
+def _decode_hypr_modmask(modmask: int, key: str = "") -> list[str]:
+    low = str(key or "").strip().lower()
     mods: list[str] = []
     if modmask & 64:
         mods.append("Super")
-    if modmask & 4:
+    if (modmask & 4) and low not in ("control_r", "control_l"):
         mods.append("Ctrl")
-    if modmask & 8:
+    if (modmask & 8) and low not in ("alt_r", "alt_l"):
         mods.append("Alt")
-    if modmask & 1:
+    if (modmask & 1) and low not in ("shift_r", "shift_l"):
         mods.append("Shift")
     return mods
 
@@ -101,7 +107,19 @@ def _pretty_hypr_key(key: str) -> str:
     if not k:
         return "Space"
     low = k.lower()
-    mapping = {"space": "Space", "return": "Enter", "escape": "Esc", "tab": "Tab", "backspace": "Backspace"}
+    mapping = {
+        "space": "Space",
+        "return": "Enter",
+        "escape": "Esc",
+        "tab": "Tab",
+        "backspace": "Backspace",
+        "alt_r": "Right Alt",
+        "alt_l": "Left Alt",
+        "control_r": "Right Ctrl",
+        "control_l": "Left Ctrl",
+        "shift_r": "Right Shift",
+        "shift_l": "Left Shift",
+    }
     return mapping.get(low, k.upper() if len(k) == 1 else k.capitalize())
 
 
@@ -131,8 +149,9 @@ def detect_hyprland_talk_key() -> tuple[str, ...] | None:
                     best = b
                     break
         if best is not None:
-            parts = _decode_hypr_modmask(int(best.get("modmask") or 0))
-            parts.append(_pretty_hypr_key(str(best.get("key") or "")))
+            raw_key = str(best.get("key") or "")
+            parts = _decode_hypr_modmask(int(best.get("modmask") or 0), raw_key)
+            parts.append(_pretty_hypr_key(raw_key))
             return tuple(parts)
     except Exception:
         pass

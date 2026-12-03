@@ -8923,8 +8923,30 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             {"modmask": 77, "key": "SPACE", "release": False, "dispatcher": "__lua", "arg": "246",
              "description": "fogg: speak to the computer"},
         ])
-        with mock.patch("shutil.which", return_value="/usr/bin/hyprctl"),              mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=fake_binds)):
+        with mock.patch("shutil.which", return_value="/usr/bin/hyprctl"), \
+             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=fake_binds)):
             self.assertEqual(ui_onb.detect_hyprland_talk_key(), ("Super", "Ctrl", "Alt", "Shift", "Space"))
+
+        # Either Alt key (Right Alt & Left Alt) is bound by default and decoded without redundant Alt prefix.
+        lua_snip = ui_onb.hyprland_lua_binding_snippet()
+        self.assertIn("ALT + Alt_R", lua_snip)
+        self.assertIn("ALT + Alt_L", lua_snip)
+        conf_snip = ui_onb.hyprland_binding_snippet()
+        self.assertIn("Alt_R", conf_snip)
+        self.assertIn("Alt_L", conf_snip)
+        alt_binds = json.dumps([
+            {"modmask": 8, "key": "Alt_R", "release": False, "dispatcher": "__lua", "arg": "371",
+             "description": "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)"},
+            {"modmask": 8, "key": "Alt_L", "release": False, "dispatcher": "__lua", "arg": "373",
+             "description": "Fogg: Left Alt talk key (tap: latch, hold: push-to-talk)"},
+        ])
+        import ui as ui_pkg
+        with mock.patch("shutil.which", return_value="/usr/bin/hyprctl"), \
+             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=alt_binds)):
+            self.assertEqual(ui_onb.detect_hyprland_talk_key(), ("Right Alt",))
+            hotkeys = ui_pkg.detect_hyprland_hotkeys()
+            self.assertIn("Right Alt", hotkeys["talk"])
+            self.assertIn("Left Alt", hotkeys["talk"])
 
         lua_file = os.path.join(self.tmp.name, "bindings.lua")
         with open(lua_file, "w", encoding="utf-8") as fh:

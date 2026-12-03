@@ -55,8 +55,11 @@ Fogg does not modify your Hyprland configuration automatically. Bind `fogg down`
 
 ```lua
 local fogg = os.getenv("HOME") .. "/.local/bin/fogg"
-o.bind_hold("SUPER + CTRL + ALT + SHIFT + SPACE", "Fogg: speak",
-            fogg .. " down", "Fogg: release", fogg .. " up")
+hl.unbind("ALT + Alt_R")
+o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key",
+            fogg .. " down", "Fogg: Right Alt released", fogg .. " up", { ignore_mods = true })
+o.bind_hold("ALT + Alt_L", "Fogg: Left Alt talk key",
+            fogg .. " down", "Fogg: Left Alt released", fogg .. " up", { ignore_mods = true })
 ```
 
 - **Hold, speak, release**: push-to-talk.

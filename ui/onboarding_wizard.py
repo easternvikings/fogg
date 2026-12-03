@@ -724,7 +724,7 @@ class WizardEngine:
         self.visited: set[str] = set()
         self.spoken_steps: set[str] = set()
         self.guide_voice: bool = bool(self._saved.get("guide_voice", True))
-        self.talk_key_parts: tuple[str, ...] = ("Super", "Alt", "Space")
+        self.talk_key_parts: tuple[str, ...] = ("Alt",)
         self.binding_ok: bool = False
         self.wake_active: bool = False
         self.services_down: int = 0
