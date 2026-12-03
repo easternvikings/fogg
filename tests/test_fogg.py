@@ -9001,7 +9001,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "wake": {"word": "fogg"},
             "subtitles": {"enabled": False},
             "audio": {"pause_other": True},
-            "model": {"provider": "claude", "model": "haiku"},
+            "model": {"provider": "claude", "claude": {"model": "haiku"}},
         }
         with mock.patch.object(fogg, "_svc_active", side_effect=lambda u: u == fogg.WAKE_UNIT), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
@@ -9014,6 +9014,12 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertTrue(snap["voice_enabled"])
             self.assertEqual(snap["voice_speed"], 1.5)
             self.assertEqual(snap["voice_name"], "af_heart")
+            self.assertGreaterEqual(len(snap["voice_speakers"]), 10)
+            self.assertEqual(snap["voice_speakers"][0]["id"], "af_heart")
+            self.assertEqual(snap["model_provider"], "claude")
+            self.assertEqual(snap["model_id"], "haiku")
+            self.assertGreaterEqual(len(snap["providers"]), 4)
+            self.assertTrue(any(p["id"] == "claude" and p["active"] and p["ready"] for p in snap["providers"]))
             self.assertFalse(snap["subtitles_enabled"])
             self.assertTrue(snap["pause_other"])
             self.assertNotIn("duck_enabled", snap)
@@ -9032,6 +9038,9 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(parsed["last_reply"], "Hello from fogg")
             self.assertEqual(parsed["voice_speed"], 1.5)
             self.assertEqual(parsed["recent_replies"], ["Hello from fogg", "Second reply"])
+            self.assertEqual(parsed["model_provider"], "claude")
+            self.assertGreaterEqual(len(parsed["providers"]), 4)
+            self.assertGreaterEqual(len(parsed["voice_speakers"]), 10)
 
     def test_bar_widget_visual_panel_and_safety(self):
         import re
@@ -9040,7 +9049,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
             svc_qml = fh.read()
 
-        # Uses native Omarchy visual panel + bar icon kit and panel-switch contract.
+        # Uses native Omarchy visual panel + bar icon kit, inline sub-views, and panel-switch contract.
         for token in (
             "BarIconButton",
             "KeyboardPanel",
@@ -9053,6 +9062,14 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "SpeedPill",
             "ReplyRow",
             "FooterTile",
+            "SubViewHeader",
+            "ProviderPill",
+            "ModelPresetRow",
+            "FilterPill",
+            "SpeakerRow",
+            "function enterModelView()",
+            "function enterVoiceView()",
+            "function enterMainView()",
             "function open()",
             "function close()",
             "function closeForPopoutSwitch()",
@@ -9062,13 +9079,26 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
 
         # Plugin UI safety: every Text block explicitly enforces PlainText format.
         text_blocks = list(re.finditer(r"\bText\s*\{", bar_qml))
-        self.assertGreater(len(text_blocks), 8)
+        self.assertGreater(len(text_blocks), 14)
         for m in text_blocks:
             snippet = bar_qml[m.start():m.start() + 320]
             self.assertIn("textFormat: Text.PlainText", snippet, f"Text block missing PlainText:\n{snippet}")
 
-        # Service exposes speed, recent replies, test voice, and copy helpers.
-        for token in ("voiceSpeed", "recentReplies", "setVoiceSpeed", "copyReply", "testVoice", "openBugId"):
+        # Service exposes speed, speaker, model, recent replies, test voice, and copy helpers.
+        for token in (
+            "voiceSpeed",
+            "voiceSpeakers",
+            "setVoiceSpeed",
+            "setVoiceSpeaker",
+            "providers",
+            "modelProvider",
+            "modelId",
+            "setModel",
+            "recentReplies",
+            "copyReply",
+            "testVoice",
+            "openBugId",
+        ):
             self.assertIn(token, svc_qml, f"Missing expected service helper in Service.qml: {token}")
 
         # Deploy detects Omarchy plugin asset/QML changes and rescans omarchy-shell cleanly.
