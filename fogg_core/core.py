@@ -1790,6 +1790,121 @@ def ask_text(cfg, system_prompt, user_prompt, stop=None, on_delta=None, max_toke
     )
 
 
+_ARG_WRAPPER_ALIASES = ("args", "arguments", "params", "parameters", "input")
+
+_ACTION_ARG_SYNONYMS = {
+    ("harness", "task"): ("prompt", "instruction", "command", "request", "description", "query", "text"),
+    ("evolve", "request"): ("task", "prompt", "instruction", "description", "change", "text"),
+    ("web_answer", "query"): ("question", "search", "q", "text"),
+}
+
+_ACTION_HEARD_FALLBACK_ARG = {
+    "harness": "task",
+    "web_answer": "query",
+    "evolve": "request",
+}
+
+
+def _extract_route_args(item, route):
+    """Extract a route's argument dict from a parsed JSON object, tolerating
+    flat top-level arg keys, alias containers ('arguments'/'params'), JSON-encoded
+    arg strings, single-arg string shorthand, and common free-text arg synonyms."""
+    import json
+    specs = arg_specs(route) if isinstance(route, dict) else {}
+    req = [k for k, sp in specs.items() if not sp.get("optional")]
+    action = str(route.get("action") or "").strip().lower() if isinstance(route, dict) else ""
+
+    raw = item.get("args")
+    if raw is None:
+        for alias in _ARG_WRAPPER_ALIASES[1:]:
+            if alias not in specs and item.get(alias) is not None:
+                raw = item.get(alias)
+                break
+
+    if isinstance(raw, dict):
+        args = dict(raw)
+    elif isinstance(raw, str):
+        parsed = None
+        s = raw.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                cand = json.loads(s)
+                if isinstance(cand, dict):
+                    parsed = cand
+            except ValueError:
+                pass
+        if parsed is not None:
+            args = dict(parsed)
+        elif s and len(req) == 1:
+            args = {req[0]: s}
+        else:
+            args = {}
+    else:
+        args = {}
+
+    for k in specs:
+        if args.get(k) in (None, "") and item.get(k) not in (None, ""):
+            args[k] = item[k]
+
+    for key in req:
+        if str(args.get(key) or "").strip():
+            continue
+        for syn in _ACTION_ARG_SYNONYMS.get((action, key), ()):
+            if syn in specs:
+                continue
+            val = args.get(syn)
+            if isinstance(val, str) and val.strip():
+                args[key] = val.strip()
+                args.pop(syn, None)
+                break
+            top_val = item.get(syn)
+            if isinstance(top_val, str) and top_val.strip():
+                args[key] = top_val.strip()
+                break
+
+    return args
+
+
+def _calls_missing_required_args(calls, routes):
+    """True when any parsed (route_name, args) call omits a required route argument."""
+    for rname, rargs in calls:
+        route = routes.get(rname)
+        if not isinstance(route, dict):
+            continue
+        for k, sp in arg_specs(route).items():
+            if not sp.get("optional") and not str((rargs or {}).get(k) or "").strip():
+                return True
+    return False
+
+
+def _fill_action_arg_fallbacks(route, raw_args, heard):
+    """Fill missing free-text primary arguments from synonyms or spoken `heard`
+    text for actions (such as `harness`) that already receive conversation history
+    and focused-window context."""
+    out = dict(raw_args) if isinstance(raw_args, dict) else {}
+    action = str((route or {}).get("action") or "").strip().lower()
+    primary = _ACTION_HEARD_FALLBACK_ARG.get(action)
+    if not primary:
+        return out
+    specs = arg_specs(route) if isinstance(route, dict) else {}
+    if primary not in specs:
+        return out
+    cur = out.get(primary)
+    if cur is None or not str(cur).strip():
+        recovered = ""
+        for syn in _ACTION_ARG_SYNONYMS.get((action, primary), ()):
+            if syn in specs:
+                continue
+            v = out.get(syn)
+            if isinstance(v, str) and v.strip():
+                recovered = v.strip()
+                break
+        if not recovered:
+            recovered = str(heard or "").strip()
+        out[primary] = recovered if recovered else ""
+    return out
+
+
 def parse_reply(text, routes):
     """The model's reply as [(route name, args)]. Tolerates code fences, a
     thinking block or a stray sentence around the JSON; unknown routes are dropped."""
@@ -1797,6 +1912,7 @@ def parse_reply(text, routes):
     import re
     text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
     decoder = json.JSONDecoder()
+    fallback_calls = None
     for m in re.finditer(r"[{\[]", text):
         try:
             found, _ = decoder.raw_decode(text, m.start())
@@ -1809,11 +1925,14 @@ def parse_reply(text, routes):
         calls = []
         for item in items:
             if isinstance(item, dict) and item.get("route") in routes:
-                args = item.get("args")
-                calls.append((item["route"], args if isinstance(args, dict) else {}))
+                rname = item["route"]
+                calls.append((rname, _extract_route_args(item, routes[rname])))
         if calls:
-            return calls
-    return []
+            if not _calls_missing_required_args(calls, routes):
+                return calls
+            if fallback_calls is None:
+                fallback_calls = calls
+    return fallback_calls or []
 
 
 def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None):
@@ -1855,6 +1974,8 @@ def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_del
         facts["fallback"] = True
         if fallback in routes:
             calls.append((fallback, {}))
+    elif said and _calls_missing_required_args(calls, routes):
+        facts["model_said"] = said[:240]
     return calls, facts
 
 
@@ -2161,7 +2282,8 @@ def classify_risky_action(cfg, route, raw_args, heard, window=None):
     if action == "harness":
         if not harness_settings(cfg)["confirm_destructive"]:
             return None
-        task = str(raw_args.get("task") or heard or "").strip()
+        eff_args = _fill_action_arg_fallbacks(route, raw_args, heard)
+        task = str(eff_args.get("task") or heard or "").strip()
         combined = f"{task}\n{heard or ''}".strip()
         if _matches_destructive_task(cfg, combined):
             summary = short(heard or task, 68)
@@ -2270,7 +2392,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             history="", stop=None, on_answer_delta=None, confirmed=False):
     """Carry out one decision. Returns {'label', 'kind'} for the spark."""
     name, action = route["name"], route.get("action")
-    values, shown = resolve_args(route, raw_args)
+    effective_args = _fill_action_arg_fallbacks(route, raw_args, heard)
+    values, shown = resolve_args(route, effective_args)
     val = lambda k, d="": (values.get(k) or d).strip()
     label = fill(route.get("label", "" if action in ("type", "none") else name.replace("_", " ").capitalize()), shown, heard)
     result = {"label": (label[:89].rstrip() + "…") if len(label) > 90 else label, "kind": "action"}
@@ -2753,6 +2876,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                             result.update(_ans(v["issue"], media_verify=v))
                 if "command" in result:
                     target = None
+                if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
+                    entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
                 entry.update({k: v for k, v in result.items()
                               if k in ("command", "typed", "copied", "clipboard_source", "web_source",
                                        "window_address", "watch_id", "note_id", "timer_id",

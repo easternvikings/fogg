@@ -9763,5 +9763,153 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         self.assertEqual(fmt_dir["deploy_label"], "Isolate Live")
 
 
+class TestHarnessMissingTaskRegression(unittest.TestCase):
+    """Regression tests for `harness: no task given` when the router omits or misshapes `args`."""
+
+    HARNESS_ROUTES = {
+        "harness": {
+            "name": "harness",
+            "action": "harness",
+            "args": {
+                "task": {"description": "complete task description"},
+                "new_session": {"map": {"yes": "yes", "no": "no"}, "optional": True},
+            },
+        },
+        "web_answer": {
+            "name": "web_answer",
+            "action": "web_answer",
+            "args": {
+                "query": {"description": "question"},
+                "kind": {"map": {"auto": "auto", "weather": "weather", "web": "web"}, "optional": True},
+            },
+        },
+        "nightlight": {"name": "nightlight"},
+    }
+
+    def test_parse_reply_recovers_flat_alias_string_synonym_and_later_json(self):
+        # 1) Flat top-level keys instead of nested "args"
+        self.assertEqual(
+            fogg.parse_reply(
+                '{"route": "harness", "task": "Play Brian Jonestown Massacre on YouTube", "new_session": "no"}',
+                self.HARNESS_ROUTES,
+            ),
+            [("harness", {"task": "Play Brian Jonestown Massacre on YouTube", "new_session": "no"})],
+        )
+        # 2) Alias wrapper keys ("arguments" / "params")
+        self.assertEqual(
+            fogg.parse_reply(
+                '{"route": "harness", "arguments": {"task": "Play Brian Jonestown Massacre"}}',
+                self.HARNESS_ROUTES,
+            ),
+            [("harness", {"task": "Play Brian Jonestown Massacre"})],
+        )
+        # 3) JSON-encoded string "args"
+        self.assertEqual(
+            fogg.parse_reply(
+                json.dumps({"route": "harness", "args": json.dumps({"task": "Play music"})}),
+                self.HARNESS_ROUTES,
+            ),
+            [("harness", {"task": "Play music"})],
+        )
+        # 4) Plain string "args" maps to sole required arg; bare route still ignores stray string
+        self.assertEqual(
+            fogg.parse_reply('{"route": "harness", "args": "Play Brian Jonestown Massacre"}', self.HARNESS_ROUTES),
+            [("harness", {"task": "Play Brian Jonestown Massacre"})],
+        )
+        self.assertEqual(
+            fogg.parse_reply('{"route": "nightlight", "args": "oops"}', self.HARNESS_ROUTES),
+            [("nightlight", {})],
+        )
+        # 5) Synonym keys inside args or top-level
+        self.assertEqual(
+            fogg.parse_reply('{"route": "harness", "args": {"prompt": "Check why YouTube is muted"}}', self.HARNESS_ROUTES),
+            [("harness", {"task": "Check why YouTube is muted"})],
+        )
+        self.assertEqual(
+            fogg.parse_reply('{"route": "harness", "command": "Check why YouTube is muted"}', self.HARNESS_ROUTES),
+            [("harness", {"task": "Check why YouTube is muted"})],
+        )
+        # 6) Prefers a later complete JSON object over an earlier incomplete one
+        self.assertEqual(
+            fogg.parse_reply(
+                'Use {"route": "harness"} -> {"route": "harness", "args": {"task": "Play Brian Jonestown Massacre"}}',
+                self.HARNESS_ROUTES,
+            ),
+            [("harness", {"task": "Play Brian Jonestown Massacre"})],
+        )
+
+    def test_handle_falls_back_to_heard_when_harness_task_omitted(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "log.jsonl")
+            prev = {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "heard": "Brian Jonestown Massacre",
+                "did": [{"route": "answer", "args": {"text": "The Brian Jonestown Massacre, the band. What would you like about them?"}}],
+            }
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(prev) + "\n")
+
+            cfg = {
+                "harness": {"enabled": True, "cwd": td, "confirm_destructive": True},
+                "conversation": {"memory_s": 180, "turns": 4},
+                "overlay": {"show_heard": True},
+                "voice": {"enabled": False},
+                "sounds": {"enabled": False},
+                "route": [self.HARNESS_ROUTES["harness"]],
+            }
+            seen = {}
+
+            def fake_harness_run(_cfg, task, heard="", window=None, history="", **_kw):
+                seen.update(task=task, heard=heard, history=history)
+                return {"answer": "", "silent": True, "tools": ["Bash"], "session_id": "s1"}
+
+            with mock.patch.object(fogg, "RUN", td), \
+                 mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch.object(fogg, "LOG", log_path), \
+                 mock.patch.object(fogg, "overlay"), \
+                 mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "teo@oma:~"}), \
+                 mock.patch.object(fogg, "decide", return_value=([("harness", {})], {"model_ms": 25})), \
+                 mock.patch.object(fogg, "harness_run", side_effect=fake_harness_run):
+                ev = fogg.handle(cfg, "Play them, Play them.")
+
+            self.assertEqual(seen["task"], "Play them, Play them.")
+            self.assertEqual(seen["heard"], "Play them, Play them.")
+            self.assertIn("Brian Jonestown Massacre", seen["history"])
+            self.assertEqual(len(ev["did"]), 1)
+            self.assertNotIn("error", ev["did"][0])
+            self.assertFalse(ev.get("bug_report_offer"))
+            self.assertEqual(ev["did"][0]["harness_task"], "Play them, Play them.")
+            self.assertEqual(ev["did"][0]["args"].get("task"), "Play them, Play them.")
+
+            # Truly empty task + empty heard still raises the missing-arg Problem.
+            with self.assertRaisesRegex(fogg.Problem, "harness: no task given"):
+                fogg.perform(cfg, self.HARNESS_ROUTES["harness"], {}, "")
+
+            # Safety classification still catches destructive tasks passed via synonym keys.
+            risk = fogg.classify_risky_action(
+                cfg, self.HARNESS_ROUTES["harness"], {"prompt": "delete all files in ~/Notes"}, "do it"
+            )
+            self.assertIsNotNone(risk)
+            self.assertEqual(risk["reason"], "destructive_harness")
+
+    def test_decide_logs_model_said_when_required_arg_missing(self):
+        cfg = {"model": {"provider": "claude"}, "fallback": {"route": ""}}
+        fake_client = mock.MagicMock()
+        fake_client.route.return_value = ('{"route": "harness", "args": {}}', {"tokens": [100, 10]})
+        with mock.patch.object(fogg, "model_client", return_value=fake_client), \
+             mock.patch.object(fogg, "instructions", return_value="sys"):
+            calls, facts = fogg.decide(cfg, self.HARNESS_ROUTES, "Play them.", {})
+        self.assertEqual(calls, [("harness", {})])
+        self.assertIn("model_said", facts)
+        self.assertIn("harness", facts["model_said"])
+
+        fake_client.route.return_value = ('{"route": "harness", "args": {"task": "Play X"}}', {"tokens": [100, 15]})
+        with mock.patch.object(fogg, "model_client", return_value=fake_client), \
+             mock.patch.object(fogg, "instructions", return_value="sys"):
+            calls_ok, facts_ok = fogg.decide(cfg, self.HARNESS_ROUTES, "Play X", {})
+        self.assertEqual(calls_ok, [("harness", {"task": "Play X"})])
+        self.assertNotIn("model_said", facts_ok)
+
+
 if __name__ == "__main__":
     unittest.main()
