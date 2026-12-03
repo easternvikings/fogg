@@ -122,17 +122,24 @@ def _render_monochrome_fallback(
     voice_on: bool = True,
     wake_on: bool = False,
 ) -> bytes:
-    """Pure-Python fallback matching fogg's monochrome unframed Elder Futhark Fehu icon."""
+    """Pure-Python fallback matching fogg's monochrome Fehu-rune-in-disc icon."""
     buf = bytearray(size * size * 4)
     r, g, b = rgb
     scale = 24.0 / max(float(size), 1.0)
     aa = max(0.55, scale * 0.75)
     clamp = lambda v: max(0, min(255, int(round(v))))
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
     strokes = (
-        ((8.1, 3.2), (8.1, 20.8), 1.2),
-        ((8.3, 10.8), (16.4, 3.7), 1.125),
-        ((8.3, 16.2), (15.5, 9.9), 1.125),
+        (
+            ((9.5, 5.6), (9.5, 18.4), 1.05),
+            ((9.7, 11.1), (15.4, 5.9), 0.975),
+            ((9.7, 15.3), (14.9, 10.5), 0.975),
+        )
+        if voice_on
+        else (
+            ((9.9, 7.0), (9.9, 17.0), 0.875),
+            ((10.05, 11.35), (14.65, 7.15), 0.825),
+            ((10.05, 14.65), (14.25, 10.8), 0.825),
+        )
     )
 
     def seg_dist(px: float, py: float, a: tuple[float, float], b_: tuple[float, float]) -> float:
@@ -150,15 +157,15 @@ def _render_monochrome_fallback(
         for px in range(size):
             vx = (px + 0.5) * scale
             dx = vx - 12.0
+            dist = math.hypot(dx, dy)
+            outer = max(0.0, min(1.0, (9.0 - dist) / aa))
             sd = min(seg_dist(vx, vy, a, b_) - hw for a, b_, hw in strokes)
-            rune_a = max(0.0, min(1.0, -sd / aa))
+            in_rune = max(0.0, min(1.0, -sd / aa))
             if voice_on:
-                alpha = rune_a
+                alpha = outer * (1.0 - in_rune)
             else:
-                band = abs(dx - dy) * inv_sqrt2
-                knockout = max(0.0, min(1.0, (band - 1.90) / aa))
-                slash_a = max(0.0, min(1.0, (0.95 - seg_dist(vx, vy, (2.8, 2.8), (21.2, 21.2))) / aa))
-                alpha = max(rune_a * knockout, slash_a)
+                inner = max(0.0, min(1.0, (7.0 - dist) / aa))
+                alpha = max(max(0.0, outer - inner), in_rune)
             a_u = clamp(alpha * 255.0)
             if a_u:
                 buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = a_u, r, g, b
@@ -173,7 +180,7 @@ def render_monochrome_icon(
     wake_on: bool = False,
     icons_dir: str = ICONS_DIR,
 ) -> bytes:
-    """Render fogg's monochrome symbolic Fehu icon tinted to `color` as ARGB32."""
+    """Render fogg's monochrome symbolic Fehu-in-disc icon tinted to `color` as ARGB32."""
     rgb = parse_hex_rgb(color, (202, 204, 204))
     svg_path = os.path.join(icons_dir, f"{symbolic_icon_name(voice_on, wake_on)}.svg")
     try:
