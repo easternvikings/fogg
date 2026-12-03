@@ -130,15 +130,15 @@ def _render_monochrome_fallback(
     clamp = lambda v: max(0, min(255, int(round(v))))
     strokes = (
         (
-            ((9.5, 5.6), (9.5, 18.4), 1.05),
-            ((9.7, 11.1), (15.4, 5.9), 0.975),
-            ((9.7, 15.3), (14.9, 10.5), 0.975),
+            ((9.20, 3.25), (9.20, 20.75), 1.475),
+            ((9.45, 10.95), (17.10, 4.25), 1.325),
+            ((9.45, 16.75), (16.50, 10.60), 1.325),
         )
         if voice_on
         else (
-            ((9.9, 7.0), (9.9, 17.0), 0.875),
-            ((10.05, 11.35), (14.65, 7.15), 0.825),
-            ((10.05, 14.65), (14.25, 10.8), 0.825),
+            ((9.80, 5.25), (9.80, 18.75), 1.225),
+            ((10.00, 11.20), (15.80, 6.10), 1.10),
+            ((10.00, 15.65), (15.30, 11.00), 1.10),
         )
     )
 
@@ -158,13 +158,13 @@ def _render_monochrome_fallback(
             vx = (px + 0.5) * scale
             dx = vx - 12.0
             dist = math.hypot(dx, dy)
-            outer = max(0.0, min(1.0, (9.0 - dist) / aa))
+            outer = max(0.0, min(1.0, (11.40 - dist) / aa))
             sd = min(seg_dist(vx, vy, a, b_) - hw for a, b_, hw in strokes)
             in_rune = max(0.0, min(1.0, -sd / aa))
             if voice_on:
                 alpha = outer * (1.0 - in_rune)
             else:
-                inner = max(0.0, min(1.0, (7.0 - dist) / aa))
+                inner = max(0.0, min(1.0, (9.15 - dist) / aa))
                 alpha = max(max(0.0, outer - inner), in_rune)
             a_u = clamp(alpha * 255.0)
             if a_u:
