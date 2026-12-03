@@ -439,7 +439,7 @@ class Spark:
 FOLLOWUP_ANSWER_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
     "harness", "model", "followup_window", "caption_bubble", "tray_icon", "barge_in",
-    "media_check", "audio_duck", "bug_report",
+    "media_check", "audio_duck", "music_player", "bug_report",
 )
 # Conversational, Q&A, and fogg-setting replies (never start external media playback):
 # keep the follow-up listening window open even while background audio/music is playing.
@@ -448,7 +448,7 @@ FOLLOWUP_ANSWER_ACTIONS = (
 FOLLOWUP_CONVERSATIONAL_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
     "notes", "timer", "watch", "model",
-    "followup_window", "caption_bubble", "tray_icon", "barge_in", "media_check", "audio_duck", "bug_report",
+    "followup_window", "caption_bubble", "tray_icon", "barge_in", "media_check", "audio_duck", "music_player", "bug_report",
 )
 
 

@@ -24,6 +24,280 @@ BROWSER_BRIDGE_HOST_NAME = "com.fogg.media_bridge"
 BROWSER_BRIDGE_EXT_ID = "pghnifajgkkpjgceboodnhibdfiaicfp"
 
 
+MUSIC_PLAYERS = (
+    {
+        "id": "youtube",
+        "label": "YouTube",
+        "description": "Browser or YouTube web app — songs, albums, and playlists",
+        "kind": "web",
+        "bins": (),
+        "desktop": ("youtube",),
+        "aliases": ("youtube", "yt", "you tube", "youtube.com", "youtube web", "youtube app"),
+        "harness_hint": (
+            "Play music on YouTube in the browser (reuse an open YouTube tab/window if one exists, "
+            "or resolve a video/playlist URL with yt-dlp and open it via omarchy-launch-browser or the YouTube webapp) "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "youtube_music",
+        "label": "YouTube Music",
+        "description": "music.youtube.com in your browser or web app",
+        "kind": "web",
+        "bins": ("youtube-music",),
+        "desktop": ("youtube music",),
+        "aliases": ("youtube_music", "youtube-music", "youtube music", "ytmusic", "yt music", "ytm", "you tube music"),
+        "harness_hint": (
+            "Play music on YouTube Music (https://music.youtube.com or an open YouTube Music window/app) "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "cliamp",
+        "label": "cliamp",
+        "description": "Omarchy retro terminal music player (local files & configured providers)",
+        "kind": "app",
+        "bins": ("cliamp",),
+        "desktop": ("cliamp",),
+        "aliases": ("cliamp", "cli-amp", "cli amp", "clamp", "c lamp"),
+        "harness_hint": (
+            "Play music with cliamp (use cliamp IPC commands like `cliamp play`/`cliamp queue`/`cliamp load` "
+            "if already running, or launch `cliamp` in a terminal with `omarchy-launch-tui cliamp`) "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "spotify",
+        "label": "Spotify",
+        "description": "Spotify desktop app or open.spotify.com web player",
+        "kind": "hybrid",
+        "bins": ("spotify", "spotify-launcher", "ncspot", "spotify_player"),
+        "desktop": ("spotify",),
+        "aliases": ("spotify", "spotify app", "spotify web", "open spotify"),
+        "harness_hint": (
+            "Play music on Spotify (use the Spotify desktop app / MPRIS / spotify: URI if installed, "
+            "otherwise open https://open.spotify.com in the browser) and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "mpv",
+        "label": "mpv",
+        "description": "Lightweight local & streaming media player",
+        "kind": "app",
+        "bins": ("mpv",),
+        "desktop": ("mpv",),
+        "aliases": ("mpv", "mpv player", "m p v"),
+        "harness_hint": (
+            "Play music with mpv (local files or streaming via yt-dlp / ytdl://ytsearch1:...) "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "apple_music",
+        "label": "Apple Music",
+        "description": "music.apple.com in your browser or Cider",
+        "kind": "web",
+        "bins": ("cider",),
+        "desktop": ("apple music", "cider"),
+        "aliases": ("apple_music", "apple-music", "apple music", "itunes"),
+        "harness_hint": (
+            "Play music on Apple Music (https://music.apple.com or Cider if installed) "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "soundcloud",
+        "label": "SoundCloud",
+        "description": "soundcloud.com in your browser",
+        "kind": "web",
+        "bins": (),
+        "desktop": ("soundcloud",),
+        "aliases": ("soundcloud", "sound cloud"),
+        "harness_hint": (
+            "Play music on SoundCloud (https://soundcloud.com) in the browser "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "tidal",
+        "label": "Tidal",
+        "description": "Tidal desktop app or listen.tidal.com",
+        "kind": "hybrid",
+        "bins": ("tidal-hifi",),
+        "desktop": ("tidal",),
+        "aliases": ("tidal", "tidal-hifi", "tidal hifi"),
+        "harness_hint": (
+            "Play music on Tidal (Tidal desktop app if installed, otherwise https://listen.tidal.com) "
+            "and ensure playback starts audibly."
+        ),
+    },
+    {
+        "id": "vlc",
+        "label": "VLC",
+        "description": "VLC media player",
+        "kind": "app",
+        "bins": ("vlc",),
+        "desktop": ("vlc",),
+        "aliases": ("vlc", "vlc media player"),
+        "harness_hint": "Play music using VLC and ensure playback starts audibly.",
+    },
+    {
+        "id": "auto",
+        "label": "Auto",
+        "description": "Use whatever music player is already open, or pick the best match",
+        "kind": "auto",
+        "bins": (),
+        "desktop": (),
+        "aliases": ("auto", "automatic", "any", "none", "ask", "default"),
+        "harness_hint": (
+            "If a music player or music tab is already open, prefer it; otherwise choose the best "
+            "available local player or web service for the requested music."
+        ),
+    },
+)
+
+MUSIC_PLAYER_BY_ID = {p["id"]: p for p in MUSIC_PLAYERS}
+MUSIC_PLAYER_PRIMARY_IDS = ("youtube", "youtube_music", "cliamp", "spotify", "mpv", "auto")
+MUSIC_PLAYER_EXTRA_IDS = ("apple_music", "soundcloud", "tidal", "vlc")
+_MUSIC_PLAYER_ALIASES = {}
+for _mp in MUSIC_PLAYERS:
+    _MUSIC_PLAYER_ALIASES[_mp["id"]] = _mp["id"]
+    _MUSIC_PLAYER_ALIASES[_mp["label"].lower()] = _mp["id"]
+    for _al in _mp["aliases"]:
+        _norm_al = " ".join(_al.lower().replace("-", " ").replace("_", " ").split())
+        _MUSIC_PLAYER_ALIASES[_al.lower()] = _mp["id"]
+        _MUSIC_PLAYER_ALIASES[_norm_al] = _mp["id"]
+
+
+def normalize_music_player(raw, default="youtube"):
+    """Normalize a music player setting to a built-in ID or clean custom name."""
+    raw_s = str(raw or "")
+    if any(ord(ch) < 32 for ch in raw_s):
+        raise Problem(f"Invalid music player name: {raw!r}")
+    s = " ".join(raw_s.strip().strip("'\"").split())
+    if not s:
+        if default:
+            return default
+        raise Problem("Music player cannot be empty.")
+    low = s.lower()
+    norm = " ".join(low.replace("-", " ").replace("_", " ").split())
+    if low in _MUSIC_PLAYER_ALIASES:
+        return _MUSIC_PLAYER_ALIASES[low]
+    if norm in _MUSIC_PLAYER_ALIASES:
+        return _MUSIC_PLAYER_ALIASES[norm]
+    if len(s) > 64:
+        raise Problem(f"Invalid music player name: {raw!r}")
+    return s
+
+
+def music_player_spec(player_id):
+    """Return metadata dict for a built-in or custom music player."""
+    pid = normalize_music_player(player_id, default="youtube")
+    if pid in MUSIC_PLAYER_BY_ID:
+        return MUSIC_PLAYER_BY_ID[pid]
+    return {
+        "id": pid,
+        "label": pid,
+        "description": f"Custom music player or service ({pid})",
+        "kind": "custom",
+        "bins": (),
+        "desktop": (pid.lower(),),
+        "aliases": (),
+        "harness_hint": f"Play music using {pid} by default and ensure playback starts audibly.",
+    }
+
+
+def music_player_label(player_id):
+    return music_player_spec(player_id)["label"]
+
+
+def music_player_of(cfg):
+    return audio_settings(cfg)["music_player"]
+
+
+def music_player_availability(player_id, installed_bins=None, desktop_names=None):
+    """Return (badge_text, ready_bool) for UI display."""
+    import shutil
+    spec = music_player_spec(player_id)
+    kind = spec["kind"]
+    if kind == "auto":
+        return ("Flexible", True)
+    if kind == "custom":
+        return ("Custom", True)
+    if installed_bins is None:
+        has_bin = any(shutil.which(b) for b in spec["bins"])
+    else:
+        has_bin = any(b in installed_bins for b in spec["bins"])
+    if desktop_names is None:
+        try:
+            dnames = {str(a.get("name") or "").strip().lower() for a in desktop_apps()}
+        except Exception:
+            dnames = set()
+    else:
+        dnames = {str(n).strip().lower() for n in desktop_names}
+    has_desktop = any(d in dnames for d in spec["desktop"])
+    if kind == "web":
+        if has_bin or has_desktop:
+            return ("Web app", True)
+        return ("Browser", True)
+    if kind == "hybrid":
+        if has_bin or has_desktop:
+            return ("Installed", True)
+        return ("Web", True)
+    if has_bin or has_desktop:
+        return ("Installed", True)
+    return ("Not installed", False)
+
+
+def music_player_list(cfg=None, installed_bins=None, desktop_names=None):
+    """Return all built-in music players annotated with availability and active flag."""
+    cur = music_player_of(cfg) if isinstance(cfg, dict) else ""
+    if desktop_names is None:
+        try:
+            desktop_names = {str(a.get("name") or "").strip().lower() for a in desktop_apps()}
+        except Exception:
+            desktop_names = set()
+    out = []
+    for spec in MUSIC_PLAYERS:
+        badge, ready = music_player_availability(
+            spec["id"], installed_bins=installed_bins, desktop_names=desktop_names,
+        )
+        out.append({
+            **spec,
+            "badge": badge,
+            "ready": ready,
+            "active": spec["id"] == cur,
+        })
+    return out
+
+
+def music_player_prompt_line(cfg):
+    """Compact default-music-player instruction appended to router prompts."""
+    pid = music_player_of(cfg)
+    label = music_player_label(pid)
+    if pid == "auto":
+        return (
+            "Default music player: Auto (from [audio] music_player). When asked to play music, a song, "
+            "artist, album, or playlist, route to harness using an open music player if relevant or the best match. "
+            "To view or change the default music player setting, use the music_player route (never learn)."
+        )
+    return (
+        f"Default music player: {label} (from [audio] music_player). When the user asks to play music, a song, "
+        f"artist, album, or playlist without naming another service, route to harness to play it using {label}. "
+        f"If the user explicitly names a different player or service, use what they asked for. "
+        f"To view or change the default music player setting, use the music_player route (never learn)."
+    )
+
+
+def music_player_harness_prompt(cfg):
+    """Execution guidance for the voice harness based on [audio] music_player."""
+    spec = music_player_spec(music_player_of(cfg))
+    return (
+        f"Default music player: {spec['label']}. {spec['harness_hint']} "
+        "If the user explicitly asks for a different player or service in this request, use that instead."
+    )
+
+
 def _parse_duck_mode(raw):
     """Normalize duck_mode to 'visible' or 'backend'."""
     s = str(raw or "").strip().lower()
@@ -47,6 +321,11 @@ def audio_settings(cfg):
         mode = _parse_duck_mode(raw_mode) if raw_mode is not None and str(raw_mode).strip() else "visible"
     except Problem:
         mode = "visible"
+    raw_player = a.get("music_player", "youtube")
+    try:
+        music_player = normalize_music_player(raw_player, default="youtube")
+    except Problem:
+        music_player = "youtube"
     return {
         "duck": bool(a.get("duck", True)),
         "duck_level": level,
@@ -54,6 +333,7 @@ def audio_settings(cfg):
         "pause_other": bool(a.get("pause_other", False)),
         "resume": bool(a.get("resume", True)),
         "verify_playback": bool(a.get("verify_playback", True)),
+        "music_player": music_player,
         "ignore": _as_str_list(a.get("ignore", []), lower=True),
     }
 
@@ -2263,8 +2543,56 @@ def audio_duck_run(cfg, op="", level=None, mode=None, dry=False):
     return _ans(f"Audio duck level set to {new_level}%.")
 
 
+def music_player_run(cfg, op="", player="", dry=False):
+    """View, list, or change fogg's default music player (`audio.music_player`)."""
+    cur = music_player_of(cfg)
+    cur_label = music_player_label(cur)
+    act = str(op or "").strip().lower()
+    raw_player = str(player or "").strip()
+
+    status_ops = ("status", "get", "check", "show", "current")
+    list_ops = ("list", "options", "choices", "available")
+    set_ops = ("set", "use", "switch", "change", "select", "pick")
+
+    if not act:
+        act = "set" if raw_player else "status"
+    elif act not in (status_ops + list_ops + set_ops):
+        # Allow direct player name passed as `op` (e.g. `fogg audio music cliamp`).
+        if not raw_player:
+            raw_player = str(op).strip()
+        else:
+            raw_player = f"{str(op).strip()} {raw_player}".strip()
+        act = "set"
+
+    if act in status_ops and not raw_player:
+        if cur == "auto":
+            return _ans("Default music player is Auto.")
+        return _ans(f"Default music player is {cur_label}.")
+
+    if act in list_ops:
+        names = ", ".join(p["label"] for p in MUSIC_PLAYERS)
+        return _ans(f"Default music player is {cur_label}. Options: {names}, or any custom player.")
+
+    if not raw_player:
+        raise Problem("Specify a music player, like YouTube, cliamp, Spotify, or Auto.")
+
+    target = normalize_music_player(raw_player, default="")
+    target_label = music_player_label(target)
+    if dry:
+        return _ans(f"Would set default music player to {target_label}.")
+
+    applied = update_config({("audio", "music_player"): target})
+    target = str(applied[("audio", "music_player")])
+    target_label = music_player_label(target)
+    if isinstance(cfg, dict):
+        aud_tbl = cfg.setdefault("audio", {})
+        if isinstance(aud_tbl, dict):
+            aud_tbl["music_player"] = target
+    return _ans(f"Default music player set to {target_label}.")
+
+
 def cmd_audio(cfg, argv):
-    """fogg audio duck|bridge|pause|resume|restore|status|verify [ARGS...]"""
+    """fogg audio duck|music|bridge|pause|resume|restore|status|verify [ARGS...]"""
     what = argv[0] if argv else "status"
     holder = argv[1] if len(argv) > 1 else "manual"
     if what == "pause":
@@ -2279,6 +2607,16 @@ def cmd_audio(cfg, argv):
         lvl = argv[2] if len(argv) > 2 else None
         mode = argv[3] if len(argv) > 3 else None
         print(audio_duck_run(cfg, op=op, level=lvl, mode=mode)["answer"])
+    elif what in ("music", "music-player", "music_player", "player"):
+        rest = argv[1:]
+        if not rest:
+            print(music_player_run(cfg, op="status")["answer"])
+        elif rest[0].strip().lower() in ("status", "get", "check", "show", "list", "options", "choices"):
+            print(music_player_run(cfg, op=rest[0])["answer"])
+        elif rest[0].strip().lower() in ("set", "use", "switch", "change"):
+            print(music_player_run(cfg, op="set", player=" ".join(rest[1:]).strip())["answer"])
+        else:
+            print(music_player_run(cfg, op="set", player=" ".join(rest).strip())["answer"])
     elif what == "bridge":
         sub = (argv[1] if len(argv) > 1 else "status").strip().lower()
         if sub == "install":
@@ -2345,7 +2683,8 @@ def cmd_audio(cfg, argv):
                 f"streams={len(ducked)} (ducking {duck_desc})"
             )
         else:
-            print(f"Audio: normal (no active holds; ducking {duck_desc}, browser bridges: {live_bridges})")
+            mp_label = music_player_label(s["music_player"])
+            print(f"Audio: normal (no active holds; ducking {duck_desc}, music player: {mp_label}, browser bridges: {live_bridges})")
     elif what == "_watch_dictation":
         with locked("audio_watch", wait=False) as watch:
             if not watch.held:
@@ -2360,7 +2699,7 @@ def cmd_audio(cfg, argv):
                 time.sleep(0.05)
             audio_release(cfg, "dictation")
     else:
-        print("Usage: fogg audio duck|bridge|pause|resume|restore|status|verify [ARGS...]", file=sys.stderr)
+        print("Usage: fogg audio duck|music|bridge|pause|resume|restore|status|verify [ARGS...]", file=sys.stderr)
         return 1
     return 0
 

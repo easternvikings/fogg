@@ -54,6 +54,7 @@ ONBOARDING_STEPS = (
     ("model", "Model", "Choose Claude, Gemini, OpenAI, OpenRouter, or local"),
     ("talk", "Talk key", "Push-to-talk keybinding and quick voice check"),
     ("voice", "Voice & hands-free", "Speed up replies and enable wake word"),
+    ("music", "Music", "Choose your default music player or service"),
     ("vocab", "Vocabulary", "Add names, projects, and app spellings"),
     ("safety", "Actions & safety", "Require spoken yes before risky actions"),
     ("t3code", "T3 Code", "Recommended companion for voice self-upgrades"),
@@ -276,6 +277,10 @@ def collect_onboarding_updates(form: dict) -> dict[tuple[str, str], object]:
     updates[("subtitles", "enabled")] = bool(form.get("subtitles_enabled", True))
     if form.get("converse_s") is not None:
         updates[("wake", "converse_s")] = int(form["converse_s"])
+    if form.get("music_player") is not None:
+        raw_mp = str(form.get("music_player") or "").strip()
+        if raw_mp:
+            updates[("audio", "music_player")] = load_fogg().normalize_music_player(raw_mp, default="youtube")
 
     updates[("vocabulary", "enabled")] = bool(form.get("vocab_enabled", True))
     updates[("vocabulary", "include_apps")] = bool(form.get("vocab_include_apps", True))
@@ -754,6 +759,7 @@ def run_app(argv: list[str]) -> int:
                     self._voice_on_row.set_active(bool(self.fogg.voice_enabled(self.cfg)))
                     self._voice_speed_row.set_value(float(vs.get("speed", 1.25)))
                     self._converse_row.set_value(int(self.fogg.get_setting(self.cfg, "wake", "converse_s", 10)))
+                    self._sync_music_step_from_cfg()
                     vb = self.fogg.vocabulary_settings(self.cfg)
                     self._vocab_on_row.set_active(bool(vb["enabled"]))
                     self._vocab_apps_row.set_active(bool(vb["include_apps"]))
@@ -805,7 +811,7 @@ def run_app(argv: list[str]) -> int:
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
 
-            self._win_title = Adw.WindowTitle(title="Set up fogg", subtitle="Step 1 of 7 · Ready")
+            self._win_title = Adw.WindowTitle(title="Set up fogg", subtitle=f"Step 1 of {len(ONBOARDING_STEPS)} · Ready")
             header.set_title_widget(self._win_title)
 
             self._mute_btn = Gtk.ToggleButton(
@@ -891,6 +897,7 @@ def run_app(argv: list[str]) -> int:
                 ("model", self._build_model_step),
                 ("talk", self._build_talk_step),
                 ("voice", self._build_voice_step),
+                ("music", self._build_music_step),
                 ("vocab", self._build_vocab_step),
                 ("safety", self._build_safety_step),
                 ("t3code", self._build_t3code_step),
@@ -1288,7 +1295,122 @@ def run_app(argv: list[str]) -> int:
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        # -- Step 5: Vocabulary --
+        # -- Step 5: Music --
+
+        def _build_music_step(self) -> Adw.PreferencesPage:
+            page = Adw.PreferencesPage()
+            self._music_syncing = False
+            self._music_checks: dict[str, Gtk.CheckButton] = {}
+            self._music_radio_anchor: Gtk.CheckButton | None = None
+
+            g_main = Adw.PreferencesGroup(
+                title="Default music player",
+                description='Choose which service or app fogg uses when you ask to play music. Say "use cliamp for music" anytime to switch.',
+            )
+            players = {p["id"]: p for p in self.fogg.music_player_list(self.cfg)}
+
+            def _make_player_row(pid: str, label: str, desc: str, badge: str = "", ready: bool = True) -> Adw.ActionRow:
+                row = Adw.ActionRow(title=html.escape(label), subtitle=html.escape(desc))
+                chk = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+                if self._music_radio_anchor is None:
+                    self._music_radio_anchor = chk
+                else:
+                    chk.set_group(self._music_radio_anchor)
+                chk.connect("toggled", self._on_music_player_toggled, pid)
+                row.add_prefix(chk)
+                row.set_activatable_widget(chk)
+                if badge:
+                    pill = Gtk.Label(label=badge, valign=Gtk.Align.CENTER)
+                    pill.add_css_class("fogg-value-pill")
+                    if not ready:
+                        pill.add_css_class("fogg-warn")
+                    row.add_suffix(pill)
+                self._music_checks[pid] = chk
+                return row
+
+            for pid in self.fogg.MUSIC_PLAYER_PRIMARY_IDS:
+                spec = players.get(pid)
+                if spec:
+                    g_main.add(_make_player_row(pid, spec["label"], spec["description"], spec["badge"], spec["ready"]))
+            page.add(g_main)
+
+            g_more = Adw.PreferencesGroup()
+            self._music_more_exp = Adw.ExpanderRow(
+                title="More services &amp; custom player",
+                subtitle="Apple Music, SoundCloud, Tidal, VLC, or enter any other app or service",
+            )
+            for pid in self.fogg.MUSIC_PLAYER_EXTRA_IDS:
+                spec = players.get(pid)
+                if spec:
+                    self._music_more_exp.add_row(
+                        _make_player_row(pid, spec["label"], spec["description"], spec["badge"], spec["ready"])
+                    )
+            self._music_more_exp.add_row(
+                _make_player_row("__custom__", "Custom player or service", "Type any desktop app or web service name below")
+            )
+            self._music_custom_row = self._entry("Custom player (e.g. Bandcamp, Deezer, Strawberry)", "")
+            self._music_custom_row.connect("changed", self._on_music_custom_changed)
+            self._music_custom_row.connect("entry-activated", lambda _r: self._autosave())
+            self._music_more_exp.add_row(self._music_custom_row)
+            g_more.add(self._music_more_exp)
+            page.add(g_more)
+
+            self._sync_music_step_from_cfg()
+            return page
+
+        def _sync_music_step_from_cfg(self) -> None:
+            if not hasattr(self, "_music_checks"):
+                return
+            cur = self.fogg.music_player_of(self.cfg)
+            self._music_syncing = True
+            try:
+                if cur in self._music_checks:
+                    self._music_checks[cur].set_active(True)
+                    if cur in self.fogg.MUSIC_PLAYER_EXTRA_IDS:
+                        self._music_more_exp.set_expanded(True)
+                else:
+                    self._music_checks["__custom__"].set_active(True)
+                    if not self._music_custom_row.has_focus():
+                        self._music_custom_row.set_text(cur)
+                    self._music_more_exp.set_expanded(True)
+            finally:
+                self._music_syncing = False
+
+        def _selected_music_player(self) -> str:
+            if not hasattr(self, "_music_checks"):
+                return self.fogg.music_player_of(self.cfg)
+            for pid, chk in self._music_checks.items():
+                if chk.get_active():
+                    if pid == "__custom__":
+                        custom = self._music_custom_row.get_text().strip()
+                        return custom or self.fogg.music_player_of(self.cfg)
+                    return pid
+            return "youtube"
+
+        def _on_music_player_toggled(self, btn, pid: str) -> None:
+            if self._music_syncing or self._loading_cfg or not btn.get_active():
+                return
+            if pid == "__custom__":
+                self._music_more_exp.set_expanded(True)
+                if self._music_custom_row.get_text().strip():
+                    self._autosave()
+                else:
+                    self._music_custom_row.grab_focus()
+                return
+            self._autosave()
+
+        def _on_music_custom_changed(self, _row) -> None:
+            if self._music_syncing or self._loading_cfg:
+                return
+            txt = self._music_custom_row.get_text().strip()
+            if txt and "__custom__" in self._music_checks:
+                self._music_syncing = True
+                try:
+                    self._music_checks["__custom__"].set_active(True)
+                finally:
+                    self._music_syncing = False
+
+        # -- Step 6: Vocabulary --
 
         def _build_vocab_step(self) -> Adw.PreferencesPage:
             page = Adw.PreferencesPage()
@@ -1408,6 +1530,7 @@ def run_app(argv: list[str]) -> int:
                 ("talk", "Talk key", "talk"),
                 ("wake", "Hands-free", "voice"),
                 ("voice", "Voice", "voice"),
+                ("music", "Music player", "music"),
                 ("t3code", "T3 Code", "t3code"),
             ):
                 row = Adw.ActionRow(title=title, subtitle="", activatable=True)
@@ -1454,6 +1577,7 @@ def run_app(argv: list[str]) -> int:
             self._summary_rows["voice"].set_subtitle(
                 f"On · {float(vs.get('speed', 1.25)):.2f}x" if self.fogg.voice_enabled(self.cfg) else "Muted (captions only)"
             )
+            self._summary_rows["music"].set_subtitle(self.fogg.music_player_label(self.fogg.music_player_of(self.cfg)))
             t3_inst = bool((self._t3_status or {}).get("installed"))
             self._summary_rows["t3code"].set_subtitle("Installed" if t3_inst else "Optional (terminal fallback)")
 
@@ -2054,6 +2178,7 @@ def run_app(argv: list[str]) -> int:
                 "stream_clauses": True,
                 "subtitles_enabled": self._subtitles_row.get_active(),
                 "converse_s": int(round(self._converse_row.get_value())),
+                "music_player": self._selected_music_player(),
                 "vocab_enabled": self._vocab_on_row.get_active(),
                 "vocab_include_apps": self._vocab_apps_row.get_active(),
                 "vocab_words": self._vocab_words_row.get_text(),

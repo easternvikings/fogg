@@ -1448,18 +1448,50 @@ def deploy_verify(source_dir, *, timeout_s=180):
     return {"ok": True, "stage": "tests", "tests_ran": True, "summary": summary or "Tests OK"}
 
 
+def _extract_route_blocks(toml_text):
+    """Extract ordered (name, raw_toml_block) pairs for each [[route]] entry in a TOML file."""
+    import tomllib
+    lines = toml_text.splitlines(keepends=True)
+    starts = [i for i, ln in enumerate(lines) if ln.strip() == "[[route]]"]
+    blocks = []
+    for idx, start in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
+        # Stop before any non-route top-level table header or trailing comment block for the next route.
+        cut = end
+        for j in range(start + 1, end):
+            s = lines[j].strip()
+            if s.startswith("[") and not s.startswith("[route.") and not s.startswith("[[route."):
+                cut = j
+                break
+        chunk = lines[start:cut]
+        while chunk and (not chunk[-1].strip() or chunk[-1].lstrip().startswith("#")):
+            chunk.pop()
+        raw = "".join(chunk).rstrip() + "\n"
+        try:
+            parsed = tomllib.loads(raw)
+        except tomllib.TOMLDecodeError:
+            continue
+        rlist = parsed.get("route")
+        if isinstance(rlist, list) and rlist and isinstance(rlist[0], dict):
+            name = str(rlist[0].get("name") or "").strip()
+            if name:
+                blocks.append((name, raw))
+    return blocks
+
+
 def sync_config_defaults(src_toml_path, dst_toml_path):
-    """Safely add any newly introduced scalar/list default keys from `src_toml_path`
-    into `dst_toml_path` without overwriting any existing user settings."""
+    """Safely add any newly introduced scalar/list default keys and built-in [[route]]
+    blocks from `src_toml_path` into `dst_toml_path` without overwriting existing user settings."""
     import shutil
     import tomllib
 
     if not src_toml_path or not os.path.isfile(src_toml_path) or not dst_toml_path or not os.path.isfile(dst_toml_path):
         return []
-    with open(src_toml_path, "rb") as f:
-        src = tomllib.load(f)
+    with open(src_toml_path, "r", encoding="utf-8") as f:
+        src_text = f.read()
     with open(dst_toml_path, "rb") as f:
         dst = tomllib.load(f)
+    src = tomllib.loads(src_text)
 
     skip_sections = {"route"}
     skip_keys = {
@@ -1475,7 +1507,11 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
         for k, v in src_tbl.items():
             if not prefix and k in skip_sections:
                 continue
-            if isinstance(v, dict):
+            rule = SETTING_RULES.get((prefix, k)) if prefix else None
+            is_inline_dict = bool(
+                prefix and isinstance(v, dict) and ((rule and rule[0] == "dict_str") or k in ("replacements", "extra"))
+            )
+            if isinstance(v, dict) and not is_inline_dict:
                 sub_prefix = f"{prefix}.{k}" if prefix else k
                 sub_dst = dst_tbl.get(k) if isinstance(dst_tbl, dict) and isinstance(dst_tbl.get(k), dict) else {}
                 _collect(v, sub_dst, sub_prefix)
@@ -1490,14 +1526,57 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
                 missing[(prefix, k)] = v
 
     _collect(src, dst, "")
-    if not missing:
+
+    existing_routes = {
+        str(r.get("name")).strip()
+        for r in (dst.get("route") or ())
+        if isinstance(r, dict) and r.get("name")
+    }
+    missing_routes = [
+        (name, block)
+        for name, block in _extract_route_blocks(src_text)
+        if name not in existing_routes
+    ]
+
+    if not missing and not missing_routes:
         return []
     try:
         shutil.copy2(dst_toml_path, dst_toml_path + ".bak")
     except OSError:
         pass
-    update_config(missing, path=dst_toml_path)
-    return [f"{sec}.{key}" for (sec, key) in sorted(missing)]
+
+    added = []
+    if missing:
+        update_config(missing, path=dst_toml_path)
+        added.extend(f"{sec}.{key}" for (sec, key) in sorted(missing))
+
+    if missing_routes:
+        with open(dst_toml_path, "r", encoding="utf-8") as f:
+            cur_text = f.read()
+        blocks_text = "\n\n".join(blk.strip() for _, blk in missing_routes) + "\n"
+        # Prefer inserting right before the catch-all `ignore` route if present.
+        ignore_idx = -1
+        for m_pos, ln in enumerate(cur_text.splitlines(keepends=True)):
+            if ln.strip() == "[[route]]":
+                rest = "".join(cur_text.splitlines(keepends=True)[m_pos:m_pos + 6])
+                if 'name = "ignore"' in rest or "name = 'ignore'" in rest:
+                    ignore_idx = sum(len(x) for x in cur_text.splitlines(keepends=True)[:m_pos])
+                    break
+        if ignore_idx >= 0:
+            before = cur_text[:ignore_idx].rstrip()
+            after = cur_text[ignore_idx:]
+            new_text = f"{before}\n\n{blocks_text}\n{after}"
+        else:
+            sep = "\n\n" if cur_text.strip() else ""
+            new_text = cur_text.rstrip() + sep + blocks_text
+        tomllib.loads(new_text)
+        tmp_path = dst_toml_path + ".part"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        os.replace(tmp_path, dst_toml_path)
+        added.extend(f"route.{name}" for name, _ in missing_routes)
+
+    return added
 
 
 def _affected_services(changed_files):

@@ -104,6 +104,7 @@ SETTING_RULES = {
     ("sounds", "volume"): ("float", 0.0, 1.0, 2),
     ("audio", "duck_level"): ("int", 5, 100, None),
     ("audio", "duck_mode"): ("duck_mode", None, None, None),
+    ("audio", "music_player"): ("music_player", None, None, None),
     ("keys", "tap_ms"): ("int", 50, 2000, None),
     ("keys", "double_ms"): ("int", 100, 3000, None),
     ("speech", "timeout_s"): ("int", 5, 600, None),
@@ -203,6 +204,8 @@ def normalize_setting(section, key, value):
         return "auto" if s == "auto" else _parse_bool_value(s)
     if kind == "duck_mode":
         return _parse_duck_mode(value)
+    if kind == "music_player":
+        return normalize_music_player(value, default="")
     if kind == "tray_icon":
         return _parse_tray_icon(value)
     return value
@@ -1280,6 +1283,9 @@ def instructions(cfg, routes):
     vocab_line = vocabulary_prompt_line(cfg)
     if vocab_line:
         parts.append(vocab_line)
+    music_line = music_player_prompt_line(cfg)
+    if music_line:
+        parts.append(music_line)
     _append_core_behavior(parts)
     if self_improve_enabled(cfg):
         parts.append(SELF_IMPROVE_PROMPT)
@@ -2601,6 +2607,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(media_check_run(cfg, state=val("state"), dry=dry))
     elif action == "audio_duck":
         result.update(audio_duck_run(cfg, op=val("op"), level=val("level"), mode=val("mode"), dry=dry))
+    elif action == "music_player":
+        result.update(music_player_run(cfg, op=val("op"), player=val("player"), dry=dry))
     elif action == "bug_report":
         result.update(bug_report_run(cfg, op=val("op"), notes=val("notes"),
                                      target=val("target"), bug_id=val("bug_id"), dry=dry))

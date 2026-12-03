@@ -1754,6 +1754,7 @@ _DEVICE_UI_PANELS = {
 _SETTINGS_PAGE_ALIASES = {
     "voice": "voice", "tts": "voice", "speech": "listening",
     "audio": "audio", "duck": "audio", "ducking": "audio", "sound": "audio", "sounds": "audio",
+    "music": "voice", "music player": "voice", "player": "voice", "media": "voice",
     "listening": "listening", "listen": "listening",
     "model": "model", "models": "model", "ai": "model", "llm": "model", "provider": "model",
     "wake": "wake", "wake word": "wake", "listener": "wake",

@@ -23,6 +23,7 @@ STEP_IDS: tuple[str, ...] = (
     "model",
     "talk",
     "voice",
+    "music",
     "vocab",
     "safety",
     "t3code",
@@ -79,6 +80,7 @@ STEP_SCRIPTS: dict[str, str] = {
     "wake_enabled": "Now say: fogg, what's the capital of Australia?",
     "wake_ok_caption": "Ask a follow-up — no name needed while the ring is lit.",
     "followup_ok": "That's a follow-up.",
+    "music": "Pick where I should play music by default, like YouTube, cliamp, or Spotify.",
     "vocab": "Add names and words I should spell right, or skip this.",
     "safety": "Simple actions I just do. Try one — say: volume down.",
     "action_ok": "Done. Anything risky, I ask first and wait for your yes.",
@@ -92,7 +94,7 @@ CHEAT_SHEET: tuple[tuple[str, str], ...] = (
     ("Desktop", '"volume down", "open Files", "switch to Chromium", "mute mic"'),
     ("Screen & clipboard", '"what\'s on my screen?", "summarize what I copied"'),
     ("Notes & timers", '"note down …", "set a 5 minute timer", "watch cargo"'),
-    ("Voice settings", '"open fogg settings", "open setup wizard", "use Gemini"'),
+    ("Voice settings", '"open fogg settings", "use YouTube for music", "use Gemini"'),
 )
 
 ROUTE_LABELS: dict[str, str] = {
@@ -103,6 +105,7 @@ ROUTE_LABELS: dict[str, str] = {
     "web_search": "web search",
     "volume": "volume",
     "media": "media",
+    "music_player": "music player",
     "media_check": "media check",
     "audio_duck": "audio duck",
     "device": "device",
@@ -130,7 +133,7 @@ ROUTE_LABELS: dict[str, str] = {
     "ignore": "ignored",
 }
 
-DESK_CONTROL_ROUTES = frozenset({"volume", "media", "device", "nightlight", "audio_duck"})
+DESK_CONTROL_ROUTES = frozenset({"volume", "media", "device", "nightlight", "audio_duck", "music_player"})
 DESK_APP_ROUTES = frozenset({"open_app", "windows", "workspace", "window", "open_url"})
 
 _HARNESS_APP_RE = re.compile(r"\b(?:open|launch|start|switch\s+to|focus)\b", re.I)
@@ -206,7 +209,7 @@ def pretty_did_label(did: tuple[dict[str, Any], ...] | list[dict[str, Any]]) -> 
         base = ROUTE_LABELS.get(route, route.replace("_", " "))
         args = item.get("args") if isinstance(item.get("args"), dict) else {}
         detail = ""
-        for k in ("change", "action", "name", "command", "op", "control", "duration", "state", "mode"):
+        for k in ("change", "action", "name", "player", "command", "op", "control", "duration", "state", "mode"):
             v = args.get(k)
             if v is not None and str(v).strip():
                 detail = str(v).strip()
@@ -407,6 +410,10 @@ _STEP_ALIASES: dict[str, str] = {
     "wake": "voice",
     "hands free": "voice",
     "speech": "voice",
+    "music": "music",
+    "music player": "music",
+    "player": "music",
+    "media": "music",
     "vocab": "vocab",
     "vocabulary": "vocab",
     "words": "vocab",
@@ -426,6 +433,7 @@ _NUMBER_WORDS: dict[str, int] = {
     "5": 4, "five": 4, "fifth": 4,
     "6": 5, "six": 5, "sixth": 5,
     "7": 6, "seven": 6, "seventh": 6,
+    "8": 7, "eight": 7, "eighth": 7,
 }
 
 # Explicit phrases that work even when the wizard window is not focused.
@@ -512,7 +520,7 @@ def _strip_wake_and_politeness(text: str, wake_words: tuple[str, ...] | list[str
 
 
 def resolve_goto_target(target: str) -> str | None:
-    """Resolve a step name, alias, or number (1-7) to one of STEP_IDS."""
+    """Resolve a step name, alias, or number (1-8) to one of STEP_IDS."""
     t = str(target or "").strip().lower().replace("-", " ")
     if not t:
         return None
@@ -693,7 +701,7 @@ class WizardIPC:
 
 
 class WizardEngine:
-    """Linear 7-step Setup Wizard state machine with four live voice checks."""
+    """Linear 8-step Setup Wizard state machine with four live voice checks."""
 
     TIP_DELAY_S = 20.0
 

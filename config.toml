@@ -261,6 +261,7 @@ duck_mode = "visible"       # "visible" (YouTube/HTML5 browser UI + MPRIS volume
 pause_other = false         # also pause MPRIS players while talking (false = duck instead)
 resume = true               # automatically resume MPRIS players when pause_other is enabled
 verify_playback = true      # after media play/play_pause, verify audible output and auto-fix muted streams or wrong-player targeting
+music_player = "youtube"    # default service/app for music play requests (youtube, youtube_music, cliamp, spotify, mpv, apple_music, soundcloud, tidal, vlc, auto, or custom)
 ignore = []
 
 [conversation]
@@ -358,6 +359,18 @@ run = ["omarchy-shell", "media", "{action}"]
 label = "Media · {action}"
 [route.args.action]
 map = { play_pause = "playPause", next = "next", previous = "previous" }
+
+[[route]]
+name = "music_player"
+description = "Check, list, or change fogg's default music player / service used when asked to play music ('what is my default music player?', 'which music player do you use?', 'list music players', 'use YouTube for music', 'set default music player to YouTube', 'switch music player to cliamp', 'play music on Spotify by default', 'use YouTube Music as my default music player', 'set music player to auto')."
+action = "music_player"
+[route.args.op]
+description = "status to check the current default music player, list to list options, or set to change it"
+map = { status = "status", list = "list", set = "set" }
+optional = true
+[route.args.player]
+description = "target music player or service when setting (e.g. youtube, youtube_music, cliamp, spotify, mpv, apple_music, soundcloud, tidal, vlc, auto, or any custom app/service name)"
+optional = true
 
 [[route]]
 name = "media_check"
@@ -711,7 +724,7 @@ silent = true
 description = "wizard command to execute"
 map = { open = "open", next = "next", back = "back", skip = "skip", repeat = "repeat", mute = "mute", unmute = "unmute", goto = "goto", fix = "fix", recheck = "recheck", enable_wake = "enable_wake", start_voice = "start_voice", install_key = "install_key", test_voice = "test_voice", test_model = "test_model", finish = "finish", close = "close" }
 [route.args.target]
-description = "optional target step (welcome, model, talk, voice, vocab, safety, t3code, or 1-7) for open/goto"
+description = "optional target step (welcome, model, talk, voice, music, vocab, safety, t3code, or 1-8) for open/goto"
 optional = true
 
 [[route]]

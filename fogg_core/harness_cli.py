@@ -89,6 +89,9 @@ def harness_settings(cfg):
 def _harness_system_prompt(cfg):
     parts = [HARNESS_BASE_PROMPT] + ([HARNESS_SAFETY_RULE] if harness_settings(cfg)["confirm_destructive"] else [])
     _append_core_behavior(parts)
+    music_line = music_player_harness_prompt(cfg)
+    if music_line:
+        parts.append(music_line)
     _append_learned_rules(cfg, parts)
     return "\n\n".join(parts)
 
@@ -836,6 +839,7 @@ def system_readiness(cfg):
         "vocab_replacements": len(vb["replacements"]),
         "vocab_apps": len(_vocab_app_names(cfg, limit=100)) if vb["include_apps"] else 0,
         "confirm_destructive": sf["confirm_destructive"],
+        "music_player": music_player_of(cfg),
         "t3_code": t3_code_status(cfg),
     }
 
@@ -886,6 +890,10 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
     updates[("speech", "stream")] = ask_yn("Enable fast streaming speech recognition?", speech_settings(cfg)["stream"])
     updates[("speech", "stream_replies")] = ask_yn("Stream replies live as they generate?", speech_settings(cfg)["stream_replies"])
     updates[("subtitles", "enabled")] = ask_yn("Show live subtitles while speaking?", subtitles_enabled(cfg))
+
+    cur_mp = music_player_of(cfg)
+    raw_mp = ask("Default music player (youtube / youtube_music / cliamp / spotify / mpv / auto / custom)", cur_mp)
+    updates[("audio", "music_player")] = normalize_music_player(raw_mp, default=cur_mp)
 
     vb = vocabulary_settings(cfg)
     raw_words = ask("Custom vocabulary words (comma-separated names/projects/apps)", ", ".join(vb["words"]))

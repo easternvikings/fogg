@@ -153,6 +153,7 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("barge_in", routes)
             self.assertIn("media_check", routes)
             self.assertIn("audio_duck", routes)
+            self.assertIn("music_player", routes)
             self.assertIn("voice", routes)
             self.assertIn("logs", routes)
             self.assertIn("vision", routes)
@@ -170,7 +171,7 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("tray_icon", routes)
             self.assertNotIn("evolve", routes)
             self.assertNotIn("learn", routes)
-            self.assertEqual(len(routes), 38)
+            self.assertEqual(len(routes), 39)
 
     def test_routes_d_dropins_append_override_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -6093,6 +6094,7 @@ class TestPluginReadinessUX(unittest.TestCase):
             f.write('[model]\nprovider = "claude"\n[voice]\nenabled = true\nspeed = 1.25\n[speech]\ntimeout_s = 60\n')
         answers = iter([
             "claude", "sonnet", "y", "y", "y", "y",
+            "cliamp",
             "Omarchy, Alex", "y", "y",
         ])
         out_lines = []
@@ -6102,6 +6104,7 @@ class TestPluginReadinessUX(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(fogg.onboarding_completed())
         self.assertEqual(saved_cfg["model"]["claude"]["model"], "sonnet")
+        self.assertEqual(saved_cfg["audio"]["music_player"], "cliamp")
         self.assertEqual(saved_cfg["vocabulary"]["words"], ["Omarchy", "Alex"])
         self.assertTrue(saved_cfg["safety"]["confirm_destructive"])
         self.assertTrue(saved_cfg["speech"]["stream"])
@@ -6119,12 +6122,14 @@ class TestPluginReadinessUX(unittest.TestCase):
             "voice_speed": 1.35,
             "stream_stt": True,
             "stream_replies": True,
+            "music_player": "Spotify",
             "vocab_words": "Omarchy, Hyprland",
             "vocab_replacements": "omarchi=Omarchy",
             "confirm_destructive": True,
             "confirm_timeout_s": 25,
         })
         self.assertEqual(updates[("voice", "speed")], 1.35)
+        self.assertEqual(updates[("audio", "music_player")], "spotify")
         self.assertEqual(updates[("vocabulary", "replacements")], {"omarchi": "Omarchy"})
         self.assertEqual(updates[("safety", "confirm_timeout_s")], 25)
         rows = ui_onb.summarize_readiness({"voxtype": "idle", "overlay": True, "stt_ready": False, "voice_ready": True, "wtype": True, "grim": True})
@@ -9507,7 +9512,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertIn("&lt;fogg&gt;", ui_onb._karaoke_markup("Hi <fogg>", 3, DEFAULT_THEME))
         self.assertIn(".fogg-guide-bar", ui_onb._wizard_extra_css(DEFAULT_THEME))
         self.assertIn(".fogg-guide-bar", ui_onb._wizard_extra_css({**DEFAULT_THEME, "mode": "light"}))
-        self.assertEqual(len(ui_onb.ONBOARDING_STEPS), 7)
+        self.assertEqual(len(ui_onb.ONBOARDING_STEPS), 8)
+        self.assertEqual(tuple(s[0] for s in ui_onb.ONBOARDING_STEPS), ow.STEP_IDS)
+        self.assertIn("music", ow.STEP_IDS)
 
 class TestOmarchyPluginReadiness(unittest.TestCase):
     """Verify Omarchy marketplace packaging, modular file limits, and status CLI."""
@@ -9916,6 +9923,190 @@ class TestHarnessMissingTaskRegression(unittest.TestCase):
             calls_ok, facts_ok = fogg.decide(cfg, self.HARNESS_ROUTES, "Play X", {})
         self.assertEqual(calls_ok, [("harness", {"task": "Play X"})])
         self.assertNotIn("model_said", facts_ok)
+
+
+class TestDefaultMusicPlayer(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmp.name, "config.toml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write('[model]\nprovider = "claude"\n[audio]\nduck = true\nmusic_player = "youtube"\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_normalization_specs_and_availability(self):
+        self.assertEqual(fogg.normalize_music_player("YouTube"), "youtube")
+        self.assertEqual(fogg.normalize_music_player("yt"), "youtube")
+        self.assertEqual(fogg.normalize_music_player("YouTube Music"), "youtube_music")
+        self.assertEqual(fogg.normalize_music_player("ytmusic"), "youtube_music")
+        self.assertEqual(fogg.normalize_music_player("cliamp"), "cliamp")
+        self.assertEqual(fogg.normalize_music_player("clamp"), "cliamp")
+        self.assertEqual(fogg.normalize_music_player("cli-amp"), "cliamp")
+        self.assertEqual(fogg.normalize_music_player("Spotify"), "spotify")
+        self.assertEqual(fogg.normalize_music_player("sound cloud"), "soundcloud")
+        self.assertEqual(fogg.normalize_music_player("automatic"), "auto")
+        self.assertEqual(fogg.normalize_music_player("Bandcamp"), "Bandcamp")
+        self.assertEqual(fogg.normalize_music_player("", default="youtube"), "youtube")
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_music_player("", default="")
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_music_player("bad\nplayer")
+
+        self.assertEqual(fogg.music_player_label("youtube_music"), "YouTube Music")
+        self.assertEqual(fogg.music_player_label("cliamp"), "cliamp")
+        self.assertEqual(fogg.music_player_label("Bandcamp"), "Bandcamp")
+        self.assertEqual(fogg.audio_settings({})["music_player"], "youtube")
+
+        plist = {
+            p["id"]: p
+            for p in fogg.music_player_list(
+                {"audio": {"music_player": "cliamp"}},
+                installed_bins={"cliamp"},
+                desktop_names={"youtube"},
+            )
+        }
+        self.assertTrue(plist["cliamp"]["active"])
+        self.assertEqual(plist["cliamp"]["badge"], "Installed")
+        self.assertEqual(plist["youtube"]["badge"], "Web app")
+        self.assertEqual(plist["mpv"]["badge"], "Not installed")
+        self.assertFalse(plist["mpv"]["ready"])
+        self.assertEqual(plist["auto"]["badge"], "Flexible")
+
+    def test_voice_route_cli_persistence_and_prompts(self):
+        import io
+        import tomllib
+        from contextlib import redirect_stdout
+
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            repo_cfg = tomllib.load(fh)
+        routes = fogg.routes_of(repo_cfg)
+        self.assertIn("music_player", routes)
+        self.assertIn("music_player", fogg.FOLLOWUP_ANSWER_ACTIONS)
+        self.assertIn("music_player", fogg.FOLLOWUP_CONVERSATIONAL_ACTIONS)
+
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}):
+            cfg = fogg.load_config()
+
+            # Status
+            r_status = fogg.perform(cfg, routes["music_player"], {"op": "status"}, "what is my default music player?")
+            self.assertEqual(r_status["answer"], "Default music player is YouTube.")
+
+            # List
+            r_list = fogg.perform(cfg, routes["music_player"], {"op": "list"}, "list music players")
+            self.assertIn("YouTube", r_list["answer"])
+            self.assertIn("cliamp", r_list["answer"])
+            self.assertIn("Spotify", r_list["answer"])
+
+            # Dry run does not modify config
+            r_dry = fogg.perform(cfg, routes["music_player"], {"op": "set", "player": "cliamp"}, "use cliamp", dry=True)
+            self.assertIn("Would set default music player to cliamp", r_dry["answer"])
+            self.assertEqual(fogg.load_config()["audio"]["music_player"], "youtube")
+
+            # Real switch persists to config.toml (NOT learned.md)
+            r_set = fogg.perform(cfg, routes["music_player"], {"op": "set", "player": "cliamp"}, "use cliamp for music")
+            self.assertEqual(r_set["answer"], "Default music player set to cliamp.")
+            self.assertEqual(fogg.load_config()["audio"]["music_player"], "cliamp")
+
+            # Custom player works by voice too
+            r_custom = fogg.perform(cfg, routes["music_player"], {"op": "set", "player": "Bandcamp"}, "use Bandcamp for music")
+            self.assertEqual(r_custom["answer"], "Default music player set to Bandcamp.")
+            self.assertEqual(fogg.load_config()["audio"]["music_player"], "Bandcamp")
+
+            # Direct player passed as op works
+            r_direct = fogg.music_player_run(cfg, op="YouTube Music")
+            self.assertEqual(r_direct["answer"], "Default music player set to YouTube Music.")
+            self.assertEqual(fogg.load_config()["audio"]["music_player"], "youtube_music")
+
+            # Missing player on set raises Problem
+            with self.assertRaises(fogg.Problem):
+                fogg.music_player_run(cfg, op="set", player="")
+
+            # CLI: `fogg audio music ...`
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fogg.cmd_audio(cfg, ["music", "spotify"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Spotify", buf.getvalue())
+            self.assertEqual(fogg.load_config()["audio"]["music_player"], "spotify")
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = fogg.cmd_audio(cfg, ["music"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("Default music player is Spotify.", buf2.getvalue())
+
+            # Router instructions and harness prompt reflect the setting even with self_improve disabled.
+            fresh_cfg = fogg.load_config()
+            fresh_cfg["self_improve"] = {"enabled": False}
+            with mock.patch.object(fogg, "learned_rules", return_value=[]):
+                router_sys = fogg.instructions(fresh_cfg, routes)
+                harness_sys = fogg._harness_system_prompt(fresh_cfg)
+            self.assertIn("Default music player: Spotify", router_sys)
+            self.assertIn("Default music player: Spotify", harness_sys)
+            self.assertIn("open.spotify.com", harness_sys)
+
+    def test_sync_config_defaults_adds_music_player_setting_and_route(self):
+        import tomllib
+
+        dst_path = os.path.join(self.tmp.name, "user_config.toml")
+        with open(dst_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[model]\nprovider = "claude"\n\n'
+                '[audio]\nduck = false\nduck_level = 40\n\n'
+                '[[route]]\nname = "answer"\naction = "answer"\n\n'
+                '[[route]]\nname = "ignore"\naction = "none"\n'
+            )
+
+        added = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_path)
+        self.assertIn("audio.music_player", added)
+        self.assertIn("route.music_player", added)
+
+        with open(dst_path, "rb") as fh:
+            parsed = tomllib.load(fh)
+        # User overrides preserved
+        self.assertFalse(parsed["audio"]["duck"])
+        self.assertEqual(parsed["audio"]["duck_level"], 40)
+        # New setting and route added
+        self.assertEqual(parsed["audio"]["music_player"], "youtube")
+        route_names = [r["name"] for r in parsed["route"]]
+        self.assertIn("music_player", route_names)
+        # Catch-all `ignore` remains last
+        self.assertEqual(route_names[-1], "ignore")
+
+        # Idempotent on second sync
+        added_again = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_path)
+        self.assertEqual(added_again, [])
+
+    def test_wizard_and_settings_helpers_for_music_step(self):
+        import sys
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from ui import onboarding_wizard as ow
+        from ui import settings as ui_settings
+
+        self.assertEqual(ow.match_wizard_command("go to the music step"), ("goto", "music"))
+        self.assertEqual(ow.match_wizard_command("step five"), ("goto", "music"))
+        self.assertEqual(ow.match_wizard_command("step eight"), ("goto", "t3code"))
+        self.assertEqual(ow.pretty_did_label([{"route": "music_player", "args": {"op": "set", "player": "cliamp"}}]), "music player · cliamp")
+
+        eng = ow.WizardEngine()
+        effs = eng.enter_step("music")
+        says = [e for e in effs if isinstance(e, ow.Say)]
+        self.assertTrue(says and says[0].spoken)
+        self.assertIn("music", says[0].text.lower())
+
+        self.assertEqual(ui_settings.resolve_page_id("music"), "voice")
+        self.assertEqual(ui_settings.resolve_page_id("music_player"), "voice")
+        opts = dict((pid, lbl) for lbl, pid in ui_settings.music_player_combo_options(fogg))
+        self.assertIn("youtube", opts)
+        self.assertIn("cliamp", opts)
+        self.assertIn("spotify", opts)
+        self.assertIn("auto", opts)
+        self.assertIn("__custom__", opts)
+
+        res_dev = fogg.device_run({}, "settings", target="music", dry=True)
+        self.assertIn("voice", res_dev["label"])
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ SETTINGS_PAGES = (
 PAGE_ALIASES = {
     "voice": "voice", "tts": "voice", "audio": "voice", "duck": "voice",
     "ducking": "voice", "sound": "voice", "sounds": "voice",
+    "music": "voice", "music_player": "voice", "player": "voice", "media": "voice",
     "listening": "listening", "listen": "listening", "wake": "listening",
     "subtitles": "listening", "captions": "listening", "stt": "listening",
     "speech": "listening", "vocabulary": "listening", "vocab": "listening",
@@ -92,6 +93,14 @@ def provider_combo_options(include_inherit: bool = False) -> list[tuple[str, str
     import providers as fogg_providers
     opts = [(fogg_providers.PROVIDERS[pid]["label"], pid) for pid in fogg_providers.PROVIDER_ORDER]
     return ([("Inherit from [model]", "")] + opts) if include_inherit else opts
+
+
+def music_player_combo_options(fogg_mod=None) -> list[tuple[str, str]]:
+    """Build (display_label, player_id) dropdown options for Default Music Player."""
+    fm = fogg_mod or load_fogg()
+    opts = [(p["label"], p["id"]) for p in fm.MUSIC_PLAYERS]
+    opts.append(("Custom…", "__custom__"))
+    return opts
 
 
 def format_key_status(ks: dict) -> tuple[str, str]:
@@ -746,6 +755,24 @@ def run_app(argv: list[str]) -> int:
             _sync_voice_deps(voice_on)
             page.add(g_voice)
 
+            g_music = Adw.PreferencesGroup(title="Music")
+            self._music_syncing = False
+            self._music_opts = music_player_combo_options(self.fogg)
+            self._music_player_row = Adw.ComboRow(
+                title="Default Music Player",
+                subtitle="Service or app used when you ask fogg to play music",
+                model=Gtk.StringList.new([lbl for lbl, _ in self._music_opts]),
+            )
+            self._music_player_row.connect("notify::selected", self._on_music_player_selected)
+            self._music_custom_row = Adw.EntryRow(title="Custom Music Player")
+            self._music_custom_row.connect("changed", self._on_music_custom_changed)
+            self._music_custom_row.connect("entry-activated", lambda _r: self._on_music_custom_changed(_r, immediate=True))
+            g_music.add(self._music_player_row)
+            g_music.add(self._music_custom_row)
+            self._sync_music_player_widgets()
+            self._external_reload_hooks.append(self._sync_music_player_widgets)
+            page.add(g_music)
+
             g_audio = Adw.PreferencesGroup(title="Audio &amp; Cues")
             duck_on = bool(self._get("audio", "duck", True))
             duck_lvl_row, _, _ = self._slider_row(
@@ -828,6 +855,47 @@ def run_app(argv: list[str]) -> int:
                 )
             except OSError as e:
                 self._flash_saved(f"Preview failed: {e}", is_error=True)
+
+        def _sync_music_player_widgets(self) -> None:
+            if not hasattr(self, "_music_player_row"):
+                return
+            cur = self.fogg.music_player_of(self.cfg)
+            spec = self.fogg.music_player_spec(cur)
+            self._music_syncing = True
+            try:
+                idx = next((i for i, (_, pid) in enumerate(self._music_opts) if pid == cur), len(self._music_opts) - 1)
+                self._music_player_row.set_selected(idx)
+                is_custom = idx == len(self._music_opts) - 1
+                self._music_custom_row.set_visible(is_custom)
+                if is_custom and not self._music_custom_row.has_focus():
+                    self._music_custom_row.set_text(cur)
+                self._music_player_row.set_subtitle(spec["description"])
+            finally:
+                self._music_syncing = False
+
+        def _on_music_player_selected(self, row, _p) -> None:
+            if self._loading or self._music_syncing:
+                return
+            idx = row.get_selected()
+            if not (0 <= idx < len(self._music_opts)):
+                return
+            pid = self._music_opts[idx][1]
+            if pid == "__custom__":
+                self._music_custom_row.set_visible(True)
+                self._music_player_row.set_subtitle("Enter any desktop app or web service name below")
+                self._music_custom_row.grab_focus()
+                return
+            self._music_custom_row.set_visible(False)
+            self._music_player_row.set_subtitle(self.fogg.music_player_spec(pid)["description"])
+            self._save_now("audio", "music_player", pid)
+
+        def _on_music_custom_changed(self, _row, immediate: bool = False) -> None:
+            if self._loading or self._music_syncing:
+                return
+            val = self._music_custom_row.get_text().strip()
+            if not val:
+                return
+            (self._save_now if immediate else self._save_debounced)("audio", "music_player", val)
 
         # ---------------------------------------------- Page 2: Listening --
 
