@@ -122,19 +122,17 @@ def _render_monochrome_fallback(
     voice_on: bool = True,
     wake_on: bool = False,
 ) -> bytes:
-    """Pure-Python fallback matching fogg's monochrome unframed Ægishjálmur icon."""
+    """Pure-Python fallback matching fogg's monochrome unframed Elder Futhark Fehu icon."""
     buf = bytearray(size * size * 4)
     r, g, b = rgb
     scale = 24.0 / max(float(size), 1.0)
     aa = max(0.55, scale * 0.75)
     clamp = lambda v: max(0, min(255, int(round(v))))
-    sector_step = math.pi / 4.0
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
-    trident_segs = (
-        ((0.0, 5.0), (0.92, 4.82)),
-        ((0.92, 4.82), (1.60, 4.18)),
-        ((1.60, 4.18), (1.85, 3.15)),
-        ((1.85, 3.15), (1.85, 2.05)),
+    strokes = (
+        ((8.1, 3.2), (8.1, 20.8), 1.2),
+        ((8.3, 10.8), (16.4, 3.7), 1.125),
+        ((8.3, 16.2), (15.5, 9.9), 1.125),
     )
 
     def seg_dist(px: float, py: float, a: tuple[float, float], b_: tuple[float, float]) -> float:
@@ -152,30 +150,15 @@ def _render_monochrome_fallback(
         for px in range(size):
             vx = (px + 0.5) * scale
             dx = vx - 12.0
-            dist = math.hypot(dx, dy)
-            ring_a = max(0.0, min(1.0, (0.70 - abs(dist - 2.2)) / aa))
-            ang = math.atan2(dx, -dy)
-            sector = int(round(ang / sector_step)) % 8
-            local_ang = ang - round(ang / sector_step) * sector_step
-            ax = abs(dist * math.sin(local_ang))
-            ly = 12.0 - dist * math.cos(local_ang)
-            if voice_on or sector not in (3, 7):
-                sd = min(
-                    seg_dist(ax, ly, (0.0, 1.15), (0.0, 9.6)) - 0.675,
-                    seg_dist(ax, ly, (0.0, 7.35), (1.35, 7.35)) - 0.575,
-                    min(seg_dist(ax, ly, a, b_) for a, b_ in trident_segs) - 0.625,
-                )
-                arm_a = max(0.0, min(1.0, -sd / aa))
-            else:
-                arm_a = 0.0
-            stave_a = max(ring_a, arm_a)
+            sd = min(seg_dist(vx, vy, a, b_) - hw for a, b_, hw in strokes)
+            rune_a = max(0.0, min(1.0, -sd / aa))
             if voice_on:
-                alpha = stave_a
+                alpha = rune_a
             else:
                 band = abs(dx - dy) * inv_sqrt2
                 knockout = max(0.0, min(1.0, (band - 1.90) / aa))
-                slash_a = max(0.0, min(1.0, (0.92 - seg_dist(vx, vy, (2.8, 2.8), (21.2, 21.2))) / aa))
-                alpha = max(stave_a * knockout, slash_a)
+                slash_a = max(0.0, min(1.0, (0.95 - seg_dist(vx, vy, (2.8, 2.8), (21.2, 21.2))) / aa))
+                alpha = max(rune_a * knockout, slash_a)
             a_u = clamp(alpha * 255.0)
             if a_u:
                 buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = a_u, r, g, b
@@ -190,7 +173,7 @@ def render_monochrome_icon(
     wake_on: bool = False,
     icons_dir: str = ICONS_DIR,
 ) -> bytes:
-    """Render fogg's monochrome symbolic Ægishjálmur icon tinted to `color` as ARGB32."""
+    """Render fogg's monochrome symbolic Fehu icon tinted to `color` as ARGB32."""
     rgb = parse_hex_rgb(color, (202, 204, 204))
     svg_path = os.path.join(icons_dir, f"{symbolic_icon_name(voice_on, wake_on)}.svg")
     try:
