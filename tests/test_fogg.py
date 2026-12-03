@@ -169,9 +169,10 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("bug_report", routes)
             self.assertIn("setup_wizard", routes)
             self.assertIn("tray_icon", routes)
+            self.assertIn("audio_enhance", routes)
             self.assertNotIn("evolve", routes)
             self.assertNotIn("learn", routes)
-            self.assertEqual(len(routes), 39)
+            self.assertEqual(len(routes), 41)
 
     def test_routes_d_dropins_append_override_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -824,20 +825,21 @@ class TestTurnTaking(unittest.TestCase):
 
     def test_key_down_while_fogg_is_busy_still_records(self):
         started = []
+        int_cfg = {"keys": {"active_press": "interrupt"}}
         with mock.patch.object(fogg, "start_recording", side_effect=started.append), \
              mock.patch.object(fogg, "after_start") as m_after, \
              mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              fogg.locked("busy"):
             # The model has not answered: the user was not finished.
             fogg.write("stage", "deciding 111")
-            self.assertEqual(fogg.cmd_down({}), 0)
+            self.assertEqual(fogg.cmd_down(int_cfg), 0)
             self.assertEqual(fogg.read("again"), f"111 {started[0]}")
             self.assertTrue(m_after.call_args[0][2])
             self.assertEqual(fogg.read("mode"), "started")
             # fogg is acting or speaking: a new utterance, nothing carried.
             fogg.remove("again")
             fogg.write("stage", "acting 111")
-            self.assertEqual(fogg.cmd_down({}), 0)
+            self.assertEqual(fogg.cmd_down(int_cfg), 0)
             self.assertEqual(fogg.read("again"), "")
             self.assertFalse(m_after.call_args[0][2])
         self.assertEqual(len(started), 2)
@@ -991,7 +993,7 @@ class TestTurnTaking(unittest.TestCase):
         with mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start") as m_after, \
              mock.patch.object(fogg, "voxtype_state", return_value="idle"):
-            self.assertEqual(fogg.cmd_down(cfg), 0)
+            self.assertEqual(fogg.cmd_down({**cfg, "keys": {"active_press": "interrupt"}}), 0)
         self.assertEqual(fogg.read("again"), "")
         self.assertFalse(m_after.call_args[0][2])  # carrying is False
         self.assertTrue(t1_done.wait(timeout=4), "turn 1 did not stop promptly on interrupt")
@@ -10168,6 +10170,228 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         self.assertIn(".fogg-value-pill", css)
         self.assertIn("font-size: 0.85em;", css)
         self.assertIn("font-size: 1.15em;", css)
+
+
+class TestBackgroundMusicOptimization(unittest.TestCase):
+    _tone_frames = TestAmbientNoiseAndMediaPlayback._tone_frames
+    _base_listen_cfg = TestAmbientNoiseAndMediaPlayback._base_listen_cfg
+
+    def test_pipewire_stereo_aec_and_post_aec_denoise_install_and_status(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake_plugin = os.path.join(tmp.name, "libdeep_filter_ladspa.so")
+        with open(fake_plugin, "wb") as f:
+            f.write(b"\x7fELF" + b"\0" * 20000)
+
+        with mock.patch.object(fogg, "denoise_plugin_path", return_value=fake_plugin):
+            res_aec = fogg.install_pipewire_audio_configs(denoise=False, restart=False, config_home=tmp.name)
+            with open(res_aec["aec_conf"], encoding="utf-8") as fh:
+                aec_txt = fh.read()
+            self.assertIn("audio.position = [ FL FR ]", aec_txt)
+            self.assertIn("webrtc.noise_suppression = true", aec_txt)
+            self.assertNotIn("webrtc.extended_filter", aec_txt)
+            self.assertFalse(os.path.exists(os.path.join(tmp.name, "pipewire", "pipewire.conf.d", fogg.DENOISE_CONF_NAME)))
+
+            res_dn = fogg.install_pipewire_audio_configs(denoise=True, attenuation_db=55.0, restart=False, config_home=tmp.name)
+            with open(res_dn["aec_conf"], encoding="utf-8") as fh:
+                aec_txt2 = fh.read()
+            with open(res_dn["denoise_conf"], encoding="utf-8") as fh:
+                dn_txt = fh.read()
+            # When DeepFilterNet is active, WebRTC noise suppression is automatically turned off.
+            self.assertIn("webrtc.noise_suppression = false", aec_txt2)
+            self.assertIn('target.object = "fogg-echo-cancel-source"', dn_txt)
+            self.assertIn(fake_plugin, dn_txt)
+            self.assertIn("55.0", dn_txt)
+
+        fake_sources = "37\tfogg-echo-cancel-source\tPipeWire\tfloat32le 1ch 16000Hz\tRUNNING\n99\tfogg-denoise-source\tPipeWire\tfloat32le 1ch 48000Hz\tRUNNING\n"
+        fake_links = (
+            "fogg-echo-cancel-monitor:input_FL\n"
+            "  |<- alsa_output.analog-stereo:monitor_FL\n"
+            "fogg-echo-cancel-monitor:input_FR\n"
+            "  |<- alsa_output.analog-stereo:monitor_FR\n"
+            "fogg-denoise-capture:input_MONO\n"
+            "  |<- fogg-echo-cancel-source:capture_MONO\n"
+        )
+        def fake_sub(argv, **kw):
+            if argv[:2] == ["pactl", "list"]:
+                return mock.MagicMock(returncode=0, stdout=fake_sources)
+            if argv[:2] == ["pw-link", "-l"]:
+                return mock.MagicMock(returncode=0, stdout=fake_links)
+            return mock.MagicMock(returncode=0, stdout="")
+
+        with mock.patch("subprocess.run", side_effect=fake_sub), \
+             mock.patch.object(fogg, "denoise_plugin_path", return_value=fake_plugin):
+            st = fogg.aec_status(config_home=tmp.name)
+            self.assertTrue(st["aec_active"])
+            self.assertTrue(st["stereo_ref"])
+            self.assertTrue(st["denoise_active"])
+            self.assertTrue(st["denoise_linked_to_aec"])
+            self.assertEqual(st["active_source"], fogg.DENOISE_SOURCE)
+            self.assertEqual(fogg.best_mic_device({"audio": {"denoise": True}}), fogg.DENOISE_SOURCE)
+            self.assertEqual(fogg.best_mic_device({"audio": {"denoise": False}}), fogg.AEC_SOURCE)
+
+    def test_split_wake_allow_mid_handles_leading_music_hallucinations_and_rejects_prose(self):
+        pat = fogg.wake_pattern(["fogg", "fog"])
+        self.assertEqual(fogg.split_wake("www.fema.gov. Fogg, pause the music", pat, allow_mid=True), (True, "pause the music"))
+        self.assertEqual(fogg.split_wake("www.fema.gov Fogg turn it down", pat, allow_mid=True), (True, "turn it down"))
+        self.assertEqual(fogg.split_wake("Background music playing. Hey Fogg, what time is it?", pat, allow_mid=True), (True, "what time is it?"))
+        self.assertEqual(fogg.split_wake("some lyrics here hey fogg stop", pat, allow_mid=True), (True, "stop"))
+        # Casual prose mentions of 'fog' mid-sentence must NOT wake fogg!
+        self.assertEqual(fogg.split_wake("I walked through the fog today", pat, allow_mid=True), (False, "I walked through the fog today"))
+        self.assertEqual(fogg.split_wake("The fog is thick outside", pat, allow_mid=True), (False, "The fog is thick outside"))
+
+    def test_smooth_duck_fade_and_extended_audio_duck_voice_controls(self):
+        steps_seen = []
+        def fake_set(sid, volumes=None, pct=None):
+            steps_seen.append((sid, volumes, pct))
+            return True
+
+        with mock.patch.object(fogg, "_pactl_set_sink_input_volume", side_effect=fake_set), \
+             mock.patch("time.sleep"):
+            ok = fogg._pactl_ramp_sink_inputs([(42, [65536, 65536], [16384, 16384], 100, 25)], fade_ms=160, ease="out")
+        self.assertEqual(ok, {42})
+        self.assertGreaterEqual(len(steps_seen), 3)
+        self.assertEqual(steps_seen[-1], (42, [16384, 16384], None))
+        # Volumes strictly decreased monotonically toward 16384.
+        vols = [v[0] for _, v, _ in steps_seen]
+        self.assertEqual(vols, sorted(vols, reverse=True))
+
+        # Voice route ops: pause_on, pause_off, followup_on/off, smooth/instant
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_file = os.path.join(tmp.name, "config.toml")
+        with open(cfg_file, "w", encoding="utf-8") as fh:
+            fh.write("[audio]\nduck = true\nduck_level = 25\nduck_mode = \"visible\"\n")
+        cfg = {"_path": cfg_file, "audio": {"duck": True, "duck_level": 25, "duck_mode": "visible"}}
+        with mock.patch.object(fogg, "user_config_path", return_value=cfg_file), \
+             mock.patch.object(fogg, "config_path", return_value=cfg_file):
+            r1 = fogg.audio_duck_run(cfg, op="pause_on")
+            self.assertIn("pause", r1["answer"].lower())
+            self.assertTrue(cfg["audio"]["pause_other"])
+            r2 = fogg.audio_duck_run(cfg, op="pause_off")
+            self.assertFalse(cfg["audio"]["pause_other"])
+            r3 = fogg.audio_duck_run(cfg, op="followup_on")
+            self.assertTrue(cfg["audio"]["followup_duck"])
+            r4 = fogg.audio_duck_run(cfg, op="instant")
+            self.assertEqual(cfg["audio"]["duck_fade_ms"], 0)
+            self.assertEqual(cfg["audio"]["restore_fade_ms"], 0)
+            r5 = fogg.audio_duck_run(cfg, op="smooth", level="200")
+            self.assertEqual(cfg["audio"]["duck_fade_ms"], 200)
+            self.assertEqual(cfg["audio"]["restore_fade_ms"], 600)
+
+    def test_push_to_talk_subtitles_defaults_to_auto_aec_and_normalizes(self):
+        ss = fogg.subtitles_settings({})
+        self.assertEqual(ss["device"], "auto")
+        # Quiet PCM passed through LiveSubtitles with AEC gets normalized before Whisper.
+        quiet_pcm = array.array("h", [150, -150] * 320).tobytes()
+        normed = fogg.normalize_pcm(quiet_pcm)
+        self.assertNotEqual(normed, quiet_pcm)
+
+    def test_cmd_listen_fast_kws_and_voiceprint_and_followup_duck(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        # Fake AudioMLClient that fires KWS immediately on frame 8, and rejects non-user speaker on Turn 2.
+        class FakeML:
+            def __init__(self, cfg=None):
+                self.proc = None
+                self.vad_ready = True
+                self.kws_ready = True
+                self.voiceprint_ready = True
+                self.calls = 0
+                self.verify_calls = 0
+
+            def start(self):
+                return True
+
+            def process_frame(self, pcm, want_vad=True, want_kws=True):
+                self.calls += 1
+                if want_kws and self.calls in (8, 9):
+                    return 0.92, 0.88
+                return 0.90, 0.02
+
+            def verify_speaker(self, pcm, threshold=0.42):
+                self.verify_calls += 1
+                return {"enrolled": True, "score": 0.15, "match": False}
+
+            def reset(self):
+                pass
+
+            def close(self):
+                pass
+
+        audio_stream = (
+            self._tone_frames(15, 90)     # Turn 1 triggered via instant KWS
+            + self._tone_frames(14, 2)    # pause -> triggers Turn 1 (asks a question)
+            + self._tone_frames(10, 2)    # brief wait in follow-up
+            + self._tone_frames(14, 90)   # Turn 2: non-user lyrics/podcast -> rejected by voiceprint!
+            + self._tone_frames(14, 2)
+            + self._tone_frames(15, 2)
+        )
+        base_io = io.BytesIO(audio_stream)
+        turn_busy = threading.Event()
+
+        class PacedStream:
+            def read(self, n):
+                time.sleep(0.002)
+                for _ in range(50):
+                    if not turn_busy.is_set():
+                        break
+                    time.sleep(0.002)
+                return base_io.read(n)
+
+        fake_source = mock.MagicMock()
+        fake_source.stdout = PacedStream()
+        fake_source.poll.return_value = None
+        transcripts = iter([
+            "Fogg, what is two plus two?",
+            "some podcast host talking",
+        ])
+        handled = []
+        fake_ml_inst = FakeML()
+
+        def fake_handle(c, text, **kw):
+            turn_busy.set()
+            try:
+                handled.append(text)
+                return {"heard": text, "spoken": True, "did": [{"route": "answer", "args": {"text": "Four. Anything else?"}}]}
+            finally:
+                turn_busy.clear()
+
+        cfg = self._base_listen_cfg(converse_s=6, ask_s=6)
+        cfg["wake"]["engine"] = "auto"
+        cfg["wake"]["local_vad"] = True
+        cfg["wake"]["voiceprint"] = True
+        cfg["audio"] = {"duck": True, "duck_level": 25, "followup_duck": True}
+
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "AudioMLClient", return_value=fake_ml_inst), \
+             mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
+             mock.patch.object(fogg, "ready_brain", return_value=None), \
+             mock.patch.object(fogg, "handle", side_effect=fake_handle), \
+             mock.patch.object(fogg, "cue"), \
+             mock.patch.object(fogg, "audio_hold") as m_hold, \
+             mock.patch.object(fogg, "audio_release") as m_rel, \
+             mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "load_config", return_value=cfg), \
+             mock.patch("subprocess.Popen", return_value=fake_source), \
+             mock.patch("sys.stderr", new=io.StringIO()):
+            fogg.cmd_listen(cfg, [])
+
+        # Turn 1 woke via 80ms KWS and ran; Turn 2 (non-user speech) was rejected by voiceprint!
+        self.assertEqual(handled, ["what is two plus two?"])
+        self.assertGreaterEqual(fake_ml_inst.verify_calls, 1)
+        # Audio hold engaged immediately on KWS wake and stayed held during the follow-up window!
+        self.assertEqual(m_hold.call_count, 1)
+        self.assertGreaterEqual(m_rel.call_count, 1)
 
 
 if __name__ == "__main__":

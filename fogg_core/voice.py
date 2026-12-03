@@ -735,12 +735,50 @@ def _voice_server_argv(cfg):
     return argv, shlex.join(argv)
 
 
+def _sync_voice_setting(on, cfg=None):
+    """Update voice mute state, persist voice.enabled to config.toml, and stop speech when muting."""
+    return set_voice_persisted(on, cfg)
+
+
+def cmd_mute(cfg, argv):
+    """fogg mute [on | off | toggle | status] — mute or unmute fogg's spoken voice."""
+    what = (argv[0] if argv else "on").strip().lower()
+    if what in ("on", "mute", "1", "true", "yes"):
+        _sync_voice_setting(False, cfg)
+        _overlay_voice_status(cfg, False)
+        print("Voice: muted")
+        return 0
+    if what in ("off", "unmute", "0", "false", "no"):
+        _sync_voice_setting(True, cfg)
+        _overlay_voice_status(cfg, True)
+        print("Voice: on")
+        return 0
+    if what == "toggle":
+        new_on = not voice_enabled(cfg)
+        _sync_voice_setting(new_on, cfg)
+        _overlay_voice_status(cfg, new_on)
+        print("Voice: on" if new_on else "Voice: muted")
+        return 0
+    if what == "status":
+        print("Voice: on" if voice_enabled(cfg) else "Voice: muted")
+        return 0
+    print("Usage: fogg mute [on|off|toggle|status]", file=sys.stderr)
+    return 1
+
+
 def cmd_voice(cfg, argv):
-    """fogg voice on | off | start | stop | restart | status | test [-n] [TEXT...]"""
-    what = argv[0] if argv else "status"
+    """fogg voice on | off | mute | unmute | toggle | start | stop | restart | status | test [-n] [TEXT...]"""
+    show_osd = "--osd" in argv
+    args = [a for a in argv if a != "--osd"]
+    what = args[0] if args else "status"
     if what in ("on", "off"):
-        set_voice(what == "on")
+        want = what == "on"
+        _sync_voice_setting(want, cfg)
+        if show_osd:
+            _overlay_voice_status(cfg, want)
         print(f"Voice: {what}")
+    elif what in ("mute", "unmute", "toggle"):
+        return cmd_mute(cfg, ["on" if what == "mute" else ("off" if what == "unmute" else "toggle")])
     elif what in ("start", "restart"):
         vs = voice_settings(cfg)
         _, exec_cmd = _voice_server_argv(cfg)

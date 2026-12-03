@@ -1803,11 +1803,22 @@ def cmd_bug(argv):
     return 1
 
 
+def cmd_keys(cfg, argv):
+    """fogg keys [status | active-press <deactivate|interrupt|toggle> | double-tap <mute_voice|command|off|toggle> | double-ms <ms> | tap-ms <ms>]"""
+    op = (argv[0] if argv else "status").strip().lower()
+    val = " ".join(argv[1:]).strip() if len(argv) > 1 else ""
+    res = activation_key_run(cfg, op=op, value=val, dry=False)
+    if res.get("label"):
+        print(res["label"])
+    return 0
+
+
 def status_snapshot(cfg):
     """Fast local status snapshot for the Omarchy bar widget and CLI."""
     lr = last_reply(1)
     reply_text = str(lr.get("text") or "").strip() if isinstance(lr, dict) else ""
     audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
+    ks = keys_settings(cfg)
     return {
         "wake_active": _svc_active(WAKE_UNIT),
         "voice_enabled": voice_enabled(cfg),
@@ -1820,6 +1831,8 @@ def status_snapshot(cfg):
         "model_label": model_client(cfg).describe(),
         "last_reply": reply_text[:160],
         "has_last_reply": bool(reply_text),
+        "active_press": ks["active_press"],
+        "double_tap_action": ks["double_tap_action"],
     }
 
 
@@ -1890,6 +1903,9 @@ def main(argv):
         "listen": cmd_listen,
         "wake": lambda c, r: cmd_wake(r, c),
         "voice": cmd_voice,
+        "mute": cmd_mute,
+        "unmute": lambda c, r: cmd_mute(c, ["off"]),
+        "keys": cmd_keys,
         "subtitles": cmd_subtitles,
         "evolve": cmd_evolve,
         "deploy": cmd_deploy,

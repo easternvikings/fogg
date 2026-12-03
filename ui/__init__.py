@@ -259,3 +259,150 @@ def format_t3_status_summary(t3_status: dict) -> dict[str, str]:
         "badge_ok": "",
         "action_label": "Install T3 Code" if t3_status.get("install_command") else "Get T3 Code",
     }
+
+
+def float_center_on_hyprland(
+    fogg_mod,
+    app_class: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> bool:
+    """Best-effort float, size, and center a fogg window on Hyprland so it does not tile full-screen."""
+    import json
+    import shutil
+    import time
+
+    if not shutil.which("hyprctl") or not app_class:
+        return False
+    want_cls = app_class.strip().lower()
+    for _ in range(10):
+        try:
+            r = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=1.5)
+            if r.returncode == 0 and r.stdout.strip():
+                clients = json.loads(r.stdout)
+                hit = next(
+                    (c for c in clients if isinstance(c, dict) and str(c.get("class") or "").lower() == want_cls),
+                    None,
+                )
+                if hit and hit.get("address"):
+                    addr = str(hit["address"])
+                    fogg_mod._hypr_dispatch(
+                        f'hl.dsp.focus({{ window = "address:{addr}" }})',
+                        fallback=["dispatch", "focuswindow", f"address:{addr}"],
+                    )
+                    was_floating = bool(hit.get("floating"))
+                    if not was_floating:
+                        fogg_mod._hypr_dispatch(
+                            'hl.dsp.window.float({ action = "toggle" })',
+                            fallback=["dispatch", "setfloating", f"address:{addr}"],
+                        )
+                    if width and height and not was_floating:
+                        tw, th = int(width), int(height)
+                        try:
+                            mr = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=1.5)
+                            if mr.returncode == 0 and mr.stdout.strip():
+                                mons = json.loads(mr.stdout)
+                                mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0] if mons else None)
+                                if isinstance(mon, dict):
+                                    sc = float(mon.get("scale") or 1.0) or 1.0
+                                    lw = int(float(mon.get("width") or 1920) / sc)
+                                    lh = int(float(mon.get("height") or 1080) / sc)
+                                    tw = min(tw, max(360, int(lw * 0.85)))
+                                    th = min(th, max(380, int(lh * 0.85)))
+                        except Exception:
+                            pass
+                        fogg_mod._hypr_dispatch(
+                            f'hl.dsp.window.resize({{ exact = true, width = {tw}, height = {th} }})',
+                            fallback=["dispatch", "resizewindowpixel", f"exact {tw} {th},address:{addr}"],
+                        )
+                    if not was_floating:
+                        fogg_mod._hypr_dispatch(
+                            "hl.dsp.window.center()",
+                            fallback=["dispatch", "centerwindow"],
+                        )
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.12)
+    return False
+
+
+def _format_hypr_chord(modmask: int, key: str) -> str:
+    """Format a Hyprland modmask + key into a compact, readable shortcut label."""
+    k = str(key or "").strip()
+    low = k.lower()
+    special = {
+        "space": "Space",
+        "return": "Enter",
+        "escape": "Esc",
+        "tab": "Tab",
+        "backspace": "Backspace",
+        "alt_r": "Right Alt",
+        "alt_l": "Left Alt",
+        "control_r": "Right Ctrl",
+        "control_l": "Left Ctrl",
+        "shift_r": "Right Shift",
+        "shift_l": "Left Shift",
+        "xf86audiomute": "Mute Key",
+        "xf86audiomicmute": "Mic Mute Key",
+        "xf86audioraisevolume": "Vol+ Key",
+        "xf86audiolowervolume": "Vol- Key",
+    }
+    pretty_key = special.get(low, k.upper() if len(k) == 1 else k)
+    # Don't prefix redundant modifier when the key itself IS that modifier (e.g. ALT + Alt_R -> Right Alt).
+    mods: list[str] = []
+    if modmask & 64:
+        mods.append("Super")
+    if (modmask & 4) and low not in ("control_r", "control_l"):
+        mods.append("Ctrl")
+    if (modmask & 8) and low not in ("alt_r", "alt_l"):
+        mods.append("Alt")
+    if (modmask & 1) and low not in ("shift_r", "shift_l"):
+        mods.append("Shift")
+    return "+".join(mods + [pretty_key]) if pretty_key else "+".join(mods)
+
+
+def detect_hyprland_hotkeys() -> dict[str, list[str]]:
+    """Inspect live Hyprland bindings and return formatted chords for fogg and audio/mic actions."""
+    import json
+    import shutil
+
+    found: dict[str, list[str]] = {
+        "talk": [],
+        "mute_audio": [],
+        "mute_mic": [],
+        "audio_panel": [],
+    }
+    if not shutil.which("hyprctl"):
+        return found
+    try:
+        r = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0 or not r.stdout.strip():
+            return found
+        binds = json.loads(r.stdout)
+        if not isinstance(binds, list):
+            return found
+    except Exception:
+        return found
+
+    def _add(bucket: str, chord: str) -> None:
+        if chord and chord not in found[bucket]:
+            found[bucket].append(chord)
+
+    for b in binds:
+        if not isinstance(b, dict) or b.get("release"):
+            continue
+        mod = int(b.get("modmask") or 0)
+        key = str(b.get("key") or "")
+        desc = str(b.get("description") or "").lower()
+        arg = str(b.get("arg") or "").lower()
+        chord = _format_hypr_chord(mod, key)
+        if ("fogg" in arg and ("down" in arg or "toggle" in arg)) or ("fogg" in desc and "released" not in desc):
+            _add("talk", chord)
+        elif key.lower() == "xf86audiomicmute" or ("mute microphone" in desc):
+            _add("mute_mic", chord)
+        elif (key.lower() == "xf86audiomute" and mod == 0) or desc == "mute":
+            _add("mute_audio", chord)
+        elif desc == "audio" and (mod & 64):
+            _add("audio_panel", chord)
+    return found

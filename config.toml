@@ -109,8 +109,10 @@ extra = { reasoning_effort = "none", response_format = { type = "json_object" } 
 prewarm = false
 
 [keys]
-tap_ms = 250                # shorter tap latches; longer hold is push-to-talk
-double_ms = 400             # two quick taps cancel and run double_tap
+tap_ms = 250                     # shorter tap latches; longer hold is push-to-talk
+double_ms = 400                  # two quick taps trigger double_tap_action
+active_press = "deactivate"      # "deactivate" (toggle off while active) or "interrupt" (submit latched / interrupt & listen)
+double_tap_action = "mute_voice" # "mute_voice" (mute/unmute spoken voice), "command" (run double_tap), or "off"
 double_tap = []
 
 [speech]
@@ -140,7 +142,7 @@ model = "~/.local/share/voxtype/models/ggml-base.en.bin"
 gpu = true                  # false = CPU only (0 MB VRAM)
 language = "en"
 hint = "Fogg."
-device = "@DEFAULT_SOURCE@"
+device = "auto"             # uses PipeWire AEC/denoised mic when loaded, else @DEFAULT_SOURCE@
 interval_ms = 75
 min_audio_ms = 160
 vad_threshold = 0.35
@@ -232,9 +234,15 @@ stay_s = 120
 # model = "~/.local/share/voxtype/models/ggml-base.en.bin"
 # gpu = false
 # threads = 8
-device = "auto"             # uses PipeWire AEC source when loaded, else @DEFAULT_SOURCE@
+device = "auto"             # uses PipeWire AEC/denoised source when loaded, else @DEFAULT_SOURCE@
 barge_in = "auto"           # auto | true | false
 max_check_s = 4.5
+engine = "auto"             # auto (80ms KWS when trained + Whisper) | kws | whisper
+kws_threshold = 0.55        # 80ms openWakeWord trigger threshold (0.1 to 0.99)
+local_vad = true            # real-time Silero VAD ONNX gating (filters music/percussion before Whisper)
+local_vad_threshold = 0.35  # speech probability threshold (0.05 to 0.95)
+voiceprint = false          # target-speaker verification in follow-up/barge-in (enroll with `fogg audio voiceprint enroll`)
+voiceprint_threshold = 0.42 # cosine similarity threshold (0.1 to 0.95)
 
 [voice]
 # Streaming local Kokoro-82M TTS (`fogg voice on|off|start|stop|restart|status|test`).
@@ -258,6 +266,11 @@ volume = 0.5               # of the system volume, 0 to 1
 duck = true                 # lower other apps' volume while talking and restore afterwards (respecting manual changes)
 duck_level = 25             # ducked volume as a percentage of each player/stream's original volume (5 to 100)
 duck_mode = "visible"       # "visible" (YouTube/HTML5 browser UI + MPRIS volume, PipeWire fallback) or "backend" (PipeWire streams)
+duck_fade_ms = 160          # smooth fade-down duration in ms when talking starts (0 = instant)
+restore_fade_ms = 500       # gentle fade-up duration in ms when restoring audio (0 = instant)
+followup_duck = true        # keep music softly ducked during active Q&A / question follow-up windows
+denoise = false             # post-AEC DeepFilterNet neural noise suppression in PipeWire (`fogg audio denoise on`)
+denoise_attenuation_db = 60.0 # DeepFilterNet attenuation limit in dB (10 to 100)
 pause_other = false         # also pause MPRIS players while talking (false = duck instead)
 resume = true               # automatically resume MPRIS players when pause_other is enabled
 verify_playback = true      # after media play/play_pause, verify audible output and auto-fix muted streams or wrong-player targeting
@@ -383,18 +396,34 @@ optional = true
 
 [[route]]
 name = "audio_duck"
-description = "Control or check lowering other apps' volume while talking to fogg (audio ducking) and switch between app/player sliders and the system audio mixer: 'stop lowering other audio', 'lower volume of other audio', 'turn off ducking', 'enable audio ducking', 'toggle ducking', 'lower other audio to 20 percent', 'set duck level to 20 percent', 'duck audio to 30%', 'use player sliders', 'use visible ducking', 'switch to backend ducking', 'use audio panel ducking', 'use mixer ducking', 'is ducking on?', 'what is the duck level?'."
+description = "Control or check lowering or pausing other apps' audio while talking to fogg (audio ducking, pause-vs-duck, smooth fades, follow-up ducking, and visible vs mixer mode): 'stop lowering other audio', 'lower volume of other audio', 'turn off ducking', 'enable audio ducking', 'toggle ducking', 'lower other audio to 20 percent', 'set duck level to 20 percent', 'use player sliders', 'switch to backend ducking', 'pause music when I talk', 'duck music instead of pausing', 'keep music ducked for follow-ups', 'restore music before follow-ups', 'use smooth ducking', 'make ducking instant', 'is ducking on?'."
 action = "audio_duck"
 [route.args.op]
-description = "status to check, on to enable, off to disable, toggle to flip, set to set duck level percentage, increase or decrease to adjust duck level, mode to switch ducking mode"
-map = { status = "status", on = "on", off = "off", toggle = "toggle", set = "set", increase = "increase", decrease = "decrease", mode = "mode" }
+description = "operation: status, on, off, toggle, set, increase, decrease, mode, pause_on, pause_off, pause_toggle, followup_on, followup_off, smooth, instant, or fade"
+map = { status = "status", on = "on", off = "off", toggle = "toggle", set = "set", increase = "increase", decrease = "decrease", mode = "mode", pause_on = "pause_on", pause_off = "pause_off", pause_toggle = "pause_toggle", followup_on = "followup_on", followup_off = "followup_off", smooth = "smooth", instant = "instant", fade = "fade" }
 optional = true
 [route.args.level]
-description = "target duck volume percentage (5 to 100, e.g. 20 or '30%'), or delta for increase/decrease (default 10)"
+description = "target duck volume percentage (5 to 100, e.g. 20 or '30%'), fade ms for fade, or delta for increase/decrease (default 10)"
 optional = true
 [route.args.mode]
 description = "visible to adjust app/player UI volume (YouTube, HTML5, MPRIS) with audio panel fallback, or backend for PipeWire audio panel/mixer stream ducking"
 map = { visible = "visible", backend = "backend" }
+optional = true
+
+[[route]]
+name = "audio_enhance"
+description = "Control or check fogg's microphone audio enhancement pipeline over background music: PipeWire stereo echo cancellation ('check echo cancellation', 'fix echo cancellation'), post-AEC DeepFilterNet neural noise suppression ('turn on noise suppression', 'turn off DeepFilterNet', 'enable deep noise suppression'), local Silero VAD ('turn on Silero VAD', 'disable local VAD'), fast 80ms wake word engine ('use fast wake word', 'train wake word model', 'switch wake engine to whisper'), and voiceprint speaker filtering ('enroll my voice', 'turn on voiceprint', 'clear my voiceprint')."
+action = "audio_enhance"
+[route.args.target]
+description = "which audio enhancement component: status (all), aec, denoise, vad, kws, or voiceprint"
+map = { status = "status", aec = "aec", denoise = "denoise", vad = "vad", kws = "kws", voiceprint = "voiceprint" }
+optional = true
+[route.args.op]
+description = "operation: status, on, off, toggle, install, repair, auto, fast, whisper, train, enroll, or clear"
+map = { status = "status", on = "on", off = "off", toggle = "toggle", install = "install", repair = "repair", auto = "auto", fast = "fast", whisper = "whisper", train = "train", enroll = "enroll", clear = "clear" }
+optional = true
+[route.args.value]
+description = "optional numeric value such as DeepFilterNet attenuation limit in dB (10 to 100)"
 optional = true
 
 [[route]]
@@ -516,10 +545,23 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Turn fogg's own spoken voice on or off: 'speak aloud', 'talk to me', 'turn on your voice' (on), or 'be quiet', 'text only', 'mute your voice', 'stop talking' (off)."
+description = "Check or turn fogg's own spoken voice on, off, or toggle mute: 'speak aloud', 'talk to me', 'unmute fogg', 'turn on your voice' (on), 'be quiet', 'text only', 'mute your voice', 'mute fogg', 'stop talking' (off), 'toggle voice mute' (toggle), or 'is your voice muted?' (status)."
 action = "voice"
 [route.args.state]
-map = { on = "on", off = "off" }
+map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status" }
+optional = true
+
+[[route]]
+name = "activation_key"
+description = "Check or configure fogg's activation key/button behavior: pressing while active (deactivate/toggle off vs interrupt/submit), double-tap action (mute/unmute spoken voice, custom command, or off), or tap/double-tap timing ('what does the activation button do?', 'make pressing while active deactivate fogg', 'set active press to interrupt', 'make double tap mute your voice', 'disable double tap mute', 'set double tap to custom command', 'set double tap window to 500 milliseconds', 'set tap threshold to 300 milliseconds')."
+action = "activation_key"
+[route.args.op]
+description = "status to check, active_press to change what pressing while active does, double_tap to change double-tap action, double_ms to set double-tap window in milliseconds, tap_ms to set tap-to-latch threshold in milliseconds"
+map = { status = "status", active_press = "active_press", double_tap = "double_tap", double_ms = "double_ms", tap_ms = "tap_ms" }
+optional = true
+[route.args.value]
+description = "deactivate, interrupt, or toggle (for active_press); mute_voice, command, off, or toggle (for double_tap); milliseconds like 400 or '500ms' (for double_ms or tap_ms)"
+optional = true
 
 [[route]]
 name = "logs"

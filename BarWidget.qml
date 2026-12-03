@@ -22,6 +22,7 @@ BarWidget {
   readonly property string lastReply: foggService ? foggService.lastReply : ""
   readonly property string modelLabel: foggService ? foggService.modelLabel : ""
   readonly property string bugId: foggService ? foggService.bugId : ""
+  readonly property string activePress: foggService ? foggService.activePress : "deactivate"
 
   property bool popupOpen: false
 
@@ -56,6 +57,7 @@ BarWidget {
 
   readonly property string tooltipText: {
     var tip = "fogg · " + statusText
+    if (!voiceEnabled) tip += " · Voice muted"
     if (modelLabel !== "") tip += " (" + modelLabel + ")"
     return tip
   }
@@ -200,8 +202,10 @@ BarWidget {
         width: parent.width
         bordered: true
         active: root.isActivePhase
-        iconText: root.isListening ? "󰓛" : "󰍬"
-        text: root.isListening ? "Stop listening" : "Speak now"
+        iconText: root.isActivePhase ? "󰓛" : "󰍬"
+        text: root.isActivePhase
+              ? (root.activePress === "deactivate" ? "Deactivate fogg" : "Stop listening")
+              : "Speak now"
         foreground: root.popupForeground
         fontFamily: root.widgetFontFamily
         onClicked: {

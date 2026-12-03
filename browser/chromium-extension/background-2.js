@@ -1,4 +1,4 @@
-// Keep this filename versioned (background-1.js). Chromium caches service
+// Keep this filename versioned (background-2.js). Chromium caches service
 // workers for --load-extension extensions, so bumping the filename forces
 // Chromium to pick up updated code.
 
@@ -48,13 +48,84 @@ async function saveDuckedTabIds(ids) {
 }
 
 // Executed inside the page MAIN world so YouTube's #movie_player API and
-// HTML5 media player sliders update directly and visibly.
-function duckInPage(levelPct) {
+// HTML5 media player sliders smoothly ramp down and update visibly.
+function duckInPage(levelPct, fadeMs) {
   const level = Math.max(5, Math.min(99, Math.round(Number(levelPct) || 25)));
+  const fade = Math.max(0, Math.min(2000, Math.round(Number(fadeMs) || 0)));
   const store = (window.__foggDuck = window.__foggDuck || {
     yt: new Map(),
     html5: new Map(),
+    anims: new Map(),
   });
+  if (!(store.anims instanceof Map)) store.anims = new Map();
+
+  function cancelAnim(target) {
+    const prev = store.anims.get(target);
+    if (prev) {
+      if (prev.timer) clearInterval(prev.timer);
+      store.anims.delete(target);
+    }
+  }
+
+  function startRamp(target, fromVal, toVal, durationMs, setter, getter, isInt, rec) {
+    cancelAnim(target);
+    if (durationMs < 30 || Math.abs(toVal - fromVal) < (isInt ? 1 : 0.005)) {
+      setter(toVal);
+      if (rec) rec.expectedVol = toVal;
+      return;
+    }
+    const startTs = performance.now();
+    const stepMs = 20;
+    let lastWritten = fromVal;
+    const token = { timer: null };
+    store.anims.set(target, token);
+    token.timer = setInterval(() => {
+      if (store.anims.get(target) !== token) {
+        clearInterval(token.timer);
+        return;
+      }
+      // Abort ramp if the user manually dragged the slider away from our ramp.
+      try {
+        const cur = getter();
+        const tol = isInt ? 4 : 0.04;
+        if (Number.isFinite(cur) && Math.abs(cur - lastWritten) > tol) {
+          clearInterval(token.timer);
+          store.anims.delete(target);
+          if (rec) rec.ramping = false;
+          return;
+        }
+      } catch (_) {}
+      const elapsed = performance.now() - startTs;
+      const t = Math.min(1, elapsed / durationMs);
+      // Smooth ease-out cubic perceptual curve.
+      const eased = 1 - Math.pow(1 - t, 3);
+      let nextVal = fromVal + (toVal - fromVal) * eased;
+      nextVal = isInt ? Math.round(nextVal) : Math.max(0, Math.min(1, Math.round(nextVal * 1000) / 1000));
+      try {
+        setter(nextVal);
+        lastWritten = nextVal;
+        if (rec) rec.expectedVol = nextVal;
+      } catch (_) {
+        clearInterval(token.timer);
+        store.anims.delete(target);
+        if (rec) rec.ramping = false;
+        return;
+      }
+      if (t >= 1) {
+        clearInterval(token.timer);
+        store.anims.delete(target);
+        if (rec) {
+          rec.expectedVol = toVal;
+          rec.duckedVol = toVal;
+          rec.ramping = false;
+        }
+      }
+    }, stepMs);
+    if (rec) {
+      rec.ramping = true;
+      rec.expectedVol = fromVal;
+    }
+  }
 
   const handledVideos = new Set();
   const items = [];
@@ -96,28 +167,59 @@ function duckInPage(levelPct) {
       continue;
     }
 
+    // Cancel any ongoing restore ramp and recover original volume if interrupted mid-restore.
     let origVol = 0;
+    const prevAnim = store.anims.get(player);
+    if (prevAnim && Number.isFinite(prevAnim.restoreTarget)) {
+      origVol = Math.round(prevAnim.restoreTarget);
+    }
+    cancelAnim(player);
+
+    let curVol = 0;
     try {
-      origVol = Math.round(Number(player.getVolume()));
+      curVol = Math.round(Number(player.getVolume()));
     } catch (_) {
       continue;
     }
+    if (!origVol || origVol <= 0) origVol = curVol;
     if (!Number.isFinite(origVol) || origVol <= 0) continue;
 
     const targetVol = Math.max(1, Math.round((origVol * level) / 100));
     if (targetVol >= origVol) continue;
 
+    const rec = {
+      origVol,
+      duckedVol: targetVol,
+      expectedVol: targetVol,
+      origMuted: false,
+      ramping: false,
+    };
+
     try {
-      player.setVolume(targetVol);
+      if (fade >= 30) {
+        startRamp(
+          player,
+          curVol,
+          targetVol,
+          fade,
+          (v) => player.setVolume(v),
+          () => Math.round(Number(player.getVolume())),
+          true,
+          rec
+        );
+      } else {
+        player.setVolume(targetVol);
+        try {
+          const rb = Math.round(Number(player.getVolume()));
+          if (Number.isFinite(rb)) {
+            rec.duckedVol = rb;
+            rec.expectedVol = rb;
+          }
+        } catch (_) {}
+      }
     } catch (_) {
       continue;
     }
-
-    let actualDucked = targetVol;
-    try {
-      const rb = Math.round(Number(player.getVolume()));
-      if (Number.isFinite(rb)) actualDucked = rb;
-    } catch (_) {}
 
     // Gently wake YouTube's own controls when visible so the slider move is visible.
     if (document.visibilityState === 'visible') {
@@ -128,12 +230,8 @@ function duckInPage(levelPct) {
       } catch (_) {}
     }
 
-    store.yt.set(player, {
-      origVol,
-      duckedVol: actualDucked,
-      origMuted: false,
-    });
-    items.push({ kind: 'youtube', orig: origVol, ducked: actualDucked });
+    store.yt.set(player, rec);
+    items.push({ kind: 'youtube', orig: origVol, ducked: rec.duckedVol });
   }
 
   // 2. Generic HTML5 <video> and <audio> elements (including open shadow roots).
@@ -162,39 +260,122 @@ function duckInPage(levelPct) {
       continue;
     }
 
-    const origVol = Number(el.volume);
+    let origVol = 0;
+    const prevAnim = store.anims.get(el);
+    if (prevAnim && Number.isFinite(prevAnim.restoreTarget)) {
+      origVol = Number(prevAnim.restoreTarget);
+    }
+    cancelAnim(el);
+
+    const curVol = Number(el.volume);
+    if (!origVol || origVol <= 0) origVol = curVol;
     if (!Number.isFinite(origVol) || origVol <= 0) continue;
 
     const targetVol = Math.max(0.01, Math.round(origVol * level) / 100);
     if (targetVol >= origVol - 0.005) continue;
 
+    const rec = {
+      origVol,
+      duckedVol: targetVol,
+      expectedVol: targetVol,
+      origMuted: false,
+      ramping: false,
+    };
+
     try {
-      el.volume = targetVol;
+      if (fade >= 30) {
+        startRamp(
+          el,
+          curVol,
+          targetVol,
+          fade,
+          (v) => { el.volume = v; },
+          () => Number(el.volume),
+          false,
+          rec
+        );
+      } else {
+        el.volume = targetVol;
+        const actualDucked = Number.isFinite(el.volume) ? Number(el.volume) : targetVol;
+        rec.duckedVol = actualDucked;
+        rec.expectedVol = actualDucked;
+      }
     } catch (_) {
       continue;
     }
 
-    const actualDucked = Number.isFinite(el.volume) ? Number(el.volume) : targetVol;
-    store.html5.set(el, {
-      origVol,
-      duckedVol: actualDucked,
-      origMuted: false,
-    });
+    store.html5.set(el, rec);
     items.push({
       kind: 'html5',
       orig: Math.round(origVol * 100),
-      ducked: Math.round(actualDucked * 100),
+      ducked: Math.round(rec.duckedVol * 100),
     });
   }
 
   return { count: items.length + alreadyCount, newly_ducked: items.length, items };
 }
 
-// Executed inside the page MAIN world to restore ducked players while
+// Executed inside the page MAIN world to restore ducked players smoothly while
 // respecting any manual volume or mute changes the user made during ducking.
-function restoreInPage() {
+function restoreInPage(fadeMs) {
   const store = window.__foggDuck;
   if (!store) return { restored: 0, skipped_manual: 0, manual_levels: [] };
+  if (!(store.anims instanceof Map)) store.anims = new Map();
+  const fade = Math.max(0, Math.min(3000, Math.round(Number(fadeMs) || 0)));
+
+  function cancelAnim(target) {
+    const prev = store.anims.get(target);
+    if (prev) {
+      if (prev.timer) clearInterval(prev.timer);
+      store.anims.delete(target);
+    }
+  }
+
+  function startRestoreRamp(target, fromVal, toVal, durationMs, setter, getter, isInt) {
+    cancelAnim(target);
+    if (durationMs < 30 || Math.abs(toVal - fromVal) < (isInt ? 1 : 0.005)) {
+      setter(toVal);
+      return;
+    }
+    const startTs = performance.now();
+    const stepMs = 25;
+    let lastWritten = fromVal;
+    const token = { timer: null, restoreTarget: toVal };
+    store.anims.set(target, token);
+    token.timer = setInterval(() => {
+      if (store.anims.get(target) !== token) {
+        clearInterval(token.timer);
+        return;
+      }
+      try {
+        const cur = getter();
+        const tol = isInt ? 4 : 0.04;
+        if (Number.isFinite(cur) && Math.abs(cur - lastWritten) > tol) {
+          clearInterval(token.timer);
+          store.anims.delete(target);
+          return;
+        }
+      } catch (_) {}
+      const elapsed = performance.now() - startTs;
+      const t = Math.min(1, elapsed / durationMs);
+      // Smooth ease-in-out sine curve for a gentle fade back up.
+      const eased = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      let nextVal = fromVal + (toVal - fromVal) * eased;
+      nextVal = isInt ? Math.round(nextVal) : Math.max(0, Math.min(1, Math.round(nextVal * 1000) / 1000));
+      try {
+        setter(nextVal);
+        lastWritten = nextVal;
+      } catch (_) {
+        clearInterval(token.timer);
+        store.anims.delete(target);
+        return;
+      }
+      if (t >= 1) {
+        clearInterval(token.timer);
+        store.anims.delete(target);
+      }
+    }, stepMs);
+  }
 
   let restored = 0;
   let skippedManual = 0;
@@ -203,6 +384,7 @@ function restoreInPage() {
   if (store.yt instanceof Map) {
     for (const [player, rec] of Array.from(store.yt.entries())) {
       store.yt.delete(player);
+      cancelAnim(player);
       if (!player || !player.isConnected) continue;
       if (typeof player.getVolume !== 'function' || typeof player.setVolume !== 'function') {
         continue;
@@ -215,9 +397,10 @@ function restoreInPage() {
       } catch (_) {
         continue;
       }
+      const refVol = rec.ramping && Number.isFinite(rec.expectedVol) ? rec.expectedVol : rec.duckedVol;
       const diff = Math.abs(rec.origVol - rec.duckedVol);
-      const tol = Math.min(2, Math.max(0, diff - 1));
-      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - rec.duckedVol) > tol) {
+      const tol = rec.ramping ? Math.max(4, Math.round(diff * 0.25)) : Math.min(2, Math.max(0, diff - 1));
+      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - refVol) > tol) {
         skippedManual += 1;
         if (!curMuted && curMuted === Boolean(rec.origMuted) && rec.origVol > 0 && curVol > 0 && curVol < rec.origVol * 0.98) {
           manualLevels.push(Math.max(5, Math.min(99, Math.round((curVol / rec.origVol) * 100))));
@@ -225,7 +408,15 @@ function restoreInPage() {
         continue;
       }
       try {
-        player.setVolume(rec.origVol);
+        startRestoreRamp(
+          player,
+          curVol,
+          rec.origVol,
+          fade,
+          (v) => player.setVolume(v),
+          () => Math.round(Number(player.getVolume())),
+          true
+        );
         restored += 1;
       } catch (_) {}
     }
@@ -234,12 +425,14 @@ function restoreInPage() {
   if (store.html5 instanceof Map) {
     for (const [el, rec] of Array.from(store.html5.entries())) {
       store.html5.delete(el);
+      cancelAnim(el);
       if (!el || !el.isConnected) continue;
       const curVol = Number(el.volume);
       const curMuted = Boolean(el.muted);
+      const refVol = rec.ramping && Number.isFinite(rec.expectedVol) ? rec.expectedVol : rec.duckedVol;
       const diff = Math.abs(rec.origVol - rec.duckedVol);
-      const tol = Math.min(0.025, Math.max(0.005, diff * 0.4));
-      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - rec.duckedVol) > tol) {
+      const tol = rec.ramping ? Math.max(0.04, diff * 0.25) : Math.min(0.025, Math.max(0.005, diff * 0.4));
+      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - refVol) > tol) {
         skippedManual += 1;
         if (!curMuted && curMuted === Boolean(rec.origMuted) && rec.origVol > 0 && curVol > 0 && curVol < rec.origVol * 0.98) {
           manualLevels.push(Math.max(5, Math.min(99, Math.round((curVol / rec.origVol) * 100))));
@@ -247,7 +440,15 @@ function restoreInPage() {
         continue;
       }
       try {
-        el.volume = rec.origVol;
+        startRestoreRamp(
+          el,
+          curVol,
+          rec.origVol,
+          fade,
+          (v) => { el.volume = v; },
+          () => Number(el.volume),
+          false
+        );
         restored += 1;
       } catch (_) {}
     }
@@ -261,13 +462,23 @@ function restoreInPage() {
 function reduckInPage(levelPct) {
   const store = window.__foggDuck;
   if (!store) return { updated: 0 };
+  if (!(store.anims instanceof Map)) store.anims = new Map();
   const level = Math.max(5, Math.min(99, Math.round(Number(levelPct) || 25)));
   let updated = 0;
+
+  function cancelAnim(target) {
+    const prev = store.anims.get(target);
+    if (prev) {
+      if (prev.timer) clearInterval(prev.timer);
+      store.anims.delete(target);
+    }
+  }
 
   if (store.yt instanceof Map) {
     for (const [player, rec] of Array.from(store.yt.entries())) {
       if (!player || !player.isConnected) continue;
       if (typeof player.getVolume !== 'function' || typeof player.setVolume !== 'function') continue;
+      cancelAnim(player);
       let curVol = rec.duckedVol;
       let curMuted = false;
       try {
@@ -276,14 +487,17 @@ function reduckInPage(levelPct) {
       } catch (_) {
         continue;
       }
+      const refVol = rec.ramping && Number.isFinite(rec.expectedVol) ? rec.expectedVol : rec.duckedVol;
       const diff = Math.abs(rec.origVol - rec.duckedVol);
       const tol = Math.min(2, Math.max(0, diff - 1));
-      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - rec.duckedVol) > tol) continue;
+      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - refVol) > tol) continue;
       const targetVol = Math.max(1, Math.round((rec.origVol * level) / 100));
       try {
         player.setVolume(targetVol);
         const rb = Math.round(Number(player.getVolume()));
         rec.duckedVol = Number.isFinite(rb) ? rb : targetVol;
+        rec.expectedVol = rec.duckedVol;
+        rec.ramping = false;
         updated += 1;
       } catch (_) {}
     }
@@ -292,15 +506,19 @@ function reduckInPage(levelPct) {
   if (store.html5 instanceof Map) {
     for (const [el, rec] of Array.from(store.html5.entries())) {
       if (!el || !el.isConnected) continue;
+      cancelAnim(el);
       const curVol = Number(el.volume);
       const curMuted = Boolean(el.muted);
+      const refVol = rec.ramping && Number.isFinite(rec.expectedVol) ? rec.expectedVol : rec.duckedVol;
       const diff = Math.abs(rec.origVol - rec.duckedVol);
       const tol = Math.min(0.025, Math.max(0.005, diff * 0.4));
-      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - rec.duckedVol) > tol) continue;
+      if (curMuted !== Boolean(rec.origMuted) || Math.abs(curVol - refVol) > tol) continue;
       const targetVol = Math.max(0.01, Math.round(rec.origVol * level) / 100);
       try {
         el.volume = targetVol;
         rec.duckedVol = Number.isFinite(el.volume) ? Number(el.volume) : targetVol;
+        rec.expectedVol = rec.duckedVol;
+        rec.ramping = false;
         updated += 1;
       } catch (_) {}
     }
@@ -311,6 +529,7 @@ function reduckInPage(levelPct) {
 
 async function handleDuck(msg) {
   const level = Math.max(5, Math.min(99, Math.round(Number(msg.level) || 25)));
+  const fadeMs = Math.max(0, Math.min(2000, Math.round(Number(msg.fade_ms || 0))));
   const tabs = await chrome.tabs.query({ audible: true });
   const scriptable = tabs.filter((t) => typeof t.id === 'number' && isScriptableUrl(t.url));
 
@@ -324,7 +543,7 @@ async function handleDuck(msg) {
           target: { tabId: tab.id, allFrames: true },
           world: 'MAIN',
           func: duckInPage,
-          args: [level],
+          args: [level, fadeMs],
         });
         let tabCount = 0;
         const tabItems = [];
@@ -364,6 +583,7 @@ async function handleDuck(msg) {
 }
 
 async function handleRestore(msg) {
+  const fadeMs = Math.max(0, Math.min(3000, Math.round(Number(msg.fade_ms || 0))));
   const stored = await loadDuckedTabIds();
   const requested = Array.isArray(msg.tabs)
     ? msg.tabs.filter((id) => typeof id === 'number')
@@ -381,6 +601,7 @@ async function handleRestore(msg) {
           target: { tabId, allFrames: true },
           world: 'MAIN',
           func: restoreInPage,
+          args: [fadeMs],
         });
         for (const fr of frames || []) {
           const r = fr && fr.result;
@@ -446,7 +667,7 @@ async function handleHostMessage(msg) {
         id: msg.id,
         ok: true,
         browser: 'chromium',
-        version: '1.0',
+        version: '1.1',
         audible_tabs: audible.length,
       });
       return;

@@ -22,6 +22,13 @@
 FOGG_PW_PROPS = "application.id=fogg application.name=fogg media.role=Assistant"
 BROWSER_BRIDGE_HOST_NAME = "com.fogg.media_bridge"
 BROWSER_BRIDGE_EXT_ID = "pghnifajgkkpjgceboodnhibdfiaicfp"
+DENOISE_SOURCE = "fogg-denoise-source"
+AEC_CONF_NAME = "99-fogg-echo-cancel.conf"
+DENOISE_CONF_NAME = "99-fogg-denoise.conf"
+DEEPFILTER_RELEASE_URL = (
+    "https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/"
+    "libdeep_filter_ladspa-0.5.6-x86_64-unknown-linux-gnu.so"
+)
 
 
 MUSIC_PLAYERS = (
@@ -326,15 +333,238 @@ def audio_settings(cfg):
         music_player = normalize_music_player(raw_player, default="youtube")
     except Problem:
         music_player = "youtube"
+    try:
+        duck_fade_ms = max(0, min(2000, int(round(float(a.get("duck_fade_ms", 0))))))
+    except (TypeError, ValueError):
+        duck_fade_ms = 0
+    try:
+        restore_fade_ms = max(0, min(3000, int(round(float(a.get("restore_fade_ms", 0))))))
+    except (TypeError, ValueError):
+        restore_fade_ms = 0
+    try:
+        denoise_att_db = max(10.0, min(100.0, float(a.get("denoise_attenuation_db", 60.0))))
+    except (TypeError, ValueError):
+        denoise_att_db = 60.0
     return {
         "duck": bool(a.get("duck", True)),
         "duck_level": level,
         "duck_mode": mode,
+        "duck_fade_ms": duck_fade_ms,
+        "restore_fade_ms": restore_fade_ms,
+        "followup_duck": bool(a.get("followup_duck", False)),
+        "denoise": bool(a.get("denoise", False)),
+        "denoise_attenuation_db": denoise_att_db,
         "pause_other": bool(a.get("pause_other", False)),
         "resume": bool(a.get("resume", True)),
         "verify_playback": bool(a.get("verify_playback", True)),
         "music_player": music_player,
         "ignore": _as_str_list(a.get("ignore", []), lower=True),
+    }
+
+
+def denoise_plugin_path():
+    """Return path to installed DeepFilterNet LADSPA plugin (.so), or '' if missing."""
+    candidates = (
+        "/usr/lib/ladspa/libdeep_filter_ladspa.so",
+        "/usr/local/lib/ladspa/libdeep_filter_ladspa.so",
+        os.path.expanduser("~/.local/share/fogg/ladspa/libdeep_filter_ladspa.so"),
+        os.path.expanduser("~/.local/lib/ladspa/libdeep_filter_ladspa.so"),
+        os.path.expanduser("~/.ladspa/libdeep_filter_ladspa.so"),
+    )
+    for fp in candidates:
+        if os.path.isfile(fp) and os.path.getsize(fp) > 10000:
+            return fp
+    return ""
+
+
+def denoise_device():
+    """Return PipeWire's post-AEC denoised source when present, else ''."""
+    import subprocess
+    try:
+        out = subprocess.run(["pactl", "list", "sources", "short"],
+                             capture_output=True, text=True, timeout=2).stdout
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1] == DENOISE_SOURCE:
+                return DENOISE_SOURCE
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def best_mic_device(cfg=None):
+    """Return the best available processed mic source: post-AEC denoiser -> AEC -> default."""
+    want_denoise = bool(audio_settings(cfg)["denoise"]) if isinstance(cfg, dict) else False
+    if want_denoise:
+        dn = denoise_device()
+        if dn:
+            return dn
+    return aec_device()
+
+
+def aec_status(config_home=None):
+    """Inspect PipeWire AEC stereo reference linkage and post-AEC neural denoiser state."""
+    import subprocess
+    cfg_root = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
+    pw_dir = os.path.join(cfg_root, "pipewire", "pipewire.conf.d")
+    aec_conf = os.path.join(pw_dir, AEC_CONF_NAME)
+    denoise_conf = os.path.join(pw_dir, DENOISE_CONF_NAME)
+
+    sources = set()
+    try:
+        out = subprocess.run(["pactl", "list", "sources", "short"],
+                             capture_output=True, text=True, timeout=2).stdout
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                sources.add(parts[1])
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    aec_active = AEC_SOURCE in sources
+    denoise_active = DENOISE_SOURCE in sources
+    linked_monitors = []
+    denoise_linked_to_aec = False
+    try:
+        pw_out = subprocess.run(["pw-link", "-l"], capture_output=True, text=True, timeout=2).stdout
+        cur_node = ""
+        for raw in pw_out.splitlines():
+            if not raw.startswith(" ") and raw.strip():
+                cur_node = raw.strip()
+                continue
+            s = raw.strip()
+            if s.startswith("|<-"):
+                src = s[3:].strip()
+                if any(k in cur_node for k in ("fogg-echo-cancel-monitor", "echo-cancel-sink")) and ":monitor_" in src:
+                    linked_monitors.append(src)
+                if "fogg-denoise-capture" in cur_node and AEC_SOURCE in src:
+                    denoise_linked_to_aec = True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    has_fl = any(m.endswith(":monitor_FL") for m in linked_monitors)
+    has_fr = any(m.endswith(":monitor_FR") for m in linked_monitors)
+    stereo_ref = has_fl and has_fr
+    plugin = denoise_plugin_path()
+    return {
+        "aec_active": aec_active,
+        "stereo_ref": stereo_ref,
+        "linked_monitors": linked_monitors,
+        "conf_installed": os.path.isfile(aec_conf),
+        "conf_path": aec_conf,
+        "denoise_active": denoise_active,
+        "denoise_linked_to_aec": denoise_linked_to_aec,
+        "denoise_conf_installed": os.path.isfile(denoise_conf),
+        "denoise_conf_path": denoise_conf,
+        "denoise_plugin": plugin,
+        "active_source": DENOISE_SOURCE if denoise_active else (AEC_SOURCE if aec_active else "@DEFAULT_SOURCE@"),
+    }
+
+
+def download_deepfilter_ladspa(dest_dir=None, timeout=90):
+    """Download the official prebuilt DeepFilterNet LADSPA plugin (.so) rootlessly."""
+    import urllib.request
+    existing = denoise_plugin_path()
+    if existing:
+        return existing
+    target_dir = os.path.expanduser(dest_dir or "~/.local/share/fogg/ladspa")
+    os.makedirs(target_dir, exist_ok=True)
+    dst = os.path.join(target_dir, "libdeep_filter_ladspa.so")
+    tmp = f"{dst}.tmp.{os.getpid()}"
+    try:
+        req = urllib.request.Request(DEEPFILTER_RELEASE_URL, headers={"User-Agent": "fogg"})
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as out:
+            while True:
+                chunk = r.read(131072)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dst)
+        return dst
+    except Exception as e:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise Problem(f"Could not download DeepFilterNet LADSPA plugin: {e}") from e
+
+
+def install_pipewire_audio_configs(denoise=None, attenuation_db=60.0, restart=True, config_home=None):
+    """Install/update stereo PipeWire AEC config and optional post-AEC DeepFilterNet filter-chain."""
+    import subprocess
+    cfg_root = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
+    pw_dir = os.path.join(cfg_root, "pipewire", "pipewire.conf.d")
+    os.makedirs(pw_dir, exist_ok=True)
+
+    aec_src = os.path.join(HERE, "pipewire", AEC_CONF_NAME)
+    if not os.path.isfile(aec_src):
+        raise Problem(f"Missing PipeWire AEC template: {aec_src}")
+    denoise_dst = os.path.join(pw_dir, DENOISE_CONF_NAME)
+    want_denoise = os.path.isfile(denoise_dst) if denoise is None else bool(denoise)
+
+    plugin_path = ""
+    if want_denoise:
+        plugin_path = denoise_plugin_path()
+        if not plugin_path:
+            raise Problem(
+                "DeepFilterNet LADSPA plugin not installed. Run `fogg audio denoise install` "
+                "(or install `deepfilternet-ladspa`) first."
+            )
+
+    with open(aec_src, encoding="utf-8") as f:
+        aec_text = f.read()
+    # Disable WebRTC built-in noise suppression when DeepFilterNet runs after AEC
+    # to avoid double-suppression ("watery") speech artifacts.
+    ns_val = "false" if want_denoise else "true"
+    aec_text = aec_text.replace("webrtc.noise_suppression = true", f"webrtc.noise_suppression = {ns_val}")
+    aec_text = aec_text.replace("webrtc.noise_suppression = false", f"webrtc.noise_suppression = {ns_val}")
+
+    aec_dst = os.path.join(pw_dir, AEC_CONF_NAME)
+    tmp_aec = f"{aec_dst}.tmp.{os.getpid()}"
+    with open(tmp_aec, "w", encoding="utf-8") as f:
+        f.write(aec_text)
+    os.replace(tmp_aec, aec_dst)
+
+    if want_denoise:
+        dn_src = os.path.join(HERE, "pipewire", DENOISE_CONF_NAME)
+        if not os.path.isfile(dn_src):
+            raise Problem(f"Missing PipeWire denoise template: {dn_src}")
+        with open(dn_src, encoding="utf-8") as f:
+            dn_text = f.read()
+        att = max(10.0, min(100.0, float(attenuation_db)))
+        dn_text = dn_text.replace("__DEEPFILTER_PLUGIN__", plugin_path).replace("__ATTENUATION_DB__", f"{att:.1f}")
+        tmp_dn = f"{denoise_dst}.tmp.{os.getpid()}"
+        with open(tmp_dn, "w", encoding="utf-8") as f:
+            f.write(dn_text)
+        os.replace(tmp_dn, denoise_dst)
+    elif denoise is False and os.path.isfile(denoise_dst):
+        try:
+            os.unlink(denoise_dst)
+        except OSError:
+            pass
+
+    restarted = False
+    if restart:
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"],
+                capture_output=True, text=True, timeout=15,
+            )
+            restarted = True
+            time.sleep(1.0)
+            if _systemctl("is-active", WAKE_UNIT).stdout.strip() == "active":
+                _systemctl("restart", WAKE_UNIT)
+        except (OSError, subprocess.TimeoutExpired):
+            restarted = False
+
+    return {
+        "aec_conf": aec_dst,
+        "denoise_enabled": want_denoise,
+        "denoise_conf": denoise_dst if want_denoise else "",
+        "denoise_plugin": plugin_path,
+        "restarted": restarted,
     }
 
 
@@ -596,7 +826,51 @@ def _pactl_set_sink_input_volume(sid, volumes=None, pct=None):
         return False
 
 
-def _sink_inputs_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_plan=None, skip_players=()):
+def _ramp_fraction(step_idx, total_steps, ease="out"):
+    import math
+    if total_steps <= 1:
+        return 1.0
+    t = max(0.0, min(1.0, step_idx / float(total_steps)))
+    if ease == "in_out":
+        return 0.5 - 0.5 * math.cos(math.pi * t)
+    return 1.0 - ((1.0 - t) ** 3)
+
+
+def _pactl_ramp_sink_inputs(pairs, fade_ms=0, ease="out"):
+    """Smoothly ramp [(sid, from_vols, to_vols, from_pct, to_pct)] over `fade_ms` ms."""
+    if not pairs:
+        return set()
+    fade = max(0, int(fade_ms or 0))
+    if fade < 40:
+        ok_ids = set()
+        for sid, _fv, tv, _fp, tp in pairs:
+            if _pactl_set_sink_input_volume(sid, volumes=tv or None, pct=tp):
+                ok_ids.add(sid)
+        return ok_ids
+    steps = max(2, min(8, fade // 35))
+    step_s = (fade / 1000.0) / steps
+    ok_ids = set()
+    for i in range(1, steps + 1):
+        frac = _ramp_fraction(i, steps, ease=ease)
+        is_last = (i == steps)
+        for sid, fv, tv, fp, tp in pairs:
+            if tv and fv and len(fv) == len(tv):
+                cur_v = tv if is_last else [max(1, int(round(a + (b - a) * frac))) if (a > 0 or b > 0) else 0 for a, b in zip(fv, tv)]
+                ok = _pactl_set_sink_input_volume(sid, volumes=cur_v)
+            elif tp is not None and fp is not None:
+                cur_p = tp if is_last else max(1, int(round(fp + (tp - fp) * frac)))
+                ok = _pactl_set_sink_input_volume(sid, pct=cur_p)
+            else:
+                ok = _pactl_set_sink_input_volume(sid, volumes=tv or None, pct=tp)
+            if is_last and ok:
+                ok_ids.add(sid)
+        if not is_last:
+            time.sleep(step_s)
+    return ok_ids
+
+
+def _sink_inputs_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_plan=None, skip_players=(),
+                             fade_ms=0, preloaded_items=None):
     """Lower active non-fogg PipeWire playback streams to `duck_level`% of their current volume.
 
     Never mutes streams and never overwrites original volumes of streams already
@@ -607,7 +881,12 @@ def _sink_inputs_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_
     """
     existing_ids = {str(k) for k in (existing_ducked or ())}
     planned = {}
-    for item in _active_sink_input_items(ignore):
+    items = (
+        [it for it in preloaded_items if _is_duckable_sink_input(it, ignore)]
+        if preloaded_items is not None
+        else _active_sink_input_items(ignore)
+    )
+    for item in items:
         key = str(item["id"])
         if key in existing_ids:
             continue
@@ -620,15 +899,12 @@ def _sink_inputs_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_
         return {}
     if on_plan is not None:
         on_plan(planned)
-    ducked = {}
-    for key, rec in planned.items():
-        if _pactl_set_sink_input_volume(
-            rec["id"],
-            volumes=rec["ducked_volumes"] or None,
-            pct=rec["ducked_pct"],
-        ):
-            ducked[key] = rec
-    return ducked
+    pairs = [
+        (rec["id"], rec["volumes"], rec["ducked_volumes"], rec["volume_pct"], rec["ducked_pct"])
+        for rec in planned.values()
+    ]
+    ok_ids = _pactl_ramp_sink_inputs(pairs, fade_ms=fade_ms, ease="out")
+    return {key: rec for key, rec in planned.items() if rec["id"] in ok_ids}
 
 
 def _sink_inputs_unmute(ids):
@@ -775,7 +1051,7 @@ def _match_recreated_stream(rec, current_items, used_ids):
     return best
 
 
-def _sink_inputs_restore(ducked, legacy_muted_ids=(), learned_levels=None):
+def _sink_inputs_restore(ducked, legacy_muted_ids=(), learned_levels=None, fade_ms=0):
     """Restore previously ducked streams to their exact original volume and mute state.
 
     Matches by exact sink-input ID first, then falls back to matching recreated
@@ -801,6 +1077,7 @@ def _sink_inputs_restore(ducked, legacy_muted_ids=(), learned_levels=None):
     used_ids = set()
     remaining = {}
     learned_sink = learned_levels if learned_levels is not None else _LAST_LEARNED_DUCK_LEVELS
+    ramp_targets = []
     for key, rec in ducked.items():
         if not isinstance(rec, dict):
             continue
@@ -832,11 +1109,6 @@ def _sink_inputs_restore(ducked, legacy_muted_ids=(), learned_levels=None):
                 if inferred is not None:
                     learned_sink.append(inferred)
             continue
-        vol_ok = True
-        orig_vols = rec.get("volumes") or None
-        orig_pct = rec.get("volume_pct")
-        if orig_vols or orig_pct is not None:
-            vol_ok = _pactl_set_sink_input_volume(sid, volumes=orig_vols, pct=orig_pct)
         want_mute = bool(rec.get("mute", False))
         cur_mute = bool(target.get("mute", False))
         mute_ok = True
@@ -848,8 +1120,19 @@ def _sink_inputs_restore(ducked, legacy_muted_ids=(), learned_levels=None):
                 ).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 mute_ok = False
-        if not (vol_ok and mute_ok):
+        orig_vols = rec.get("volumes") or None
+        orig_pct = rec.get("volume_pct")
+        if orig_vols or orig_pct is not None:
+            ramp_targets.append((str(key), rec, sid, target.get("volumes") or rec.get("ducked_volumes") or [],
+                                 orig_vols or [], target.get("volume_pct") or rec.get("ducked_pct"), orig_pct, mute_ok))
+        elif not mute_ok:
             remaining[str(key)] = rec
+    if ramp_targets:
+        pairs = [(sid, fv, tv, fp, tp) for _, _, sid, fv, tv, fp, tp, _ in ramp_targets]
+        ok_ids = _pactl_ramp_sink_inputs(pairs, fade_ms=fade_ms, ease="in_out")
+        for key_s, rec, sid, _, _, _, _, mute_ok in ramp_targets:
+            if not (sid in ok_ids and mute_ok):
+                remaining[key_s] = rec
     return remaining
 
 
@@ -946,7 +1229,7 @@ def _browser_ducked_ignore_apps(browser_ducked):
     return apps
 
 
-def _browser_bridge_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_plan=None):
+def _browser_bridge_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_plan=None, fade_ms=0):
     """Visibly duck playing browser tabs (YouTube, HTML5 media) via live browser bridge sockets."""
     level = max(5, min(100, int(round(float(duck_level)))))
     if level >= 100:
@@ -956,6 +1239,9 @@ def _browser_bridge_duck_active(ignore=(), duck_level=25, existing_ducked=None, 
     if not sockets:
         return {}
     ducked = {}
+    req_payload = {"cmd": "duck", "level": level}
+    if int(fade_ms or 0) > 0:
+        req_payload["fade_ms"] = int(fade_ms)
     for sp in sockets:
         if sp in existing:
             continue
@@ -966,7 +1252,7 @@ def _browser_bridge_duck_active(ignore=(), duck_level=25, existing_ducked=None, 
             b_bin = str(info.get("browser_binary") or info.get("browser") or "").strip().lower()
             if b_bin and _audio_ignored(b_bin, ignore):
                 continue
-        resp = _browser_bridge_call(sp, {"cmd": "duck", "level": level}, timeout=0.75)
+        resp = _browser_bridge_call(sp, req_payload, timeout=0.75)
         if not isinstance(resp, dict) or not resp.get("ok"):
             continue
         count = int(resp.get("count") or 0)
@@ -987,7 +1273,7 @@ def _browser_bridge_duck_active(ignore=(), duck_level=25, existing_ducked=None, 
     return ducked
 
 
-def _browser_bridge_restore(browser_ducked, learned_levels=None):
+def _browser_bridge_restore(browser_ducked, learned_levels=None, fade_ms=0):
     """Restore browser tabs previously ducked via the bridge, respecting manual user overrides."""
     if not browser_ducked:
         return {}
@@ -1003,7 +1289,10 @@ def _browser_bridge_restore(browser_ducked, learned_levels=None):
             int(t["tabId"]) for t in (rec.get("tabs") or [])
             if isinstance(t, dict) and isinstance(t.get("tabId"), int)
         ]
-        resp = _browser_bridge_call(sp, {"cmd": "restore", "tabs": tab_ids}, timeout=0.75)
+        req_payload = {"cmd": "restore", "tabs": tab_ids}
+        if int(fade_ms or 0) > 0:
+            req_payload["fade_ms"] = int(fade_ms)
+        resp = _browser_bridge_call(sp, req_payload, timeout=0.75)
         if resp is None:
             # Keep only if socket still exists (transient timeout); dead sockets were unlinked.
             if os.path.exists(sp):
@@ -1238,7 +1527,23 @@ def _mpris_player_set_volume(player, volume):
         return False
 
 
-def _mpris_volumes_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_plan=None):
+def _mpris_ramp_volume(player, from_vol, to_vol, fade_ms=0, ease="out"):
+    fade = max(0, int(fade_ms or 0))
+    if fade < 40 or abs(to_vol - from_vol) < 0.01:
+        return _mpris_player_set_volume(player, to_vol)
+    steps = max(2, min(7, fade // 45))
+    step_s = (fade / 1000.0) / steps
+    ok = False
+    for i in range(1, steps + 1):
+        frac = _ramp_fraction(i, steps, ease=ease)
+        val = to_vol if i == steps else max(0.01, round(from_vol + (to_vol - from_vol) * frac, 4))
+        ok = _mpris_player_set_volume(player, val)
+        if i < steps:
+            time.sleep(step_s)
+    return ok
+
+
+def _mpris_volumes_duck_active(ignore=(), duck_level=25, existing_ducked=None, on_plan=None, fade_ms=0):
     """Visibly duck playing MPRIS players that genuinely support writable `Player.Volume`.
 
     Reads back `Volume` after setting it so players with read-only stub `Volume`
@@ -1279,7 +1584,7 @@ def _mpris_volumes_duck_active(ignore=(), duck_level=25, existing_ducked=None, o
         }
         if on_plan is not None:
             on_plan({bus: rec})
-        if not _mpris_player_set_volume(p, target_vol):
+        if not _mpris_ramp_volume(p, orig_vol, target_vol, fade_ms=fade_ms, ease="out"):
             continue
         after_vol = _mpris_player_get_volume(p)
         if after_vol is None:
@@ -1292,7 +1597,7 @@ def _mpris_volumes_duck_active(ignore=(), duck_level=25, existing_ducked=None, o
     return ducked
 
 
-def _mpris_volumes_restore(mpris_ducked, learned_levels=None):
+def _mpris_volumes_restore(mpris_ducked, learned_levels=None, fade_ms=0):
     """Restore MPRIS players' volume while respecting manual user changes during ducking."""
     if not mpris_ducked:
         return {}
@@ -1317,7 +1622,7 @@ def _mpris_volumes_restore(mpris_ducked, learned_levels=None):
             if inferred is not None:
                 learned_sink.append(inferred)
             continue
-        if not _mpris_player_set_volume(rec, orig_vol):
+        if not _mpris_ramp_volume(rec, cur_vol, orig_vol, fade_ms=fade_ms, ease="in_out"):
             remaining[str(bus)] = rec
     return remaining
 
@@ -1433,6 +1738,7 @@ def audio_hold(cfg, holder, pid=0):
     want_duck = settings["duck"] and settings["duck_level"] < 100
     want_pause = settings["pause_other"]
     duck_mode = settings["duck_mode"]
+    duck_fade_ms = settings["duck_fade_ms"]
     if not want_duck and not want_pause:
         if audio_has_saved_state():
             audio_recover(cfg)
@@ -1444,7 +1750,7 @@ def audio_hold(cfg, holder, pid=0):
         recent = (time.time() - float(state.get("paused_at") or 0)) < 1.0
         state["holders"][holder] = {"pid": int(pid), "at": time.time()}
         if not (was_held and recent):
-            had_audible = other_audio_playing(cfg)
+            had_audible = other_audio_playing(cfg) if want_pause else False
             mpris = _mpris_pause_playing(settings["ignore"]) if want_pause else []
             mpris_apps = []
             prefix = "org.mpris.MediaPlayer2."
@@ -1475,12 +1781,15 @@ def audio_hold(cfg, holder, pid=0):
                                 state["browser_ducked"][k] = rec
                         _audio_save(state)
 
-                    newly_browser = _browser_bridge_duck_active(
-                        ignore=base_ignore,
-                        duck_level=settings["duck_level"],
-                        existing_ducked=state["browser_ducked"],
-                        on_plan=_persist_browser,
-                    )
+                    br_kwargs = {
+                        "ignore": base_ignore,
+                        "duck_level": settings["duck_level"],
+                        "existing_ducked": state["browser_ducked"],
+                        "on_plan": _persist_browser,
+                    }
+                    if duck_fade_ms > 0:
+                        br_kwargs["fade_ms"] = duck_fade_ms
+                    newly_browser = _browser_bridge_duck_active(**br_kwargs)
                     if not isinstance(newly_browser, dict):
                         newly_browser = {}
                     for k, rec in newly_browser.items():
@@ -1501,12 +1810,15 @@ def audio_hold(cfg, holder, pid=0):
                                 state["mpris_ducked"][k] = rec
                         _audio_save(state)
 
-                    newly_mpris_vol = _mpris_volumes_duck_active(
-                        ignore=base_ignore + visible_ignore,
-                        duck_level=settings["duck_level"],
-                        existing_ducked=state["mpris_ducked"],
-                        on_plan=_persist_mpris_v,
-                    )
+                    mp_kwargs = {
+                        "ignore": base_ignore + visible_ignore,
+                        "duck_level": settings["duck_level"],
+                        "existing_ducked": state["mpris_ducked"],
+                        "on_plan": _persist_mpris_v,
+                    }
+                    if duck_fade_ms > 0:
+                        mp_kwargs["fade_ms"] = duck_fade_ms
+                    newly_mpris_vol = _mpris_volumes_duck_active(**mp_kwargs)
                     if not isinstance(newly_mpris_vol, dict):
                         newly_mpris_vol = {}
                     for k in list(state["mpris_ducked"].keys()):
@@ -1537,6 +1849,8 @@ def audio_hold(cfg, holder, pid=0):
                 }
                 if mpris_ducked_players:
                     sink_kwargs["skip_players"] = mpris_ducked_players
+                if duck_fade_ms > 0:
+                    sink_kwargs["fade_ms"] = duck_fade_ms
                 newly_ducked = _sink_inputs_duck_active(**sink_kwargs)
                 if not isinstance(newly_ducked, dict):
                     newly_ducked = {}
@@ -1549,6 +1863,8 @@ def audio_hold(cfg, holder, pid=0):
             if (had_audible or newly_ducked or newly_browser or newly_mpris_vol
                     or state["ducked"] or state["browser_ducked"] or state["mpris_ducked"]):
                 state["audible"] = True
+            elif not want_pause and other_audio_playing(cfg):
+                state["audible"] = True
             state["paused_at"] = time.time()
         _audio_save(state)
     if holder == "dictation" and pid == 0:
@@ -1560,6 +1876,8 @@ def audio_release(cfg, holder):
     """Release `holder`; when the last holder leaves, restore ducked audio and resume MPRIS."""
     mpris, should_resume = [], False
     learned = []
+    settings = audio_settings(cfg)
+    restore_fade_ms = settings["restore_fade_ms"]
     with locked("audio_pause"):
         state = _audio_load()
         if holder == "--all":
@@ -1575,14 +1893,19 @@ def audio_release(cfg, holder):
         browser_ducked = dict(state.get("browser_ducked") or {})
         mpris_ducked = dict(state.get("mpris_ducked") or {})
         legacy_sinks = list(state.get("sink_inputs") or [])
-        should_resume = audio_settings(cfg)["resume"]
+        should_resume = settings["resume"]
         if not ducked and not browser_ducked and not mpris_ducked and not legacy_sinks and not mpris:
             _audio_clear_files()
             return True
         _LAST_LEARNED_DUCK_LEVELS.clear()
-        rem_browser = _browser_bridge_restore(browser_ducked) if browser_ducked else {}
-        rem_mpris = _mpris_volumes_restore(mpris_ducked) if mpris_ducked else {}
-        remaining = _sink_inputs_restore(ducked, legacy_muted_ids=legacy_sinks) if (ducked or legacy_sinks) else {}
+        br_kw = {"fade_ms": restore_fade_ms} if restore_fade_ms > 0 else {}
+        mp_kw = {"fade_ms": restore_fade_ms} if restore_fade_ms > 0 else {}
+        pw_kw = {"legacy_muted_ids": legacy_sinks}
+        if restore_fade_ms > 0:
+            pw_kw["fade_ms"] = restore_fade_ms
+        rem_browser = _browser_bridge_restore(browser_ducked, **br_kw) if browser_ducked else {}
+        rem_mpris = _mpris_volumes_restore(mpris_ducked, **mp_kw) if mpris_ducked else {}
+        remaining = _sink_inputs_restore(ducked, **pw_kw) if (ducked or legacy_sinks) else {}
         learned = list(_LAST_LEARNED_DUCK_LEVELS)
         _LAST_LEARNED_DUCK_LEVELS.clear()
         if not isinstance(rem_browser, dict):
@@ -2406,17 +2729,88 @@ def _parse_duck_level(raw):
 
 
 def audio_duck_run(cfg, op="", level=None, mode=None, dry=False):
-    """Check, toggle, or adjust audio ducking (`audio.duck`, `audio.duck_level`, `audio.duck_mode`)."""
+    """Check, toggle, or adjust audio ducking, pause-other, follow-up ducking, and smooth fades."""
     s = audio_settings(cfg)
     cur_on = s["duck"]
     cur_level = s["duck_level"]
     cur_mode = s["duck_mode"]
+    cur_pause = s["pause_other"]
+    cur_followup_duck = s["followup_duck"]
+    cur_fade = s["duck_fade_ms"]
+    cur_restore_fade = s["restore_fade_ms"]
     act = str(op or "").strip().lower()
     raw_mode = str(mode or "").strip().lower()
 
     visible_aliases = ("visible", "ui", "player", "frontend", "app", "browser", "slider")
     backend_aliases = ("backend", "pipewire", "pw", "stream", "streams", "panel", "mixer", "audio panel", "audio_panel", "invisible", "hidden", "internal")
     mode_aliases = visible_aliases + backend_aliases
+
+    # Voice/CLI operations for pause-instead-of-duck, follow-up ducking, and smooth fades.
+    if act in ("pause_on", "pause", "pause_music", "pause_media"):
+        if dry:
+            return _ans("Would pause media players while talking.")
+        update_config({("audio", "pause_other"): True})
+        if isinstance(cfg, dict):
+            cfg.setdefault("audio", {})["pause_other"] = True
+        return _ans("Media players will pause while you talk and resume afterwards.")
+    if act in ("pause_off", "duck_instead", "no_pause", "unpause_mode"):
+        if dry:
+            return _ans("Would duck media instead of pausing while talking.")
+        update_config({("audio", "pause_other"): False, ("audio", "duck"): True})
+        if isinstance(cfg, dict):
+            aud_tbl = cfg.setdefault("audio", {})
+            aud_tbl["pause_other"] = False
+            aud_tbl["duck"] = True
+        return _ans(f"Media will duck to {cur_level}% instead of pausing.")
+    if act == "pause_toggle":
+        target = not cur_pause
+        if dry:
+            return _ans("Would pause media players while talking." if target else "Would duck media instead of pausing.")
+        update_config({("audio", "pause_other"): target})
+        if isinstance(cfg, dict):
+            cfg.setdefault("audio", {})["pause_other"] = target
+        return _ans("Media players will pause while you talk." if target else f"Media will duck to {cur_level}% instead of pausing.")
+    if act in ("followup_on", "keep_followup", "followup_duck_on"):
+        if dry:
+            return _ans("Would keep music ducked during follow-up windows.")
+        update_config({("audio", "followup_duck"): True})
+        if isinstance(cfg, dict):
+            cfg.setdefault("audio", {})["followup_duck"] = True
+        return _ans("Music will stay softly ducked during active follow-up windows.")
+    if act in ("followup_off", "restore_followup", "followup_duck_off"):
+        if dry:
+            return _ans("Would restore music immediately before follow-up windows.")
+        update_config({("audio", "followup_duck"): False})
+        if isinstance(cfg, dict):
+            cfg.setdefault("audio", {})["followup_duck"] = False
+        return _ans("Music will restore immediately after each reply.")
+    if act in ("instant", "fade_off"):
+        if dry:
+            return _ans("Would set audio ducking fade to instant (0 ms).")
+        update_config({("audio", "duck_fade_ms"): 0, ("audio", "restore_fade_ms"): 0})
+        if isinstance(cfg, dict):
+            aud_tbl = cfg.setdefault("audio", {})
+            aud_tbl["duck_fade_ms"] = 0
+            aud_tbl["restore_fade_ms"] = 0
+        return _ans("Audio ducking fade set to instant.")
+    if act in ("smooth", "fade_on", "fade"):
+        target_duck_fade = 160
+        target_restore_fade = 500
+        if level is not None:
+            import re as _re
+            m_ms = _re.search(r"(\d+)", str(level))
+            if m_ms:
+                v = max(0, min(2000, int(m_ms.group(1))))
+                target_duck_fade = v
+                target_restore_fade = min(3000, max(v, v * 3))
+        if dry:
+            return _ans(f"Would set smooth duck fade to {target_duck_fade} ms down and {target_restore_fade} ms up.")
+        update_config({("audio", "duck_fade_ms"): target_duck_fade, ("audio", "restore_fade_ms"): target_restore_fade})
+        if isinstance(cfg, dict):
+            aud_tbl = cfg.setdefault("audio", {})
+            aud_tbl["duck_fade_ms"] = target_duck_fade
+            aud_tbl["restore_fade_ms"] = target_restore_fade
+        return _ans(f"Smooth duck fade set to {target_duck_fade} ms down and {target_restore_fade} ms up.")
 
     target_mode = _parse_duck_mode(raw_mode) if raw_mode else None
     if act in mode_aliases:
@@ -2450,9 +2844,17 @@ def audio_duck_run(cfg, op="", level=None, mode=None, dry=False):
             act = "status"
 
     if act in ("status", "get", "check", "show") and target_mode is None:
+        extras = []
+        if cur_pause:
+            extras.append("pausing media")
+        if cur_fade > 0 or cur_restore_fade > 0:
+            extras.append(f"fade {cur_fade}/{cur_restore_fade} ms")
+        if cur_followup_duck:
+            extras.append("follow-up hold on")
+        extra_s = f"; {', '.join(extras)}" if extras else ""
         if cur_on:
-            return _ans(f"Audio ducking is on at {cur_level}% ({cur_mode} mode).")
-        return _ans(f"Audio ducking is off (level {cur_level}%, {cur_mode} mode).")
+            return _ans(f"Audio ducking is on at {cur_level}% ({cur_mode} mode{extra_s}).")
+        return _ans(f"Audio ducking is off (level {cur_level}%, {cur_mode} mode{extra_s}).")
 
     updates = {}
     if act in ("on", "enable", "enabled", "true", "yes"):
@@ -2591,8 +2993,157 @@ def music_player_run(cfg, op="", player="", dry=False):
     return _ans(f"Default music player set to {target_label}.")
 
 
+def audio_enhance_run(cfg, target="status", op="", value=None, dry=False):
+    """Voice & CLI control for stereo PipeWire AEC, post-AEC DeepFilterNet denoiser,
+    fast wake-word KWS, local Silero VAD, and speaker voiceprint filtering."""
+    tgt = str(target or "status").strip().lower()
+    act = str(op or "").strip().lower()
+    s = audio_settings(cfg)
+
+    if tgt in ("aec", "echo", "echo_cancel"):
+        st = aec_status()
+        if not act or act in ("status", "check", "show"):
+            if not st["aec_active"]:
+                return _ans("Echo cancellation is not active.")
+            ch = "stereo" if st["stereo_ref"] else "mono-only"
+            dn = ", with DeepFilterNet denoiser active" if st["denoise_active"] else ""
+            return _ans(f"Echo cancellation is active ({ch} speaker reference{dn}).")
+        if act in ("install", "repair", "fix", "on", "enable"):
+            if dry:
+                return _ans("Would install stereo PipeWire echo cancellation and restart PipeWire.")
+            install_pipewire_audio_configs(denoise=s["denoise"], attenuation_db=s["denoise_attenuation_db"], restart=True)
+            update_config({("subtitles", "device"): "auto", ("wake", "device"): "auto"})
+            st2 = aec_status()
+            if st2["aec_active"] and st2["stereo_ref"]:
+                return _ans("Stereo echo cancellation is active on both speaker channels.")
+            if st2["aec_active"]:
+                return _ans("Echo cancellation restarted.")
+            return _ans("Installed echo cancellation config; restart PipeWire if not yet active.")
+        raise Problem(f"Unknown AEC operation: {op}")
+
+    if tgt in ("denoise", "denoiser", "deepfilter", "noise_suppression"):
+        st = aec_status()
+        if not act or act in ("status", "check", "show"):
+            if st["denoise_active"]:
+                return _ans(f"DeepFilterNet noise suppression is on ({int(round(s['denoise_attenuation_db']))} dB).")
+            if s["denoise"]:
+                return _ans("DeepFilterNet noise suppression is enabled in config, waiting for PipeWire.")
+            return _ans("DeepFilterNet noise suppression is off.")
+        if act in ("on", "enable", "install"):
+            if dry:
+                return _ans("Would enable post-AEC DeepFilterNet noise suppression.")
+            if not denoise_plugin_path():
+                download_deepfilter_ladspa()
+            att = float(value) if value is not None else s["denoise_attenuation_db"]
+            att = max(10.0, min(100.0, att))
+            update_config({
+                ("audio", "denoise"): True,
+                ("audio", "denoise_attenuation_db"): round(att, 1),
+                ("subtitles", "device"): "auto",
+                ("wake", "device"): "auto",
+            })
+            if isinstance(cfg, dict):
+                aud_tbl = cfg.setdefault("audio", {})
+                aud_tbl["denoise"] = True
+                aud_tbl["denoise_attenuation_db"] = round(att, 1)
+            install_pipewire_audio_configs(denoise=True, attenuation_db=att, restart=True)
+            return _ans(f"DeepFilterNet noise suppression enabled after echo cancellation ({int(round(att))} dB).")
+        if act in ("off", "disable"):
+            if dry:
+                return _ans("Would disable DeepFilterNet noise suppression.")
+            update_config({("audio", "denoise"): False})
+            if isinstance(cfg, dict):
+                cfg.setdefault("audio", {})["denoise"] = False
+            install_pipewire_audio_configs(denoise=False, restart=True)
+            return _ans("DeepFilterNet noise suppression turned off; WebRTC noise suppression restored.")
+        if act == "toggle":
+            return audio_enhance_run(cfg, target="denoise", op="off" if s["denoise"] else "on", value=value, dry=dry)
+        raise Problem(f"Unknown denoise operation: {op}")
+
+    if tgt in ("vad", "silero", "silero_vad"):
+        cur = bool(cfg.get("wake", {}).get("local_vad", True)) if isinstance(cfg, dict) else True
+        if not act or act in ("status", "check", "show"):
+            ml = audio_ml_status(cfg)
+            ready = "ready" if ml.get("silero_vad") else "not installed"
+            return _ans(f"Local Silero VAD is {'on' if cur else 'off'} ({ready}).")
+        want = (not cur) if act == "toggle" else (act in ("on", "enable", "true"))
+        if dry:
+            return _ans(f"Would turn local Silero VAD {'on' if want else 'off'}.")
+        update_config({("wake", "local_vad"): want})
+        if isinstance(cfg, dict):
+            cfg.setdefault("wake", {})["local_vad"] = want
+        return _ans(f"Local Silero VAD turned {'on' if want else 'off'}.")
+
+    if tgt in ("kws", "wake_engine", "fast_wake", "openwakeword"):
+        cur = str(cfg.get("wake", {}).get("engine", "auto") or "auto").strip().lower() if isinstance(cfg, dict) else "auto"
+        if not act or act in ("status", "check", "show"):
+            ml = audio_ml_status(cfg)
+            ready = "ready" if ml.get("kws_model") else "not trained yet"
+            return _ans(f"Wake word engine is {cur} (fast KWS {ready}).")
+        if act in ("train", "retrain", "setup"):
+            if dry:
+                return _ans("Would train the local fast wake-word model for fogg.")
+            info = audio_ml_train_wake(cfg)
+            return _ans(f"Trained fast wake-word model ({info.get('positives', 0)} positive samples).")
+        if act in ("on", "enable", "fast", "kws", "openwakeword"):
+            target_eng = "kws"
+        elif act in ("off", "disable", "whisper"):
+            target_eng = "whisper"
+        elif act == "auto":
+            target_eng = "auto"
+        elif act == "toggle":
+            target_eng = "whisper" if cur in ("kws", "auto") else "auto"
+        else:
+            raise Problem(f"Unknown wake engine operation: {op}")
+        if dry:
+            return _ans(f"Would set wake word engine to {target_eng}.")
+        update_config({("wake", "engine"): target_eng})
+        if isinstance(cfg, dict):
+            cfg.setdefault("wake", {})["engine"] = target_eng
+        return _ans(f"Wake word engine set to {target_eng}.")
+
+    if tgt in ("voiceprint", "speaker", "speaker_verify"):
+        cur = bool(cfg.get("wake", {}).get("voiceprint", False)) if isinstance(cfg, dict) else False
+        if not act or act in ("status", "check", "show"):
+            ml = audio_ml_status(cfg)
+            enrolled = ml.get("voiceprint_enrolled", False)
+            return _ans(f"Voiceprint speaker filtering is {'on' if cur else 'off'} ({'enrolled' if enrolled else 'not enrolled'}).")
+        if act in ("enroll", "record", "train"):
+            if dry:
+                return _ans("Would record a short voice sample to enroll your voiceprint.")
+            info = audio_ml_enroll_voiceprint(cfg)
+            update_config({("wake", "voiceprint"): True})
+            if isinstance(cfg, dict):
+                cfg.setdefault("wake", {})["voiceprint"] = True
+            return _ans(f"Voiceprint enrolled ({info.get('samples', 1)} sample) and enabled.")
+        if act in ("clear", "reset", "delete"):
+            if dry:
+                return _ans("Would clear your saved voiceprint.")
+            audio_ml_clear_voiceprint()
+            update_config({("wake", "voiceprint"): False})
+            if isinstance(cfg, dict):
+                cfg.setdefault("wake", {})["voiceprint"] = False
+            return _ans("Saved voiceprint cleared and disabled.")
+        want = (not cur) if act == "toggle" else (act in ("on", "enable", "true"))
+        if dry:
+            return _ans(f"Would turn voiceprint filtering {'on' if want else 'off'}.")
+        update_config({("wake", "voiceprint"): want})
+        if isinstance(cfg, dict):
+            cfg.setdefault("wake", {})["voiceprint"] = want
+        return _ans(f"Voiceprint speaker filtering turned {'on' if want else 'off'}.")
+
+    # Combined status summary
+    st = aec_status()
+    ml = audio_ml_status(cfg)
+    aec_txt = "stereo AEC" if (st["aec_active"] and st["stereo_ref"]) else ("mono AEC" if st["aec_active"] else "no AEC")
+    dn_txt = "DeepFilterNet on" if st["denoise_active"] else "DeepFilterNet off"
+    kws_txt = "fast KWS ready" if ml.get("kws_model") else "Whisper wake"
+    vp_txt = "voiceprint enrolled" if ml.get("voiceprint_enrolled") else "no voiceprint"
+    return _ans(f"Audio pipeline: {aec_txt}, {dn_txt}, {kws_txt}, {vp_txt}.")
+
+
 def cmd_audio(cfg, argv):
-    """fogg audio duck|music|bridge|pause|resume|restore|status|verify [ARGS...]"""
+    """fogg audio duck|music|bridge|aec|denoise|ml|voiceprint|pause|resume|restore|status|verify [ARGS...]"""
     what = argv[0] if argv else "status"
     holder = argv[1] if len(argv) > 1 else "manual"
     if what == "pause":
@@ -2607,6 +3158,37 @@ def cmd_audio(cfg, argv):
         lvl = argv[2] if len(argv) > 2 else None
         mode = argv[3] if len(argv) > 3 else None
         print(audio_duck_run(cfg, op=op, level=lvl, mode=mode)["answer"])
+    elif what in ("aec", "echo"):
+        sub = (argv[1] if len(argv) > 1 else "status").strip().lower()
+        print(audio_enhance_run(cfg, target="aec", op=sub)["answer"])
+    elif what in ("denoise", "denoiser", "deepfilter"):
+        sub = (argv[1] if len(argv) > 1 else "status").strip().lower()
+        val = argv[2] if len(argv) > 2 else None
+        print(audio_enhance_run(cfg, target="denoise", op=sub, value=val)["answer"])
+    elif what in ("ml", "setup-ml", "setup_ml"):
+        sub = (argv[1] if len(argv) > 1 else "status").strip().lower()
+        if what in ("setup-ml", "setup_ml") or sub in ("install", "setup"):
+            info = audio_ml_setup(cfg)
+            print(
+                f"Audio ML ready: venv={info['venv']}, silero_vad={info['silero_vad']}, "
+                f"kws_model={info['kws_model']}, speaker_model={info['speaker_model']}"
+            )
+        elif sub in ("train-wake", "train", "train_wake"):
+            info = audio_ml_train_wake(cfg)
+            print(f"Trained wake model: {info.get('model_path')} ({info.get('positives', 0)} pos, acc={info.get('accuracy', 0):.1%})")
+        else:
+            st = audio_ml_status(cfg)
+            print(
+                f"Audio ML: venv={'ok' if st['venv'] else 'missing'}, "
+                f"silero_vad={'ok' if st['silero_vad'] else 'missing'}, "
+                f"kws_backbone={'ok' if st['kws_backbone'] else 'missing'}, "
+                f"kws_model={'ok' if st['kws_model'] else 'missing'}, "
+                f"speaker_model={'ok' if st['speaker_model'] else 'missing'}, "
+                f"voiceprint={'enrolled' if st['voiceprint_enrolled'] else 'not enrolled'}"
+            )
+    elif what in ("voiceprint", "speaker", "enroll"):
+        sub = "enroll" if what == "enroll" else ((argv[1] if len(argv) > 1 else "status").strip().lower())
+        print(audio_enhance_run(cfg, target="voiceprint", op=sub)["answer"])
     elif what in ("music", "music-player", "music_player", "player"):
         rest = argv[1:]
         if not rest:
@@ -2670,21 +3252,25 @@ def cmd_audio(cfg, argv):
         browser_ducked = state.get("browser_ducked", {})
         mpris_ducked = state.get("mpris_ducked", {})
         live_bridges = len(_browser_bridge_ping_all(timeout=0.25))
+        aec_st = aec_status()
+        aec_txt = "stereo AEC" if (aec_st["aec_active"] and aec_st["stereo_ref"]) else ("mono AEC" if aec_st["aec_active"] else "no AEC")
+        if aec_st["denoise_active"]:
+            aec_txt += "+DeepFilterNet"
         if holders:
             print(
                 f"Held by: {', '.join(holders)} "
                 f"(browser: {len(browser_ducked)}, MPRIS vol: {len(mpris_ducked)}, "
                 f"streams: {len(ducked)}, MPRIS paused: {len(mpris)}; "
-                f"ducking {duck_desc}, bridges: {live_bridges})"
+                f"ducking {duck_desc}, bridges: {live_bridges}, mic: {aec_txt})"
             )
         elif ducked or browser_ducked or mpris_ducked:
             print(
                 f"Pending restore: browser={len(browser_ducked)}, MPRIS vol={len(mpris_ducked)}, "
-                f"streams={len(ducked)} (ducking {duck_desc})"
+                f"streams={len(ducked)} (ducking {duck_desc}, mic: {aec_txt})"
             )
         else:
             mp_label = music_player_label(s["music_player"])
-            print(f"Audio: normal (no active holds; ducking {duck_desc}, music player: {mp_label}, browser bridges: {live_bridges})")
+            print(f"Audio: normal (no active holds; ducking {duck_desc}, music player: {mp_label}, browser bridges: {live_bridges}, mic: {aec_txt})")
     elif what == "_watch_dictation":
         with locked("audio_watch", wait=False) as watch:
             if not watch.held:
@@ -2699,7 +3285,7 @@ def cmd_audio(cfg, argv):
                 time.sleep(0.05)
             audio_release(cfg, "dictation")
     else:
-        print("Usage: fogg audio duck|music|bridge|pause|resume|restore|status|verify [ARGS...]", file=sys.stderr)
+        print("Usage: fogg audio duck|music|bridge|aec|denoise|ml|voiceprint|pause|resume|restore|status|verify [ARGS...]", file=sys.stderr)
         return 1
     return 0
 
@@ -2755,7 +3341,7 @@ def subtitles_settings(cfg):
     port = (parsed.port if parsed and parsed.port else None) or int(s.get("port", 8179))
     gpu = bool(s.get("gpu", True))
     default_threads = 0 if gpu else 8
-    device = str(s.get("device") or "@DEFAULT_SOURCE@").strip()
+    device = str(s.get("device") or "auto").strip()
     return {
         "enabled": bool(s.get("enabled", True)),
         "url": url,
@@ -2872,6 +3458,8 @@ class LiveSubtitles:
         self._pcm = bytearray()
         self._total_bytes = self._last_inferred_total = 0
         self._proc = self._reader = self._worker = self._endpoint = None
+        self._device = ""
+        self._use_norm = False
 
     def start(self):
         import shutil
@@ -2881,7 +3469,9 @@ class LiveSubtitles:
         if not ep:
             return False
         self._endpoint = ep
-        dev = aec_device() if self.ss["device"] == "auto" else self.ss["device"]
+        dev = best_mic_device(self.cfg) if self.ss["device"] == "auto" else self.ss["device"]
+        self._device = dev
+        self._use_norm = dev in (AEC_SOURCE, DENOISE_SOURCE)
         argv = ["parec", f"--device={dev}", f"--rate={RATE}", "--channels=1", "--format=s16le",
                 "--raw", "--latency-msec=20", "--process-time-msec=20", "--client-name=fogg-subtitles"]
         try:
@@ -2928,7 +3518,8 @@ class LiveSubtitles:
                         last_total = snap_total
                 if snap is not None:
                     try:
-                        text = apply_vocabulary(self.cfg, whisper_infer_url(url, snap, hint=hint, timeout=timeout_s))
+                        pcm_in = normalize_pcm(snap) if self._use_norm else snap
+                        text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=hint, timeout=timeout_s))
                     except Exception:
                         text = ""
                     if self._stop.is_set() or read("recording") != self.session:
@@ -2979,7 +3570,8 @@ class LiveSubtitles:
         if self.last_text and (total - self._last_inferred_total) <= int(RATE * 2 * 0.08):
             return apply_vocabulary(self.cfg, self.last_text)
         try:
-            text = apply_vocabulary(self.cfg, whisper_infer_url(url, snap, hint=self._effective_hint(is_lt), timeout=self.ss["timeout_s"]))
+            pcm_in = normalize_pcm(snap) if self._use_norm else snap
+            text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=self._effective_hint(is_lt), timeout=self.ss["timeout_s"]))
             if text:
                 self.last_text, self._last_inferred_total = text, total
                 return text

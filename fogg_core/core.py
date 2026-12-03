@@ -65,16 +65,17 @@ SETTING_RULES = {
         ("subtitles", "enabled"), ("subtitles", "gpu"),
         ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"),
         ("audio", "duck"), ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
+        ("audio", "followup_duck"), ("audio", "denoise"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
-        ("wake", "gpu"),
+        ("wake", "gpu"), ("wake", "local_vad"), ("wake", "voiceprint"),
         ("harness", "enabled"), ("harness", "confirm_destructive"),
         ("vision", "enabled"), ("vision", "include_cursor"),
     )},
     **{k: ("list_str", None, None, None) for k in (
-        ("audio", "ignore"), ("vocabulary", "words"),
+        ("audio", "ignore"), ("vocabulary", "words"), ("keys", "double_tap"),
         ("safety", "confirm_routes"), ("safety", "confirm_actions"), ("safety", "extra_patterns"),
         ("overlay", "colors"), ("wake", "words"),
     )},
@@ -104,9 +105,14 @@ SETTING_RULES = {
     ("sounds", "volume"): ("float", 0.0, 1.0, 2),
     ("audio", "duck_level"): ("int", 5, 100, None),
     ("audio", "duck_mode"): ("duck_mode", None, None, None),
+    ("audio", "duck_fade_ms"): ("int", 0, 2000, None),
+    ("audio", "restore_fade_ms"): ("int", 0, 3000, None),
+    ("audio", "denoise_attenuation_db"): ("float", 10.0, 100.0, 1),
     ("audio", "music_player"): ("music_player", None, None, None),
     ("keys", "tap_ms"): ("int", 50, 2000, None),
     ("keys", "double_ms"): ("int", 100, 3000, None),
+    ("keys", "active_press"): ("active_press", None, None, None),
+    ("keys", "double_tap_action"): ("double_tap_action", None, None, None),
     ("speech", "timeout_s"): ("int", 5, 600, None),
     ("safety", "confirm_timeout_s"): ("int", 5, 180, None),
     ("typing", "delay_ms"): ("int", 0, 200, None),
@@ -129,6 +135,9 @@ SETTING_RULES = {
     ("wake", "ask_s"): ("int", 0, 600, None),
     ("wake", "stay_s"): ("int", 5, 3600, None),
     ("wake", "max_check_s"): ("float", 1.0, 30.0, 2),
+    ("wake", "kws_threshold"): ("float", 0.1, 0.99, 2),
+    ("wake", "local_vad_threshold"): ("float", 0.05, 0.95, 2),
+    ("wake", "voiceprint_threshold"): ("float", 0.1, 0.95, 2),
     ("harness", "timeout_s"): ("int", 5, 1800, None),
     ("harness", "session_ttl_s"): ("int", 0, 86400, None),
     ("harness", "max_steps"): ("int", 1, 50, None),
@@ -208,6 +217,10 @@ def normalize_setting(section, key, value):
         return normalize_music_player(value, default="")
     if kind == "tray_icon":
         return _parse_tray_icon(value)
+    if kind == "active_press":
+        return _parse_active_press(value)
+    if kind == "double_tap_action":
+        return _parse_double_tap_action(value)
     return value
 
 
@@ -921,8 +934,11 @@ def overlay_start():
 
 
 def style_of(cfg):
-    o = cfg.get("overlay", {})
-    return {k: o[k] for k in ("size", "bottom", "colors", "sensitivity") if k in o}
+    o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+    s = {k: o[k] for k in ("size", "bottom", "colors", "sensitivity") if k in o}
+    if isinstance(cfg, dict) and ("voice" in cfg or os.path.exists(voice_state_path())):
+        s["voice_muted"] = not voice_enabled(cfg)
+    return s
 
 
 # -------------------------------------------------------------- recording --
@@ -942,6 +958,8 @@ def after_start(cfg, session, carrying=False):
     """Everything that can wait until the microphone is already open.
     `carrying`: this press takes up what was said a moment ago; those words
     stay on screen, so that it is seen they are kept."""
+    if read("recording") != session:
+        return
     style = style_of(cfg)
     kept = None
     if carrying and cfg.get("overlay", {}).get("show_heard", True):
@@ -951,7 +969,8 @@ def after_start(cfg, session, carrying=False):
             # Only if we are still listening: a quick tap may already be over.
             if read("recording") == session:
                 overlay("listening", style=style, heard=kept)
-    spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
+    if read("recording") == session:
+        spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
 
 
 def speech_settings(cfg):
@@ -2591,10 +2610,17 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
                 remove("followup")
             result["label"] = "Okay · call me by name"
     elif action == "voice":
-        on = values.get("state", "on") == "on"
-        if not dry:
-            set_voice(on)
-        result["label"] = "Voice on" if on else "Voice off"
+        st = str(values.get("state") or "on").strip().lower()
+        if st in ("status", "check", "get"):
+            cur = voice_enabled(cfg)
+            result.update(_ans("Voice is on." if cur else "Voice is muted.", voice_muted=not cur))
+        else:
+            on = (not voice_enabled(cfg)) if st in ("toggle", "flip", "switch") else (st in ("on", "unmute", "true", "enable"))
+            if not dry:
+                set_voice_persisted(on, cfg)
+            result.update(label="Voice on" if on else "Voice off", voice_muted=not on, voice_toggle=True)
+    elif action == "activation_key":
+        result.update(activation_key_run(cfg, op=val("op"), value=val("value"), dry=dry))
     elif action == "followup_window":
         result.update(followup_window_run(cfg, op=val("op"), seconds=val("seconds"), dry=dry))
     elif action == "caption_bubble":
@@ -2607,6 +2633,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(media_check_run(cfg, state=val("state"), dry=dry))
     elif action == "audio_duck":
         result.update(audio_duck_run(cfg, op=val("op"), level=val("level"), mode=val("mode"), dry=dry))
+    elif action == "audio_enhance":
+        result.update(audio_enhance_run(cfg, target=val("target"), op=val("op"), value=val("value"), dry=dry))
     elif action == "music_player":
         result.update(music_player_run(cfg, op=val("op"), player=val("player"), dry=dry))
     elif action == "bug_report":
@@ -2893,7 +2921,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                                        "vision_scope", "vision_output", "vision_ms", "vision_bytes",
                                        "harness_task", "harness_tools", "harness_session", "silent",
                                        "model_switched", "model_provider", "model_name", "media_verify",
-                                       "bug_report_id", "bug_report_action")})
+                                       "bug_report_id", "bug_report_action",
+                                       "voice_muted", "voice_toggle")})
                 if result["kind"] == "answer":
                     answer = result["label"]
                     if answer and name != "answer" and "answer" not in entry:
@@ -2974,8 +3003,16 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         if voice_stream is not None:
             voice_stream.abort()
         text = " · ".join(labels)
-        overlay("done", text=text, hold=int(o.get("done_ms", 1300)) if text else 350)
-        if by_voice and text:
+        voice_toggled = any(d.get("voice_toggle") for d in done)
+        extra_done = {}
+        if voice_toggled:
+            extra_done["style"] = style_of(cfg)
+            extra_done["voice_muted"] = not voice_enabled(cfg)
+            extra_done["voice_toggle"] = True
+        overlay("done", text=text,
+                hold=max(int(o.get("done_ms", 1300)), 1800 if voice_toggled else 0) if text else 350,
+                **extra_done)
+        if by_voice and text and not voice_toggled:
             cue(cfg, "done")
     log_event(**event)
     return event
@@ -3209,35 +3246,309 @@ def release(cfg):
 
 # --------------------------------------------------------------- commands --
 
+def _parse_active_press(raw):
+    """Normalize keys.active_press to 'deactivate' or 'interrupt'."""
+    s = str(raw if raw is not None else "deactivate").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in ("deactivate", "toggle_off", "toggle", "cancel", "off", "stop", "dismiss", "turn_off"):
+        return "deactivate"
+    if s in ("interrupt", "finish", "legacy", "relisten", "listen", "submit", "send"):
+        return "interrupt"
+    raise Problem(f"Invalid active_press mode: {raw!r} (expected 'deactivate' or 'interrupt').")
+
+
+def _parse_double_tap_action(raw):
+    """Normalize keys.double_tap_action to 'mute_voice', 'command', or 'off'."""
+    s = str(raw if raw is not None else "mute_voice").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in ("mute_voice", "mute", "toggle_voice", "voice", "voice_mute", "mute_toggle", "on", "true"):
+        return "mute_voice"
+    if s in ("command", "custom", "custom_command", "cmd"):
+        return "command"
+    if s in ("off", "none", "disabled", "disable", "false"):
+        return "off"
+    raise Problem(f"Invalid double_tap_action: {raw!r} (expected 'mute_voice', 'command', or 'off').")
+
+
+def keys_settings(cfg):
+    """Normalized [keys] configuration."""
+    k = cfg.get("keys", {}) if isinstance(cfg, dict) else {}
+    try:
+        active_press = _parse_active_press(k.get("active_press", "deactivate"))
+    except Problem:
+        active_press = "deactivate"
+    try:
+        double_tap_action = _parse_double_tap_action(k.get("double_tap_action", "mute_voice"))
+    except Problem:
+        double_tap_action = "mute_voice"
+    raw_cmd = k.get("double_tap") or []
+    if isinstance(raw_cmd, str):
+        dt_cmd = [raw_cmd.strip()] if raw_cmd.strip() else []
+    else:
+        dt_cmd = [str(x).strip() for x in raw_cmd if str(x).strip()]
+    return {
+        "tap_ms": max(50, min(2000, int(k.get("tap_ms", 250)))),
+        "double_ms": max(100, min(3000, int(k.get("double_ms", 400)))),
+        "active_press": active_press,
+        "double_tap_action": double_tap_action,
+        "double_tap": dt_cmd,
+    }
+
+
+def _double_tap_enabled(ks):
+    act = ks["double_tap_action"]
+    if act == "mute_voice":
+        return True
+    if act == "command":
+        return bool(ks["double_tap"])
+    return False
+
+
+def set_voice_persisted(on, cfg=None):
+    """Set fogg's spoken voice on/off, persisting to config.toml and live state."""
+    want = bool(on)
+    try:
+        apply_setting("voice", "enabled", want)
+    except Exception:
+        set_voice(want)
+    if isinstance(cfg, dict):
+        v_tbl = cfg.setdefault("voice", {})
+        if isinstance(v_tbl, dict):
+            v_tbl["enabled"] = want
+    if not want:
+        write("hush", "stop")
+    return want
+
+
+def _overlay_voice_status(cfg, voice_on):
+    """Show an interactive mute/unmute status indicator on the spark overlay."""
+    text = "Voice unmuted" if voice_on else "Voice muted"
+    fields = dict(
+        text=text,
+        quiet=True,
+        hold=2000,
+        style=style_of(cfg),
+        voice_muted=not voice_on,
+        voice_toggle=True,
+    )
+    if not overlay("done", **fields):
+        if overlay_start():
+            overlay("done", **fields)
+
+
+def _parse_ms_value(raw, lo, hi, label):
+    import re
+    if raw is None or isinstance(raw, bool):
+        raise Problem(f"Missing {label} in milliseconds.")
+    if isinstance(raw, (int, float)):
+        ms = int(round(float(raw)))
+    else:
+        s = str(raw).strip().lower()
+        m_s = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)", s)
+        m_ms = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:ms|msec|millisecond|milliseconds)?", s)
+        if m_s:
+            ms = int(round(float(m_s.group(1)) * 1000))
+        elif m_ms:
+            ms = int(round(float(m_ms.group(1))))
+        else:
+            raise Problem(f"Invalid {label}: {raw!r}")
+    return max(lo, min(hi, ms))
+
+
+def activation_key_run(cfg, op="", value="", dry=False):
+    """Inspect or update fogg's activation button settings ([keys])."""
+    ks = keys_settings(cfg)
+    act = str(op or "").strip().lower().replace("-", "_").replace(" ", "_")
+    val_raw = str(value or "").strip()
+    val_low = val_raw.lower().replace("-", "_").replace(" ", "_")
+
+    if not act or act in ("status", "get", "check", "show"):
+        ap_desc = "deactivates fogg" if ks["active_press"] == "deactivate" else "submits or interrupts and listens"
+        dt = ks["double_tap_action"]
+        if dt == "mute_voice":
+            dt_desc = "mutes or unmutes fogg's spoken voice"
+        elif dt == "command":
+            dt_desc = f"runs {' '.join(ks['double_tap'])}" if ks["double_tap"] else "custom command (none set)"
+        else:
+            dt_desc = "is disabled"
+        return _ans(
+            f"Pressing the activation button while active {ap_desc}. "
+            f"Double-tapping within {ks['double_ms']} milliseconds {dt_desc}."
+        )
+
+    if act in ("active_press", "active", "press", "toggle_off", "deactivate"):
+        if not val_low:
+            if act in ("toggle_off", "deactivate"):
+                target = "deactivate"
+            else:
+                ap_desc = "deactivates fogg" if ks["active_press"] == "deactivate" else "interrupts and listens"
+                return _ans(f"Pressing while active currently {ap_desc}.")
+        elif val_low in ("toggle", "flip", "switch"):
+            target = "interrupt" if ks["active_press"] == "deactivate" else "deactivate"
+        else:
+            target = _parse_active_press(val_low)
+        if dry:
+            return _ans(
+                "Would set activation button press while active to deactivate fogg."
+                if target == "deactivate"
+                else "Would set activation button press while active to interrupt and listen."
+            )
+        applied = update_config({("keys", "active_press"): target})
+        target = str(applied[("keys", "active_press")])
+        if isinstance(cfg, dict):
+            cfg.setdefault("keys", {})["active_press"] = target
+        if target == "deactivate":
+            return _ans("Pressing the activation button while active now deactivates fogg.")
+        return _ans("Pressing the activation button while active now interrupts and listens.")
+
+    if act in ("double_tap", "double_tap_action", "double", "mute_tap"):
+        if not val_low:
+            dt = ks["double_tap_action"]
+            desc = "mutes or unmutes spoken voice" if dt == "mute_voice" else ("runs a custom command" if dt == "command" else "is disabled")
+            return _ans(f"Double-tap currently {desc}.")
+        if val_low in ("toggle", "flip", "switch"):
+            target = "off" if ks["double_tap_action"] == "mute_voice" else "mute_voice"
+        else:
+            target = _parse_double_tap_action(val_low)
+        if dry:
+            msg = {
+                "mute_voice": "Would set double-tap to mute or unmute spoken voice.",
+                "command": "Would set double-tap to run your custom command.",
+                "off": "Would disable double-tap on the activation button.",
+            }[target]
+            return _ans(msg)
+        applied = update_config({("keys", "double_tap_action"): target})
+        target = str(applied[("keys", "double_tap_action")])
+        if isinstance(cfg, dict):
+            cfg.setdefault("keys", {})["double_tap_action"] = target
+        if target == "mute_voice":
+            return _ans("Double-tapping the activation button now mutes or unmutes spoken voice.")
+        if target == "command":
+            if ks["double_tap"]:
+                return _ans("Double-tapping the activation button now runs your custom command.")
+            return _ans("Double-tap set to custom command, though no command is configured yet.")
+        return _ans("Double-tap on the activation button disabled.")
+
+    if act in ("double_ms", "double_window", "double_tap_ms", "double_tap_window"):
+        if not val_raw:
+            return _ans(f"Double-tap window is {ks['double_ms']} milliseconds.")
+        target = _parse_ms_value(val_raw, 100, 3000, "double-tap window")
+        if dry:
+            return _ans(f"Would set double-tap window to {target} milliseconds.")
+        applied = update_config({("keys", "double_ms"): target})
+        target = int(applied[("keys", "double_ms")])
+        if isinstance(cfg, dict):
+            cfg.setdefault("keys", {})["double_ms"] = target
+        return _ans(f"Double-tap window set to {target} milliseconds.")
+
+    if act in ("tap_ms", "tap_threshold", "latch_ms"):
+        if not val_raw:
+            return _ans(f"Tap threshold is {ks['tap_ms']} milliseconds.")
+        target = _parse_ms_value(val_raw, 50, 2000, "tap threshold")
+        if dry:
+            return _ans(f"Would set tap threshold to {target} milliseconds.")
+        applied = update_config({("keys", "tap_ms"): target})
+        target = int(applied[("keys", "tap_ms")])
+        if isinstance(cfg, dict):
+            cfg.setdefault("keys", {})["tap_ms"] = target
+        return _ans(f"Tap threshold set to {target} milliseconds.")
+
+    raise Problem(f"Unknown activation key operation: {op}")
+
+
+def _fogg_is_active_locked(state, ours, free):
+    """True when fogg is currently listening, thinking, acting, speaking, or awaiting follow-up."""
+    if ours:
+        return True
+    if not free:
+        return True
+    if read("stage"):
+        return True
+    if speaking_now():
+        return True
+    if read("awake") or read("followup") or read("stay") or read("followup_handoff.json"):
+        return True
+    if load_pending_confirmation() is not None:
+        return True
+    return False
+
+
+def _deactivate_locked(now, ours, free):
+    """Cancel all active fogg work while holding `lock`."""
+    if ours:
+        remove("recording")
+        voxtype("record", "cancel", timeout=5)
+    stage_raw = read("stage")
+    if not free or stage_raw:
+        _, _, whose = stage_raw.partition(" ")
+        _request_interrupt(whose, cutoff_ms=now + 1)
+    if not free or read("speaking") or speaking_now():
+        write("hush", "stop")
+    remove("again")
+    remove("carry")
+    remove("followup")
+    remove("stay")
+    remove("awake")
+    remove("followup_handoff.json")
+    write("cancel_at", now)
+
+
+def _deactivate_post(cfg):
+    """Post-lock cleanup for deactivation."""
+    clear_pending_confirmation()
+    audio_release(cfg, "fogg-key")
+    audio_release(cfg, "fogg-turn")
+    audio_release(cfg, "fogg-wake")
+    overlay("idle", reason="cancel")
+
+
+def _run_double_tap_action(cfg, ks):
+    """Execute the configured double-tap action after cancelling any brief first-tap state."""
+    clear_pending_confirmation()
+    audio_release(cfg, "fogg-key")
+    audio_release(cfg, "fogg-turn")
+    audio_release(cfg, "fogg-wake")
+    act = ks["double_tap_action"]
+    if act == "mute_voice":
+        new_on = not voice_enabled(cfg)
+        set_voice_persisted(new_on, cfg)
+        _overlay_voice_status(cfg, new_on)
+    elif act == "command" and ks["double_tap"]:
+        overlay("idle", reason="cancel")
+        spawn(expand(ks["double_tap"]))
+    else:
+        overlay("idle", reason="cancel")
+
+
 def cmd_down(cfg):
-    keys = cfg.get("keys", {})
+    ks = keys_settings(cfg)
     todo, session, carrying = None, str(now_ms()), False
     with locked("lock"):
         now = now_ms()
         write("down_at", now)
-        remove("followup_handoff.json")
         last_tap = read_ms("last_tap")
         remove("last_tap")
         state = voxtype_state()
         ours = bool(read("recording"))
-        if keys.get("double_tap") and now - last_tap < keys.get("double_ms", 400):
-            # Second tap of a double tap: drop the recording the first one began.
+        with locked("busy", wait=False) as busy:
+            free = busy.held
+        is_double = _double_tap_enabled(ks) and last_tap > 0 and 0 <= (now - last_tap) < ks["double_ms"]
+        if is_double:
+            # Second tap of a double tap: drop any recording/active state and run double-tap action.
             write("mode", "ignore")
-            remove("recording")
-            voxtype("record", "cancel", timeout=5)
+            _deactivate_locked(now, ours, free)
             todo = "double"
+        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free):
+            # Pressing the activation button while fogg is active deactivates fogg (toggle off).
+            _deactivate_locked(now, ours, free)
+            write("pressed", now)
+            write("mode", "deactivated")
+            todo = "deactivate"
         elif state == "recording" and ours:
-            write("mode", "ignore")  # latched by an earlier tap: this tap ends it
+            write("mode", "ignore")  # latched by an earlier tap in interrupt mode: this tap ends it
             todo = "finish"
         elif state in ("recording", "transcribing", "streaming"):
             write("mode", "ignore")  # plain dictation is using the recognizer
         else:
-            # fogg may still be busy with what was said before. The key has the
-            # floor all the same: a voice that is speaking stops by itself
-            # (see speak_wav), an in-flight acting turn is interrupted so it
-            # releases `busy`, and this press is recorded like any other.
-            with locked("busy", wait=False) as busy:
-                free = busy.held
+            remove("followup_handoff.json")
             stage, _, whose = read("stage").partition(" ")
             if not free and stage == "deciding" and whose:
                 # The model has not answered yet and the key is down again:
@@ -3266,9 +3577,9 @@ def cmd_down(cfg):
             write("mode", "started")
             todo = "started"
     if todo == "double":
-        audio_release(cfg, "fogg-key")
-        overlay("idle")
-        spawn(expand(keys["double_tap"]))
+        _run_double_tap_action(cfg, ks)
+    elif todo == "deactivate":
+        _deactivate_post(cfg)
     elif todo == "finish":
         release(cfg)
     elif todo == "started":
@@ -3281,15 +3592,19 @@ def cmd_down(cfg):
 
 
 def cmd_up(cfg):
-    keys = cfg.get("keys", {})
+    ks = keys_settings(cfg)
     with locked("lock"):
         now = now_ms()
         write("up_at", now)
         mode = read("mode")
         remove("mode")
+        if mode == "deactivated":
+            if now - read_ms("pressed") < ks["tap_ms"]:
+                write("last_tap", now)  # allow a quick second tap to trigger double-tap
+            return 0
         if mode != "started":
             return 0
-        if now - read_ms("pressed") < keys.get("tap_ms", 250):
+        if now - read_ms("pressed") < ks["tap_ms"]:
             write("last_tap", now)  # a tap: keep listening until the next one
             return 0
     release(cfg)
@@ -3297,17 +3612,30 @@ def cmd_up(cfg):
 
 
 def cmd_toggle(cfg):
-    session, carrying = str(now_ms()), False
+    ks = keys_settings(cfg)
+    todo, session, carrying = None, str(now_ms()), False
     with locked("lock"):
+        now = now_ms()
+        write("down_at", now)
+        last_tap = read_ms("last_tap")
+        remove("last_tap")
         state, ours = voxtype_state(), bool(read("recording"))
-        if state == "recording" and ours:
+        with locked("busy", wait=False) as busy:
+            free = busy.held
+        is_double = _double_tap_enabled(ks) and last_tap > 0 and 0 <= (now - last_tap) < ks["double_ms"]
+        if is_double:
+            _deactivate_locked(now, ours, free)
+            todo = "double"
+        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free):
+            _deactivate_locked(now, ours, free)
+            write("last_tap", now)
+            todo = "deactivate"
+        elif state == "recording" and ours:
             todo = "finish"
         elif state in ("recording", "transcribing", "streaming"):
             return 0
         else:
             remove("followup_handoff.json")
-            with locked("busy", wait=False) as busy:
-                free = busy.held
             stage, _, whose = read("stage").partition(" ")
             if not free and stage == "deciding" and whose:
                 write("again", f"{whose} {session}")
@@ -3329,10 +3657,15 @@ def cmd_toggle(cfg):
             except BaseException:
                 audio_release(cfg, "fogg-key")
                 raise
+            write("last_tap", now)
             todo = "started"
-    if todo == "finish":
+    if todo == "double":
+        _run_double_tap_action(cfg, ks)
+    elif todo == "deactivate":
+        _deactivate_post(cfg)
+    elif todo == "finish":
         release(cfg)
-    else:
+    elif todo == "started":
         try:
             after_start(cfg, session, carrying)
         except BaseException:
@@ -3343,20 +3676,14 @@ def cmd_toggle(cfg):
 
 def cmd_cancel(cfg):
     with locked("lock"):
-        if read("recording"):
-            remove("recording")
-            voxtype("record", "cancel", timeout=5)
+        now = now_ms()
+        ours = bool(read("recording"))
         remove("mode")
+        remove("last_tap")
         with locked("busy", wait=False) as busy:
             free = busy.held
-        if not free:
-            _, _, whose = read("stage").partition(" ")
-            _request_interrupt(whose, cutoff_ms=now_ms() + 1)
-        if not free or read("speaking"):
-            write("hush", "stop")
-    clear_pending_confirmation()
-    audio_release(cfg, "fogg-key")
-    overlay("idle", reason="cancel")
+        _deactivate_locked(now, ours, free)
+    _deactivate_post(cfg)
     return 0
 
 

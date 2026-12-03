@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Graphical Settings window for fogg (GTK 4 + Libadwaita, Omarchy-themed)."""
 
+import html
 import os
 import shlex
 import subprocess
@@ -19,7 +20,9 @@ from ui import (  # noqa: E402
     bind_close_shortcuts,
     build_t3_action_argv,
     build_theme_css,
+    detect_hyprland_hotkeys,
     disable_scroll_wheel,
+    float_center_on_hyprland,
     format_t3_status_summary,
     load_fogg,
     open_url,
@@ -66,24 +69,82 @@ SETTINGS_PAGES = (
     ("system", "System", "preferences-system-symbolic"),
 )
 
+PAGE_SHORTCUTS = {
+    "voice": "Ctrl+1",
+    "listening": "Ctrl+2",
+    "model": "Ctrl+3",
+    "overlay": "Ctrl+4",
+    "system": "Ctrl+5",
+}
+
+WINDOW_SHORTCUTS = {
+    "mute_voice": "Ctrl+M",
+    "mute_mic": "Ctrl+Shift+M",
+    "mute_audio": "Ctrl+Shift+A",
+    "refresh": "Ctrl+R",
+    "setup": "Ctrl+Shift+W",
+    "bug_report": "Ctrl+Shift+B",
+    "reset_defaults": "Ctrl+Shift+R",
+    "close": "Esc",
+}
+
 PAGE_ALIASES = {
     "voice": "voice", "tts": "voice", "audio": "voice", "duck": "voice",
-    "ducking": "voice", "sound": "voice", "sounds": "voice",
+    "ducking": "voice", "sound": "voice", "sounds": "voice", "mute": "voice",
     "music": "voice", "music_player": "voice", "player": "voice", "media": "voice",
     "listening": "listening", "listen": "listening", "wake": "listening",
     "subtitles": "listening", "captions": "listening", "stt": "listening",
     "speech": "listening", "vocabulary": "listening", "vocab": "listening",
-    "words": "listening",
+    "words": "listening", "mic": "listening", "microphone": "listening",
     "model": "model", "models": "model", "ai": "model", "llm": "model",
     "provider": "model", "harness": "model", "agent": "model", "tools": "model",
     "safety": "model", "confirm": "model", "confirmation": "model",
     "conversation": "model", "memory": "model", "followup": "model",
     "overlay": "overlay", "spark": "overlay", "bubble": "overlay",
-    "appearance": "overlay", "keys": "overlay",
+    "appearance": "overlay", "keys": "overlay", "hotkeys": "overlay", "shortcuts": "overlay",
+    "activation": "overlay", "button": "overlay",
     "system": "system", "evolve": "system", "upgrades": "system",
     "self-upgrades": "system", "preferences": "system", "learned": "system",
     "rules": "system", "services": "system",
 }
+
+
+def format_title_with_shortcut(
+    title: str,
+    shortcut: str | tuple[str, ...] | list[str] | None,
+    *,
+    already_escaped: bool = False,
+) -> str:
+    """Format a setting or nav title with inline monospace shortcut badge(s) in Pango markup."""
+    esc_title = str(title or "") if already_escaped else html.escape(str(title or ""), quote=False)
+    if not shortcut:
+        return esc_title
+    keys = (shortcut,) if isinstance(shortcut, str) else tuple(str(k).strip() for k in shortcut if str(k).strip())
+    if not keys:
+        return esc_title
+    badges = " ".join(
+        f'<span font_family="monospace" size="smaller" alpha="68%">[{html.escape(k, quote=False)}]</span>'
+        for k in keys
+    )
+    return f"{esc_title}  {badges}"
+
+
+def parse_shortcut_spec(spec: str) -> tuple[frozenset[str], str] | None:
+    """Parse a shortcut string like 'Ctrl+Shift+M' or 'Alt+1' into (mods, normalized_key)."""
+    parts = [p.strip() for p in str(spec or "").split("+") if p.strip()]
+    if not parts:
+        return None
+    mods: set[str] = set()
+    key = ""
+    for i, part in enumerate(parts):
+        low = part.lower()
+        if i < len(parts) - 1 and low in ("ctrl", "control", "alt", "shift", "super"):
+            mods.add("ctrl" if low == "control" else low)
+        else:
+            key = low
+    if not key:
+        return None
+    return (frozenset(mods), key)
 
 
 def resolve_page_id(name: str | None) -> str:
@@ -207,6 +268,14 @@ def run_app(argv: list[str]) -> int:
             self._pending: dict[tuple[str, str], tuple[int, object]] = {}
             self._bound_syncers: dict[tuple[str, str], object] = {}
             self._external_reload_hooks: list = []
+            self._system_hotkeys: dict[str, list[str]] = detect_hyprland_hotkeys()
+            self._global_shortcuts: dict[tuple[frozenset[str], str], object] = {}
+            self._page_shortcuts: dict[str, dict[tuple[frozenset[str], str], tuple[object, object]]] = {}
+            self._building_page: str | None = None
+            self._floated_once = False
+            self._mute_syncing = False
+            self._sys_mute_syncing = False
+            self._mic_mute_syncing = False
             self._saved_timer_id = 0
             self._config_reload_timer_id = 0
             self._css_provider = Gtk.CssProvider()
@@ -220,13 +289,25 @@ def run_app(argv: list[str]) -> int:
             self._watch_theme()
             self._register_actions()
             self._build_ui()
+            self._bind_keyboard_shortcuts()
             self._select_page(page)
             self._loading = False
             self._watch_config()
             self._refresh_server_statuses_async()
 
             bind_close_shortcuts(self, Gdk, Gtk)
+            self.connect("map", self._on_window_mapped)
             self.connect("close-request", self._on_close_request)
+
+        def _on_window_mapped(self, _win) -> None:
+            if self._floated_once:
+                return
+            self._floated_once = True
+            threading.Thread(
+                target=float_center_on_hyprland,
+                args=(self.fogg, "dev.fogg.Settings", *SETTINGS_DEFAULT_SIZE),
+                daemon=True,
+            ).start()
 
         # ----------------------------------------------------- actions --
 
@@ -235,10 +316,186 @@ def run_app(argv: list[str]) -> int:
                 ("setup", lambda *_: (self._flush_pending(), run_bg([FOGG_BIN, "setup"]))),
                 ("bug_report", lambda *_: run_bg([FOGG_BIN, "bug", "open"])),
                 ("reset_defaults", lambda *_: self._confirm_reset_defaults()),
+                ("refresh", lambda *_: (self._refresh_server_statuses_async(), self._toast("Refreshed status", timeout=2))),
+                ("mute_voice", lambda *_: self._toggle_voice_mute()),
+                ("mute_mic", lambda *_: self._toggle_mic_mute()),
+                ("mute_audio", lambda *_: self._toggle_system_audio_mute()),
             ):
                 act = Gio.SimpleAction.new(name, None)
                 act.connect("activate", cb)
                 self.add_action(act)
+            app = self.get_application()
+            if app is not None:
+                app.set_accels_for_action("win.setup", ["<Control><Shift>w"])
+                app.set_accels_for_action("win.bug_report", ["<Control><Shift>b"])
+                app.set_accels_for_action("win.reset_defaults", ["<Control><Shift>r"])
+                app.set_accels_for_action("win.refresh", ["<Control>r", "F5"])
+                app.set_accels_for_action("win.mute_voice", ["<Control>m"])
+                app.set_accels_for_action("win.mute_mic", ["<Control><Shift>m"])
+                app.set_accels_for_action("win.mute_audio", ["<Control><Shift>a"])
+
+        # --------------------------------------------------- shortcuts --
+
+        def _bind_shortcut(self, shortcut: str | tuple[str, ...] | list[str] | None, target, *, page_id: str | None = None, expander=None) -> None:
+            if not shortcut:
+                return
+            spec_str = shortcut if isinstance(shortcut, str) else (shortcut[0] if shortcut else "")
+            parsed = parse_shortcut_spec(spec_str)
+            if parsed is None:
+                return
+            pid = self._building_page if page_id is None else page_id
+            if not pid:
+                self._global_shortcuts[parsed] = target
+            else:
+                self._page_shortcuts.setdefault(pid, {})[parsed] = (target, expander)
+
+        def _activate_shortcut_target(self, target, expander=None) -> bool:
+            if expander is not None and hasattr(expander, "set_expanded"):
+                if not expander.get_expanded():
+                    expander.set_expanded(True)
+            if callable(target):
+                target()
+                return True
+            if target is None or not target.get_visible() or not target.get_sensitive():
+                return False
+            if isinstance(target, Adw.SwitchRow):
+                target.set_active(not target.get_active())
+                return True
+            if isinstance(target, Adw.ExpanderRow):
+                target.set_expanded(not target.get_expanded())
+                return True
+            if isinstance(target, Gtk.ToggleButton):
+                target.set_active(not target.get_active())
+                return True
+            if isinstance(target, Gtk.Button):
+                target.emit("clicked")
+                return True
+            if hasattr(target, "_entry"):
+                target._entry.grab_focus()
+                return True
+            if hasattr(target, "_dropdown"):
+                target._dropdown.grab_focus()
+                target._dropdown.activate()
+                return True
+            if hasattr(target, "_scale"):
+                target._scale.grab_focus()
+                return True
+            if isinstance(target, Adw.ComboRow):
+                target.grab_focus()
+                target.activate()
+                return True
+            target.grab_focus()
+            return True
+
+        def _bind_keyboard_shortcuts(self) -> None:
+            for idx, pid in enumerate(self._page_ids, start=1):
+                self._global_shortcuts[(frozenset({"ctrl"}), str(idx))] = (lambda p=pid: self._select_page(p))
+
+            shift_digits = {
+                "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
+                "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+                "exclam": "1", "at": "2", "numbersign": "3", "dollar": "4", "percent": "5",
+                "asciicircum": "6", "ampersand": "7", "asterisk": "8", "parenleft": "9", "parenright": "0",
+            }
+
+            def _on_key(_ctrl, keyval, _keycode, state) -> bool:
+                mods: set[str] = set()
+                if state & Gdk.ModifierType.CONTROL_MASK:
+                    mods.add("ctrl")
+                if state & Gdk.ModifierType.ALT_MASK:
+                    mods.add("alt")
+                if state & Gdk.ModifierType.SHIFT_MASK:
+                    mods.add("shift")
+                if state & Gdk.ModifierType.SUPER_MASK:
+                    mods.add("super")
+                if not mods:
+                    return False
+                raw_name = (Gdk.keyval_name(keyval) or "").strip()
+                if not raw_name:
+                    return False
+                key = shift_digits.get(raw_name, raw_name.lower())
+                sig = (frozenset(mods), key)
+                g_cb = self._global_shortcuts.get(sig)
+                if g_cb is not None:
+                    return self._activate_shortcut_target(g_cb)
+                cur_page = self._stack.get_visible_child_name() or ""
+                hit = self._page_shortcuts.get(cur_page, {}).get(sig)
+                if hit is not None:
+                    return self._activate_shortcut_target(hit[0], expander=hit[1])
+                return False
+
+            ctrl = Gtk.EventControllerKey()
+            ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            ctrl.connect("key-pressed", _on_key)
+            self.add_controller(ctrl)
+
+        # ------------------------------------------------ mute helpers --
+
+        def _sync_voice_mute_ui(self, voice_on: bool) -> None:
+            self._mute_syncing = True
+            try:
+                if hasattr(self, "_mute_btn"):
+                    muted = not bool(voice_on)
+                    if self._mute_btn.get_active() != muted:
+                        self._mute_btn.set_active(muted)
+                    self._mute_btn.set_icon_name("audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic")
+                    self._mute_btn.set_tooltip_text(
+                        "Unmute fogg voice (Ctrl+M)" if muted else "Mute fogg voice (Ctrl+M)"
+                    )
+                if hasattr(self, "_voice_switch_row") and self._voice_switch_row.get_active() != bool(voice_on):
+                    self._voice_switch_row.set_active(bool(voice_on))
+            finally:
+                self._mute_syncing = False
+
+        def _on_header_mute_toggled(self, btn) -> None:
+            if self._loading or self._mute_syncing:
+                return
+            voice_on = not btn.get_active()
+            self._save_now("voice", "enabled", voice_on)
+            self._sync_voice_mute_ui(voice_on)
+            if hasattr(self, "_voice_deps_cb"):
+                self._voice_deps_cb(voice_on)
+            self._toast("Voice unmuted" if voice_on else "Voice muted", timeout=2)
+
+        def _toggle_voice_mute(self) -> None:
+            voice_on = not bool(self.fogg.voice_enabled(self.cfg))
+            self._save_now("voice", "enabled", voice_on)
+            self._sync_voice_mute_ui(voice_on)
+            if hasattr(self, "_voice_deps_cb"):
+                self._voice_deps_cb(voice_on)
+            self._toast("Voice unmuted" if voice_on else "Voice muted", timeout=2)
+
+        def _toggle_system_audio_mute(self) -> None:
+            if hasattr(self, "_sys_mute_switch"):
+                self._sys_mute_switch.set_active(not self._sys_mute_switch.get_active())
+
+        def _toggle_mic_mute(self) -> None:
+            if hasattr(self, "_mic_mute_switch"):
+                self._mic_mute_switch.set_active(not self._mic_mute_switch.get_active())
+
+        def _on_sys_audio_mute_toggled(self, row, _p) -> None:
+            if self._loading or self._sys_mute_syncing:
+                return
+            want = bool(row.get_active())
+            row.set_subtitle("Audio muted" if want else "Audio output active")
+
+            def _worker():
+                self.fogg.set_system_audio_mute(want)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_mic_mute_toggled(self, row, _p) -> None:
+            if self._loading or self._mic_mute_syncing:
+                return
+            want = bool(row.get_active())
+            row.set_subtitle("Microphone muted" if want else "Microphone active")
+
+            def _worker():
+                self.fogg.set_mic_mute(want)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         # ----------------------------------------------------- theming --
 
@@ -399,15 +656,18 @@ def run_app(argv: list[str]) -> int:
 
         def _wrap_label(
             self, text: str = "", *, css_classes=(), xalign: float = 0.0,
-            hexpand: bool = False, valign=None, justify=None,
+            hexpand: bool = False, valign=None, justify=None, use_markup: bool = False,
         ) -> Gtk.Label:
             lbl = Gtk.Label(
-                label=text,
                 xalign=xalign,
                 wrap=True,
                 wrap_mode=Pango.WrapMode.WORD_CHAR,
                 hexpand=hexpand,
             )
+            if use_markup:
+                lbl.set_markup(text)
+            else:
+                lbl.set_text(text)
             if valign is not None:
                 lbl.set_valign(valign)
             if justify is not None:
@@ -483,12 +743,18 @@ def run_app(argv: list[str]) -> int:
                 row.set_factory(self._make_combo_selected_factory(xalign=1.0))
             return row
 
-        def _dropdown_row(self, title: str, subtitle: str, labels: list[str], selected_idx: int = 0) -> Adw.PreferencesRow:
+        def _dropdown_row(
+            self, title: str, subtitle: str, labels: list[str], selected_idx: int = 0,
+            *, shortcut=None, expander=None,
+        ) -> Adw.PreferencesRow:
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
                 getattr(box, f"set_margin_{side}")(px)
 
-            title_lbl = self._wrap_label(title, xalign=0.0, hexpand=True)
+            title_lbl = self._wrap_label(
+                format_title_with_shortcut(title, shortcut),
+                xalign=0.0, hexpand=True, use_markup=True,
+            )
             box.append(title_lbl)
 
             sub_lbl = self._wrap_label(subtitle or "", css_classes=("caption", "dim-label"), xalign=0.0, hexpand=True)
@@ -506,17 +772,21 @@ def run_app(argv: list[str]) -> int:
             row._dropdown = dd
             row._title_lbl = title_lbl
             row._sub_lbl = sub_lbl
+            self._bind_shortcut(shortcut, row, expander=expander)
             return row
 
         def _input_row(
             self, title: str, subtitle: str = "", placeholder: str = "", *,
-            prefix=None, suffix=None, password: bool = False,
+            prefix=None, suffix=None, password: bool = False, shortcut=None, expander=None,
         ) -> Adw.PreferencesRow:
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
                 getattr(box, f"set_margin_{side}")(px)
 
-            title_lbl = self._wrap_label(title, xalign=0.0, hexpand=True)
+            title_lbl = self._wrap_label(
+                format_title_with_shortcut(title, shortcut),
+                xalign=0.0, hexpand=True, use_markup=True,
+            )
             box.append(title_lbl)
 
             sub_lbl = None
@@ -542,17 +812,22 @@ def run_app(argv: list[str]) -> int:
             row._entry = entry
             row._title_lbl = title_lbl
             row._sub_lbl = sub_lbl
+            self._bind_shortcut(shortcut, row, expander=expander)
             return row
 
         def _status_action_row(
             self, title: str, subtitle: str, badge_label: Gtk.Label, buttons: list[Gtk.Button],
+            *, shortcut=None,
         ) -> Adw.PreferencesRow:
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
                 getattr(box, f"set_margin_{side}")(px)
 
             head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            title_lbl = self._wrap_label(title, xalign=0.0, hexpand=True)
+            title_lbl = self._wrap_label(
+                format_title_with_shortcut(title, shortcut),
+                xalign=0.0, hexpand=True, use_markup=True,
+            )
             head.append(title_lbl)
             head.append(badge_label)
             box.append(head)
@@ -569,10 +844,14 @@ def run_app(argv: list[str]) -> int:
             row._title_lbl = title_lbl
             row._sub_lbl = sub_lbl
             row._actions_box = actions
+            row._shortcut = shortcut
             return row
 
-        def _switch_row(self, title, subtitle, section, key, default, extra_cb=None, initial=None):
-            row = Adw.SwitchRow(title=title, subtitle=subtitle or "")
+        def _switch_row(self, title, subtitle, section, key, default, extra_cb=None, initial=None, shortcut=None, expander=None):
+            row = Adw.SwitchRow(
+                title=format_title_with_shortcut(title, shortcut),
+                subtitle=GLib.markup_escape_text(subtitle or ""),
+            )
             row.set_active(bool(self._get(section, key, default) if initial is None else initial))
 
             def _on_notify(r, _p):
@@ -583,10 +862,11 @@ def run_app(argv: list[str]) -> int:
 
             row.connect("notify::active", _on_notify)
             self._bound_syncers[(section, key)] = lambda v, r=row: r.set_active(bool(v)) if r.get_active() != bool(v) else None
+            self._bind_shortcut(shortcut, row, expander=expander)
             return row
 
         def _slider_row(self, title, subtitle, section, key, default, lo, hi, step, fmt,
-                        is_int=False, marks=None, pill_class="fogg-value-pill"):
+                        is_int=False, marks=None, pill_class="fogg-value-pill", shortcut=None, expander=None):
             val = max(lo, min(hi, float(self._get(section, key, default))))
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             for side, px in (("top", 8), ("bottom", 8), ("start", 14), ("end", 14)):
@@ -594,7 +874,10 @@ def run_app(argv: list[str]) -> int:
 
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
-            labels.append(self._wrap_label(title, xalign=0.0, hexpand=True))
+            labels.append(self._wrap_label(
+                format_title_with_shortcut(title, shortcut),
+                xalign=0.0, hexpand=True, use_markup=True,
+            ))
             if subtitle:
                 labels.append(self._wrap_label(subtitle, css_classes=("caption", "dim-label"), xalign=0.0, hexpand=True))
             top.append(labels)
@@ -631,12 +914,19 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[(section, key)] = _sync_slider
             box.append(scale)
             row = Adw.PreferencesRow(child=box, activatable=False)
+            row._scale = scale
+            self._bind_shortcut(shortcut, row, expander=expander)
             return row, scale, pill
 
-        def _spin_row(self, title, subtitle, section, key, default, lo, hi, step=1, digits=0):
+        def _spin_row(self, title, subtitle, section, key, default, lo, hi, step=1, digits=0, shortcut=None, expander=None):
             val = max(lo, min(hi, float(self._get(section, key, default))))
             adj = Gtk.Adjustment(value=val, lower=lo, upper=hi, step_increment=step, page_increment=step * 5)
-            row = Adw.SpinRow(title=title, subtitle=subtitle or "", adjustment=adj, digits=digits)
+            row = Adw.SpinRow(
+                title=format_title_with_shortcut(title, shortcut),
+                subtitle=GLib.markup_escape_text(subtitle or ""),
+                adjustment=adj,
+                digits=digits,
+            )
             disable_scroll_wheel(row, Gtk)
             row.connect("notify::value", lambda r, _p: self._save_debounced(
                 section, key, int(round(r.get_value())) if digits == 0 else round(r.get_value(), digits), delay_ms=200
@@ -650,10 +940,11 @@ def run_app(argv: list[str]) -> int:
                     r.set_value(nv)
 
             self._bound_syncers[(section, key)] = _sync_spin
+            self._bind_shortcut(shortcut, row, expander=expander)
             return row
 
-        def _entry_row(self, title, section, key, default="", as_list=False, subtitle="", placeholder=""):
-            row = self._input_row(title, subtitle=subtitle, placeholder=placeholder)
+        def _entry_row(self, title, section, key, default="", as_list=False, subtitle="", placeholder="", shortcut=None, expander=None):
+            row = self._input_row(title, subtitle=subtitle, placeholder=placeholder, shortcut=shortcut, expander=expander)
             entry = row._entry
             val = self._get(section, key, default)
             text = (", ".join(str(x) for x in val) if isinstance(val, (list, tuple)) else str(val or "")) if as_list else str(val if val is not None else default)
@@ -677,8 +968,8 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[(section, key)] = _sync_entry
             return row
 
-        def _cmd_entry_row(self, title: str, section: str, key: str, subtitle: str = "", placeholder: str = ""):
-            row = self._input_row(title, subtitle=subtitle, placeholder=placeholder)
+        def _cmd_entry_row(self, title: str, section: str, key: str, subtitle: str = "", placeholder: str = "", shortcut=None, expander=None):
+            row = self._input_row(title, subtitle=subtitle, placeholder=placeholder, shortcut=shortcut, expander=expander)
             entry = row._entry
             val = self._get(section, key, [])
             text = " ".join(shlex.quote(str(x)) for x in val if str(x).strip()) if isinstance(val, (list, tuple)) else str(val or "")
@@ -705,7 +996,7 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[(section, key)] = _sync_cmd
             return row
 
-        def _combo_row(self, title, subtitle, section, key, options, default):
+        def _combo_row(self, title, subtitle, section, key, options, default, shortcut=None, expander=None):
             cur = self._get(section, key, default)
             opts = list(options)
             match_idx = next((i for i, (_, v) in enumerate(opts) if v == cur or str(v).lower() == str(cur).lower()), -1)
@@ -714,7 +1005,7 @@ def run_app(argv: list[str]) -> int:
                 match_idx = len(opts) - 1
             labels = [lbl for lbl, _ in opts]
             if subtitle:
-                row = self._dropdown_row(title, subtitle, labels, selected_idx=match_idx)
+                row = self._dropdown_row(title, subtitle, labels, selected_idx=match_idx, shortcut=shortcut, expander=expander)
                 dd = row._dropdown
                 dd.connect("notify::selected", lambda d, _p: self._save_now(section, key, opts[d.get_selected()][1]) if 0 <= d.get_selected() < len(opts) else None)
 
@@ -726,7 +1017,7 @@ def run_app(argv: list[str]) -> int:
                 self._bound_syncers[(section, key)] = _sync_dd
                 return row
 
-            row = Adw.ComboRow(title=title)
+            row = Adw.ComboRow(title=format_title_with_shortcut(title, shortcut))
             self._configure_combo_row(row, use_subtitle=True)
             row.set_model(Gtk.StringList.new(labels))
             row.set_selected(match_idx)
@@ -738,44 +1029,62 @@ def run_app(argv: list[str]) -> int:
                     r.set_selected(idx)
 
             self._bound_syncers[(section, key)] = _sync_combo
+            self._bind_shortcut(shortcut, row, expander=expander)
             return row
 
-        def _service_row(self, title, subtitle, btn_label, unit, label):
-            row = Adw.ActionRow(title=title, subtitle=subtitle)
+        def _service_row(self, title, subtitle, btn_label, unit, label, shortcut=None, expander=None):
+            row = Adw.ActionRow(
+                title=format_title_with_shortcut(title, shortcut),
+                subtitle=GLib.markup_escape_text(subtitle),
+            )
             btn = Gtk.Button(label=btn_label, valign=Gtk.Align.CENTER)
             btn.add_css_class("flat")
             btn.connect("clicked", lambda _b: self._restart_service(unit, label))
             row.add_suffix(btn)
+            self._bind_shortcut(shortcut, btn, expander=expander)
             return row
 
-        def _expander_row(self, title: str, subtitle: str = "") -> Adw.ExpanderRow:
-            return Adw.ExpanderRow(title=title, subtitle=subtitle, expanded=False)
+        def _expander_row(self, title: str, subtitle: str = "", *, shortcut=None, already_escaped: bool = False) -> Adw.ExpanderRow:
+            row = Adw.ExpanderRow(
+                title=format_title_with_shortcut(title, shortcut, already_escaped=already_escaped),
+                subtitle=GLib.markup_escape_text(subtitle) if subtitle else "",
+                expanded=False,
+            )
+            self._bind_shortcut(shortcut, row)
+            return row
 
         def _add_rows(self, container, specs):
-            add = container.add_row if isinstance(container, Adw.ExpanderRow) else container.add
+            is_exp = isinstance(container, Adw.ExpanderRow)
+            add = container.add_row if is_exp else container.add
+            exp = container if is_exp else None
             for spec in specs:
-                kind = spec[0]
+                if isinstance(spec[-1], dict):
+                    kind, args, kw = spec[0], spec[1:-1], dict(spec[-1])
+                else:
+                    kind, args, kw = spec[0], spec[1:], {}
+                if exp is not None and "expander" not in kw:
+                    kw["expander"] = exp
                 if kind == "switch":
-                    add(self._switch_row(*spec[1:]))
+                    add(self._switch_row(*args, **kw))
                 elif kind == "spin":
-                    add(self._spin_row(*spec[1:]))
+                    add(self._spin_row(*args, **kw))
                 elif kind == "entry":
-                    add(self._entry_row(*spec[1:]))
+                    add(self._entry_row(*args, **kw))
                 elif kind == "cmd":
-                    add(self._cmd_entry_row(*spec[1:]))
+                    add(self._cmd_entry_row(*args, **kw))
                 elif kind == "combo":
-                    add(self._combo_row(*spec[1:]))
+                    add(self._combo_row(*args, **kw))
                 elif kind == "slider":
-                    row, _, _ = self._slider_row(*spec[1:])
+                    row, _, _ = self._slider_row(*args, **kw)
                     add(row)
 
         # --------------------------------------------------- main layout --
 
         def _build_ui(self) -> None:
             self._split = Adw.NavigationSplitView(
-                min_sidebar_width=170,
-                max_sidebar_width=230,
-                sidebar_width_fraction=0.25,
+                min_sidebar_width=175,
+                max_sidebar_width=245,
+                sidebar_width_fraction=0.26,
             )
 
             sidebar_toolbar = Adw.ToolbarView()
@@ -814,11 +1123,19 @@ def run_app(argv: list[str]) -> int:
                 icon.set_pixel_size(16)
                 icon.set_valign(Gtk.Align.CENTER)
                 row_box.append(icon)
-                row_box.append(self._wrap_label(title, xalign=0.0, hexpand=True))
+                nav_sc = PAGE_SHORTCUTS.get(pid)
+                row_box.append(self._wrap_label(
+                    format_title_with_shortcut(title, nav_sc),
+                    xalign=0.0, hexpand=True, use_markup=True,
+                ))
                 lrow = Gtk.ListBoxRow(child=row_box)
                 lrow.page_id = pid
                 self._nav_list.append(lrow)
-                self._stack.add_named(builder(), pid)
+                self._building_page = pid
+                try:
+                    self._stack.add_named(builder(), pid)
+                finally:
+                    self._building_page = None
 
             self._nav_list.connect("row-selected", self._on_nav_selected)
             self._nav_list.connect("row-activated", self._on_nav_activated)
@@ -838,6 +1155,7 @@ def run_app(argv: list[str]) -> int:
 
             menu = Gio.Menu()
             sec_tools = Gio.Menu()
+            sec_tools.append("Refresh Status", "win.refresh")
             sec_tools.append("Setup Wizard…", "win.setup")
             sec_tools.append("Report Bug…", "win.bug_report")
             menu.append_section(None, sec_tools)
@@ -847,6 +1165,16 @@ def run_app(argv: list[str]) -> int:
 
             menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="More options")
             header.pack_end(menu_btn)
+
+            voice_on = bool(self.fogg.voice_enabled(self.cfg))
+            self._mute_btn = Gtk.ToggleButton(
+                icon_name="audio-volume-high-symbolic" if voice_on else "audio-volume-muted-symbolic",
+                active=not voice_on,
+                tooltip_text="Mute fogg voice (Ctrl+M)" if voice_on else "Unmute fogg voice (Ctrl+M)",
+            )
+            self._mute_btn.add_css_class("flat")
+            self._mute_btn.connect("toggled", self._on_header_mute_toggled)
+            header.pack_end(self._mute_btn)
 
             self._saved_badge_full = "Saved ✓"
             self._saved_label = Gtk.Label(label="Saved ✓", visible=False)
@@ -1022,10 +1350,27 @@ def run_app(argv: list[str]) -> int:
                 [("App & Player Sliders", "visible"), ("System Audio Mixer (PipeWire)", "backend")],
                 "visible",
             )
+            followup_duck_row = self._switch_row(
+                "Keep Ducked for Follow-Ups", "Keep music softly lowered during active Q&A follow-up windows",
+                "audio", "followup_duck", True,
+            )
+            duck_fade_row, _, _ = self._slider_row(
+                "Duck Fade-Down", "Smooth volume ramp when you start talking (0 = instant)",
+                "audio", "duck_fade_ms", 160, 0, 600, 20, lambda v: f"{int(v)} ms" if int(v) > 0 else "Instant",
+                True, [(0, "0"), (160, "160 ms"), (300, "300"), (600, "600 ms")],
+            )
+            restore_fade_row, _, _ = self._slider_row(
+                "Restore Fade-Up", "Gentle volume ramp back to normal after replying",
+                "audio", "restore_fade_ms", 500, 0, 1500, 50, lambda v: f"{int(v)} ms" if int(v) > 0 else "Instant",
+                True, [(0, "0"), (500, "500 ms"), (1000, "1.0 s"), (1500, "1.5 s")],
+            )
 
             def _sync_duck_deps(on: bool):
                 duck_lvl_row.set_visible(bool(on))
                 duck_mode_row.set_visible(bool(on))
+                followup_duck_row.set_visible(bool(on))
+                duck_fade_row.set_visible(bool(on))
+                restore_fade_row.set_visible(bool(on))
 
             g_audio.add(self._switch_row(
                 "Lower Volume of Other Audio", "Quiet other apps while talking and restore afterwards",
@@ -1033,6 +1378,9 @@ def run_app(argv: list[str]) -> int:
             ))
             g_audio.add(duck_lvl_row)
             g_audio.add(duck_mode_row)
+            g_audio.add(followup_duck_row)
+            g_audio.add(duck_fade_row)
+            g_audio.add(restore_fade_row)
             _sync_duck_deps(duck_on)
 
             cues_on = bool(self._get("sounds", "enabled", True))
@@ -1147,6 +1495,12 @@ def run_app(argv: list[str]) -> int:
             self._wake_switch.connect("notify::active", self._on_wake_toggled)
             g_wake.add(self._wake_switch)
             self._add_rows(g_wake, [
+                ("combo", "Wake Word Engine", "80ms streaming KWS ducks music instantly when trained", "wake", "engine", [
+                    ("Auto (80ms KWS + Whisper)", "auto"),
+                    ("Fast 80ms KWS", "kws"),
+                    ("Whisper Polling Only", "whisper"),
+                ], "auto"),
+                ("switch", "Local Silero VAD", "Filter music/percussion locally before running Whisper", "wake", "local_vad", True),
                 ("combo", "Voice Barge-In", "Speak over fogg to interrupt", "wake", "barge_in", [
                     ("Auto (echo-cancelled mic)", "auto"),
                     ("Always On (headphones)", True),
@@ -1155,6 +1509,52 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Follow-Up Window (s)", "Keep listening after replies (0 = off)", "wake", "converse_s", 10, 0, 600, 5),
             ])
             page.add(g_wake)
+
+            g_mic = Adw.PreferencesGroup(title="Microphone &amp; Background Music Isolation")
+            aec_st = self.fogg.aec_status()
+            aec_sub = (
+                "Stereo FL+FR speaker reference active"
+                if (aec_st["aec_active"] and aec_st["stereo_ref"])
+                else ("Active (mono reference — click Repair for stereo)" if aec_st["aec_active"] else "Inactive")
+            )
+            aec_row = Adw.ActionRow(title="PipeWire Echo Cancellation", subtitle=aec_sub)
+            aec_btn = Gtk.Button(label="Repair / Apply Stereo AEC", valign=Gtk.Align.CENTER)
+            aec_btn.add_css_class("flat")
+            aec_btn.connect("clicked", lambda _b: self._run_audio_action(["audio", "aec", "repair"], "Applied stereo PipeWire AEC"))
+            aec_row.add_suffix(aec_btn)
+            g_mic.add(aec_row)
+
+            denoise_on = bool(self._get("audio", "denoise", False))
+            denoise_att_row, _, _ = self._slider_row(
+                "DeepFilterNet Attenuation", "Max background noise reduction (dB)",
+                "audio", "denoise_attenuation_db", 60.0, 10.0, 100.0, 5.0, lambda v: f"{int(round(float(v)))} dB",
+                True, [(20, "20 dB"), (60, "60 dB"), (100, "100 dB")],
+            )
+            denoise_att_row.set_visible(denoise_on)
+
+            def _on_denoise_switch(on: bool):
+                denoise_att_row.set_visible(bool(on))
+                self._run_audio_action(
+                    ["audio", "denoise", "on" if on else "off"],
+                    "Enabled post-AEC DeepFilterNet" if on else "Disabled DeepFilterNet",
+                )
+
+            g_mic.add(self._switch_row(
+                "Post-AEC DeepFilterNet Denoiser", "Neural noise suppression chained after echo cancellation",
+                "audio", "denoise", False, extra_cb=_on_denoise_switch, initial=denoise_on,
+            ))
+            g_mic.add(denoise_att_row)
+
+            vp_row = self._switch_row(
+                "Voiceprint Speaker Filter", "Ignore background vocals, podcasts, and TV during follow-ups",
+                "wake", "voiceprint", False,
+            )
+            enroll_btn = Gtk.Button(label="Enroll Voice", valign=Gtk.Align.CENTER)
+            enroll_btn.add_css_class("flat")
+            enroll_btn.connect("clicked", lambda _b: self._run_audio_action(["audio", "voiceprint", "enroll"], "Voiceprint enrolled"))
+            vp_row.add_suffix(enroll_btn)
+            g_mic.add(vp_row)
+            page.add(g_mic)
 
             g_speech = Adw.PreferencesGroup(title="Subtitles &amp; Vocabulary")
             g_speech.add(self._switch_row(
@@ -1219,7 +1619,7 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Max Displayed Characters", "", "subtitles", "max_chars", 280, 60, 800, 20),
                 ("entry", "Language", "subtitles", "language", "en"),
                 ("entry", "Spelling Hint", "subtitles", "hint", "Fogg."),
-                ("entry", "Microphone Device", "subtitles", "device", "@DEFAULT_SOURCE@"),
+                ("entry", "Microphone Device", "subtitles", "device", "auto"),
                 ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin"),
                 ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference"),
                 ("entry", "Secondary STT URL", "subtitles", "lt_url", "", False, "Optional"),
@@ -1302,6 +1702,23 @@ def run_app(argv: list[str]) -> int:
             def _worker():
                 subprocess.run([FOGG_BIN, "wake", "on" if want_on else "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _run_audio_action(self, args: list[str], ok_msg: str) -> None:
+            if self._loading:
+                return
+            self._toast("Working…")
+
+            def _worker():
+                r = subprocess.run([FOGG_BIN, *args], capture_output=True, text=True)
+                if r.returncode == 0:
+                    msg = (r.stdout or "").strip() or ok_msg
+                    GLib.idle_add(self._toast, msg)
+                    GLib.idle_add(self._refresh_server_statuses_async)
+                else:
+                    err = (r.stderr or r.stdout or "Action failed").strip()
+                    GLib.idle_add(self._flash_saved, err, True)
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -1636,6 +2053,52 @@ def run_app(argv: list[str]) -> int:
             ])
             page.add(g_main)
 
+            g_keys = Adw.PreferencesGroup(title="Activation Button")
+            ks = self.fogg.keys_settings(self.cfg)
+            ap_row = self._combo_row(
+                "Press While Active",
+                "What pressing the activation button does while fogg is listening, thinking, or speaking",
+                "keys", "active_press",
+                [
+                    ("Deactivate fogg (Toggle off)", "deactivate"),
+                    ("Finish / Interrupt & Listen", "interrupt"),
+                ],
+                ks["active_press"],
+            )
+            dt_opts = [
+                ("Mute / Unmute Spoken Voice", "mute_voice"),
+                ("Run Custom Command", "command"),
+                ("Disabled", "off"),
+            ]
+            dt_row = self._combo_row(
+                "Double-Tap Action",
+                "Two quick taps on the activation button",
+                "keys", "double_tap_action",
+                dt_opts,
+                ks["double_tap_action"],
+            )
+            dt_cmd_row = self._cmd_entry_row(
+                "Custom Double-Tap Command",
+                "keys", "double_tap",
+                subtitle="Command run when Double-Tap Action is set to Custom Command",
+                placeholder="e.g. ~/.local/bin/voxtype-lang toggle",
+            )
+            dt_cmd_row.set_visible(ks["double_tap_action"] == "command")
+
+            def _sync_dt_cmd_vis(dd, _p=None):
+                idx = dd.get_selected()
+                dt_cmd_row.set_visible(0 <= idx < len(dt_opts) and dt_opts[idx][1] == "command")
+
+            dt_row._dropdown.connect("notify::selected", _sync_dt_cmd_vis)
+            g_keys.add(ap_row)
+            g_keys.add(dt_row)
+            g_keys.add(dt_cmd_row)
+            self._add_rows(g_keys, [
+                ("spin", "Double-Tap Window (ms)", "Max gap between two taps", "keys", "double_ms", 400, 100, 1500, 25),
+                ("spin", "Tap-to-Latch Threshold (ms)", "Shorter presses tap; longer holds push-to-talk", "keys", "tap_ms", 250, 50, 1000, 25),
+            ])
+            page.add(g_keys)
+
             g_more = Adw.PreferencesGroup()
             defaults = ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
             cur = (list(self._get("overlay", "colors", defaults)) + defaults)[:4]
@@ -1662,15 +2125,13 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[("overlay", "colors")] = self._sync_colors
             g_more.add(exp_colors)
 
-            exp_adv = self._expander_row("Timing, Rendering &amp; Keys", "Position, reactivity, CPU mode, and tap timings")
+            exp_adv = self._expander_row("Timing &amp; Rendering", "Position, reactivity, CPU mode, and typing delay")
             self._add_rows(exp_adv, [
                 ("slider", "Bottom Margin", "", "overlay", "bottom", 56, 0, 240, 4, lambda v: f"{int(v)} px", True),
                 ("slider", "Voice Reactivity", "", "overlay", "sensitivity", 1.0, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f}x"),
                 ("spin", "Result Hold Duration (ms)", "", "overlay", "done_ms", 1300, 300, 10000, 100),
                 ("spin", "Reading Time per Char (ms)", "", "overlay", "answer_ms_per_char", 55, 10, 200, 5),
                 ("switch", "Software Rendering (CPU)", "Restart overlay after changing", "overlay", "software", False),
-                ("spin", "Tap-to-Latch Threshold (ms)", "Shorter presses stay latched", "keys", "tap_ms", 250, 50, 1000, 25),
-                ("spin", "Double-Tap Window (ms)", "", "keys", "double_ms", 400, 100, 1500, 25),
                 ("spin", "Typing Character Delay (ms)", "", "typing", "delay_ms", 1, 0, 50, 1),
             ])
             g_more.add(exp_adv)

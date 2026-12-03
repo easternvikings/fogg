@@ -1770,6 +1770,62 @@ _SETTINGS_PAGE_ALIASES = {
 }
 
 
+def mic_is_muted():
+    """Return True if PipeWire's default microphone source is muted."""
+    try:
+        out = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout or ""
+        return "MUTED" in out
+    except Exception:
+        return False
+
+
+def set_mic_mute(muted):
+    """Mute or unmute the default microphone via PipeWire + keyboard LED + Omarchy OSD."""
+    muting = bool(muted)
+    try:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if muting else "0"], timeout=2, check=False)
+        if shutil.which("omarchy-brightness-keyboard-mute"):
+            subprocess.run(["omarchy-brightness-keyboard-mute", "on" if muting else "off"], timeout=2, check=False)
+        _notify_system_ui(
+            icon="microphone-muted" if muting else "microphone",
+            message="Mic muted" if muting else "Mic on",
+            refresh_indicators=True,
+        )
+    except Exception:
+        pass
+    return mic_is_muted()
+
+
+def system_audio_muted():
+    """Return True if PipeWire's default audio output sink is muted."""
+    try:
+        out = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout or ""
+        return "MUTED" in out
+    except Exception:
+        return False
+
+
+def set_system_audio_mute(muted):
+    """Mute or unmute the default system audio output via PipeWire + Omarchy OSD."""
+    muting = bool(muted)
+    try:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muting else "0"], timeout=2, check=False)
+        _notify_system_ui(
+            icon="volume-muted" if muting else "volume-medium",
+            message="Audio muted" if muting else "Audio unmuted",
+            refresh_indicators=True,
+        )
+    except Exception:
+        pass
+    return system_audio_muted()
+
+
 def device_run(cfg, control, action="", target="", dry=False, window=None):
     """Execute a native Omarchy hardware, focus, or live UI panel control."""
     import re, shutil, subprocess

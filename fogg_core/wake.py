@@ -104,7 +104,7 @@ def _barge_in_active(cfg, device):
         return raw
     s = str(raw).strip().lower()
     if s in ("", "auto"):
-        return device == AEC_SOURCE
+        return device in (AEC_SOURCE, DENOISE_SOURCE)
     return s in ("true", "1", "yes", "on")
 
 
@@ -133,20 +133,29 @@ def wake_settings(cfg):
     else:
         device = w.get("device", "auto")
         if device == "auto":
-            device = aec_device()
+            device = best_mic_device(cfg)
         source = ["parec", f"--device={device}", f"--rate={RATE}",
                   "--channels=1", "--format=s16le", "--raw",
                   "--latency-msec=30", "--client-name=fogg"]
     words = w.get("words", ["fogg", "fog"])
     base_hint = str(w.get("hint") or "").strip() or default_wake_hint(words)
     hint = build_stt_hint(cfg, base_hint)
-    default_min_level = 0.0003 if device == AEC_SOURCE else 0.001
+    default_min_level = 0.0003 if device in (AEC_SOURCE, DENOISE_SOURCE) else 0.001
+    engine = str(w.get("engine", "auto") or "auto").strip().lower()
+    if engine not in ("auto", "kws", "whisper"):
+        engine = "auto"
     return {
         "words": words,
         "language": w.get("language", "en"),
         "hint": hint,
         "url": str(w.get("url") or "").strip(),
         "reuse_stt": bool(w.get("reuse_stt", True)),
+        "engine": engine,
+        "kws_threshold": float(w.get("kws_threshold", 0.55)),
+        "local_vad": bool(w.get("local_vad", True)),
+        "local_vad_threshold": float(w.get("local_vad_threshold", 0.35)),
+        "voiceprint": bool(w.get("voiceprint", False)),
+        "voiceprint_threshold": float(w.get("voiceprint_threshold", 0.42)),
         "model": model,
         "vad_model": os.path.expanduser(w.get("vad_model", os.path.join(models, "ggml-silero-vad.bin"))),
         "vad_threshold": float(w.get("vad_threshold", 0.35)),
@@ -184,10 +193,44 @@ def wake_pattern(words):
     return re.compile(r"[\W_]*(?:(?:hey|hi|ok|okay|yo|um|uh)[\W_]+)?(?:" + alts + r")(?![^\W_]|[-'’][^\W_])[\W_]*", re.I)
 
 
-def split_wake(text, pattern):
-    """(was the wake word said first, what was said after it)."""
-    m = pattern.match(text)
-    return (True, text[m.end():].strip()) if m else (False, text.strip())
+def split_wake(text, pattern, allow_mid=False):
+    """(was the wake word said, what was said after it).
+
+    When `allow_mid=True`, also recognizes the wake word after leading ambient
+    noise/hallucinations, sentence boundaries (e.g. 'www.fema.gov. Fogg, pause'),
+    or an explicit greeting ('... hey fogg, ...') while still rejecting casual
+    prose mentions like 'I walked through the fog today'.
+    """
+    import re
+    s = (text or "").strip()
+    m = pattern.match(s)
+    if m:
+        return (True, s[m.end():].strip())
+    if not allow_mid or not s:
+        return (False, s)
+    # 1. Clause-boundary split (after ., !, ?, …, ;, —, or newline)
+    for part_m in re.finditer(r"[.!?…;—–\n]+\s*", s):
+        tail = s[part_m.end():].lstrip()
+        m2 = pattern.match(tail)
+        if m2:
+            return (True, tail[m2.end():].strip())
+    # 2. Strip leading URL/hallucination token before wake word (e.g. "www.fema.gov Fogg pause")
+    toks = s.split(None, 3)
+    for k in range(1, min(len(toks), 4)):
+        prefix = " ".join(toks[:k])
+        rest_cand = s[len(prefix):].lstrip()
+        if is_whisper_hallucination(prefix):
+            m3 = pattern.match(rest_cand)
+            if m3:
+                return (True, rest_cand[m3.end():].strip())
+    # 3. Explicit greeting + wake word anywhere mid-utterance ("... hey fogg, turn it down")
+    greet_m = re.search(r"(?:^|[\s,.;:!?—–-]+)((?:hey|hi|ok|okay|yo)[\W_]+.*)$", s, re.I)
+    if greet_m:
+        cand = greet_m.group(1)
+        m4 = pattern.match(cand)
+        if m4:
+            return (True, cand[m4.end():].strip())
+    return (False, s)
 
 
 def frame_levels(frame, last):
@@ -439,7 +482,7 @@ class Spark:
 FOLLOWUP_ANSWER_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
     "harness", "model", "followup_window", "caption_bubble", "tray_icon", "barge_in",
-    "media_check", "audio_duck", "music_player", "bug_report",
+    "activation_key", "media_check", "audio_duck", "audio_enhance", "music_player", "bug_report",
 )
 # Conversational, Q&A, and fogg-setting replies (never start external media playback):
 # keep the follow-up listening window open even while background audio/music is playing.
@@ -448,7 +491,8 @@ FOLLOWUP_ANSWER_ACTIONS = (
 FOLLOWUP_CONVERSATIONAL_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
     "notes", "timer", "watch", "model",
-    "followup_window", "caption_bubble", "tray_icon", "barge_in", "media_check", "audio_duck", "music_player", "bug_report",
+    "followup_window", "caption_bubble", "tray_icon", "barge_in", "activation_key",
+    "media_check", "audio_duck", "audio_enhance", "music_player", "bug_report",
 )
 
 
@@ -926,6 +970,7 @@ def cmd_listen(cfg, argv):
 
     signal.signal(signal.SIGTERM, stop)
     server = source = None
+    ml = None
     spark = Spark()
     state = {"brain": None, "cfg": cfg}
 
@@ -1029,6 +1074,8 @@ def cmd_listen(cfg, argv):
         if not dry:
             cue(state["cfg"], "awake")
             audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+            nonlocal audio_held_wake
+            audio_held_wake = True
         get_ready()
 
     def get_ready():
@@ -1149,10 +1196,22 @@ def cmd_listen(cfg, argv):
                     return
 
         threading.Thread(target=read_microphone, daemon=True).start()
-        say(f"listening for {', '.join(w['words'])} on {w['device']} via {backend_desc}")
+        ml = AudioMLClient(cfg)
+        ml_on = ml.start()
+        ml_desc = ""
+        if ml_on:
+            parts = []
+            if ml.vad_ready:
+                parts.append("Silero-VAD")
+            if ml.kws_ready and w["engine"] in ("auto", "kws"):
+                parts.append("KWS-80ms")
+            if ml.voiceprint_ready and w["voiceprint"]:
+                parts.append("voiceprint")
+            if parts:
+                ml_desc = f" + ML[{', '.join(parts)}]"
+        say(f"listening for {', '.join(w['words'])} on {w['device']} via {backend_desc}{ml_desc}")
 
         # idle: silence.  heard: someone is speaking, not yet known to whom.
-        # passing: speech that is not for fogg; wait for it to end.
         # awake: what is being said is for fogg.
         # turn: it was handed to the model; fogg decides, acts or answers.
         # follow: the wake word was said alone, fogg has just answered, or it
@@ -1165,6 +1224,8 @@ def cmd_listen(cfg, argv):
         prev_follow = (0, 0.0, False, "Listening", False, False, "", "", "")
         floor, key_has_it, last, peak, relight_at, soft_noted = w["min_level"], False, 0, 0.0, 0, 0
         loud_since_check, checked_quiet = False, False
+        halluc_streak, woke_by_kws, audio_held_wake = 0, False, False
+        vad_prob, kws_hits, last_kws_at = None, 0, -100
         recent = collections.deque(maxlen=5)
         lead = collections.deque(maxlen=12)   # 0.36 s kept from before speech is noticed
         soft = collections.deque(maxlen=33)   # the last second: was there sound just under the bar?
@@ -1211,10 +1272,26 @@ def cmd_listen(cfg, argv):
                 w["pause_s"] = float(wc["pause_s"])
             if "unfinished_s" in wc:
                 w["unfinished_s"] = float(wc["unfinished_s"])
+            if "engine" in wc:
+                eng = str(wc["engine"] or "auto").strip().lower()
+                if eng in ("auto", "kws", "whisper"):
+                    w["engine"] = eng
+            if "kws_threshold" in wc:
+                w["kws_threshold"] = float(wc["kws_threshold"])
+            if "local_vad" in wc:
+                w["local_vad"] = bool(wc["local_vad"])
+            if "local_vad_threshold" in wc:
+                w["local_vad_threshold"] = float(wc["local_vad_threshold"])
+            if "voiceprint" in wc:
+                w["voiceprint"] = bool(wc["voiceprint"])
+            if "voiceprint_threshold" in wc:
+                w["voiceprint_threshold"] = float(wc["voiceprint_threshold"])
             if reloaded:
                 voice_echo_floor = 0.0
                 base_h = str(wc.get("hint") or "").strip() or default_wake_hint(w["words"])
                 w["hint"] = build_stt_hint(state["cfg"], base_h)
+                if ml is not None and ml.proc is not None:
+                    ml._call({"op": "reload"})
 
         remove("stay")
         remove("followup")
@@ -1249,7 +1326,7 @@ def cmd_listen(cfg, argv):
 
         def reset():
             nonlocal phase, seg, quiet, checked_at, follow_left, peak, hold_s, looked
-            nonlocal loud_since_check, checked_quiet
+            nonlocal loud_since_check, checked_quiet, halluc_streak, woke_by_kws, audio_held_wake, kws_hits
             nonlocal follow_total_s, follow_window, follow_label, had_partial, prev_follow
             nonlocal follow_confirm, follow_expect_reply, consecutive_ignores, media_playing
             nonlocal follow_text, follow_kind, follow_heard
@@ -1260,6 +1337,7 @@ def cmd_listen(cfg, argv):
             prev_follow = (0, 0.0, False, "Listening", False, False, "", "", "")
             hold_s, looked = w["pause_s"], None
             loud_since_check, checked_quiet = False, False
+            halluc_streak, woke_by_kws, kws_hits = 0, False, 0
             remove("followup")
             remove("awake")
             clear_partial()
@@ -1267,6 +1345,7 @@ def cmd_listen(cfg, argv):
             lead.clear()
             if not dry and not staying():
                 audio_release(state["cfg"], "fogg-wake")
+                audio_held_wake = False
 
         def staying():
             return os.path.exists(path("stay"))
@@ -1289,7 +1368,7 @@ def cmd_listen(cfg, argv):
         def wait_for_more(seconds, keep_audio=False, is_followup=False, total_s=0.0, label="Listening",
                           confirm=False, expect_reply=False, text="", kind="", heard=""):
             """Whatever is said in the next `seconds` is for fogg."""
-            nonlocal phase, seg, quiet, follow_left, hold_s, looked
+            nonlocal phase, seg, quiet, follow_left, hold_s, looked, halluc_streak, woke_by_kws, audio_held_wake
             nonlocal follow_total_s, follow_window, follow_label, had_partial, follow_confirm, follow_expect_reply
             nonlocal follow_text, follow_kind, follow_heard
             phase, seg, quiet, follow_left = "follow", bytearray(), 0, max(1, int(seconds / FRAME_S))
@@ -1303,6 +1382,7 @@ def cmd_listen(cfg, argv):
             follow_heard = str(heard or "") if follow_window else ""
             had_partial = False
             hold_s, looked = w["pause_s"], None
+            halluc_streak, woke_by_kws = 0, False
             remove("awake")
             if follow_window and not staying():
                 write("followup", f"{follow_total_s:.2f}")
@@ -1313,13 +1393,18 @@ def cmd_listen(cfg, argv):
             lead.clear()
             if not dry:
                 if keep_audio:
-                    audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                    if not audio_held_wake:
+                        audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                        audio_held_wake = True
                 else:
                     audio_release(state["cfg"], "fogg-wake")
+                    audio_held_wake = False
 
         def shown_for():
             """How long the result of an action stays on screen, in frames."""
             return int(state["cfg"].get("overlay", {}).get("done_ms", 1300) / 1000 / FRAME_S) + 3
+
+        last_cancel_at = read_ms("cancel_at")
 
         while True:
             frame = frames.get()
@@ -1329,6 +1414,31 @@ def cmd_listen(cfg, argv):
             if n % 15 == 0:
                 sync_live_wake()
             if n % 2 == 0:
+                cancel_ts = read_ms("cancel_at")
+                if cancel_ts > last_cancel_at:
+                    last_cancel_at = cancel_ts
+                    if turn is not None:
+                        if not take_back(turn):
+                            with turn["lock"]:
+                                turn["interrupted"] = True
+                            _request_interrupt(turn.get("session", ""))
+                        turn = None
+                        act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
+                    if phase != "idle" or voice or staying() or relight_at:
+                        note("deactivated by activation button")
+                        remove("stay")
+                        remove("followup")
+                        remove("followup_handoff.json")
+                        remove("awake")
+                        voice, voice_kind, hushed, false_stops = "", "", False, 0
+                        over_check_s, hush_frames, loud_after_pause, voice_frames = w["check_s"], 0, 0, 0
+                        barge_trigger_peak = 0.0
+                        over.clear()
+                        over_levels.clear()
+                        let_go()
+                        reset()
+                    relight_at = 0
+                    continue
                 # A voice fogg is playing is not the user speaking. (Once told
                 # to stop, it is as good as over.)
                 sp_pid, sp_kind, _ = _speaking_info()
@@ -1530,6 +1640,11 @@ def cmd_listen(cfg, argv):
                     for_fogg = bool(text) and not is_echo \
                         and (woke or not is_noise_transcript(rest_over, followup=True)) \
                         and (woke or is_own_answer or staying())
+                    if for_fogg and not woke and w["voiceprint"] and ml is not None and ml.voiceprint_ready:
+                        vp = ml.verify_speaker(bytes(seg_over), threshold=w["voiceprint_threshold"])
+                        if vp.get("enrolled") and not vp.get("match"):
+                            note(f"voiceprint rejected non-user barge-in (score {vp.get('score')} < {w['voiceprint_threshold']})")
+                            for_fogg = False
                     if not for_fogg and not paused_enough and quiet_over < 4 and seg_s < 1.35 and not is_echo:
                         # Still actively speaking (e.g. opened with "So..." / "Um..."):
                         # wait one more slice before resuming fogg's voice.
@@ -1556,6 +1671,7 @@ def cmd_listen(cfg, argv):
                         hold_s, looked = w["pause_s"], (text if quiet_over else None)
                         if not dry:
                             audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                            audio_held_wake = True
                         spark.send({"state": "listening", "style": style_of(state["cfg"])})
                         initial_over = rest_over if woke else text
                         if initial_over and subtitles_enabled(state["cfg"]) \
@@ -1641,9 +1757,15 @@ def cmd_listen(cfg, argv):
                     is_confirm = bool(res.get("confirm"))
                     expect_reply = bool(res.get("expect_reply"))
                     will_resume = (not dry) and (not is_confirm) and audio_will_resume_mpris(state["cfg"])
-                    if not dry and not is_confirm:
-                        audio_release(state["cfg"], "fogg-wake")
                     media_playing = (not dry) and (not is_confirm) and (will_resume or other_audio_playing(state["cfg"]))
+                    keep_for_followup = bool(
+                        is_confirm
+                        or (window_s > 0 and expect_reply and media_playing
+                            and audio_settings(state["cfg"])["followup_duck"] and not will_resume)
+                    )
+                    if not dry and not keep_for_followup:
+                        audio_release(state["cfg"], "fogg-wake")
+                        audio_held_wake = False
                     if window_s > 0 and (stay or is_confirm or expect_reply or not media_playing):
                         o = state["cfg"].get("overlay", {})
                         heard_text_line = (done["event"].get("heard")
@@ -1660,7 +1782,7 @@ def cmd_listen(cfg, argv):
                             confirm=is_confirm,
                             bug_id=str(res.get("bug_id") or ""),
                         ))
-                        wait_for_more(window_s, keep_audio=is_confirm, is_followup=True,
+                        wait_for_more(window_s, keep_audio=keep_for_followup, is_followup=True,
                                       total_s=window_s, label=f_label, confirm=is_confirm,
                                       expect_reply=expect_reply,
                                       text=res["text"], kind=res["kind"], heard=heard_text_line)
@@ -1762,10 +1884,45 @@ def cmd_listen(cfg, argv):
 
             if phase in ("idle", "follow"):
                 lead.append(frame)
-                if not loud:
+                ml_vad = None
+                ml_kws = None
+                if ml is not None and (ml.vad_ready or ml.kws_ready):
+                    want_v = bool(w["local_vad"] and ml.vad_ready)
+                    want_k = bool(phase == "idle" and ml.kws_ready and w["engine"] in ("auto", "kws"))
+                    if want_v or want_k:
+                        ml_vad, ml_kws = ml.process_frame(frame, want_vad=want_v, want_kws=want_k)
+                # Fast 80ms streaming KWS wake-to-duck (bypasses 400-700ms Whisper polling lag).
+                if ml_kws is not None and phase == "idle" and (n - last_kws_at) > 50:
+                    kws_thr = w["kws_threshold"]
+                    vad_ok = (ml_vad is None) or (ml_vad >= max(0.15, w["local_vad_threshold"] * 0.5))
+                    if vad_ok and ml_kws >= kws_thr:
+                        kws_hits += 1
+                    else:
+                        kws_hits = 0
+                    if vad_ok and (kws_hits >= 2 or ml_kws >= min(0.96, kws_thr + 0.14)):
+                        last_kws_at = n
+                        kws_hits = 0
+                        phase = "awake"
+                        woke_by_kws = True
+                        seg = bytearray(b"".join(lead))
+                        quiet, checked_at, peak = 0, 0, max(level, w["min_level"])
+                        had_partial = False
+                        clear_partial()
+                        note(f"fast KWS wake ({ml_kws:.2f} >= {kws_thr:.2f}) -> ducking & listening")
+                        wake_up()
+                        continue
+                # When local Silero VAD is active, gate out non-speech percussion/music bursts.
+                speech_loud = loud
+                if ml_vad is not None and w["local_vad"]:
+                    vad_prob = ml_vad
+                    if ml_vad < w["local_vad_threshold"]:
+                        speech_loud = False
+                        if recent:
+                            recent[-1] = False
+                if not speech_loud:
                     floor += (level - floor) * (0.2 if level < floor else 0.02)
                 if phase == "idle":
-                    soft.append(not loud and level > bar * 0.80)
+                    soft.append(not speech_loud and level > bar * 0.80)
                     if sum(soft) >= 8 and n - soft_noted > 1000:
                         soft_noted = n
                         soft.clear()
@@ -1793,7 +1950,7 @@ def cmd_listen(cfg, argv):
                         continue
                 if sum(recent) >= 3:
                     seg, quiet, checked_at, peak = bytearray(b"".join(lead)), 0, 0, level
-                    loud_since_check, checked_quiet = True, False
+                    loud_since_check, checked_quiet, halluc_streak = True, False, 0
                     soft.clear()
                     if phase == "follow":
                         if follow_window and not follow_confirm and not follow_expect_reply and not dry:
@@ -1815,8 +1972,9 @@ def cmd_listen(cfg, argv):
                             phase = "awake"
                             write("awake", str(os.getpid()))
                             had_partial = False
-                            if not dry and not follow_window:
+                            if not dry and not follow_window and not audio_held_wake:
                                 audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                                audio_held_wake = True
                             get_ready()
                     else:
                         phase = "heard"
@@ -1824,33 +1982,44 @@ def cmd_listen(cfg, argv):
 
             quiet = 0 if loud else quiet + 1
             peak = max(peak, level)
-            if phase == "passing":
-                # Noise that never stops (a fan, music) becomes the new silence.
-                floor += (level - floor) * 0.002
-                if follow_window and follow_left > 0:
-                    follow_left = max(0, follow_left - 1)
-                if quiet * FRAME_S >= 0.30:
-                    if follow_window and staying() and follow_left > 0:
-                        wait_for_more(follow_left * FRAME_S, keep_audio=False, is_followup=True,
-                                      total_s=follow_total_s, label=follow_label,
-                                      expect_reply=follow_expect_reply,
-                                      text=follow_text, kind=follow_kind, heard=follow_heard)
-                    else:
-                        reset()
-                continue
             seg += frame
             seconds = len(seg) / (RATE * 2)
 
             if phase == "heard":
                 if follow_window and follow_left > 0:
                     follow_left = max(0, follow_left - 1)
+                # Keep streaming KWS active during 'heard' too so mid-music wake triggers instantly!
+                if ml is not None and ml.kws_ready and w["engine"] in ("auto", "kws") and (n - last_kws_at) > 50:
+                    ml_vad_h, ml_kws_h = ml.process_frame(frame, want_vad=bool(w["local_vad"] and ml.vad_ready), want_kws=True)
+                    kws_thr = w["kws_threshold"]
+                    if ml_kws_h is not None and ml_kws_h >= kws_thr:
+                        kws_hits += 1
+                    else:
+                        kws_hits = 0
+                    if ml_kws_h is not None and (kws_hits >= 2 or ml_kws_h >= min(0.96, kws_thr + 0.14)):
+                        last_kws_at = n
+                        kws_hits = 0
+                        phase = "awake"
+                        woke_by_kws = True
+                        # Trim stale leading noise before the wake word.
+                        keep_b = int(1.4 * RATE * 2)
+                        if len(seg) > keep_b:
+                            seg = bytearray(seg[-keep_b:])
+                        had_partial = False
+                        clear_partial()
+                        note(f"fast KWS wake during audio ({ml_kws_h:.2f} >= {kws_thr:.2f}) -> ducking & listening")
+                        wake_up()
+                        continue
                 if loud:
                     loud_since_check = True
                     checked_quiet = False
                 short_pause = quiet * FRAME_S >= w["check_pause_s"]
                 over_ = quiet * FRAME_S >= w["over_s"]
                 new_bytes = len(seg) - checked_at
-                step_bytes = int(max(w["check_step_s"], infer_stats["last_s"] * 2.0) * RATE * 2)
+                # Exponential backoff on repeated empty/hallucinated music bleed checks.
+                backoff_mult = 1.0 if halluc_streak < 2 else (2.0 if halluc_streak < 4 else 3.5)
+                step_s = min(1.4, max(w["check_step_s"] * backoff_mult, infer_stats["last_s"] * 2.0))
+                step_bytes = int(step_s * RATE * 2)
                 min_recheck_bytes = int(0.18 * RATE * 2)
                 should_check = False
                 if not checked_at:
@@ -1871,9 +2040,11 @@ def cmd_listen(cfg, argv):
                     t0 = time.monotonic()
                     text = hear(seg)
                     infer_ms = int((time.monotonic() - t0) * 1000)
-                    woke, initial_rest = split_wake(text, pattern)
+                    woke, initial_rest = split_wake(text, pattern, allow_mid=True)
                     heard_as(text, woke, whole=over_, ms=infer_ms)
                     if woke:
+                        halluc_streak = 0
+                        woke_by_kws = False
                         phase = "awake"
                         had_partial = False
                         clear_partial()
@@ -1889,6 +2060,12 @@ def cmd_listen(cfg, argv):
                                 partial_state["sent"] = shown
                                 partial_state["last_len"] = len(seg)
                                 partial_state["last_at"] = time.monotonic()
+                    elif not text or is_whisper_hallucination(text):
+                        halluc_streak += 1
+                        # Adapt noise floor faster toward continuous music/hallucination bleed.
+                        floor += (level - floor) * 0.04
+                    else:
+                        halluc_streak = 0
 
                 if phase != "awake":
                     if over_:
@@ -1900,7 +2077,12 @@ def cmd_listen(cfg, argv):
                         else:
                             reset()
                     elif seconds >= w["max_check_s"]:
-                        phase, seg = "passing", bytearray()
+                        # Rolling sliding window: keep the most recent 1.5 s instead of entering a
+                        # blind lockout so "Fogg, ..." is still caught mid-song without needing silence.
+                        keep_b = int(1.5 * RATE * 2)
+                        seg = bytearray(seg[-keep_b:])
+                        checked_at = len(seg)
+                        floor += (level - floor) * 0.03
                     continue
 
             # awake
@@ -1946,7 +2128,7 @@ def cmd_listen(cfg, argv):
                             stream_reuse = partial_state["raw"]
                 text = looked if looked is not None else (stream_reuse if stream_reuse is not None else hear(seg))
                 looked = text
-                woke, rest = split_wake(text, pattern)
+                woke, rest = split_wake(text, pattern, allow_mid=True)
                 if not woke and is_noise_transcript(rest, followup=follow_window, confirm=follow_confirm):
                     if text:
                         note(f"ignored ambient/hallucinated transcript: {text[:70]!r}")
@@ -1954,6 +2136,22 @@ def cmd_listen(cfg, argv):
                 elif woke and rest and is_whisper_hallucination(rest):
                     note(f"ignored hallucinated tail after wake word: {rest[:70]!r}")
                     rest = ""
+                # Optional target-speaker / voiceprint verification for follow-up turns
+                # (rejects background vocal lyrics, podcasts, and TV voices).
+                if rest and not woke and not follow_confirm and w["voiceprint"] and ml is not None and ml.voiceprint_ready:
+                    vp = ml.verify_speaker(bytes(seg), threshold=w["voiceprint_threshold"])
+                    if vp.get("enrolled") and not vp.get("match"):
+                        note(f"voiceprint rejected non-user speech (score {vp.get('score')} < {w['voiceprint_threshold']}): {rest[:60]!r}")
+                        rest = ""
+                # If fast KWS woke us, require either Whisper wake confirmation OR a real command.
+                if woke_by_kws and not woke and not rest:
+                    note("fast KWS wake had no speech/command -> restoring audio")
+                    woke_by_kws = False
+                    spark.send({"state": "idle"})
+                    let_go()
+                    reset()
+                    continue
+                woke_by_kws = False
                 if rest and hold_s < w["unfinished_s"] and seconds < w["max_s"] \
                         and unfinished(rest, w["language"]):
                     # It breaks off where no sentence ends: a longer pause is
@@ -2027,6 +2225,8 @@ def cmd_listen(cfg, argv):
         partial_wakeup.set()
         if not dry:
             audio_release(state["cfg"], "fogg-wake")
+        if ml is not None:
+            ml.close()
         let_go()
         spark.close()
         remove("stay")
@@ -2042,12 +2242,18 @@ def cmd_listen(cfg, argv):
 
 
 def cmd_wake(argv, cfg=None):
-    """fogg wake on | off | status | heard | barge-in [on|off|auto|toggle|status]"""
+    """fogg wake on | off | status | heard | barge-in | engine [ARGS...]"""
     what = argv[0] if argv else "status"
     if what in ("barge-in", "barge_in", "interrupt"):
         c = cfg if isinstance(cfg, dict) else load_config()
         st = argv[1] if len(argv) >= 2 else "status"
         res = barge_in_run(c, state=st)
+        print(res["answer"])
+        return 0
+    if what in ("engine", "kws"):
+        c = cfg if isinstance(cfg, dict) else load_config()
+        st = argv[1] if len(argv) >= 2 else "status"
+        res = audio_enhance_run(c, target="kws", op=st)
         print(res["answer"])
         return 0
     if what == "on":
@@ -2205,6 +2411,23 @@ def cmd_check(cfg):
             line(True, f"live subtitles ({ep[0]}{stream_note})")
         else:
             line(False, f"live subtitles server ({ss['url']})", "fogg subtitles start")
+    aec_st = aec_status()
+    if aec_st["aec_active"]:
+        ref_lbl = "stereo FL+FR" if aec_st["stereo_ref"] else "mono-only (run `fogg audio aec repair`)"
+        dn_lbl = ", +DeepFilterNet" if aec_st["denoise_active"] else ""
+        line(aec_st["stereo_ref"], f"PipeWire echo cancellation ({ref_lbl}{dn_lbl})", "fogg audio aec repair")
+    else:
+        line(False, "PipeWire echo cancellation (inactive)", "fogg audio aec install")
+    ml_st = audio_ml_status(cfg)
+    if ml_st["venv"]:
+        ml_parts = []
+        if ml_st["silero_vad"]:
+            ml_parts.append("Silero VAD")
+        if ml_st["kws_model"]:
+            ml_parts.append("80ms KWS")
+        if ml_st["voiceprint_enrolled"]:
+            ml_parts.append("voiceprint")
+        line(True, f"local audio ML ({', '.join(ml_parts) if ml_parts else 'venv ready, no models'})")
     vb = vocabulary_settings(cfg)
     if vb["enabled"]:
         line(True, f"custom vocabulary ({len(vb['words'])} words, {len(vb['replacements'])} replacements"

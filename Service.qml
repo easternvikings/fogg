@@ -36,6 +36,8 @@ Item {
   property bool hasLastReply: false
   property string lastReply: ""
   property string modelLabel: ""
+  property string activePress: "deactivate"
+  property string doubleTapAction: "mute_voice"
 
   function refreshStatus() {
     if (statusProcess.running) return
@@ -113,6 +115,10 @@ Item {
       if (phase === "done" || phase === "idle" || phase === "error")
         delayedRefresh.restart()
     }
+    onVoiceMutedChanged: {
+      if (voiceStateKnown)
+        root.voiceEnabled = !voiceMuted
+    }
   }
 
   Process {
@@ -138,6 +144,8 @@ Item {
         root.hasLastReply = Boolean(data.has_last_reply)
         root.lastReply = String(data.last_reply || "")
         root.modelLabel = String(data.model_label || "")
+        root.activePress = String(data.active_press || "deactivate")
+        root.doubleTapAction = String(data.double_tap_action || "mute_voice")
         root.statusLoaded = true
       } catch (e) {
         console.warn("suns.fogg: failed to parse status json:", e)

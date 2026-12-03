@@ -1597,7 +1597,7 @@ def _affected_services(changed_files):
             _add(VOICE_UNIT)
         if p in ("ui/tray.py", "ui/__init__.py") or p.startswith("assets/"):
             _add(TRAY_UNIT)
-        if p in ("fogg", "providers.py") or p.startswith("fogg_core/"):
+        if p in ("fogg", "providers.py") or p.startswith(("fogg_core/", "audio/")):
             _add(WAKE_UNIT)
         if p in ("overlay/spark.frag.qsb", "fogg_core/harness_cli.py"):
             _add(UNIT)

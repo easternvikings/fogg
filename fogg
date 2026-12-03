@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """fogg: press the talk key, speak, and a language model decides where it goes.
 
-    fogg down | up      the talk key going down and coming up (bind both).
-                        Down again while fogg is still deciding: you were not
-                        finished, and both parts are taken as one. Down while
-                        it speaks: it stops, and you have the floor.
-    fogg toggle         start listening, or stop and act on what was said
-    fogg cancel         drop the recording in flight
+    fogg down | up      the activation key going down and coming up (bind both).
+                        Pressing while fogg is active deactivates fogg (toggle
+                        off); double-tapping mutes/unmutes fogg's spoken voice.
+    fogg toggle         activate fogg when idle, deactivate when active, or
+                        double-tap to mute/unmute spoken voice
+    fogg cancel         deactivate fogg and drop any turn in flight
+    fogg keys [status|active-press|double-tap|double-ms|tap-ms ...]
+                        inspect or configure activation key behavior
     fogg say WORDS...   act on text as if it had been spoken
                         -n  only show what would happen
     fogg do ROUTE [NAME=VALUE...]
@@ -54,9 +56,11 @@
     fogg wake heard     what it made of the last sounds, when it will not wake
     fogg listen [-v]    what `fogg wake on` runs: wait for the wake word
                         -v  print what is heard   -n  and act on nothing
-    fogg voice on|off|start|stop|restart|status|test
+    fogg voice on|off|mute|unmute|toggle|start|stop|restart|status|test
                         speak fogg's own answers aloud through the spark, or manage
                         the local TTS voice server (Kokoro-82M)
+    fogg mute [on|off|toggle|status]
+                        mute or unmute fogg's spoken voice output
     fogg subtitles on|off|start|stop|restart|status
                         stream live subtitles above the spark while you speak
     fogg evolve on|off|status|now|rules|forget|clear|thread|reset|log
@@ -105,6 +109,7 @@ _FOGG_PARTS = (
     "wake.py",
     "voice.py",
     "audio.py",
+    "audio_ml.py",
     "evolve_logs.py",
     "skills.py",
     "harness_cli.py",
