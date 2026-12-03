@@ -107,8 +107,7 @@ Item {
     property bool copiedFeedback: false
     property bool peekCopiedFeedback: false
     property string bugId: ""       // non-empty when a recent bug/timeout report can be opened in 1 click
-    property bool voiceMuted: false // true when fogg's spoken voice is muted
-    property bool voiceToggle: false // true when showing the voice mute/unmute toggle control in the bubble
+    property bool voiceMuted: false // true when Fogg's spoken voice is muted
     property bool voiceStateKnown: false
     property bool hideDeferred: false
     property bool clearDeferred: false
@@ -205,14 +204,6 @@ Item {
             Quickshell.execDetached([bin, "bug", "open"]);
     }
 
-    function toggleVoiceMute() {
-        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
-        const nextMuted = !voiceMuted;
-        voiceMuted = nextMuted;
-        voiceStateKnown = true;
-        Quickshell.execDetached([bin, "voice", nextMuted ? "off" : "on", "--osd"]);
-    }
-
     onCaptionChanged: {
         if (!editPointer.active)
             selectableEdit.deselect();
@@ -235,7 +226,6 @@ Item {
         followupEndAt = 0;
         confirm = false;
         bugId = "";
-        voiceToggle = false;
         copiedFeedback = false;
         peekCopiedFeedback = false;
         copiedTimer.stop();
@@ -350,7 +340,6 @@ Item {
         confirm = Boolean(m.confirm);
         quietNotice = Boolean(m.quiet);
         bugId = (m.state !== "idle" && typeof m.bug_id === "string") ? m.bug_id : "";
-        voiceToggle = (m.state !== "idle") && Boolean(m.voice_toggle);
         followupPaused = false;
         followupTotalMs = 0;
         followupRemainingMs = 0;
@@ -573,7 +562,7 @@ Item {
         property bool peekLatched: false
         readonly property bool rawPeekHover: orbHit.hovered || commandPeek.hovered
         readonly property bool orbPeeking: orbHit.interactive && (rawPeekHover || peekLatched)
-        readonly property bool holdingOpen: bubble.holdOpen || orbPeeking || voiceMutePill.hovered
+        readonly property bool holdingOpen: bubble.holdOpen || orbPeeking
 
         onRawPeekHoverChanged: {
             if (rawPeekHover) {
@@ -632,7 +621,6 @@ Item {
             item: bubble.interactive ? bubble : null
             Region { item: orbHit.interactive ? orbHit : null }
             Region { item: commandPeek.interactive ? commandPeek : null }
-            Region { item: voiceMutePill.interactive ? voiceMutePill : null }
         }
 
         FrameAnimation {
@@ -1008,82 +996,6 @@ Item {
             }
         }
 
-        // Clickable muted indicator beneath the orb whenever fogg's spoken voice is muted.
-        Rectangle {
-            id: voiceMutePill
-
-            readonly property bool wanted: root.voiceMuted && !root.voiceToggle && !win.orbPeeking
-                                           && root.phase !== "idle" && win.visible
-            readonly property bool hovered: interactive && (mutePillHover.hovered || mutePillMouse.containsMouse)
-            readonly property bool interactive: wanted && visible
-
-            x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
-            width: mutePillRow.width + 20
-            height: mutePillRow.height + 8
-            radius: Math.min(height / 2, 12)
-            color: mutePillMouse.pressed ? Qt.rgba(0.18, 0.10, 0.14, 0.94)
-                 : voiceMutePill.hovered ? Qt.rgba(0.12, 0.08, 0.12, 0.92)
-                 : Qt.rgba(0.05, 0.045, 0.075, 0.86)
-            border.width: 1
-            border.color: voiceMutePill.hovered ? Qt.rgba(1, 0.55, 0.45, 0.72)
-                        : Qt.rgba(1, 0.55, 0.45, 0.36)
-            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
-            visible: opacity > 0.004
-            z: 6
-
-            Behavior on opacity {
-                enabled: !root.fadingOut
-                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
-            }
-            Behavior on color {
-                ColorAnimation { duration: 120 }
-            }
-            Behavior on border.color {
-                ColorAnimation { duration: 150 }
-            }
-
-            HoverHandler {
-                id: mutePillHover
-                enabled: voiceMutePill.interactive
-                cursorShape: Qt.PointingHandCursor
-            }
-
-            MouseArea {
-                id: mutePillMouse
-
-                anchors.fill: parent
-                enabled: voiceMutePill.interactive
-                hoverEnabled: true
-                acceptedButtons: Qt.LeftButton
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.toggleVoiceMute()
-            }
-
-            Row {
-                id: mutePillRow
-
-                anchors.centerIn: parent
-                spacing: 6
-
-                Text {
-                    text: "󰖁"
-                    color: "#ffb4a6"
-                    font.pixelSize: 12
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                Text {
-                    text: voiceMutePill.hovered ? "Voice muted · Unmute" : "Voice muted"
-                    color: voiceMutePill.hovered ? "#ffffff" : "#ffd6cc"
-                    font.family: "monospace"
-                    font.pixelSize: 11
-                    font.bold: true
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-            }
-        }
-
         Rectangle {
             id: bubble
 
@@ -1102,12 +1014,11 @@ Item {
             )
             readonly property bool canCopySaid: root.said.length > 0 && root.phase !== "idle"
             readonly property bool canReportBug: root.bugId.length > 0 && root.phase !== "idle"
-            readonly property bool canToggleVoice: root.voiceToggle && root.phase !== "idle"
-            readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug || canToggleVoice) && visible
+            readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug) && visible
             readonly property bool holdOpen: interactive
                                              && (bubbleHover.hovered || bubbleMouse.containsMouse
                                                  || saidMouse.containsMouse || editPointer.active
-                                                 || reportMouse.containsMouse || voiceToggleMouse.containsMouse)
+                                                 || reportMouse.containsMouse)
 
             x: (parent.width - width) / 2
             y: parent.height - root.bottomGap - root.orbSize - 26 - height
@@ -1221,7 +1132,7 @@ Item {
 
                         width: Math.min(Math.ceil(label.implicitWidth) + (label.useEdit ? 6 : 0), win.textWidth)
                         height: label.useEdit ? captionFlick.height : label.height
-                        readonly property real actionBtnH: reportBtn.visible ? reportBtn.height : (voiceToggleBtn.visible ? voiceToggleBtn.height : 0)
+                        readonly property real actionBtnH: reportBtn.visible ? reportBtn.height : 0
                         y: actionBtnH > 0 && height < actionBtnH ? Math.round((actionBtnH - height) / 2) : 0
 
                         Text {
@@ -1367,46 +1278,6 @@ Item {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.openBugReport()
-                        }
-                    }
-
-                    Rectangle {
-                        id: voiceToggleBtn
-
-                        visible: bubble.canToggleVoice
-                        y: captionBox.height > 34 ? 0 : Math.max(0, Math.round((captionBox.height - height) / 2))
-                        width: Math.max(voiceToggleLbl.implicitWidth + 18, 72)
-                        height: 26
-                        radius: 8
-                        color: voiceToggleMouse.pressed
-                               ? (root.voiceMuted ? Qt.rgba(0.24, 0.84, 1.0, 0.34) : Qt.rgba(1, 0.56, 0.45, 0.34))
-                             : voiceToggleMouse.containsMouse
-                               ? (root.voiceMuted ? Qt.rgba(0.24, 0.84, 1.0, 0.24) : Qt.rgba(1, 0.56, 0.45, 0.24))
-                             : (root.voiceMuted ? Qt.rgba(0.24, 0.84, 1.0, 0.14) : Qt.rgba(1, 0.56, 0.45, 0.14))
-                        border.width: 1
-                        border.color: voiceToggleMouse.containsMouse
-                                      ? (root.voiceMuted ? Qt.rgba(0.24, 0.84, 1.0, 0.78) : Qt.rgba(1, 0.62, 0.48, 0.74))
-                                      : (root.voiceMuted ? Qt.rgba(0.24, 0.84, 1.0, 0.44) : Qt.rgba(1, 0.62, 0.48, 0.42))
-
-                        Text {
-                            id: voiceToggleLbl
-
-                            anchors.centerIn: parent
-                            text: root.voiceMuted ? "Unmute" : "Mute"
-                            color: voiceToggleMouse.containsMouse ? "#ffffff"
-                                 : (root.voiceMuted ? "#b8f1ff" : "#ffd2bd")
-                            font.family: "monospace"
-                            font.pixelSize: 11
-                            font.bold: true
-                        }
-
-                        MouseArea {
-                            id: voiceToggleMouse
-
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.toggleVoiceMute()
                         }
                     }
                 }

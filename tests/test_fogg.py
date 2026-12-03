@@ -10707,7 +10707,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(last["state"], "done")
         self.assertEqual(last["text"], "Voice muted")
         self.assertTrue(last["voice_muted"])
-        self.assertTrue(last["voice_toggle"])
+        self.assertNotIn("voice_toggle", last)
         self.assertTrue(last["style"]["voice_muted"])
 
         # Second double-tap: unmutes spoken voice.
@@ -10731,7 +10731,18 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(last["state"], "done")
         self.assertEqual(last["text"], "Voice unmuted")
         self.assertFalse(last["voice_muted"])
-        self.assertTrue(last["voice_toggle"])
+        self.assertNotIn("voice_toggle", last)
+        self.assertFalse(last["style"]["voice_muted"])
+
+        # SparkOverlay must not render mute/unmute buttons under the orb or in the bubble,
+        # while keeping voiceMuted synced for Service.qml / top-bar indicator.
+        with open(os.path.join(fogg.HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        self.assertNotIn("voiceMutePill", qml)
+        self.assertNotIn("voiceToggleBtn", qml)
+        self.assertNotIn("toggleVoiceMute", qml)
+        self.assertIn("property bool voiceMuted:", qml)
+        self.assertIn("property bool voiceStateKnown:", qml)
 
     def test_double_tap_while_speaking_stops_and_mutes_without_recording(self):
         cfg = self._cfg()
@@ -10760,7 +10771,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertFalse(fogg.voice_enabled(cfg))
         last = self.server.messages[-1]
         self.assertEqual(last["text"], "Voice muted")
-        self.assertTrue(last["voice_toggle"])
+        self.assertNotIn("voice_toggle", last)
 
     def test_double_tap_command_and_off_modes(self):
         # Custom command mode

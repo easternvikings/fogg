@@ -3004,7 +3004,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         if voice_toggled:
             extra_done["style"] = style_of(cfg)
             extra_done["voice_muted"] = not voice_enabled(cfg)
-            extra_done["voice_toggle"] = True
         overlay("done", text=text,
                 hold=max(int(o.get("done_ms", 1300)), 1800 if voice_toggled else 0) if text else 350,
                 **extra_done)
@@ -3322,7 +3321,7 @@ def set_voice_persisted(on, cfg=None):
 
 
 def _overlay_voice_status(cfg, voice_on):
-    """Show an interactive mute/unmute status indicator on the spark overlay."""
+    """Show a brief mute/unmute status indicator on the spark overlay."""
     text = "Voice unmuted" if voice_on else "Voice muted"
     fields = dict(
         text=text,
@@ -3330,7 +3329,6 @@ def _overlay_voice_status(cfg, voice_on):
         hold=2000,
         style=style_of(cfg),
         voice_muted=not voice_on,
-        voice_toggle=True,
     )
     if not overlay("done", **fields):
         if overlay_start():
