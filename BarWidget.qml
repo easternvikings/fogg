@@ -21,6 +21,10 @@ BarWidget {
   readonly property bool voiceEnabled: foggService ? foggService.voiceEnabled : true
   readonly property bool voiceActive: foggService ? foggService.voiceActive : false
   readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.25
+  readonly property string voiceName: foggService && foggService.voiceName ? foggService.voiceName : "af_heart"
+  readonly property var voiceSpeakers: foggService && foggService.voiceSpeakers && foggService.voiceSpeakers.length > 0
+    ? foggService.voiceSpeakers
+    : defaultVoiceSpeakers
   readonly property bool subtitlesEnabled: foggService ? foggService.subtitlesEnabled : true
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
   readonly property bool pauseOther: foggService ? foggService.pauseOther : true
@@ -33,6 +37,9 @@ BarWidget {
     return hasLastReply && lastReply !== "" ? [lastReply] : []
   }
   readonly property string modelLabel: foggService ? foggService.modelLabel : ""
+  readonly property string modelProvider: foggService && foggService.modelProvider ? foggService.modelProvider : "claude"
+  readonly property string modelId: foggService && foggService.modelId ? foggService.modelId : ""
+  readonly property var providers: foggService && foggService.providers ? foggService.providers : []
   readonly property string bugId: {
     if (foggService && foggService.bugId) return foggService.bugId
     if (foggService && foggService.openBugId) return foggService.openBugId
@@ -41,12 +48,36 @@ BarWidget {
   readonly property string activePress: foggService ? foggService.activePress : "deactivate"
 
   readonly property var speedPresets: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+  readonly property var defaultVoiceSpeakers: [
+    { id: "af_heart", name: "Heart", region: "US", gender: "Female", flagship: true },
+    { id: "af_bella", name: "Bella", region: "US", gender: "Female", flagship: false },
+    { id: "af_nicole", name: "Nicole", region: "US", gender: "Female", flagship: false },
+    { id: "af_sarah", name: "Sarah", region: "US", gender: "Female", flagship: false },
+    { id: "af_sky", name: "Sky", region: "US", gender: "Female", flagship: false },
+    { id: "am_michael", name: "Michael", region: "US", gender: "Male", flagship: false },
+    { id: "am_fenrir", name: "Fenrir", region: "US", gender: "Male", flagship: false },
+    { id: "am_echo", name: "Echo", region: "US", gender: "Male", flagship: false },
+    { id: "am_eric", name: "Eric", region: "US", gender: "Male", flagship: false },
+    { id: "am_liam", name: "Liam", region: "US", gender: "Male", flagship: false },
+    { id: "am_onyx", name: "Onyx", region: "US", gender: "Male", flagship: false },
+    { id: "am_puck", name: "Puck", region: "US", gender: "Male", flagship: false },
+    { id: "bf_emma", name: "Emma", region: "UK", gender: "Female", flagship: false },
+    { id: "bf_isabella", name: "Isabella", region: "UK", gender: "Female", flagship: false },
+    { id: "bm_george", name: "George", region: "UK", gender: "Male", flagship: false },
+    { id: "bm_lewis", name: "Lewis", region: "UK", gender: "Male", flagship: false },
+    { id: "bm_fable", name: "Fable", region: "UK", gender: "Male", flagship: false }
+  ]
 
   // Panel open/close lifecycle matching Omarchy's native Panel contract so
   // Bar.findPanelWidget, Bar.switchPanelFrom, and KeyboardPanel morphing work
   // seamlessly alongside Bluetooth, Network, Audio, Agents, and Weather.
   property bool opened: false
   property bool popoutSwitchClosing: false
+
+  // Inline sub-view navigation ("main" | "model" | "voice").
+  property string viewMode: "main"
+  property string browsedProviderId: ""
+  property string speakerRegionFilter: "ALL" // "ALL" | "US" | "UK"
 
   // Single cursor model shared across keyboard navigation and mouse hover.
   property bool cursorActive: false
@@ -95,6 +126,35 @@ BarWidget {
     return tip
   }
 
+  readonly property var currentSpeakerObj: {
+    var list = voiceSpeakers || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === voiceName) return list[i]
+    }
+    return { id: voiceName, name: speakerDisplayName(voiceName), region: "", gender: "", flagship: false }
+  }
+
+  readonly property var filteredSpeakers: {
+    var list = voiceSpeakers || []
+    if (speakerRegionFilter === "ALL") return list
+    var out = []
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].region || "").toUpperCase() === speakerRegionFilter) out.push(list[i])
+    }
+    return out
+  }
+
+  readonly property var browsedProvider: {
+    var list = providers || []
+    var target = browsedProviderId !== "" ? browsedProviderId : modelProvider
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === target) return list[i]
+    }
+    return list.length > 0 ? list[0] : null
+  }
+
+  readonly property var browsedPresets: browsedProvider && browsedProvider.presets ? browsedProvider.presets : []
+
   function alpha(c, a) {
     return Qt.rgba(c.r, c.g, c.b, a)
   }
@@ -110,11 +170,47 @@ BarWidget {
     return Math.abs(root.voiceSpeed - preset) < 0.04
   }
 
+  function speakerDisplayName(id) {
+    var s = String(id || "").trim()
+    if (!s) return "Heart"
+    var parts = s.split("_")
+    var tail = parts.length > 1 ? parts[1] : s
+    return tail.charAt(0).toUpperCase() + tail.slice(1)
+  }
+
   function runFallback(args) {
     Quickshell.execDetached(["fogg"].concat(args))
   }
 
+  function enterMainView() {
+    viewMode = "main"
+    cursorActive = false
+    keyRow = 0
+    keyCol = 0
+  }
+
+  function enterModelView() {
+    browsedProviderId = modelProvider || "claude"
+    viewMode = "model"
+    cursorActive = false
+    keyRow = 0
+    keyCol = 0
+    if (foggService) foggService.refreshStatus()
+  }
+
+  function enterVoiceView() {
+    speakerRegionFilter = "ALL"
+    viewMode = "voice"
+    cursorActive = false
+    keyRow = 0
+    keyCol = 0
+    if (foggService) foggService.refreshStatus()
+  }
+
   function open() {
+    viewMode = "main"
+    browsedProviderId = modelProvider || "claude"
+    speakerRegionFilter = "ALL"
     opened = true
     cursorActive = false
     keyRow = 0
@@ -125,6 +221,7 @@ BarWidget {
   function close() {
     opened = false
     cursorActive = false
+    viewMode = "main"
   }
 
   function closeForPopoutSwitch() {
@@ -175,6 +272,20 @@ BarWidget {
     else root.runFallback(["config", "set", "voice.speed", String(preset)])
   }
 
+  function triggerSelectProvider(provId) {
+    browsedProviderId = String(provId || "")
+  }
+
+  function triggerUseModel(provId, modId) {
+    if (root.foggService) root.foggService.setModel(provId, modId)
+    else root.runFallback(modId ? ["model", "use", provId, modId] : ["model", "use", provId])
+  }
+
+  function triggerSetSpeaker(speakerId) {
+    if (root.foggService) root.foggService.setVoiceSpeaker(speakerId)
+    else root.runFallback(["config", "set", "voice.speaker", String(speakerId)])
+  }
+
   function triggerTestVoice() {
     if (root.foggService) root.foggService.testVoice()
     else root.runFallback(["voice", "test"])
@@ -206,24 +317,58 @@ BarWidget {
     else root.runFallback(["bug", "open"])
   }
 
-  // Ordered interactive rows for unified keyboard + hover navigation.
+  // Ordered interactive rows for unified keyboard + hover navigation in every view.
   readonly property var keyRows: {
     var rows = []
+    if (viewMode === "model") {
+      rows.push([{ kind: "sub", id: "back" }, { kind: "sub", id: "modelSettings" }])
+      var plist = providers || []
+      for (var p = 0; p < plist.length; p += 2) {
+        var prow = [{ kind: "provider", id: plist[p].id }]
+        if (p + 1 < plist.length) prow.push({ kind: "provider", id: plist[p + 1].id })
+        rows.push(prow)
+      }
+      var mlist = browsedPresets || []
+      for (var m = 0; m < mlist.length; m++) {
+        rows.push([{ kind: "modelPreset", id: mlist[m].id, providerId: browsedProvider ? browsedProvider.id : modelProvider }])
+      }
+      if (browsedProvider && !browsedProvider.ready) {
+        rows.push([{ kind: "sub", id: "apiKey" }])
+      }
+      return rows
+    }
+    if (viewMode === "voice") {
+      rows.push([{ kind: "sub", id: "back" }, { kind: "sub", id: "testVoice" }])
+      rows.push([
+        { kind: "region", id: "ALL" },
+        { kind: "region", id: "US" },
+        { kind: "region", id: "UK" }
+      ])
+      var slist = filteredSpeakers || []
+      for (var s = 0; s < slist.length; s++) {
+        rows.push([{ kind: "speaker", id: slist[s].id, index: s }])
+      }
+      rows.push([{ kind: "sub", id: "voiceSettings" }])
+      return rows
+    }
+
+    // Main view
     rows.push([{ kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
     if (modelLabel !== "") rows.push([{ kind: "model", id: "model" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
     rows.push([{ kind: "tile", id: "subtitles" }, { kind: "tile", id: "pauseMedia" }])
+    var speedHeaderRow = [{ kind: "voicePicker", id: "speaker" }, { kind: "testVoice", id: "test" }]
+    rows.push(speedHeaderRow)
     var speedRow = []
-    for (var s = 0; s < speedPresets.length; s++)
-      speedRow.push({ kind: "speed", id: String(s), preset: speedPresets[s] })
-    speedRow.push({ kind: "testVoice", id: "test" })
+    for (var sp = 0; sp < speedPresets.length; sp++)
+      speedRow.push({ kind: "speed", id: String(sp), preset: speedPresets[sp] })
     rows.push(speedRow)
     if (bugId !== "") rows.push([{ kind: "bug", id: "bug" }])
     for (var r = 0; r < recentReplies.length; r++)
       rows.push([{ kind: "reply", id: String(r), index: r }])
     rows.push([
+      { kind: "footer", id: "voice" },
       { kind: "footer", id: "settings" },
-      { kind: "footer", id: "model" },
       { kind: "footer", id: "setup" }
     ])
     return rows
@@ -235,6 +380,9 @@ BarWidget {
     if (!row || row.length === 0) return null
     return row[Math.min(keyCol, row.length - 1)]
   }
+
+  readonly property int focusedSpeakerIndex:
+    (viewMode === "voice" && keyTarget && keyTarget.kind === "speaker") ? keyTarget.index : -1
 
   function hasKey(kind, id) {
     return !!keyTarget && keyTarget.kind === kind && keyTarget.id === String(id)
@@ -274,11 +422,26 @@ BarWidget {
   function activateKey() {
     var t = keyTarget
     if (!t) return
-    if (t.kind === "hero") {
+    if (t.kind === "sub") {
+      if (t.id === "back") enterMainView()
+      else if (t.id === "modelSettings" || t.id === "apiKey") triggerOpenSettings("model")
+      else if (t.id === "voiceSettings") triggerOpenSettings("voice")
+      else if (t.id === "testVoice") triggerTestVoice()
+    } else if (t.kind === "provider") {
+      triggerSelectProvider(t.id)
+    } else if (t.kind === "modelPreset") {
+      triggerUseModel(t.providerId, t.id)
+    } else if (t.kind === "region") {
+      speakerRegionFilter = t.id
+    } else if (t.kind === "speaker") {
+      triggerSetSpeaker(t.id)
+    } else if (t.kind === "hero") {
       if (t.id === "speak") triggerSpeak()
       else if (t.id === "mute") triggerToggleVoice()
     } else if (t.kind === "model") {
-      triggerOpenSettings("model")
+      enterModelView()
+    } else if (t.kind === "voicePicker") {
+      enterVoiceView()
     } else if (t.kind === "tile") {
       if (t.id === "wake") triggerToggleWake()
       else if (t.id === "voice") triggerToggleVoice()
@@ -293,8 +456,8 @@ BarWidget {
     } else if (t.kind === "reply") {
       triggerCopyReply(t.index)
     } else if (t.kind === "footer") {
-      if (t.id === "settings") triggerOpenSettings("")
-      else if (t.id === "model") triggerOpenSettings("model")
+      if (t.id === "voice") enterVoiceView()
+      else if (t.id === "settings") triggerOpenSettings("")
       else if (t.id === "setup") triggerOpenSetup()
     }
   }
@@ -405,13 +568,24 @@ BarWidget {
     content: PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      implicitHeight: column.implicitHeight
+      implicitHeight: root.viewMode === "model"
+        ? modelView.implicitHeight
+        : (root.viewMode === "voice" ? voiceView.implicitHeight : mainView.implicitHeight)
 
       onMoveRequested: function(dx, dy) { root.moveKey(dx, dy) }
       onActivateRequested: if (root.cursorActive) root.activateKey()
-      onCloseRequested: root.close()
+      onCloseRequested: {
+        if (root.viewMode !== "main") root.enterMainView()
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
+        if (root.viewMode !== "main") {
+          if (t === "r" || t === "R") {
+            if (root.foggService) root.foggService.refreshStatus()
+          }
+          return
+        }
         if (t === "s" || t === "S") root.triggerSpeak()
         else if (t === "m" || t === "M") root.triggerToggleVoice()
         else if (t === "w" || t === "W") root.triggerToggleWake()
@@ -422,8 +596,12 @@ BarWidget {
         }
       }
 
+      // ================================================================
+      // MAIN VIEW
+      // ================================================================
       Column {
-        id: column
+        id: mainView
+        visible: root.viewMode === "main"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
@@ -572,7 +750,7 @@ BarWidget {
           }
         }
 
-        // ---------- Model & live pipeline health strip ----------
+        // ---------- Model switcher & live pipeline health strip ----------
         CursorSurface {
           id: modelStrip
           visible: root.modelLabel !== ""
@@ -591,12 +769,12 @@ BarWidget {
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onEntered: root.pointAt("model", "model")
-            onClicked: root.triggerOpenSettings("model")
+            onClicked: root.enterModelView()
           }
 
           PanelToolTip {
             visible: modelStripMouse.containsMouse
-            text: "Active model · Click to switch provider"
+            text: "Active model · Click to switch inline"
             fontFamily: root.widgetFontFamily
           }
 
@@ -606,7 +784,7 @@ BarWidget {
             anchors.right: healthDots.left
             anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(8)
+            spacing: Style.space(7)
 
             Text {
               textFormat: Text.PlainText
@@ -625,7 +803,16 @@ BarWidget {
               font.pixelSize: Style.font.bodySmall
               font.bold: true
               elide: Text.ElideRight
-              width: Math.max(0, parent.width - Style.space(24))
+              width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(40)))
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "󰅂"
+              color: modelStrip.hasCursor ? Commons.Color.accent : root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.body
               anchors.verticalCenter: parent.verticalCenter
             }
           }
@@ -718,7 +905,7 @@ BarWidget {
               width: controlGrid.tileWidth
               glyph: root.voiceEnabled ? "󰕾" : "󰖁"
               title: "Voice replies"
-              subtitle: root.voiceEnabled ? ("On · " + root.formatSpeed(root.voiceSpeed)) : "Muted"
+              subtitle: root.voiceEnabled ? (root.currentSpeakerObj.name + " · " + root.formatSpeed(root.voiceSpeed)) : "Muted"
               active: root.voiceEnabled
               hasCursor: root.hasKey("tile", "voice")
               tooltipText: root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)"
@@ -752,7 +939,7 @@ BarWidget {
           }
         }
 
-        // ---------- Voice speed segmented pills ----------
+        // ---------- Voice speaker + speed segmented pills ----------
         PanelSeparator {
           foreground: root.popupForeground
         }
@@ -767,7 +954,7 @@ BarWidget {
 
             PanelSectionHeader {
               id: speedHeader
-              text: "Voice speed"
+              text: "Voice"
               foreground: root.popupForeground
               fontFamily: root.widgetFontFamily
               anchors.left: parent.left
@@ -780,14 +967,59 @@ BarWidget {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
 
-              Text {
-                textFormat: Text.PlainText
-                text: root.voiceEnabled ? root.formatSpeed(root.voiceSpeed) : (root.formatSpeed(root.voiceSpeed) + " · muted")
-                color: root.voiceEnabled ? Commons.Color.accent : root.dimForeground
-                font.family: root.widgetFontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
+              // Clickable inline speaker chip -> opens Voice speaker sub-view
+              Rectangle {
+                id: speakerChip
+                readonly property bool hasCursor: root.hasKey("voicePicker", "speaker")
+                implicitWidth: speakerChipRow.implicitWidth + Style.space(14)
+                implicitHeight: Style.space(22)
                 anchors.verticalCenter: parent.verticalCenter
+                radius: Style.cornerRadius
+                color: hasCursor ? root.alpha(Commons.Color.accent, 0.22) : root.alpha(root.popupForeground, 0.06)
+                border.width: 1
+                border.color: hasCursor ? root.alpha(Commons.Color.accent, 0.65) : root.alpha(root.popupForeground, 0.14)
+
+                Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+
+                Row {
+                  id: speakerChipRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(4)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.currentSpeakerObj.name
+                    color: root.voiceEnabled ? root.popupForeground : root.dimForeground
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "󰅂"
+                    color: speakerChip.hasCursor ? Commons.Color.accent : root.dimForeground
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.caption
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                MouseArea {
+                  id: speakerChipMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: root.pointAt("voicePicker", "speaker")
+                  onClicked: root.enterVoiceView()
+                }
+
+                PanelToolTip {
+                  visible: speakerChipMouse.containsMouse
+                  text: "Change Kokoro voice speaker"
+                  fontFamily: root.widgetFontFamily
+                }
               }
 
               PanelActionButton {
@@ -919,22 +1151,22 @@ BarWidget {
 
           FooterTile {
             width: footerRow.tileWidth
-            glyph: "󰒓"
-            title: "Settings"
-            tooltip: "Open Fogg Settings"
-            hasCursor: root.hasKey("footer", "settings")
-            onHovered: root.pointAt("footer", "settings")
-            onClicked: root.triggerOpenSettings("")
+            glyph: "󰕾"
+            title: "Voice"
+            tooltip: "Pick Kokoro speaker inline"
+            hasCursor: root.hasKey("footer", "voice")
+            onHovered: root.pointAt("footer", "voice")
+            onClicked: root.enterVoiceView()
           }
 
           FooterTile {
             width: footerRow.tileWidth
-            glyph: "󰚩"
-            title: "Model"
-            tooltip: "Choose LLM provider & model"
-            hasCursor: root.hasKey("footer", "model")
-            onHovered: root.pointAt("footer", "model")
-            onClicked: root.triggerOpenSettings("model")
+            glyph: "󰒓"
+            title: "Settings"
+            tooltip: "Open full Fogg Settings"
+            hasCursor: root.hasKey("footer", "settings")
+            onHovered: root.pointAt("footer", "settings")
+            onClicked: root.triggerOpenSettings("")
           }
 
           FooterTile {
@@ -948,10 +1180,640 @@ BarWidget {
           }
         }
       }
+
+      // ================================================================
+      // INLINE SUB-VIEW: MODEL & PROVIDER PICKER
+      // ================================================================
+      Column {
+        id: modelView
+        visible: root.viewMode === "model"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        spacing: Style.space(12)
+
+        SubViewHeader {
+          width: parent.width
+          title: "Model & provider"
+          subtitle: root.modelLabel !== "" ? root.modelLabel : "Choose active LLM"
+          trailingGlyph: "󰒓"
+          trailingTooltip: "API keys & advanced model settings"
+          backHasCursor: root.hasKey("sub", "back")
+          trailingHasCursor: root.hasKey("sub", "modelSettings")
+          onBackHovered: root.pointAt("sub", "back")
+          onBackClicked: root.enterMainView()
+          onTrailingHovered: root.pointAt("sub", "modelSettings")
+          onTrailingClicked: root.triggerOpenSettings("model")
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Item {
+            width: parent.width
+            implicitHeight: providerHeader.implicitHeight
+
+            PanelSectionHeader {
+              id: providerHeader
+              text: "Provider"
+              foreground: root.popupForeground
+              fontFamily: root.widgetFontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.browsedProvider
+                ? (root.browsedProvider.ready ? "Ready" : "Needs API key")
+                : ""
+              color: root.browsedProvider && !root.browsedProvider.ready ? root.urgentColor : root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: root.browsedProvider && !root.browsedProvider.ready
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Grid {
+            id: providerGrid
+            width: parent.width
+            columns: 2
+            columnSpacing: Style.space(6)
+            rowSpacing: Style.space(6)
+
+            readonly property real cellWidth: (width - columnSpacing) / 2
+
+            Repeater {
+              model: root.providers
+
+              ProviderPill {
+                required property var modelData
+                width: providerGrid.cellWidth
+                label: String(modelData.short_label || modelData.label || modelData.id)
+                activeProvider: modelData.id === root.modelProvider
+                browsed: root.browsedProvider && modelData.id === root.browsedProvider.id
+                ready: Boolean(modelData.ready)
+                hasCursor: root.hasKey("provider", modelData.id)
+                onHovered: root.pointAt("provider", modelData.id)
+                onClicked: root.triggerSelectProvider(modelData.id)
+              }
+            }
+          }
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Item {
+            width: parent.width
+            implicitHeight: modelsHeader.implicitHeight
+
+            PanelSectionHeader {
+              id: modelsHeader
+              text: "Models"
+              foreground: root.popupForeground
+              fontFamily: root.widgetFontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.browsedProvider ? String(root.browsedProvider.label || "") : ""
+              color: root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: root.browsedPresets
+
+              ModelPresetRow {
+                required property var modelData
+                width: parent.width
+                presetLabel: String(modelData.label || modelData.id)
+                presetId: String(modelData.id || "")
+                isCurrent: root.browsedProvider
+                  && root.browsedProvider.id === root.modelProvider
+                  && presetId === root.modelId
+                hasCursor: root.hasKey("modelPreset", presetId)
+                onHovered: root.pointAt("modelPreset", presetId)
+                onClicked: root.triggerUseModel(root.browsedProvider ? root.browsedProvider.id : root.modelProvider, presetId)
+              }
+            }
+          }
+
+          Button {
+            visible: root.browsedProvider && !root.browsedProvider.ready
+            width: parent.width
+            iconText: "󰌋"
+            text: "Set API key in Settings"
+            foreground: root.popupForeground
+            accent: Commons.Color.accent
+            fontFamily: root.widgetFontFamily
+            verticalPadding: Style.space(7)
+            bordered: true
+            hasCursor: root.hasKey("sub", "apiKey")
+            onHovered: function(on) { if (on) root.pointAt("sub", "apiKey") }
+            onClicked: root.triggerOpenSettings("model")
+          }
+        }
+      }
+
+      // ================================================================
+      // INLINE SUB-VIEW: VOICE SPEAKER PICKER
+      // ================================================================
+      Column {
+        id: voiceView
+        visible: root.viewMode === "voice"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        spacing: Style.space(12)
+
+        SubViewHeader {
+          width: parent.width
+          title: "Voice speaker"
+          subtitle: root.currentSpeakerObj.name + " · " + root.formatSpeed(root.voiceSpeed)
+          trailingGlyph: "󰐊"
+          trailingTooltip: "Play voice sample"
+          trailingEmphasized: true
+          backHasCursor: root.hasKey("sub", "back")
+          trailingHasCursor: root.hasKey("sub", "testVoice")
+          onBackHovered: root.pointAt("sub", "back")
+          onBackClicked: root.enterMainView()
+          onTrailingHovered: root.pointAt("sub", "testVoice")
+          onTrailingClicked: root.triggerTestVoice()
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        Row {
+          id: regionRow
+          width: parent.width
+          spacing: Style.space(6)
+
+          readonly property real cellWidth: (width - spacing * 2) / 3
+
+          FilterPill {
+            width: regionRow.cellWidth
+            label: "All (" + root.voiceSpeakers.length + ")"
+            selected: root.speakerRegionFilter === "ALL"
+            hasCursor: root.hasKey("region", "ALL")
+            onHovered: root.pointAt("region", "ALL")
+            onClicked: root.speakerRegionFilter = "ALL"
+          }
+
+          FilterPill {
+            width: regionRow.cellWidth
+            label: "US English"
+            selected: root.speakerRegionFilter === "US"
+            hasCursor: root.hasKey("region", "US")
+            onHovered: root.pointAt("region", "US")
+            onClicked: root.speakerRegionFilter = "US"
+          }
+
+          FilterPill {
+            width: regionRow.cellWidth
+            label: "UK English"
+            selected: root.speakerRegionFilter === "UK"
+            hasCursor: root.hasKey("region", "UK")
+            onHovered: root.pointAt("region", "UK")
+            onClicked: root.speakerRegionFilter = "UK"
+          }
+        }
+
+        ListView {
+          id: speakerListView
+          width: parent.width
+          height: Math.min(contentHeight, Style.space(272))
+          spacing: Style.space(4)
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: contentHeight > height
+
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          model: root.filteredSpeakers
+          currentIndex: root.focusedSpeakerIndex
+          onCurrentIndexChanged: if (currentIndex >= 0) Qt.callLater(keepCurrentVisible)
+          function keepCurrentVisible() {
+            if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+          }
+
+          delegate: SpeakerRow {
+            required property var modelData
+            required property int index
+            width: ListView.view.width
+            speakerId: String(modelData.id || "")
+            speakerName: String(modelData.name || modelData.id || "")
+            region: String(modelData.region || "")
+            gender: String(modelData.gender || "")
+            flagship: Boolean(modelData.flagship)
+            isCurrent: speakerId === root.voiceName
+            hasCursor: root.hasKey("speaker", speakerId)
+            onHovered: root.pointAt("speaker", speakerId)
+            onClicked: root.triggerSetSpeaker(speakerId)
+          }
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        FooterTile {
+          width: parent.width
+          glyph: "󰒓"
+          title: "More voice & audio settings"
+          tooltip: "Open Voice & Audio in Fogg Settings"
+          hasCursor: root.hasKey("sub", "voiceSettings")
+          onHovered: root.pointAt("sub", "voiceSettings")
+          onClicked: root.triggerOpenSettings("voice")
+        }
+      }
     }
   }
 
   // ---- Reusable visual subcomponents (matching Omarchy shell kit) ----
+
+  component SubViewHeader: Item {
+    id: svh
+    property string title: ""
+    property string subtitle: ""
+    property string trailingGlyph: ""
+    property string trailingTooltip: ""
+    property bool trailingEmphasized: false
+    property bool backHasCursor: false
+    property bool trailingHasCursor: false
+    signal backHovered()
+    signal backClicked()
+    signal trailingHovered()
+    signal trailingClicked()
+
+    implicitHeight: Math.max(backBtn.height, svhLabels.implicitHeight, trailingBtn.height)
+
+    HeroActionButton {
+      id: backBtn
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      glyph: "󰁍"
+      tooltip: "Back (Esc)"
+      hasCursor: svh.backHasCursor
+      onHovered: svh.backHovered()
+      onClicked: svh.backClicked()
+    }
+
+    HeroActionButton {
+      id: trailingBtn
+      visible: svh.trailingGlyph !== ""
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      glyph: svh.trailingGlyph
+      tooltip: svh.trailingTooltip
+      emphasized: svh.trailingEmphasized
+      hasCursor: svh.trailingHasCursor
+      onHovered: svh.trailingHovered()
+      onClicked: svh.trailingClicked()
+    }
+
+    Column {
+      id: svhLabels
+      anchors.left: backBtn.right
+      anchors.leftMargin: Style.space(10)
+      anchors.right: trailingBtn.visible ? trailingBtn.left : parent.right
+      anchors.rightMargin: trailingBtn.visible ? Style.space(10) : 0
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(2)
+
+      Text {
+        textFormat: Text.PlainText
+        text: svh.title
+        width: parent.width
+        color: root.popupForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.title
+        font.bold: true
+        elide: Text.ElideRight
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: svh.subtitle.toUpperCase()
+        width: parent.width
+        color: root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        font.letterSpacing: 1.0
+        elide: Text.ElideRight
+      }
+    }
+  }
+
+  component ProviderPill: Rectangle {
+    id: ppill
+    signal clicked()
+    signal hovered()
+    property string label: ""
+    property bool activeProvider: false
+    property bool browsed: false
+    property bool ready: true
+    property bool hasCursor: false
+
+    implicitHeight: Style.space(34)
+    radius: Style.cornerRadius
+    color: {
+      if (ppill.hasCursor) return root.alpha(Commons.Color.accent, ppill.browsed ? 0.28 : 0.16)
+      if (ppill.browsed) return root.alpha(Commons.Color.accent, 0.20)
+      if (ppill.activeProvider) return root.alpha(Commons.Color.accent, 0.12)
+      return root.alpha(root.popupForeground, 0.03)
+    }
+    border.width: 1
+    border.color: {
+      if (ppill.hasCursor) return root.alpha(Commons.Color.accent, 0.70)
+      if (ppill.browsed) return root.alpha(Commons.Color.accent, 0.48)
+      if (ppill.activeProvider) return root.alpha(Commons.Color.accent, 0.28)
+      return root.alpha(root.popupForeground, 0.09)
+    }
+
+    Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(90) } }
+
+    Row {
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(10)
+      anchors.right: trailingBadge.left
+      anchors.rightMargin: Style.space(6)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(7)
+
+      Rectangle {
+        width: Style.space(6)
+        height: Style.space(6)
+        radius: height / 2
+        anchors.verticalCenter: parent.verticalCenter
+        color: ppill.activeProvider ? Commons.Color.accent : "transparent"
+        border.width: ppill.activeProvider ? 0 : 1
+        border.color: root.alpha(root.popupForeground, ppill.ready ? 0.35 : 0.18)
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: ppill.label
+        color: ppill.browsed || ppill.activeProvider || ppill.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.72)
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: ppill.browsed || ppill.activeProvider
+        elide: Text.ElideRight
+        width: Math.max(0, parent.width - Style.space(14))
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    Text {
+      id: trailingBadge
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: !ppill.ready ? "󰌋" : ""
+      color: root.dimForeground
+      font.family: root.widgetFontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: ppill.hovered()
+      onClicked: ppill.clicked()
+    }
+  }
+
+  component ModelPresetRow: CursorSurface {
+    id: mrow
+    signal clicked()
+    signal hovered()
+    property string presetLabel: ""
+    property string presetId: ""
+    property bool isCurrent: false
+    foreground: root.popupForeground
+    accent: Commons.Color.accent
+    current: isCurrent
+    implicitHeight: Style.space(36)
+    color: hasCursor
+      ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+      : (isCurrent ? root.alpha(Commons.Color.accent, 0.16) : root.alpha(root.popupForeground, 0.03))
+
+    Row {
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(10)
+      anchors.right: idBadge.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText
+        text: mrow.isCurrent ? "󰄬" : "·"
+        color: mrow.isCurrent || mrow.hasCursor ? Commons.Color.accent : root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        width: Style.space(14)
+        horizontalAlignment: Text.AlignHCenter
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: mrow.presetLabel
+        color: mrow.isCurrent || mrow.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.85)
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: mrow.isCurrent
+        elide: Text.ElideRight
+        width: Math.max(0, parent.width - Style.space(22))
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    Text {
+      id: idBadge
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: mrow.presetId !== mrow.presetLabel ? mrow.presetId : ""
+      color: mrow.isCurrent ? Commons.Color.accent : root.dimForeground
+      font.family: root.widgetFontFamily
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
+      width: Math.min(implicitWidth, Style.space(115))
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: mrow.hovered()
+      onClicked: mrow.clicked()
+    }
+  }
+
+  component FilterPill: Rectangle {
+    id: fpill
+    signal clicked()
+    signal hovered()
+    property string label: ""
+    property bool selected: false
+    property bool hasCursor: false
+
+    implicitHeight: Style.space(28)
+    radius: Style.cornerRadius
+    color: {
+      if (fpill.hasCursor) return root.alpha(Commons.Color.accent, fpill.selected ? 0.30 : 0.14)
+      if (fpill.selected) return root.alpha(Commons.Color.accent, 0.22)
+      return root.alpha(root.popupForeground, 0.03)
+    }
+    border.width: 1
+    border.color: {
+      if (fpill.hasCursor) return root.alpha(Commons.Color.accent, 0.70)
+      if (fpill.selected) return root.alpha(Commons.Color.accent, 0.48)
+      return root.alpha(root.popupForeground, 0.10)
+    }
+
+    Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+
+    Text {
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: fpill.label
+      color: fpill.selected || fpill.hasCursor ? root.popupForeground : root.dimForeground
+      font.family: root.widgetFontFamily
+      font.pixelSize: Style.font.caption
+      font.bold: fpill.selected
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: fpill.hovered()
+      onClicked: fpill.clicked()
+    }
+  }
+
+  component SpeakerRow: CursorSurface {
+    id: srow
+    signal clicked()
+    signal hovered()
+    property string speakerId: ""
+    property string speakerName: ""
+    property string region: ""
+    property string gender: ""
+    property bool flagship: false
+    property bool isCurrent: false
+    foreground: root.popupForeground
+    accent: Commons.Color.accent
+    current: isCurrent
+    implicitHeight: Style.space(36)
+    color: hasCursor
+      ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+      : (isCurrent ? root.alpha(Commons.Color.accent, 0.16) : root.alpha(root.popupForeground, 0.03))
+
+    Row {
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(10)
+      anchors.right: metaTag.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText
+        text: srow.isCurrent ? "󰄬" : "󰕾"
+        color: srow.isCurrent || srow.hasCursor ? Commons.Color.accent : root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.body
+        width: Style.space(16)
+        horizontalAlignment: Text.AlignHCenter
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: srow.speakerName
+        color: srow.isCurrent || srow.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.85)
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: srow.isCurrent
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Rectangle {
+        visible: srow.flagship
+        implicitWidth: flagText.implicitWidth + Style.space(10)
+        implicitHeight: flagText.implicitHeight + Style.space(4)
+        radius: Style.cornerRadius
+        anchors.verticalCenter: parent.verticalCenter
+        color: root.alpha(Commons.Color.accent, 0.16)
+
+        Text {
+          id: flagText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "Default"
+          color: Commons.Color.accent
+          font.family: root.widgetFontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+      }
+    }
+
+    Text {
+      id: metaTag
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: (srow.region !== "" && srow.gender !== "") ? (srow.region + " · " + srow.gender) : srow.speakerId
+      color: srow.isCurrent ? Commons.Color.accent : root.dimForeground
+      font.family: root.widgetFontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: srow.hovered()
+      onClicked: srow.clicked()
+    }
+  }
 
   component HeroActionButton: Rectangle {
     id: heroBtn
@@ -1063,7 +1925,7 @@ BarWidget {
         ? root.alpha(Commons.Color.accent, 0.16)
         : root.alpha(root.popupForeground, 0.03)
     }
-    border.width: ctile.hasCursor || ctile.active ? 1 : 1
+    border.width: 1
     border.color: ctile.hasCursor
       ? root.alpha(Commons.Color.accent, 0.65)
       : (ctile.active
