@@ -38,7 +38,7 @@ def build_bug_report_draft(
     include_diagnostics: bool = True,
 ) -> dict:
     """Build title, markdown preview, and pre-filled GitHub URL for the current form state."""
-    clean_sum = str(summary or "").strip() or str((report or {}).get("summary") or "Bug report from fogg").strip()
+    clean_sum = str(summary or "").strip() or str((report or {}).get("summary") or "Bug report from Fogg").strip()
     markdown = fogg_mod.format_bug_report_markdown(
         report,
         notes=notes,
@@ -110,7 +110,7 @@ def _extra_css(theme: dict[str, str]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Report a fogg bug or timeout")
+    parser = argparse.ArgumentParser(description="Report a Fogg bug or timeout")
     parser.add_argument("--bug", default="", help="Pre-select a captured bug report ID")
     args = parser.parse_args(argv)
 
@@ -249,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         def do_activate(self):
             apply_gtk_theme(Adw, Gdk, Gtk, self.css_provider, extra_css_fn=_extra_css)
             win = Adw.ApplicationWindow(application=self)
-            win.set_title("Report a Bug — fogg")
+            win.set_title("Report a Bug — Fogg")
             win.set_default_size(660, 640)
             bind_close_shortcuts(win, Gdk, Gtk)
 

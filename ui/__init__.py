@@ -206,9 +206,9 @@ def build_t3_action_argv(t3_status: dict) -> tuple[str, list[str]]:
     if install_cmd:
         cmd_str = " ".join(shlex.quote(p) for p in install_cmd)
         shell_body = (
-            f"echo 'Installing T3 Code (recommended fogg companion)...'; "
+            f"echo 'Installing T3 Code (recommended Fogg companion)...'; "
             f"{cmd_str}; status=$?; echo ''; "
-            f"if [ $status -eq 0 ]; then echo 'T3 Code installed! Return to fogg and click Re-check.'; "
+            f"if [ $status -eq 0 ]; then echo 'T3 Code installed! Return to Fogg and click Re-check.'; "
             f"else echo 'Install exited with status '$status'. Visit https://t3.codes for other platforms.'; fi; "
             f"read -rp 'Press Enter to close...'"
         )
@@ -254,7 +254,7 @@ def format_t3_status_summary(t3_status: dict) -> dict[str, str]:
         }
     return {
         "title": "T3 Code (Recommended)",
-        "subtitle": f"Not installed · install via `{install_hint}` for background threaded upgrades (without it, fogg falls back to {fb_desc})",
+        "subtitle": f"Not installed · install via `{install_hint}` for background threaded upgrades (without it, Fogg falls back to {fb_desc})",
         "badge": "Optional",
         "badge_ok": "",
         "action_label": "Install T3 Code" if t3_status.get("install_command") else "Get T3 Code",

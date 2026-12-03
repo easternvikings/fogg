@@ -1,4 +1,4 @@
-# fogg: voice layer for Omarchy / Hyprland.
+# Fogg: voice layer for Omarchy / Hyprland.
 # User copy: ~/.config/fogg/config.toml (reloaded on every press; no restart).
 # Manage interactively with `fogg setup` or `fogg settings`.
 
@@ -15,7 +15,7 @@ provider = "claude"
 timeout_s = 20
 
 prompt = """
-You are fogg, the voice layer of the user's Linux desktop: a layer of its own, above \
+You are Fogg, the voice layer of the user's Linux desktop: a layer of its own, above \
 whatever window is open. The user pressed your key and spoke to you; speech recognition \
 wrote down what it heard. Everything said is addressed to you, never to the focused \
 window, whatever that window is. (Dictating into a window has a different key.)
@@ -39,7 +39,7 @@ of saying you cannot access them.
 - A sentence that merely mentions volume, windows, reminders or searching is not a \
 request for them: answer it.
 - When it is unclear whether an action is wanted, answer and ask; do not act on a guess.
-- The user may start with your name, "fogg". Leave it out of the arguments. Speech \
+- The user may start with your name, "Fogg". Leave it out of the arguments. Speech \
 recognition may write it as "Fogg" or "Fog".
 - Lines under "Earlier" are what was said and done a moment ago. Use them to understand \
 a follow-up ("and in miles?", "louder", "do that again"); never carry them out again \
@@ -142,7 +142,7 @@ model = "~/.local/share/voxtype/models/ggml-base.en.bin"
 gpu = true                  # false = CPU only (0 MB VRAM)
 language = "en"
 hint = "Fogg."
-device = "auto"             # uses PipeWire AEC/denoised mic when loaded, else @DEFAULT_SOURCE@
+device = "auto"             # uses PipeWire AEC mic when loaded, else @DEFAULT_SOURCE@
 interval_ms = 75
 min_audio_ms = 160
 vad_threshold = 0.35
@@ -158,7 +158,7 @@ live_branch = "live"
 auto_promote = true
 # t3_command = ["t3"]
 thread_mode = "persistent"
-thread_title = "fogg · Self-Evolution"
+thread_title = "Fogg · Self-Evolution"
 provider = ""
 model = ""
 context_turns = 0           # recent log.jsonl turns attached to T3 prompts (0 = minimal; agent reads log.jsonl on demand)
@@ -234,15 +234,9 @@ stay_s = 120
 # model = "~/.local/share/voxtype/models/ggml-base.en.bin"
 # gpu = false
 # threads = 8
-device = "auto"             # uses PipeWire AEC/denoised source when loaded, else @DEFAULT_SOURCE@
+device = "auto"             # uses PipeWire AEC source when loaded, else @DEFAULT_SOURCE@
 barge_in = "auto"           # auto | true | false
 max_check_s = 4.5
-engine = "auto"             # auto (80ms KWS when trained + Whisper) | kws | whisper
-kws_threshold = 0.55        # 80ms openWakeWord trigger threshold (0.1 to 0.99)
-local_vad = true            # real-time Silero VAD ONNX gating (filters music/percussion before Whisper)
-local_vad_threshold = 0.35  # speech probability threshold (0.05 to 0.95)
-voiceprint = false          # target-speaker verification in follow-up/barge-in (enroll with `fogg audio voiceprint enroll`)
-voiceprint_threshold = 0.42 # cosine similarity threshold (0.1 to 0.95)
 
 [voice]
 # Streaming local Kokoro-82M TTS (`fogg voice on|off|start|stop|restart|status|test`).
@@ -263,16 +257,14 @@ enabled = true
 volume = 0.5               # of the system volume, 0 to 1
 
 [audio]
-duck = true                 # lower other apps' volume while talking and restore afterwards (respecting manual changes)
+pause_other = true          # pause MPRIS media players (Spotify, YouTube, mpv, ...) while talking and speaking
+resume = true               # automatically resume paused MPRIS players when fogg finishes
+followup_duck = true        # keep media paused or lowered during active Q&A / question follow-up windows
+duck = true                 # fallback: lower volume of non-MPRIS apps (or all apps when pause_other = false) and restore afterwards
 duck_level = 25             # ducked volume as a percentage of each player/stream's original volume (5 to 100)
 duck_mode = "visible"       # "visible" (YouTube/HTML5 browser UI + MPRIS volume, PipeWire fallback) or "backend" (PipeWire streams)
-duck_fade_ms = 160          # smooth fade-down duration in ms when talking starts (0 = instant)
-restore_fade_ms = 500       # gentle fade-up duration in ms when restoring audio (0 = instant)
-followup_duck = true        # keep music softly ducked during active Q&A / question follow-up windows
-denoise = false             # post-AEC DeepFilterNet neural noise suppression in PipeWire (`fogg audio denoise on`)
-denoise_attenuation_db = 60.0 # DeepFilterNet attenuation limit in dB (10 to 100)
-pause_other = false         # also pause MPRIS players while talking (false = duck instead)
-resume = true               # automatically resume MPRIS players when pause_other is enabled
+duck_fade_ms = 160          # smooth fade-down duration in ms when ducking starts (0 = instant)
+restore_fade_ms = 500       # gentle fade-up duration in ms when restoring ducked audio (0 = instant)
 verify_playback = true      # after media play/play_pause, verify audible output and auto-fix muted streams or wrong-player targeting
 music_player = "youtube"    # default service/app for music play requests (youtube, youtube_music, cliamp, spotify, mpv, apple_music, soundcloud, tidal, vlc, auto, or custom)
 ignore = []
@@ -293,7 +285,7 @@ bottom = 56
 colors = ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
 sensitivity = 1.0
 show_heard = true
-keep_caption = true         # keep transcript/reply bubble visible until fogg hides (false = auto-fade early)
+keep_caption = true         # keep transcript/reply bubble visible until Fogg hides (false = auto-fade early)
 done_ms = 1300
 answer_ms_per_char = 55
 software = false            # true = draw on CPU (restart fogg-overlay after changing)
@@ -375,7 +367,7 @@ map = { play_pause = "playPause", next = "next", previous = "previous" }
 
 [[route]]
 name = "music_player"
-description = "Check, list, or change fogg's default music player / service used when asked to play music ('what is my default music player?', 'which music player do you use?', 'list music players', 'use YouTube for music', 'set default music player to YouTube', 'switch music player to cliamp', 'play music on Spotify by default', 'use YouTube Music as my default music player', 'set music player to auto')."
+description = "Check, list, or change Fogg's default music player / service used when asked to play music ('what is my default music player?', 'which music player do you use?', 'list music players', 'use YouTube for music', 'set default music player to YouTube', 'switch music player to cliamp', 'play music on Spotify by default', 'use YouTube Music as my default music player', 'set music player to auto')."
 action = "music_player"
 [route.args.op]
 description = "status to check the current default music player, list to list options, or set to change it"
@@ -396,7 +388,7 @@ optional = true
 
 [[route]]
 name = "audio_duck"
-description = "Control or check lowering or pausing other apps' audio while talking to fogg (audio ducking, pause-vs-duck, smooth fades, follow-up ducking, and visible vs mixer mode): 'stop lowering other audio', 'lower volume of other audio', 'turn off ducking', 'enable audio ducking', 'toggle ducking', 'lower other audio to 20 percent', 'set duck level to 20 percent', 'use player sliders', 'switch to backend ducking', 'pause music when I talk', 'duck music instead of pausing', 'keep music ducked for follow-ups', 'restore music before follow-ups', 'use smooth ducking', 'make ducking instant', 'is ducking on?'."
+description = "Control or check pausing or lowering other apps' audio while talking to Fogg (pause-vs-duck, follow-up hold, duck level, smooth fades, and visible vs mixer mode): 'pause music when I talk', 'don't pause music when I talk', 'duck music instead of pausing', 'keep music paused for follow-ups', 'resume music before follow-ups', 'stop lowering other audio', 'lower volume of other audio', 'turn off ducking', 'enable audio ducking', 'toggle ducking', 'lower other audio to 20 percent', 'set duck level to 20 percent', 'use player sliders', 'switch to backend ducking', 'use smooth ducking', 'make ducking instant', 'is ducking on?'."
 action = "audio_duck"
 [route.args.op]
 description = "operation: status, on, off, toggle, set, increase, decrease, mode, pause_on, pause_off, pause_toggle, followup_on, followup_off, smooth, instant, or fade"
@@ -412,18 +404,15 @@ optional = true
 
 [[route]]
 name = "audio_enhance"
-description = "Control or check fogg's microphone audio enhancement pipeline over background music: PipeWire stereo echo cancellation ('check echo cancellation', 'fix echo cancellation'), post-AEC DeepFilterNet neural noise suppression ('turn on noise suppression', 'turn off DeepFilterNet', 'enable deep noise suppression'), local Silero VAD ('turn on Silero VAD', 'disable local VAD'), fast 80ms wake word engine ('use fast wake word', 'train wake word model', 'switch wake engine to whisper'), and voiceprint speaker filtering ('enroll my voice', 'turn on voiceprint', 'clear my voiceprint')."
+description = "Check, install, or repair PipeWire stereo echo cancellation (AEC) so Fogg hears the wake word and barge-in over speakers: 'check echo cancellation', 'is echo cancellation on?', 'fix echo cancellation', 'repair echo cancellation', 'install echo cancellation'."
 action = "audio_enhance"
 [route.args.target]
-description = "which audio enhancement component: status (all), aec, denoise, vad, kws, or voiceprint"
-map = { status = "status", aec = "aec", denoise = "denoise", vad = "vad", kws = "kws", voiceprint = "voiceprint" }
+description = "component (aec or status)"
+map = { status = "status", aec = "aec" }
 optional = true
 [route.args.op]
-description = "operation: status, on, off, toggle, install, repair, auto, fast, whisper, train, enroll, or clear"
-map = { status = "status", on = "on", off = "off", toggle = "toggle", install = "install", repair = "repair", auto = "auto", fast = "fast", whisper = "whisper", train = "train", enroll = "enroll", clear = "clear" }
-optional = true
-[route.args.value]
-description = "optional numeric value such as DeepFilterNet attenuation limit in dB (10 to 100)"
+description = "operation: status, install, or repair"
+map = { status = "status", install = "install", repair = "repair", on = "install" }
 optional = true
 
 [[route]]
@@ -498,7 +487,7 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "followup_window"
-description = "Check or adjust fogg's follow-up listening window (how long fogg keeps listening without the wake word after replying): 'what's the follow-up timeout?', 'how long do you keep listening?', 'set follow-up window to 10 seconds', 'reduce follow-up window by 5 seconds', 'increase follow-up timeout', 'turn off follow-up listening'."
+description = "Check or adjust Fogg's follow-up listening window (how long Fogg keeps listening without the wake word after replying): 'what's the follow-up timeout?', 'how long do you keep listening?', 'set follow-up window to 10 seconds', 'reduce follow-up window by 5 seconds', 'increase follow-up timeout', 'turn off follow-up listening'."
 action = "followup_window"
 [route.args.op]
 description = "status to report the current timeout, set to set an exact duration, increase or decrease to adjust it, off to disable (0 seconds)"
@@ -510,16 +499,16 @@ optional = true
 
 [[route]]
 name = "caption_bubble"
-description = "Check or control whether fogg's subtitle/transcription bubble stays visible for as long as fogg is on screen (persist: 'keep subtitles while you appear', 'keep the text bubble on', 'don't fade captions') or auto-fades early (fade: 'auto-fade subtitles', 'fade the text bubble early', 'turn off persistent captions'), toggle it, or check status."
+description = "Check or control whether Fogg's subtitle/transcription bubble stays visible for as long as Fogg is on screen (persist: 'keep subtitles while you appear', 'keep the text bubble on', 'don't fade captions') or auto-fades early (fade: 'auto-fade subtitles', 'fade the text bubble early', 'turn off persistent captions'), toggle it, or check status."
 action = "caption_bubble"
 [route.args.mode]
-description = "persist to keep the bubble visible until fogg disappears, fade to auto-fade it early while fogg stays active, toggle to flip it, status to check"
+description = "persist to keep the bubble visible until Fogg disappears, fade to auto-fade it early while Fogg stays active, toggle to flip it, status to check"
 map = { persist = "persist", fade = "fade", toggle = "toggle", status = "status" }
 optional = true
 
 [[route]]
 name = "tray_icon"
-description = "Check or switch fogg's top-bar / Waybar tray icon style between theme-adaptive monochrome logo and full-color spark orb ('use monochrome tray icon', 'switch bar icon to monochrome', 'use color tray icon', 'toggle tray icon style', 'what tray icon style are you using?')."
+description = "Check or switch Fogg's top-bar / Waybar tray icon style between theme-adaptive monochrome logo and full-color spark orb ('use monochrome tray icon', 'switch bar icon to monochrome', 'use color tray icon', 'toggle tray icon style', 'what tray icon style are you using?')."
 action = "tray_icon"
 [route.args.style]
 description = "monochrome for theme-adaptive logo, color for full-color spark orb, toggle to flip, or status to check"
@@ -528,7 +517,7 @@ optional = true
 
 [[route]]
 name = "barge_in"
-description = "Check or control voice interruption / barge-in (speaking over fogg's voice to stop it and answer right away without waiting or saying the wake word): 'turn on interruption', 'turn off barge-in', 'don't let me interrupt you', 'let me interrupt you', 'toggle interruption', 'set barge-in to auto', 'is interruption on?'."
+description = "Check or control voice interruption / barge-in (speaking over Fogg's voice to stop it and answer right away without waiting or saying the wake word): 'turn on interruption', 'turn off barge-in', 'don't let me interrupt you', 'let me interrupt you', 'toggle interruption', 'set barge-in to auto', 'is interruption on?'."
 action = "barge_in"
 [route.args.state]
 description = "on to always enable, off to disable, auto for echo-cancelled mic only, toggle to flip, or status to check"
@@ -537,7 +526,7 @@ optional = true
 
 [[route]]
 name = "wake_word"
-description = "Switch the wake word 'fogg' itself off or on, so that calling its name does nothing: 'turn off the wake word', 'stop listening for your name', 'go to sleep'."
+description = "Switch the wake word 'Fogg' itself off or on, so that calling its name does nothing: 'turn off the wake word', 'stop listening for your name', 'go to sleep'."
 run = ["~/.local/bin/fogg", "wake", "{state}"]
 label = "Wake word {state}"
 [route.args.state]
@@ -545,7 +534,7 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Check or turn fogg's own spoken voice on, off, or toggle mute: 'speak aloud', 'talk to me', 'unmute fogg', 'turn on your voice' (on), 'be quiet', 'text only', 'mute your voice', 'mute fogg', 'stop talking' (off), 'toggle voice mute' (toggle), or 'is your voice muted?' (status)."
+description = "Check or turn Fogg's own spoken voice on, off, or toggle mute: 'speak aloud', 'talk to me', 'unmute Fogg', 'turn on your voice' (on), 'be quiet', 'text only', 'mute your voice', 'mute Fogg', 'stop talking' (off), 'toggle voice mute' (toggle), or 'is your voice muted?' (status)."
 action = "voice"
 [route.args.state]
 map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status" }
@@ -553,7 +542,7 @@ optional = true
 
 [[route]]
 name = "activation_key"
-description = "Check or configure fogg's activation key/button behavior: pressing while active (deactivate/toggle off vs interrupt/submit), double-tap action (mute/unmute spoken voice, custom command, or off), or tap/double-tap timing ('what does the activation button do?', 'make pressing while active deactivate fogg', 'set active press to interrupt', 'make double tap mute your voice', 'disable double tap mute', 'set double tap to custom command', 'set double tap window to 500 milliseconds', 'set tap threshold to 300 milliseconds')."
+description = "Check or configure Fogg's activation key/button behavior: pressing while active (deactivate/toggle off vs interrupt/submit), double-tap action (mute/unmute spoken voice, custom command, or off), or tap/double-tap timing ('what does the activation button do?', 'make pressing while active deactivate Fogg', 'set active press to interrupt', 'make double tap mute your voice', 'disable double tap mute', 'set double tap to custom command', 'set double tap window to 500 milliseconds', 'set tap threshold to 300 milliseconds')."
 action = "activation_key"
 [route.args.op]
 description = "status to check, active_press to change what pressing while active does, double_tap to change double-tap action, double_ms to set double-tap window in milliseconds, tap_ms to set tap-to-latch threshold in milliseconds"
@@ -565,7 +554,7 @@ optional = true
 
 [[route]]
 name = "logs"
-description = "Read and inspect local logs (systemd user/system journalctl, Steam/Proton game logs, and fogg's own runtime logs) to diagnose errors, crashes, or launch failures and answer verbally."
+description = "Read and inspect local logs (systemd user/system journalctl, Steam/Proton game logs, and Fogg's own runtime logs) to diagnose errors, crashes, or launch failures and answer verbally."
 action = "logs"
 [route.args.source]
 description = "auto unless the user names a specific log source"
@@ -599,14 +588,14 @@ optional = true
 
 [[route]]
 name = "clipboard"
-description = "Read, transform, or write Wayland clipboard or highlighted selection text, or copy fogg's displayed transcription/reply or what the user said (e.g. 'translate what I copied', 'summarize what I highlighted', 'fix the grammar of this selection and copy it', 'rewrite my clipboard and type it', 'copy the transcription', 'copy transcription', 'copy the subtitle', 'copy that', 'copy what you just said', 'copy what I just said', 'copy your last answer', 'copy just the command you gave me', 'read my clipboard')."
+description = "Read, transform, or write Wayland clipboard or highlighted selection text, or copy Fogg's displayed transcription/reply or what the user said (e.g. 'translate what I copied', 'summarize what I highlighted', 'fix the grammar of this selection and copy it', 'rewrite my clipboard and type it', 'copy the transcription', 'copy transcription', 'copy the subtitle', 'copy that', 'copy what you just said', 'copy what I just said', 'copy your last answer', 'copy just the command you gave me', 'read my clipboard')."
 action = "clipboard"
 [route.args.mode]
 description = "ask to answer aloud about the text (default), copy to write or transform onto clipboard, type to transform and type at cursor, read to read it aloud"
 map = { ask = "ask", copy = "copy", type = "type", read = "read" }
 optional = true
 [route.args.source]
-description = "auto (default), clipboard, selection for highlighted text, last_reply for fogg's displayed transcription/reply, or last_heard for what the user just said"
+description = "auto (default), clipboard, selection for highlighted text, last_reply for Fogg's displayed transcription/reply, or last_heard for what the user just said"
 map = { auto = "auto", clipboard = "clipboard", selection = "selection", last_reply = "last_reply", last_heard = "last_heard" }
 optional = true
 [route.args.task]
@@ -674,7 +663,7 @@ optional = true
 
 [[route]]
 name = "device"
-description = "Quick hardware, focus, and live desktop UI panel controls: switch audio output ('switch to headphones', 'switch audio to HDMI', 'list audio outputs'), mute/unmute mic ('mute my mic'), adjust display brightness ('dim the screen', 'brightness 50 percent'), toggle Do Not Disturb or dismiss notifications ('silence notifications', 'dismiss notifications'), control Bluetooth ('connect headphones', 'turn off bluetooth'), or open live desktop/fogg settings UI panels ('open audio panel', 'show bluetooth panel', 'open wifi panel', 'open power panel', 'open fogg settings', 'open audio settings', 'open learned preferences')."
+description = "Quick hardware, focus, and live desktop UI panel controls: switch audio output ('switch to headphones', 'switch audio to HDMI', 'list audio outputs'), mute/unmute mic ('mute my mic'), adjust display brightness ('dim the screen', 'brightness 50 percent'), toggle Do Not Disturb or dismiss notifications ('silence notifications', 'dismiss notifications'), control Bluetooth ('connect headphones', 'turn off bluetooth'), or open live desktop/Fogg settings UI panels ('open audio panel', 'show bluetooth panel', 'open wifi panel', 'open power panel', 'open Fogg settings', 'open audio settings', 'open learned preferences')."
 action = "device"
 [route.args.control]
 description = "which hardware/focus control or UI panel to act on"
@@ -684,12 +673,12 @@ description = "toggle, on, off, up, down, set, switch, connect, disconnect, stat
 map = { toggle = "toggle", on = "on", off = "off", up = "up", down = "down", set = "set", switch = "switch", connect = "connect", disconnect = "disconnect", status = "status", list = "list", dismiss = "dismiss", panel = "panel" }
 optional = true
 [route.args.target]
-description = "device name (e.g. headphones, hdmi, speakers), brightness percentage (e.g. 50), or fogg Settings page (e.g. audio, voice, model, wake, overlay, evolve/preferences)"
+description = "device name (e.g. headphones, hdmi, speakers), brightness percentage (e.g. 50), or Fogg Settings page (e.g. audio, voice, model, wake, overlay, evolve/preferences)"
 optional = true
 
 [[route]]
 name = "notes"
-description = "Save, recall, search, or delete personal quick notes and remembered facts (e.g. 'note down buy coffee', 'remember my staging IP is 10.0.0.42', 'what did I note about staging?', 'read my notes', 'delete my last note'). Not for fogg behavioral preferences or fogg memory."
+description = "Save, recall, search, or delete personal quick notes and remembered facts (e.g. 'note down buy coffee', 'remember my staging IP is 10.0.0.42', 'what did I note about staging?', 'read my notes', 'delete my last note'). Not for Fogg behavioral preferences or Fogg memory."
 action = "notes"
 [route.args.op]
 description = "add (default), list, search, delete, or clear"
@@ -721,7 +710,7 @@ optional = true
 
 [[route]]
 name = "model"
-description = "Check, list, or switch fogg's active LLM provider or model live by voice (e.g. 'what model are you using?', 'which provider is active?', 'list available providers', 'switch to Gemini', 'use Sonnet', 'use Opus 5.5', 'switch to OpenAI GPT-4.1', 'use OpenRouter', 'switch to local model', 'switch to Neon')."
+description = "Check, list, or switch Fogg's active LLM provider or model live by voice (e.g. 'what model are you using?', 'which provider is active?', 'list available providers', 'switch to Gemini', 'use Sonnet', 'use Opus 5.5', 'switch to OpenAI GPT-4.1', 'use OpenRouter', 'switch to local model', 'switch to Neon')."
 action = "model"
 [route.args.op]
 description = "status (active provider/model), list (available providers), or switch (change active provider/model)"
@@ -747,7 +736,7 @@ optional = true
 
 [[route]]
 name = "bug_report"
-description = "Open fogg's Bug Report window, report a crash/timeout/bug to T3 Code or GitHub, copy the last bug report, or check/clear saved bug reports (e.g. 'report a bug', 'open bug report', 'report that bug to T3 Code', 'file a GitHub issue for that bug', 'copy the last bug report', 'what was the last bug?')."
+description = "Open Fogg's Bug Report window, report a crash/timeout/bug to T3 Code or GitHub, copy the last bug report, or check/clear saved bug reports (e.g. 'report a bug', 'open bug report', 'report that bug to T3 Code', 'file a GitHub issue for that bug', 'copy the last bug report', 'what was the last bug?')."
 action = "bug_report"
 [route.args.op]
 description = "open (open Bug Report UI), t3 (send directly to T3 Code to fix), github (open pre-filled GitHub issue), copy (copy Markdown report), status (check last captured bug), or clear"
@@ -759,7 +748,7 @@ optional = true
 
 [[route]]
 name = "setup_wizard"
-description = "Open or voice-control fogg's Setup Wizard ('open setup wizard', 'open setup', 'run setup', 'next step', 'previous step', 'skip this step', 'repeat that', 'mute guide', 'unmute guide', 'go to model', 'go to the voice step', 'step three', 'fix everything', 'check again', 'turn on hands-free', 'start voice', 'install the talk key', 'test voice', 'test the model', 'finish setup', 'close setup wizard')."
+description = "Open or voice-control Fogg's Setup Wizard ('open setup wizard', 'open setup', 'run setup', 'next step', 'previous step', 'skip this step', 'repeat that', 'mute guide', 'unmute guide', 'go to model', 'go to the voice step', 'step three', 'fix everything', 'check again', 'turn on hands-free', 'start voice', 'install the talk key', 'test voice', 'test the model', 'finish setup', 'close setup wizard')."
 action = "setup_wizard"
 silent = true
 [route.args.command]

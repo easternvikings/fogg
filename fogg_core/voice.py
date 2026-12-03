@@ -190,7 +190,7 @@ def _player_argv(player, *, raw=False, rate=24000, channels=1, source="-"):
         extra = ["--raw", "--rate", str(rate), "--channels", str(channels), "--format", "s16", "--latency", "30ms"] if raw else []
         return ["pw-play", *extra, "-P", FOGG_PW_PROPS, source]
     extra = ["--raw", f"--rate={rate}", f"--channels={channels}", "--format=s16le"] if raw else []
-    return ["paplay", *extra, "--property=application.id=fogg", "--property=application.name=fogg", source]
+    return ["paplay", *extra, "--property=application.id=fogg", "--property=application.name=Fogg", source]
 
 
 def _wait_hush_pause(spark, get_said, stop_fn):
@@ -783,7 +783,7 @@ def cmd_voice(cfg, argv):
         vs = voice_settings(cfg)
         _, exec_cmd = _voice_server_argv(cfg)
         _install_and_start_unit(
-            VOICE_UNIT, _voice_unit_path(), "fogg voice: local streaming TTS server (Kokoro-82M)",
+            VOICE_UNIT, _voice_unit_path(), "Fogg voice: local streaming TTS server (Kokoro-82M)",
             exec_cmd, restart_sec=3, restart=(what == "restart"), err_label="voice server",
         )
         print("Starting Kokoro voice server...", flush=True)
@@ -819,7 +819,7 @@ def cmd_voice(cfg, argv):
         import tempfile
         rest = argv[1:]
         dry = bool(rest) and rest[0] in ("-n", "--dry-run")
-        words = " ".join(rest[1:] if dry else rest).strip() or "Hello, this is fogg."
+        words = " ".join(rest[1:] if dry else rest).strip() or "Hello, this is Fogg."
         if voice_is_streaming(cfg):
             def _run_stream():
                 vs = VoiceStream(cfg, dry=dry)
@@ -1158,7 +1158,7 @@ def cue(cfg, name):
         if shutil.which("pw-play"):
             spawn(["pw-play", "--volume", str(float(c.get("volume", 0.5))), "-P", FOGG_PW_PROPS, file])
         elif shutil.which("paplay"):
-            spawn(["paplay", "--property=application.id=fogg", "--property=application.name=fogg", file])
+            spawn(["paplay", "--property=application.id=fogg", "--property=application.name=Fogg", file])
     except (OSError, ValueError):
         pass
 

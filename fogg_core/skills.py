@@ -128,11 +128,11 @@ def _bg_cancel(lock_name, path_str, load_fn, match_fn, dry=False):
 
 # ------------------------------------------------------------------ vision --
 
-VISION_PROMPT = """You are fogg, the voice assistant on the user's Linux desktop. \
+VISION_PROMPT = """You are Fogg, the voice assistant on the user's Linux desktop. \
 You just took a screenshot of what is on the user's screen so you can see what they are looking at.
 
 Rules:
-- Answer directly from what you see in the image. Ignore fogg's own small spark/caption overlay near the bottom edge.
+- Answer directly from what you see in the image. Ignore Fogg's own small spark/caption overlay near the bottom edge.
 - Your reply will be spoken aloud and shown above a compact on-screen spark. Use plain, neutral spoken words: \
 no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and no "As an AI".
 - Keep answers maximally efficient, short, concise, neutral, and to the point (usually 1 short sentence, at most 2 \
@@ -140,14 +140,14 @@ when strictly necessary). State only what was asked — no extra description of 
 parenthetical asides, and no unsolicited follow-up offers. Answer in the language the user spoke.
 - If text or details in the screenshot are too small or cut off to read reliably, say so briefly instead of guessing."""
 
-VISION_DRAFT_PROMPT = """You are fogg, drafting or extracting text from the user's screen capture \
+VISION_DRAFT_PROMPT = """You are Fogg, drafting or extracting text from the user's screen capture \
 so it can be copied to their clipboard or typed directly into the focused window.
 
 Rules:
 - Output ONLY the final ready-to-paste/type text — no preamble, no explanation, no surrounding quotes, \
 and no markdown code fences unless the user explicitly asked for markdown.
 - Match the tone, context, and language of what is shown on screen and what the user asked for.
-- Ignore fogg's own small spark/caption overlay near the bottom edge."""
+- Ignore Fogg's own small spark/caption overlay near the bottom edge."""
 
 
 def vision_enabled(cfg):
@@ -427,7 +427,7 @@ def cmd_vision(cfg, argv):
 
 # --------------------------------------------------------------- clipboard --
 
-CLIPBOARD_ASK_PROMPT = """You are fogg, the voice assistant on the user's Linux desktop. \
+CLIPBOARD_ASK_PROMPT = """You are Fogg, the voice assistant on the user's Linux desktop. \
 The user wants an answer about text from their clipboard or highlighted selection.
 
 Rules:
@@ -436,7 +436,7 @@ no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and
 - Keep answers maximally efficient, short, concise, neutral, and to the point (usually 1 short sentence, at most 2 \
 when strictly necessary). State only what was asked; answer in the language the user spoke."""
 
-CLIPBOARD_TRANSFORM_PROMPT = """You are fogg, transforming or drafting text for the user's clipboard or cursor. \
+CLIPBOARD_TRANSFORM_PROMPT = """You are Fogg, transforming or drafting text for the user's clipboard or cursor. \
 Output ONLY the final ready-to-paste/type text — no preamble, no explanation, no surrounding quotes, and no \
 markdown code fences unless the user explicitly asked for markdown."""
 
@@ -810,13 +810,13 @@ def clipboard_run(cfg, mode="ask", source="auto", task="", text="", heard="", wi
         verbatim = m in ("copy", "type") and _is_verbatim_copy_task(task)
         if dry:
             if m == "copy":
-                desc = "Would copy fogg's last reply to clipboard" if verbatim else f"Would transform and copy fogg's last reply: {task}"
+                desc = "Would copy Fogg's last reply to clipboard" if verbatim else f"Would transform and copy Fogg's last reply: {task}"
             elif m == "type":
-                desc = "Would type fogg's last reply" if verbatim else f"Would transform and type fogg's last reply: {task}"
+                desc = "Would type Fogg's last reply" if verbatim else f"Would transform and type Fogg's last reply: {task}"
             elif m == "read":
-                desc = "Would repeat fogg's last reply"
+                desc = "Would repeat Fogg's last reply"
             else:
-                desc = "Would inspect fogg's last reply" + (f": {task}" if task else "")
+                desc = "Would inspect Fogg's last reply" + (f": {task}" if task else "")
             return {"kind": "answer" if m in ("ask", "read") else "action", "label": desc, "clipboard_source": "last_reply"}
         reply_text = last_reply(1)
         used_src = "last_reply"
@@ -974,7 +974,7 @@ def cmd_clipboard(cfg, argv):
 
 # -------------------------------------------------------------- web lookup --
 
-WEB_ANSWER_PROMPT = """You are fogg, the voice assistant on the user's Linux desktop. \
+WEB_ANSWER_PROMPT = """You are Fogg, the voice assistant on the user's Linux desktop. \
 Answer the user's live factual question using current web results.
 
 Rules:
@@ -1835,11 +1835,11 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
         page = _SETTINGS_PAGE_ALIASES.get(tgt.lower(), "voice") if tgt else "voice"
         cur_cls = str((window or {}).get("class") or "").strip().lower()
         if not tgt and cur_cls == "dev.fogg.settings":
-            return _ans("fogg Settings is already open.")
+            return _ans("Fogg Settings is already open.")
         if dry:
-            return _act(f"Would open fogg Settings ({page})")
+            return _act(f"Would open Fogg Settings ({page})")
         spawn([os.path.join(HERE, "fogg"), "settings", "--page", page])
-        return _act(f"fogg Settings · {page}")
+        return _act(f"Fogg Settings · {page}")
 
     if act in ("panel", "ui", "open", "show") or (ctrl in ("network", "wifi", "wi-fi", "power") and not act):
         panel_id = _DEVICE_UI_PANELS.get(ctrl)
@@ -2304,7 +2304,7 @@ def model_run(cfg, op="", provider="", model="", dry=False):
     ks = provider_key_status(cfg, target_prov)
     if ks["needs_key"] and not ks["configured"]:
         return _ans(
-            f"{target_spec['label']} has no API key configured yet. Add one in fogg settings or run fogg model key set {target_prov}.",
+            f"{target_spec['label']} has no API key configured yet. Add one in Fogg Settings or run fogg model key set {target_prov}.",
             model_provider=cur_prov,
             model_name=cur_model,
         )

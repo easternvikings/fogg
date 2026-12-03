@@ -65,12 +65,12 @@ SETTING_RULES = {
         ("subtitles", "enabled"), ("subtitles", "gpu"),
         ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"),
         ("audio", "duck"), ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
-        ("audio", "followup_duck"), ("audio", "denoise"),
+        ("audio", "followup_duck"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
-        ("wake", "gpu"), ("wake", "local_vad"), ("wake", "voiceprint"),
+        ("wake", "gpu"),
         ("harness", "enabled"), ("harness", "confirm_destructive"),
         ("vision", "enabled"), ("vision", "include_cursor"),
     )},
@@ -107,7 +107,6 @@ SETTING_RULES = {
     ("audio", "duck_mode"): ("duck_mode", None, None, None),
     ("audio", "duck_fade_ms"): ("int", 0, 2000, None),
     ("audio", "restore_fade_ms"): ("int", 0, 3000, None),
-    ("audio", "denoise_attenuation_db"): ("float", 10.0, 100.0, 1),
     ("audio", "music_player"): ("music_player", None, None, None),
     ("keys", "tap_ms"): ("int", 50, 2000, None),
     ("keys", "double_ms"): ("int", 100, 3000, None),
@@ -135,9 +134,6 @@ SETTING_RULES = {
     ("wake", "ask_s"): ("int", 0, 600, None),
     ("wake", "stay_s"): ("int", 5, 3600, None),
     ("wake", "max_check_s"): ("float", 1.0, 30.0, 2),
-    ("wake", "kws_threshold"): ("float", 0.1, 0.99, 2),
-    ("wake", "local_vad_threshold"): ("float", 0.05, 0.95, 2),
-    ("wake", "voiceprint_threshold"): ("float", 0.1, 0.95, 2),
     ("harness", "timeout_s"): ("int", 5, 1800, None),
     ("harness", "session_ttl_s"): ("int", 0, 86400, None),
     ("harness", "max_steps"): ("int", 1, 50, None),
@@ -817,15 +813,15 @@ CORE_BEHAVIOR_RULES = (
     "Make answers maximally efficient: use as few words as needed with no filler, pauses, or breaks, so they take as little time as possible to read or hear.",
     "Do not repeat information the user can already see in the focused window (like a price on a chart); treat vague questions like 'how are we doing' as casual conversation.",
     "After completing a task with a visible result on screen (e.g. opening a window, app, note, or file), stay completely silent with no 'Done' unless there is an error, partial failure, caveat, or important detail to report, in which case briefly say it. For non-visible background tasks, just say 'Done' (or briefly state any caveat or important detail).",
-    "Everything in fogg must be controllable by voice: never tell the user to edit files or settings manually, and every new fogg feature must include a voice command.",
+    "Everything in Fogg must be controllable by voice: never tell the user to edit files or settings manually, and every new Fogg feature must include a voice command.",
     "If asked to open an app or window that is already open or focused, do not silently reopen it; say briefly that it is already open.",
-    "Anything fogg changes (volume, ducking, settings, system state) must go through user-visible, adjustable UI or controls so the user can see and change it in real time; never hidden internal adjustments.",
+    "Anything Fogg changes (volume, ducking, settings, system state) must go through user-visible, adjustable UI or controls so the user can see and change it in real time; never hidden internal adjustments.",
 )
 
 
 def core_behavior_prompt():
     """Built-in core behavior rules enforced across every model/provider regardless of memory state."""
-    return "Built-in fogg behavior (always follow regardless of active model or provider):\n" + "\n".join(
+    return "Built-in Fogg behavior (always follow regardless of active model or provider):\n" + "\n".join(
         f"- {r}" for r in CORE_BEHAVIOR_RULES
     )
 
@@ -2601,7 +2597,7 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         if values.get("state", "on") == "on":
             if not dry:
                 if not listener_alive():
-                    raise Problem("The wake word is off, so fogg cannot stay")
+                    raise Problem("The wake word is off, so Fogg cannot stay")
                 write("stay")
             result["label"] = 'Staying · say "that\'s all" to end'
         else:
@@ -3129,7 +3125,7 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
         audio_hold(cfg, "fogg-turn", pid=os.getpid())
         event = None
         will_resume_mpris = False
-        keep_for_confirm = False
+        keep_for_followup = False
         try:
             audio_release(cfg, "fogg-key")
             show_draft = (preheard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
@@ -3209,14 +3205,21 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
             if session:
                 _clear_interrupt(session)
             if event is not None and not read("recording") and listener_alive():
-                if followup_outcome(cfg, event).get("confirm"):
+                fo = followup_outcome(cfg, event)
+                stay_active = os.path.exists(path("stay"))
+                win_s, _, _ = followup_window_s(cfg, fo, staying=stay_active)
+                is_confirm = bool(fo.get("confirm"))
+                expect_reply = bool(fo.get("expect_reply"))
+                has_media = audio_will_resume_mpris(cfg) or other_audio_playing(cfg)
+                if is_confirm or (win_s > 0 and expect_reply and has_media and audio_settings(cfg)["followup_duck"]):
                     lpid = read("listening")
                     audio_hold(cfg, "fogg-wake", pid=int(lpid) if lpid.isdigit() else 0)
-                    keep_for_confirm = True
-            will_resume_mpris = (not keep_for_confirm) and audio_will_resume_mpris(cfg)
+                    keep_for_followup = True
+            will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
             audio_release(cfg, "fogg-turn")
         if event is not None and not read("recording"):
-            _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris)
+            if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and keep_for_followup:
+                audio_release(cfg, "fogg-wake")
 
 
 def worker_alive(session):
@@ -3361,10 +3364,10 @@ def activation_key_run(cfg, op="", value="", dry=False):
     val_low = val_raw.lower().replace("-", "_").replace(" ", "_")
 
     if not act or act in ("status", "get", "check", "show"):
-        ap_desc = "deactivates fogg" if ks["active_press"] == "deactivate" else "submits or interrupts and listens"
+        ap_desc = "deactivates Fogg" if ks["active_press"] == "deactivate" else "submits or interrupts and listens"
         dt = ks["double_tap_action"]
         if dt == "mute_voice":
-            dt_desc = "mutes or unmutes fogg's spoken voice"
+            dt_desc = "mutes or unmutes Fogg's spoken voice"
         elif dt == "command":
             dt_desc = f"runs {' '.join(ks['double_tap'])}" if ks["double_tap"] else "custom command (none set)"
         else:
@@ -3379,7 +3382,7 @@ def activation_key_run(cfg, op="", value="", dry=False):
             if act in ("toggle_off", "deactivate"):
                 target = "deactivate"
             else:
-                ap_desc = "deactivates fogg" if ks["active_press"] == "deactivate" else "interrupts and listens"
+                ap_desc = "deactivates Fogg" if ks["active_press"] == "deactivate" else "interrupts and listens"
                 return _ans(f"Pressing while active currently {ap_desc}.")
         elif val_low in ("toggle", "flip", "switch"):
             target = "interrupt" if ks["active_press"] == "deactivate" else "deactivate"
@@ -3387,7 +3390,7 @@ def activation_key_run(cfg, op="", value="", dry=False):
             target = _parse_active_press(val_low)
         if dry:
             return _ans(
-                "Would set activation button press while active to deactivate fogg."
+                "Would set activation button press while active to deactivate Fogg."
                 if target == "deactivate"
                 else "Would set activation button press while active to interrupt and listen."
             )
@@ -3396,7 +3399,7 @@ def activation_key_run(cfg, op="", value="", dry=False):
         if isinstance(cfg, dict):
             cfg.setdefault("keys", {})["active_press"] = target
         if target == "deactivate":
-            return _ans("Pressing the activation button while active now deactivates fogg.")
+            return _ans("Pressing the activation button while active now deactivates Fogg.")
         return _ans("Pressing the activation button while active now interrupts and listens.")
 
     if act in ("double_tap", "double_tap_action", "double", "mute_tap"):

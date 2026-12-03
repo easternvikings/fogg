@@ -315,7 +315,7 @@ def format_tooltip(state: dict) -> tuple[str, str]:
     voice = f"On · {float(state.get('speed', 1.25)):g}x" if state.get("voice_on") else "Muted"
     subs = "On" if state.get("subtitles_on") else "Off"
     wake = " · Wake: On" if state.get("wake_on") else ""
-    return "fogg", f"Voice: {voice} · Subtitles: {subs}{wake}"
+    return "Fogg", f"Voice: {voice} · Subtitles: {subs}{wake}"
 
 
 class FoggTrayDaemon:
@@ -472,7 +472,7 @@ class FoggTrayDaemon:
         V = self.GLib.Variant
         static = {
             "Category": V("s", "ApplicationStatus"), "Id": V("s", "fogg"),
-            "Title": V("s", "fogg"), "Status": V("s", "Active"),
+            "Title": V("s", "Fogg"), "Status": V("s", "Active"),
             "WindowId": V("u", 0), "ItemIsMenu": V("b", True), "Menu": V("o", MENU_PATH),
             "OverlayIconName": V("s", ""),
             "AttentionIconName": V("s", ""), "AttentionMovieName": V("s", ""),

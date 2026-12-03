@@ -52,9 +52,9 @@ done
 cat > ~/.local/share/applications/fogg-settings.desktop <<EOF
 [Desktop Entry]
 Type=Application
-Name=fogg Settings
+Name=Fogg Settings
 GenericName=Voice Layer Settings
-Comment=Configure fogg voice, streaming STT, custom vocabulary, and safety
+Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety
 Exec=$here/fogg settings
 Icon=audio-input-microphone
 Categories=Settings;AudioVideo;
@@ -64,9 +64,9 @@ EOF
 cat > ~/.local/share/applications/fogg-setup.desktop <<EOF
 [Desktop Entry]
 Type=Application
-Name=fogg Setup Wizard
+Name=Fogg Setup Wizard
 GenericName=Voice Layer Onboarding
-Comment=First-run setup wizard for fogg
+Comment=First-run setup wizard for Fogg
 Exec=$here/fogg setup
 Icon=preferences-system
 Categories=Settings;AudioVideo;
@@ -94,7 +94,7 @@ if (( STANDALONE )) || (( ! OMARCHY_PLUGIN_ACTIVE )); then
 
   cat > ~/.config/systemd/user/fogg-overlay.service <<EOF
 [Unit]
-Description=fogg overlay: the spark shown while fogg listens
+Description=Fogg overlay: the spark shown while Fogg listens
 PartOf=graphical-session.target
 After=graphical-session.target
 
@@ -109,7 +109,7 @@ EOF
 
   cat > ~/.config/systemd/user/fogg-tray.service <<EOF
 [Unit]
-Description=fogg tray: persistent top-bar icon and menu
+Description=Fogg tray: persistent top-bar icon and menu
 PartOf=graphical-session.target
 After=graphical-session.target
 
@@ -151,7 +151,7 @@ fi
 echo
 if ! command -v t3 >/dev/null 2>&1 && ! command -v t3code >/dev/null 2>&1; then
   echo "Recommended companion: T3 Code (https://t3.codes)"
-  echo "  Pairs with fogg for background voice self-upgrades in organized threads"
+  echo "  Pairs with Fogg for background voice self-upgrades in organized threads"
   echo "  (without it, upgrades fall back to opening a coding agent in your terminal)."
   if command -v omarchy-pkg-add >/dev/null 2>&1; then
     echo "  Install on Omarchy: omarchy-pkg-add t3code-bin"

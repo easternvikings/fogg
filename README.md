@@ -1,15 +1,15 @@
-# fogg
+# Fogg
 
-A voice layer plugin for Omarchy / Hyprland (`suns.fogg`). Press your talk key or say **fogg**, speak, and it responds with a spoken answer, launches apps, controls windows/hardware, inspects your screen or clipboard, looks up live web/weather info, runs background watchers or timers, inspects logs, or delegates multi-step tasks to a voice agent. While listening and speaking, a reactive Quickshell spark glows at the bottom of the screen with live subtitles and word-by-word captions, paired with a native Omarchy bar widget for live status and quick toggles.
+A voice layer plugin for Omarchy / Hyprland (`suns.fogg`). Press your talk key or say **Fogg**, speak, and it responds with a spoken answer, launches apps, controls windows/hardware, inspects your screen or clipboard, looks up live web/weather info, runs background watchers or timers, inspects logs, or delegates multi-step tasks to a voice agent. While listening and speaking, a reactive Quickshell spark glows at the bottom of the screen with live subtitles and word-by-word captions, paired with a native Omarchy bar widget for live status and quick toggles.
 
-fogg is its own voice layer: what you say is never typed into the focused window unless you ask it to type or draft text.
+Fogg is its own voice layer: what you say is never typed into the focused window unless you ask it to type or draft text.
 
 ## Features
 
 - **Native Omarchy shell plugin (`suns.fogg`)**: hosts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell instance) plus a theme-aware `bar-widget` (horizontal & vertical bars) with live state indicators and quick toggles for wake word, voice replies, live subtitles, audio ducking, Settings, and Setup.
 - **Streaming speech & replies**: warm local `whisper-server` (`fogg-stt.service`) for real-time live subtitles and low-latency push-to-talk finalization (with automatic `voxtype` fallback), plus live token streaming into captions and TTS.
 - **Local streaming voice**: Kokoro-82M TTS (`voice/server.py`, `fogg-voice.service`) with native neural speed, graceful text-only subtitle fallback on failure, PipeWire playback, orb animation, and voice/key barge-in.
-- **Hands-free wake word**: always-on listener (`fogg-listen.service`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`), follow-up listening window (`converse_s`), and `"fogg, stay with me"` mode.
+- **Hands-free wake word**: always-on listener (`fogg-listen.service`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`), follow-up listening window (`converse_s`), and `"Fogg, stay with me"` mode.
 - **Custom vocabulary**: configure names, projects, technical terms, and deterministic replacements (`fogg vocab` or Settings) that bias Whisper hints, post-STT cleanup, and model routing.
 - **Spoken safety confirmations**: requires an explicit spoken `"yes"` before destructive or risky routes, terminal commands, or agent tasks (saying `"no"` or anything unrelated cancels safely).
 - **Desktop skills**:
@@ -18,9 +18,9 @@ fogg is its own voice layer: what you say is never typed into the focused window
   - **Live web & weather** (`web_answer`): spoken weather (Open-Meteo / Omarchy) and live factual lookup.
   - **Window & hardware controls** (`windows`, `device`): focus/list/move/close Hyprland windows; switch audio outputs, mute mic, adjust brightness, toggle Do Not Disturb, or connect Bluetooth devices.
   - **Notes, timers & watchers** (`notes`, `timer`, `watch`): personal scratchpad notes, spoken countdown timers, and background process/port/file watchers that announce via `fogg announce`.
-  - **Log inspection & voice harness** (`logs`, `harness`): inspect Steam/Proton, systemd journal, and fogg logs, or run full multi-step computer tasks with live progress above the spark.
+  - **Log inspection & voice harness** (`logs`, `harness`): inspect Steam/Proton, systemd journal, and Fogg logs, or run full multi-step computer tasks with live progress above the spark.
 - **Guided setup & native UI**: GTK4/Libadwaita onboarding wizard (`fogg setup`, with `--cli` fallback) and Settings window (`fogg settings`), all styled live from the active Omarchy theme.
-- **Audio ducking**: automatically lowers other apps' volume (default 25%) while you speak and while fogg replies, visibly adjusting YouTube/HTML5 browser sliders (via the optional Chromium bridge) and MPRIS players first with PipeWire fallback, respecting any manual volume adjustments made during ducking, and reliably restoring afterwards, with voice controls (`audio_duck`) to toggle, adjust level, or switch between visible and backend modes.
+- **Audio ducking**: automatically lowers other apps' volume (default 25%) while you speak and while Fogg replies, visibly adjusting YouTube/HTML5 browser sliders (via the optional Chromium bridge) and MPRIS players first with PipeWire fallback, respecting any manual volume adjustments made during ducking, and reliably restoring afterwards, with voice controls (`audio_duck`) to toggle, adjust level, or switch between visible and backend modes.
 
 ## Installation
 
@@ -30,7 +30,7 @@ fogg is its own voice layer: what you say is never typed into the focused window
 omarchy plugin add https://github.com/sunsakis/fogg --enable
 ```
 
-Enabling `suns.fogg` mounts the spark overlay directly inside `omarchy-shell` and adds the **fogg** widget to your bar.
+Enabling `suns.fogg` mounts the spark overlay directly inside `omarchy-shell` and adds the **Fogg** widget to your bar.
 
 To also link `~/.local/bin/fogg`, add desktop launcher entries, and run first-time setup (never overwrites existing user config, `~/.config/omarchy/shell.json`, or Hyprland bindings):
 
@@ -52,12 +52,12 @@ fogg setup
 
 ### Keybinding
 
-fogg does not modify your Hyprland configuration automatically. Bind `fogg down` and `fogg up` to your preferred hold shortcut in `~/.config/hypr/bindings.lua` (or bind `fogg toggle` to a single-press key):
+Fogg does not modify your Hyprland configuration automatically. Bind `fogg down` and `fogg up` to your preferred hold shortcut in `~/.config/hypr/bindings.lua` (or bind `fogg toggle` to a single-press key):
 
 ```lua
 local fogg = os.getenv("HOME") .. "/.local/bin/fogg"
-o.bind_hold("SUPER + CTRL + ALT + SHIFT + SPACE", "fogg: speak",
-            fogg .. " down", "fogg: release", fogg .. " up")
+o.bind_hold("SUPER + CTRL + ALT + SHIFT + SPACE", "Fogg: speak",
+            fogg .. " down", "Fogg: release", fogg .. " up")
 ```
 
 - **Hold, speak, release**: push-to-talk.
@@ -66,28 +66,28 @@ o.bind_hold("SUPER + CTRL + ALT + SHIFT + SPACE", "fogg: speak",
 
 ### Recommended Companion: T3 Code
 
-fogg pairs seamlessly with [T3 Code](https://t3.codes) for live voice self-upgrades (`fogg evolve on`): speak a feature request or bug fix and fogg dispatches it to a background T3 Code thread with persistent context, clean diffs, multi-model choice, and a spoken announcement once live.
+Fogg pairs seamlessly with [T3 Code](https://t3.codes) for live voice self-upgrades (`fogg evolve on`): speak a feature request or bug fix and Fogg dispatches it to a background T3 Code thread with persistent context, clean diffs, multi-model choice, and a spoken announcement once live.
 
 - **Install on Omarchy**: `omarchy-pkg-add t3code-bin` (or download from [t3.codes](https://t3.codes))
-- **Built-in terminal fallback**: if T3 Code is not installed, not running, or unreachable, fogg automatically opens a coding agent CLI (`claude`, `codex`, `opencode`, etc.) in a new Foot/default terminal with the full upgrade request.
+- **Built-in terminal fallback**: if T3 Code is not installed, not running, or unreachable, Fogg automatically opens a coding agent CLI (`claude`, `codex`, `opencode`, etc.) in a new Foot/default terminal with the full upgrade request.
 
 ## External Dependencies
 
-No root privileges are required to install, enable, or use fogg. All background helpers run as optional user-level `systemd --user` services.
+No root privileges are required to install, enable, or use Fogg. All background helpers run as optional user-level `systemd --user` services.
 
 ### Required
 
 - **Omarchy** (`omarchy-shell` / Quickshell) and **Hyprland**
 - **Python 3.11+** (standard library only for the core CLI and router)
 - **`voxtype`** (local speech-to-text daemon for push-to-talk)
-- **`wtype`** (Wayland typing when you ask fogg to type or draft text)
+- **`wtype`** (Wayland typing when you ask Fogg to type or draft text)
 - **`wl-clipboard`** (`wl-copy` / `wl-paste` for clipboard skills and click-to-copy)
 - **PipeWire** (`wpctl`, `pw-record`, `pw-play`)
 
 ### Optional (Per Feature)
 
 - **`whisper-server`** (`whisper.cpp`): live streaming subtitles (`fogg-stt.service`) and hands-free wake word (`fogg-listen.service`)
-- **Kokoro-82M TTS** (`voice/server.py`, `fogg-voice.service`): local spoken replies (fogg gracefully falls back to on-screen captions when disabled or unavailable)
+- **Kokoro-82M TTS** (`voice/server.py`, `fogg-voice.service`): local spoken replies (Fogg gracefully falls back to on-screen captions when disabled or unavailable)
 - **`grim`**: Hyprland window/screen capture for `vision`
 - **GTK4 + Libadwaita + `python-gobject`**: graphical `fogg setup` and `fogg settings` windows (`fogg setup --cli` and `fogg config` work without GTK)
 - **`playerctl`**: MPRIS media control and audio ducking
@@ -102,13 +102,13 @@ No root privileges are required to install, enable, or use fogg. All background 
 omarchy plugin remove suns.fogg
 ```
 
-2. Stop and remove any optional fogg user services, the `~/.local/bin/fogg` symlink, and desktop launcher entries:
+2. Stop and remove any optional Fogg user services, the `~/.local/bin/fogg` symlink, and desktop launcher entries:
 
 ```bash
 # If you still have a local checkout (keeps ~/.config/fogg and ~/.local/state/fogg):
 ./uninstall.sh
 
-# Or also delete your fogg config and logs:
+# Or also delete your Fogg config and logs:
 ./uninstall.sh --purge
 ```
 
@@ -151,7 +151,7 @@ fogg say [-n] TEXT...                      # dry-run or execute a phrase
 fogg do [-n] ROUTE [KEY=VAL ...]           # run a route directly
 fogg vision status | capture | ask ...
 fogg clipboard get | set | last | ask ...
-fogg copy [N | --list] [--print] [--quiet] # copy fogg's last (or Nth) reply to clipboard
+fogg copy [N | --list] [--print] [--quiet] # copy Fogg's last (or Nth) reply to clipboard
 fogg web [--weather [PLACE]] QUERY...
 fogg windows list | focus | move | close ...
 fogg device audio | mic | brightness | dnd | bluetooth ...

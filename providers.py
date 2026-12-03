@@ -911,7 +911,7 @@ class BaseAdapter:
         if required and not key:
             spec = PROVIDERS[self.provider_id]
             env_hint = self.settings["api_key_env"] or spec["default_api_key_env"]
-            hint = f" (set in fogg Settings -> Model or export {env_hint})" if env_hint else " (set in fogg Settings -> Model)"
+            hint = f" (set in Fogg Settings -> Model or export {env_hint})" if env_hint else " (set in Fogg Settings -> Model)"
             raise RuntimeError(f"No API key configured for {spec['label']}{hint}")
         return key
 
@@ -1386,7 +1386,7 @@ class OpenAICompatAdapter(BaseAdapter):
             headers["Authorization"] = f"Bearer {key}"
         if self.provider_id == "openrouter":
             headers["HTTP-Referer"] = "https://github.com/omarchy/fogg"
-            headers["X-Title"] = "fogg"
+            headers["X-Title"] = "Fogg"
         return headers
 
     def _send(self, body: dict, headers: dict, *, timeout_s=None, stop=None, on_delta=None) -> tuple[str, dict]:
@@ -1656,7 +1656,7 @@ class OpenAICompatAdapter(BaseAdapter):
             return (
                 False,
                 f"{spec['label']} endpoint {ep}",
-                f"{_redact(str(e))}. Until it answers, fogg can only say that it could not reach the model.",
+                f"{_redact(str(e))}. Until it answers, Fogg can only say that it could not reach the model.",
             )
 
 

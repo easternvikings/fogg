@@ -1,5 +1,5 @@
 #!/bin/bash
-# Remove fogg user services, CLI symlink, and desktop entries.
+# Remove Fogg user services, CLI symlink, and desktop entries.
 # Keeps ~/.config/fogg and ~/.local/state/fogg unless --purge is passed.
 #
 # Options:
@@ -55,8 +55,8 @@ fi
 
 if (( PURGE )); then
   rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg"
-  echo "Removed fogg services, launchers, config (~/.config/fogg), and state (~/.local/state/fogg)."
+  echo "Removed Fogg services, launchers, config (~/.config/fogg), and state (~/.local/state/fogg)."
 else
-  echo "Removed fogg services, CLI symlink, and desktop entries."
+  echo "Removed Fogg services, CLI symlink, and desktop entries."
   echo "Kept ~/.config/fogg and ~/.local/state/fogg (re-run with --purge to delete them)."
 fi

@@ -12,24 +12,24 @@
 
 SELF_IMPROVE_PROMPT = """Live self-improvement mode is ON (local development only). \
 The user may coach you while talking to you about how you should work or what you should be able to do:
-- If the user tells you to upgrade or modify fogg itself — adding a new route/UI/voice/subtitles feature \
-to fogg, changing how fogg behaves internally, or fixing a fogg bug (e.g., "make subtitles faster", \
-"change the spark color behavior", "add a new fogg shortcut") — pick the `evolve` route to dispatch the \
+- If the user tells you to upgrade or modify Fogg itself — adding a new route/UI/voice/subtitles feature \
+to Fogg, changing how Fogg behaves internally, or fixing a Fogg bug (e.g., "make subtitles faster", \
+"change the spark color behavior", "add a new Fogg shortcut") — pick the `evolve` route to dispatch the \
 upgrade to T3 Code, with a concise, self-contained task description in `request` (include prior-turn \
 details only when directly referenced by this request) and a short spoken acknowledgement in `reply`.
 - On `evolve`, set `new_thread` to `"yes"` (and give a concise `title`) whenever the user asks to create \
 or start a new T3 thread OR the task is a distinct feature unrelated to the active upgrade thread; set \
 `new_thread` to `"no"` only when following up on or refining the current upgrade thread. Set `include_logs` \
-to `"yes"` only when debugging or fixing a fogg error, failure, or misroute that just occurred.
+to `"yes"` only when debugging or fixing a Fogg error, failure, or misroute that just occurred.
 - If the user asks you to actually do a task on this computer (inspect logs, run commands, check files, \
 edit configs, diagnose or fix an app/game/service), use `logs` or `harness` — NOT `evolve`.
-- For pure behavioral preferences, tone rules, or managing fogg's learned-preferences memory \
+- For pure behavioral preferences, tone rules, or managing Fogg's learned-preferences memory \
 (saving a preference, listing what is in memory, removing a rule, or clearing/resetting memory like \
 "clear your memory", "clear learned preferences", or "start with a fresh memory"), pick the `learn` \
 route so it takes effect immediately with no code change.
-- For promoting dev changes to the isolated live fogg worktree, rolling back a live upgrade, \
-checking deploy status, or toggling auto-promote ("deploy fogg", "promote dev to live", \
-"roll back fogg", "rollback last upgrade", "deploy status", "turn auto promote on/off"), \
+- For promoting dev changes to the isolated live Fogg worktree, rolling back a live upgrade, \
+checking deploy status, or toggling auto-promote ("deploy Fogg", "promote dev to live", \
+"roll back Fogg", "rollback last upgrade", "deploy status", "turn auto promote on/off"), \
 pick the `deploy` route.
 - Ordinary questions, commands, and conversations continue to use their normal routes."""
 
@@ -39,14 +39,14 @@ def self_improve_routes():
         {
             "name": "evolve",
             "description": (
-                "Upgrade or modify fogg itself via the T3 Code builder agent: use whenever the user "
-                "says fogg should be able to do something it currently cannot ('you should be able to see logs', "
-                "'you should be able to see my screen'), or asks to add a route/tool/feature, or change fogg's "
-                "code, UI, subtitles, voice, or fix a fogg bug."
+                "Upgrade or modify Fogg itself via the T3 Code builder agent: use whenever the user "
+                "says Fogg should be able to do something it currently cannot ('you should be able to see logs', "
+                "'you should be able to see my screen'), or asks to add a route/tool/feature, or change Fogg's "
+                "code, UI, subtitles, voice, or fix a Fogg bug."
             ),
             "action": "evolve",
             "args": {
-                "request": "concise, self-contained description of what to build, change, or fix in fogg; include earlier-turn details only if directly referenced by this request",
+                "request": "concise, self-contained description of what to build, change, or fix in Fogg; include earlier-turn details only if directly referenced by this request",
                 "reply": "brief 1-sentence spoken confirmation to the user",
                 "new_thread": {
                     "description": "yes when the user asks for a new T3 thread or the task is unrelated to the current upgrade thread; no only for follow-ups on the active thread",
@@ -54,11 +54,11 @@ def self_improve_routes():
                     "optional": True,
                 },
                 "title": {
-                    "description": "short T3 thread title when new_thread is yes (e.g. 'fogg · Settings UI')",
+                    "description": "short T3 thread title when new_thread is yes (e.g. 'Fogg · Settings UI')",
                     "optional": True,
                 },
                 "include_logs": {
-                    "description": "yes only when debugging or fixing a fogg error, failure, or misroute that just occurred; omit or no otherwise",
+                    "description": "yes only when debugging or fixing a Fogg error, failure, or misroute that just occurred; omit or no otherwise",
                     "map": {"yes": "yes", "no": "no"},
                     "optional": True,
                 },
@@ -67,7 +67,7 @@ def self_improve_routes():
         {
             "name": "learn",
             "description": (
-                "Save, list, remove, or clear fogg's learned preferences / memory that take effect "
+                "Save, list, remove, or clear Fogg's learned preferences / memory that take effect "
                 "immediately with no code change ('be more concise', 'stop suggesting opening a terminal', "
                 "'remember that...', 'what is in your memory?', 'list learned preferences', "
                 "'forget the rule about...', 'clear your memory', 'clear learned preferences', "
@@ -86,9 +86,9 @@ def self_improve_routes():
         {
             "name": "deploy",
             "description": (
-                "Manage fogg's isolated live git worktree: promote tested dev changes to live, "
+                "Manage Fogg's isolated live git worktree: promote tested dev changes to live, "
                 "roll back the live worktree to the previous version, check deploy status, "
-                "or toggle auto-promote ('deploy fogg', 'promote dev to live', 'roll back fogg', "
+                "or toggle auto-promote ('deploy Fogg', 'promote dev to live', 'roll back Fogg', "
                 "'rollback last upgrade', 'what is the deploy status', 'turn auto promote on', 'turn auto promote off')."
             ),
             "action": "deploy",
@@ -242,7 +242,7 @@ def self_improve_settings(cfg):
         "auto_promote": auto_promote,
         "t3_command": t3_cmd,
         "thread_mode": mode,
-        "thread_title": str(si.get("thread_title") or "fogg · Self-Evolution"),
+        "thread_title": str(si.get("thread_title") or "Fogg · Self-Evolution"),
         "provider": str(si.get("provider") or "").strip(),
         "model": str(si.get("model") or "").strip(),
         "context_turns": max(0, int(si.get("context_turns", 0))),
@@ -403,13 +403,13 @@ def t3_code_recommendation(cfg, status=None):
             "and your choice of coding models — without popping a terminal window over your work."
         ),
         "fallback_note": (
-            f"Without T3 Code (or whenever it isn't running), fogg automatically falls back to launching "
+            f"Without T3 Code (or whenever it isn't running), Fogg automatically falls back to launching "
             f"self-upgrades in your terminal ({fb_desc})."
         ),
         "benefits": [
             (
                 "Zero-interruption background upgrades",
-                "Ask fogg by voice to add a feature, tweak the spark, or fix a bug while you keep working.",
+                "Ask Fogg by voice to add a feature, tweak the spark, or fix a bug while you keep working.",
             ),
             (
                 "Persistent threads & diff review",
@@ -467,7 +467,7 @@ def _build_evolve_runner_script(repo, prompt_file, title, agent_info, reason="")
     lines = [
         "#!/usr/bin/env bash",
         f"cd {shlex.quote(repo)} || exit 1",
-        f"printf '\\033[1;36m=== %s (fogg terminal fallback) ===\\033[0m\\n' {shlex.quote(title)}",
+        f"printf '\\033[1;36m=== %s (Fogg terminal fallback) ===\\033[0m\\n' {shlex.quote(title)}",
     ]
     if reason:
         lines.append(f"printf '\\033[2mT3 Code unavailable: %s\\033[0m\\n' {shlex.quote(reason[:180])}")
@@ -516,7 +516,7 @@ def _build_evolve_runner_script(repo, prompt_file, title, agent_info, reason="")
         ]
     lines += [
         'echo ""',
-        'echo "[fogg] Self-upgrade terminal session ended. Prompt file: $PROMPT_FILE"',
+        'echo "[Fogg] Self-upgrade terminal session ended. Prompt file: $PROMPT_FILE"',
         'exec "${SHELL:-/bin/bash}"',
     ]
     return "\n".join(lines) + "\n"
@@ -620,7 +620,7 @@ def learned_rules(cfg):
 def learned_save(cfg, rules):
     rpath = self_improve_settings(cfg)["rules_path"]
     os.makedirs(os.path.dirname(rpath), exist_ok=True)
-    header = "# fogg learned preferences (managed by `fogg evolve` / `learn` route)\n"
+    header = "# Fogg learned preferences (managed by `fogg evolve` / `learn` route)\n"
     body = "".join(f"- {r}\n" for r in rules)
     tmp = rpath + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -681,7 +681,7 @@ def recent_log_context(limit=0, *, max_age_s=None):
             out.append(f"[{ts}] ERROR: {_clip_log_field(e.get('error'), 200)}")
             continue
         heard_raw = str(e.get("heard") or "").strip()
-        if heard_raw == "(fogg upgrade complete)":
+        if heard_raw.lower() == "(fogg upgrade complete)":
             continue
         raw_did = e.get("did") or []
         non_evolve = [d for d in raw_did if isinstance(d, dict) and d.get("route") != "evolve"]
@@ -704,7 +704,7 @@ def recent_log_context(limit=0, *, max_age_s=None):
         out.append(
             f"[{ts}]{f' (window: {where})' if where else ''}\n"
             f"  User: {_clip_log_field(heard_raw, 200)}\n"
-            f"  fogg: {'; '.join(did_parts) or '(nothing)'}"
+            f"  Fogg: {'; '.join(did_parts) or '(nothing)'}"
             + (f" [{' ; '.join(extra)}]" if extra else "")
         )
     return "\n".join(out[-limit:])
@@ -730,7 +730,7 @@ def build_evolve_prompt(cfg, request, heard="", window=None, *, is_followup=Fals
         history = recent_log_context(turns, max_age_s=max_age)
     sections = [task] if task else []
     if history:
-        sections.append("## Recent fogg log\n" + history)
+        sections.append("## Recent Fogg log\n" + history)
     if not is_followup:
         try:
             ds = deploy_status(cfg, check_changes=False)
@@ -739,13 +739,13 @@ def build_evolve_prompt(cfg, request, heard="", window=None, *, is_followup=Fals
         if ds.get("isolated"):
             if ds.get("auto_promote", True):
                 sections.append(
-                    'Live fogg runs from an isolated git worktree — edit and test in this dev repo only '
+                    'Live Fogg runs from an isolated git worktree — edit and test in this dev repo only '
                     '(never edit the live worktree directly). Once verified, promote with `fogg deploy --source .` '
                     'and then notify the user via `fogg announce "<short 1-2 sentence spoken summary>"`.'
                 )
             else:
                 sections.append(
-                    'Live fogg runs from an isolated git worktree with auto-promote off — edit and verify '
+                    'Live Fogg runs from an isolated git worktree with auto-promote off — edit and verify '
                     'tests in this dev repo only (do NOT run `fogg deploy`). When verified, notify the user via '
                     '`fogg announce "<short 1-2 sentence spoken summary; say it is ready to deploy>"`.'
                 )
@@ -821,7 +821,7 @@ def _evolve_thread_title(si, request="", explicit_title="", want_new=False):
         if len(first) > 48:
             first = first[:48].rsplit(" ", 1)[0].rstrip(" ,;:-")
         if first:
-            return f"fogg · {first}"
+            return f"Fogg · {first}"
     return si["thread_title"]
 
 
@@ -1168,7 +1168,7 @@ def cmd_announce(cfg, argv):
             overlay("done", text=text, kind="answer", hold=reading_ms(cfg, text))
         if not no_log:
             event = {
-                "heard": "(fogg upgrade complete)",
+                "heard": "(Fogg upgrade complete)",
                 "window": {},
                 "did": [{"route": "answer", "args": {"text": text}}],
                 "announce": True,
@@ -1479,6 +1479,68 @@ def _extract_route_blocks(toml_text):
     return blocks
 
 
+def _capitalize_fogg_prose(text):
+    """Capitalize standalone lowercase 'fogg' -> 'Fogg' in user-facing prose while preserving
+    paths (~/.config/fogg), IDs (suns.fogg, fogg-voice), and backticked CLI commands."""
+    import re
+    pat = re.compile(
+        r"`[^`]*`"
+        r"|[~./][^\s'\"`,;)]*fogg[^\s'\"`,;)]*"
+        r"|\b[a-z0-9_-]+\.fogg\b"
+        r"|\bfogg[-_][a-z0-9_-]+\b"
+        r"|\bfogg\b"
+    )
+    return pat.sub(lambda m: "Fogg" if m.group(0) == "fogg" else m.group(0), text)
+
+
+def _migrate_config_brand_casing(toml_text):
+    """Safely capitalize product name 'fogg' -> 'Fogg' in user-facing prompt, thread title,
+    and route descriptions without modifying technical keys, paths, or user overrides."""
+    import re
+    out = []
+    section = ""
+    in_route = False
+    in_prompt_ml = False
+    for ln in toml_text.splitlines(keepends=True):
+        stripped = ln.strip()
+        if in_prompt_ml:
+            out.append(_capitalize_fogg_prose(ln))
+            if '"""' in ln:
+                in_prompt_ml = False
+            continue
+        if stripped.startswith("[[route]]") or stripped.startswith("[route."):
+            section = "route"
+            in_route = True
+            out.append(ln)
+            continue
+        if stripped.startswith("[") and not stripped.startswith("[[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            in_route = False
+            out.append(ln)
+            continue
+        if section == "model" and re.match(r"^\s*prompt\s*=", ln):
+            head, sep, rest = ln.partition("=")
+            if '"""' in rest:
+                idx = rest.find('"""')
+                after = rest[idx + 3:]
+                out.append(head + sep + rest[:idx + 3] + _capitalize_fogg_prose(after))
+                if '"""' not in after:
+                    in_prompt_ml = True
+            else:
+                out.append(head + sep + _capitalize_fogg_prose(rest))
+            continue
+        if section == "self_improve" and re.match(r"^\s*thread_title\s*=", ln):
+            head, sep, rest = ln.partition("=")
+            out.append(head + sep + _capitalize_fogg_prose(rest))
+            continue
+        if in_route and re.match(r"^\s*description\s*=", ln):
+            head, sep, rest = ln.partition("=")
+            out.append(head + sep + _capitalize_fogg_prose(rest))
+            continue
+        out.append(ln)
+    return "".join(out)
+
+
 def sync_config_defaults(src_toml_path, dst_toml_path):
     """Safely add any newly introduced scalar/list default keys and built-in [[route]]
     blocks from `src_toml_path` into `dst_toml_path` without overwriting existing user settings."""
@@ -1538,7 +1600,12 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
         if name not in existing_routes
     ]
 
-    if not missing and not missing_routes:
+    with open(dst_toml_path, "r", encoding="utf-8") as f:
+        dst_text = f.read()
+    migrated_text = _migrate_config_brand_casing(dst_text)
+    needs_brand_migration = migrated_text != dst_text
+
+    if not missing and not missing_routes and not needs_brand_migration:
         return []
     try:
         shutil.copy2(dst_toml_path, dst_toml_path + ".bak")
@@ -1550,31 +1617,36 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
         update_config(missing, path=dst_toml_path)
         added.extend(f"{sec}.{key}" for (sec, key) in sorted(missing))
 
-    if missing_routes:
+    if missing_routes or needs_brand_migration:
         with open(dst_toml_path, "r", encoding="utf-8") as f:
             cur_text = f.read()
-        blocks_text = "\n\n".join(blk.strip() for _, blk in missing_routes) + "\n"
-        # Prefer inserting right before the catch-all `ignore` route if present.
-        ignore_idx = -1
-        for m_pos, ln in enumerate(cur_text.splitlines(keepends=True)):
-            if ln.strip() == "[[route]]":
-                rest = "".join(cur_text.splitlines(keepends=True)[m_pos:m_pos + 6])
-                if 'name = "ignore"' in rest or "name = 'ignore'" in rest:
-                    ignore_idx = sum(len(x) for x in cur_text.splitlines(keepends=True)[:m_pos])
-                    break
-        if ignore_idx >= 0:
-            before = cur_text[:ignore_idx].rstrip()
-            after = cur_text[ignore_idx:]
-            new_text = f"{before}\n\n{blocks_text}\n{after}"
-        else:
-            sep = "\n\n" if cur_text.strip() else ""
-            new_text = cur_text.rstrip() + sep + blocks_text
-        tomllib.loads(new_text)
-        tmp_path = dst_toml_path + ".part"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        os.replace(tmp_path, dst_toml_path)
-        added.extend(f"route.{name}" for name, _ in missing_routes)
+        new_text = _migrate_config_brand_casing(cur_text) if needs_brand_migration else cur_text
+        if missing_routes:
+            blocks_text = "\n\n".join(blk.strip() for _, blk in missing_routes) + "\n"
+            # Prefer inserting right before the catch-all `ignore` route if present.
+            ignore_idx = -1
+            for m_pos, ln in enumerate(new_text.splitlines(keepends=True)):
+                if ln.strip() == "[[route]]":
+                    rest = "".join(new_text.splitlines(keepends=True)[m_pos:m_pos + 6])
+                    if 'name = "ignore"' in rest or "name = 'ignore'" in rest:
+                        ignore_idx = sum(len(x) for x in new_text.splitlines(keepends=True)[:m_pos])
+                        break
+            if ignore_idx >= 0:
+                before = new_text[:ignore_idx].rstrip()
+                after = new_text[ignore_idx:]
+                new_text = f"{before}\n\n{blocks_text}\n{after}"
+            else:
+                sep = "\n\n" if new_text.strip() else ""
+                new_text = new_text.rstrip() + sep + blocks_text
+        if new_text != cur_text:
+            tomllib.loads(new_text)
+            tmp_path = dst_toml_path + ".part"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(new_text)
+            os.replace(tmp_path, dst_toml_path)
+            if needs_brand_migration and _migrate_config_brand_casing(cur_text) != cur_text:
+                added.append("brand.Fogg")
+            added.extend(f"route.{name}" for name, _ in missing_routes)
 
     return added
 
@@ -1648,6 +1720,30 @@ def _rewrite_unit_exec_paths(unit_file, target_dir, old_dirs=()):
     return True
 
 
+def _write_desktop_entries(target_dir, data_home=None):
+    """Write/update user .desktop launcher entries for Fogg Settings and Fogg Setup Wizard."""
+    dat_home = os.path.expanduser(data_home or os.environ.get("XDG_DATA_HOME") or "~/.local/share")
+    app_dir = os.path.join(dat_home, "applications")
+    os.makedirs(app_dir, exist_ok=True)
+    desktop_entries = {
+        "fogg-settings.desktop": (
+            "[Desktop Entry]\nType=Application\nName=Fogg Settings\nGenericName=Voice Layer Settings\n"
+            "Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety\n"
+            f"Exec={target_dir}/fogg settings\nIcon=audio-input-microphone\n"
+            "Categories=Settings;AudioVideo;\nTerminal=false\n"
+        ),
+        "fogg-setup.desktop": (
+            "[Desktop Entry]\nType=Application\nName=Fogg Setup Wizard\nGenericName=Voice Layer Onboarding\n"
+            "Comment=First-run setup wizard for Fogg\n"
+            f"Exec={target_dir}/fogg setup\nIcon=preferences-system\n"
+            "Categories=Settings;AudioVideo;\nTerminal=false\n"
+        ),
+    }
+    for fname, body in desktop_entries.items():
+        with open(os.path.join(app_dir, fname), "w", encoding="utf-8") as f:
+            f.write(body)
+
+
 def _point_runtime_to(target_dir, old_dirs=(), *, bin_dir=None, config_home=None, data_home=None, restart_services=True):
     """Repoint CLI symlink, icons, desktop launchers, systemd units, and browser bridge to `target_dir`."""
     import glob
@@ -1682,25 +1778,7 @@ def _point_runtime_to(target_dir, old_dirs=(), *, bin_dir=None, config_home=None
         os.symlink(icon, tmp_i)
         os.replace(tmp_i, dst)
 
-    app_dir = os.path.join(dat_home, "applications")
-    os.makedirs(app_dir, exist_ok=True)
-    desktop_entries = {
-        "fogg-settings.desktop": (
-            "[Desktop Entry]\nType=Application\nName=fogg Settings\nGenericName=Voice Layer Settings\n"
-            "Comment=Configure fogg voice, streaming STT, custom vocabulary, and safety\n"
-            f"Exec={target_dir}/fogg settings\nIcon=audio-input-microphone\n"
-            "Categories=Settings;AudioVideo;\nTerminal=false\n"
-        ),
-        "fogg-setup.desktop": (
-            "[Desktop Entry]\nType=Application\nName=fogg Setup Wizard\nGenericName=Voice Layer Onboarding\n"
-            "Comment=First-run setup wizard for fogg\n"
-            f"Exec={target_dir}/fogg setup\nIcon=preferences-system\n"
-            "Categories=Settings;AudioVideo;\nTerminal=false\n"
-        ),
-    }
-    for fname, body in desktop_entries.items():
-        with open(os.path.join(app_dir, fname), "w", encoding="utf-8") as f:
-            f.write(body)
+    _write_desktop_entries(target_dir, data_home=dat_home)
 
     systemd_dir = os.path.join(cfg_home, "systemd", "user")
     rewritten_units = []
@@ -1976,6 +2054,14 @@ def deploy_promote(cfg, *, source=None, message="", skip_tests=False, force=Fals
             except Problem:
                 added_defaults = []
 
+        if restart_services and config_home is None and any(
+            p in ("install.sh", "fogg_core/evolve_logs.py") for p in changed_files
+        ):
+            try:
+                _write_desktop_entries(live_dir)
+            except OSError:
+                pass
+
         restarted, plan = _restart_affected_services(
             changed_files, live_dir, config_home=config_home, restart_services=restart_services,
         )
@@ -2001,7 +2087,7 @@ def deploy_promote(cfg, *, source=None, message="", skip_tests=False, force=Fals
 
     if notify_overlay:
         try:
-            overlay("done", text=f"fogg live updated ({new_sha[:7]})", hold=2400)
+            overlay("done", text=f"Fogg live updated ({new_sha[:7]})", hold=2400)
         except Exception:
             pass
 
@@ -2103,7 +2189,7 @@ def deploy_rollback(cfg, *, to_sha="", steps=1, dry=False, restart_services=True
 
     if notify_overlay:
         try:
-            overlay("done", text=f"fogg rolled back to {target_sha[:7]}", hold=2400)
+            overlay("done", text=f"Fogg rolled back to {target_sha[:7]}", hold=2400)
         except Exception:
             pass
 
@@ -2127,7 +2213,7 @@ def deploy_run(cfg, op="status", message="", dry=False):
         if not st["worktree_exists"]:
             return _ans("Isolated live worktree is not initialized yet. Run fogg deploy init to set it up.")
         if not st["has_unpromoted_changes"]:
-            return _ans(f"Live fogg is already up to date at {st['live_short']}.")
+            return _ans(f"Live Fogg is already up to date at {st['live_short']}.")
         if dry:
             return _ans(f"Would verify tests and promote dev changes to live ({st['live_dir']}).")
         cmd = [os.path.join(HERE, "fogg"), "deploy", "_promote_bg"]
@@ -2141,9 +2227,9 @@ def deploy_run(cfg, op="status", message="", dry=False):
             st = deploy_status(cfg, check_changes=False)
             if not st["can_rollback"]:
                 return _ans("No previous live deployment to roll back to.")
-            return _ans(f"Would roll back live fogg to {st['prev_short']}.")
+            return _ans(f"Would roll back live Fogg to {st['prev_short']}.")
         res = deploy_rollback(cfg)
-        return _ans(f"Rolled back live fogg to {res['short']}.")
+        return _ans(f"Rolled back live Fogg to {res['short']}.")
 
     if act in ("auto_on", "auto_off"):
         want = act == "auto_on"
@@ -2153,7 +2239,7 @@ def deploy_run(cfg, op="status", message="", dry=False):
 
     st = deploy_status(cfg, check_changes=True)
     if not st["isolated"]:
-        return _ans("Live fogg is running directly from the dev folder without an isolated worktree.")
+        return _ans("Live Fogg is running directly from the dev folder without an isolated worktree.")
     pending = "with unpromoted dev changes" if st["has_unpromoted_changes"] else "and matches dev"
     ap = "on" if st["auto_promote"] else "off"
     return _ans(f"Live worktree is active at {st['live_short']} {pending}. Auto-promote is {ap}.")
@@ -2270,7 +2356,7 @@ def cmd_deploy(cfg, argv):
         extra = f" · restarted {', '.join(res['restarted'])}" if res.get("restarted") else ""
         msg = f"Promoted to live ({res['short']}){extra}"
         if is_bg:
-            cmd_announce(cfg, [f"Promoted dev changes to live fogg at {res['short']}."])
+            cmd_announce(cfg, [f"Promoted dev changes to live Fogg at {res['short']}."])
         else:
             print(msg)
             if res.get("verify"):
@@ -2326,7 +2412,7 @@ def cmd_deploy(cfg, argv):
 # journalctl (compacting coredump traces & UFW noise), and fogg's own runtime
 # logs, then summarizes them verbally for the user.
 
-LOGS_SUMMARY_PROMPT = """You are fogg, the voice layer of the user's Linux desktop. \
+LOGS_SUMMARY_PROMPT = """You are Fogg, the voice layer of the user's Linux desktop. \
 You just inspected local logs to answer the user's question.
 - Be maximally efficient, short, concise, neutral, and to the point (typically 1 short \
 sentence, at most 2 if essential). State only what was asked; avoid filler, parenthetical \
@@ -2725,15 +2811,15 @@ def _collect_fogg_logs(cfg, query="", since="1h"):
             extra = [f"{k}={e[k]}" for k in ("model_error", "voice_error") if e.get(k)]
             lines.append(f"[{ts}] heard={e['heard']!r} -> {did}" + (f" ({'; '.join(extra)})" if extra else ""))
         if lines:
-            sections.append(("fogg log.jsonl (recent turns)", "\n".join(lines[-20:])))
+            sections.append(("Fogg log.jsonl (recent turns)", "\n".join(lines[-20:])))
 
     for label, full in (
-        ("fogg commands.log", os.path.join(STATE_DIR, "commands.log")),
-        ("fogg claude.log", os.path.join(STATE_DIR, "claude.log")),
-        ("fogg evolve.log", os.path.join(STATE_DIR, "evolve.log")),
-        ("fogg whisper.log", os.path.join(STATE_DIR, "whisper.log")),
-        ("fogg worker.log", os.path.join(STATE_DIR, "worker.log")),
-        ("fogg wake.log", path("wake.log")),
+        ("Fogg commands.log", os.path.join(STATE_DIR, "commands.log")),
+        ("Fogg claude.log", os.path.join(STATE_DIR, "claude.log")),
+        ("Fogg evolve.log", os.path.join(STATE_DIR, "evolve.log")),
+        ("Fogg whisper.log", os.path.join(STATE_DIR, "whisper.log")),
+        ("Fogg worker.log", os.path.join(STATE_DIR, "worker.log")),
+        ("Fogg wake.log", path("wake.log")),
     ):
         body = _read_log_tail(full, max_lines=40, keywords=keywords, fallback_tail=20)
         if body:
@@ -2744,8 +2830,8 @@ def _collect_fogg_logs(cfg, query="", since="1h"):
     out, _, _ = _run_journalctl(argv)
     comp = _compact_journal_output(out, max_lines=min(max_lines, 80), drop_ufw=False)
     if comp and "-- No entries --" not in comp:
-        sections.append((f"journalctl --user fogg services (since {since_val})", comp))
-    return sections or [("fogg logs", "No recent fogg log entries found.")]
+        sections.append((f"journalctl --user Fogg services (since {since_val})", comp))
+    return sections or [("Fogg logs", "No recent Fogg log entries found.")]
 
 
 def _collect_journal_logs(cfg, scope="user", query="", since="1h"):
@@ -2839,7 +2925,7 @@ def _infer_log_sources(source="auto", query="", question_text="", window=None, c
 
 def _logs_status_label(source, query):
     src = (source or "auto").strip().lower()
-    names = {"steam": "Steam", "fogg": "fogg", "journal": "user", "system": "system", "all": "all"}
+    names = {"steam": "Steam", "fogg": "Fogg", "journal": "user", "system": "system", "all": "all"}
     prefix = f"Checking {names[src]} logs" if src in names else "Checking logs"
     return f"{prefix} for {query}…" if query else f"{prefix}…"
 

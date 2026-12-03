@@ -1,6 +1,6 @@
 # ----------------------------------------------------------- voice harness --
 
-HARNESS_BASE_PROMPT = """You are fogg, the voice-driven general computer agent running on the user's Linux desktop \
+HARNESS_BASE_PROMPT = """You are Fogg, the voice-driven general computer agent running on the user's Linux desktop \
 (Arch/Omarchy, Hyprland/Wayland, systemd, PipeWire). You have full agentic tools to do virtually anything on this \
 computer: run shell commands and read their output, read and edit files, inspect logs, diagnose crashes or games, \
 control apps/windows/services, and chain multiple steps to complete open-ended tasks.
@@ -10,7 +10,7 @@ Rules:
 (or a confirmation question before deleting files, notes, or data).
 - Silent completion for visible results: when you complete a task whose result is already visibly apparent on screen \
 (e.g. opening or focusing a window, app, note, file, or URL, closing/moving a window, switching workspaces, or typing \
-visible text), do NOT say "Done" or any confirmation — reply with ONLY `[SILENT]` so fogg disappears quietly. \
+visible text), do NOT say "Done" or any confirmation — reply with ONLY `[SILENT]` so Fogg disappears quietly. \
 The exception is when there is something the user should know about the result — such as an error, partial failure, \
 caveat, warning, confirmation question, or an important detail not obvious on screen — in which case briefly say it. \
 For non-visible background tasks (e.g. saving or editing a file in the background, running a silent command, changing \
@@ -21,17 +21,17 @@ no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and
 when strictly necessary). State only what was asked — no extra figures, background, source lists, apologies, \
 filler, parenthetical pauses, commentary, or unsolicited follow-up offers. Answer in the language the user spoke.
 - For structured log inspection (including Steam/Proton with automatic AppID lookup, compacted journalctl, and \
-fogg's own runtime logs), you can run `fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T]` \
+Fogg's own runtime logs), you can run `fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T]` \
 or inspect logs directly (`journalctl`, `~/.local/share/Steam/logs/`, `~/steam-*.log`, `~/.local/state/fogg/`).
 - When you need to visually see what is on the user's screen (such as an error dialog, UI layout, browser page, \
 or chart), capture it with `fogg vision capture [--scope window|screen|all] --out /tmp/fogg-screen.jpg` and inspect \
 the image with the Read tool. Only capture when visual context is actually needed.
-- User-visible, adjustable changes (system-wide): whenever you change any system, desktop, app, or fogg setting \
+- User-visible, adjustable changes (system-wide): whenever you change any system, desktop, app, or Fogg setting \
 (volume, ducking, brightness, theme, night light, Bluetooth, Wi-Fi/network, notifications, audio outputs or app \
 streams, media playback, or app/desktop preferences), ALWAYS apply it through the actual user-visible UI, official \
 desktop controls, or persisted settings reflected in the UI (e.g. `omarchy-*` commands with OSD, `omarchy-shell` \
 indicators/panels, PipeWire mixer streams shown in the Audio Panel, player UI/MPRIS, app/desktop config files, or \
-`fogg` config reflected live in `fogg Settings`) — never hidden internal or ephemeral backend overrides — so the \
+Fogg config reflected live in Fogg Settings) — never hidden internal or ephemeral backend overrides — so the \
 user immediately sees what changed and can manually adjust or customize it if your judgment isn't quite right.
 - Keep shell commands fast and bounded: never run backtracking regexes (like `.{N}` context patterns) against huge \
 or binary files (such as `.asar` archives or binaries) — use fixed-string search (`grep -aFb`), `rg`, or a brief \
@@ -157,7 +157,7 @@ def _format_tool_progress(name, inp):
 
 
 def _harness_user_prompt(task, heard="", window=None, history="", confirmed=False):
-    earlier = f"Earlier fogg conversation:\n{history}\n\n" if history else ""
+    earlier = f"Earlier Fogg conversation:\n{history}\n\n" if history else ""
     spoken = f"Exact spoken words: {heard}\n" if heard and heard != task else ""
     conf = ("Confirmation: The user already explicitly confirmed this action with a spoken 'yes'. "
             "Carry it out now without asking again.\n") if confirmed else ""
@@ -550,7 +550,7 @@ def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_del
         "- shell(command): run a bash command and read stdout/stderr.\n"
         "- read_file(path, start_line?, end_line?): read a text file.\n"
         "- write_file(path, content): write a file.\n"
-        "- inspect_logs(source?, query?, since?): inspect Steam/Proton, journalctl, or fogg logs.\n"
+        "- inspect_logs(source?, query?, since?): inspect Steam/Proton, journalctl, or Fogg logs.\n"
         "- see_screen(scope?, question?): capture the focused window or screen (window|screen|all) and inspect it visually.\n"
         "When ready to answer the user (or report a caveat, partial failure, important detail, error, or confirmation question), "
         "reply with ONLY JSON: {\"answer\": \"plain spoken text\"}, or {\"silent\": true} when the task has a visible "
@@ -754,7 +754,7 @@ def cmd_tray(argv):
         return 0
     if what in ("start", "restart"):
         _install_and_start_unit(
-            TRAY_UNIT, _tray_unit_path(), "fogg tray: persistent top-bar icon and menu",
+            TRAY_UNIT, _tray_unit_path(), "Fogg tray: persistent top-bar icon and menu",
             f"{os.path.join(HERE, 'fogg')} tray run", restart=(what == "restart"), err_label="tray service",
         )
         print(f"Tray service {'started' if what == 'start' else 'restarted'} ({TRAY_UNIT}).")
@@ -863,7 +863,7 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
             return False
         return default
 
-    output_fn("\n=== fogg First-Run Setup ===\n")
+    output_fn("\n=== Fogg First-Run Setup ===\n")
     updates = {}
     cur_prov = provider_of(cfg)
     prov_choices = " / ".join(_providers().PROVIDER_ORDER)
@@ -917,7 +917,7 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
     else:
         fb_desc = t3s["fallback_terminal"] + (f" + {t3s['fallback_agent']}" if t3s["fallback_agent"] else "") if t3s["fallback_ready"] else "a terminal"
         output_fn(
-            f"Recommended companion: T3 Code ({t3s['url']}) — pairs with fogg for background voice "
+            f"Recommended companion: T3 Code ({t3s['url']}) — pairs with Fogg for background voice "
             f"self-upgrades in organized threads. Install with `{t3s['install_hint']}` "
             f"(otherwise upgrades fall back to {fb_desc})."
         )
@@ -1498,7 +1498,7 @@ def format_bug_report_markdown(report=None, *, notes="", summary_override="", in
         if ctx.get("provider") or ctx.get("model"):
             env_lines.append(f"- **Model:** `{ctx.get('provider', '')}` / `{ctx.get('model', '')}`")
         if ctx.get("commit"):
-            env_lines.append(f"- **fogg commit:** `{ctx['commit']}`")
+            env_lines.append(f"- **Fogg commit:** `{ctx['commit']}`")
         if ctx.get("python"):
             env_lines.append(f"- **Python:** `{ctx['python']}`")
         win = rep.get("window") if isinstance(rep.get("window"), dict) else {}
@@ -1514,7 +1514,7 @@ def format_bug_report_markdown(report=None, *, notes="", summary_override="", in
                 for r in rlogs if isinstance(r, dict)
             ]
             if log_lines:
-                parts.append("### Recent fogg events\n" + "\n".join(log_lines))
+                parts.append("### Recent Fogg events\n" + "\n".join(log_lines))
     return "\n\n".join(parts).strip() + "\n"
 
 
@@ -1523,7 +1523,7 @@ def build_github_issue_url(report=None, *, notes="", summary_override="", includ
     import urllib.parse
     rep = report if isinstance(report, dict) else {}
     base = (repo_url or _bug_repo_url()).rstrip("/")
-    title = _redact_log_text(str(summary_override or rep.get("summary") or "Bug report from fogg").strip())[:120]
+    title = _redact_log_text(str(summary_override or rep.get("summary") or "Bug report from Fogg").strip())[:120]
     body = format_bug_report_markdown(
         rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
     )
@@ -1539,10 +1539,10 @@ def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include
     md = format_bug_report_markdown(
         rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
     )
-    summary = str(summary_override or rep.get("summary") or "Investigate fogg bug").strip()
+    summary = str(summary_override or rep.get("summary") or "Investigate Fogg bug").strip()
     short = summary.replace("Crash: ", "").replace("Timeout: ", "").replace("Error: ", "").strip()[:42]
     req = (
-        f"Investigate and fix this fogg bug report, add a regression test, and verify the fix:\n\n{md}"
+        f"Investigate and fix this Fogg bug report, add a regression test, and verify the fix:\n\n{md}"
     )
     pfile = evolve_enqueue(
         cfg,
@@ -1550,7 +1550,7 @@ def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include
         heard=str(notes or rep.get("heard") or summary),
         window=rep.get("window") if isinstance(rep.get("window"), dict) else {},
         new_thread=True,
-        title=f"fogg · Fix: {short or 'bug'}",
+        title=f"Fogg · Fix: {short or 'bug'}",
         is_bug_report=True,
     )
     if rep.get("id"):
@@ -1751,7 +1751,7 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
 
     # Default: open graphical Bug Report UI pre-filled with latest captured bug.
     if dry:
-        return _ans("Would open the fogg Bug Report window.",
+        return _ans("Would open the Fogg Bug Report window.",
                     bug_report_id=(rep or {}).get("id", ""), bug_report_action="open")
     open_bug_report_ui(bug_id=(rep or {}).get("id", ""))
     return _act("", silent=True, bug_report_id=(rep or {}).get("id", ""), bug_report_action="open")

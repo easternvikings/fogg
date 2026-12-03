@@ -48,14 +48,14 @@ CHECKS: tuple[Check, ...] = (
     Check(
         id="wake",
         step="voice",
-        prompt='Say "fogg, what\'s the capital of Australia?"',
-        tip='Say "fogg", pause a beat, then ask your question — no key needed.',
+        prompt='Say "Fogg, what\'s the capital of Australia?"',
+        tip='Say "Fogg", pause a beat, then ask your question — no key needed.',
     ),
     Check(
         id="followup",
         step="voice",
-        prompt="Ask a follow-up without saying fogg",
-        tip="Right after fogg finishes answering, speak while the ring around the orb is lit.",
+        prompt="Ask a follow-up without saying Fogg",
+        tip="Right after Fogg finishes answering, speak while the ring around the orb is lit.",
     ),
     Check(
         id="action",
@@ -68,8 +68,8 @@ CHECKS: tuple[Check, ...] = (
 CHECK_BY_ID: dict[str, Check] = {c.id: c for c in CHECKS}
 
 STEP_SCRIPTS: dict[str, str] = {
-    "welcome_ok": "Hi, I'm fogg. Setup takes about two minutes, and everything I need is running.",
-    "welcome_fix": "Hi, I'm fogg. {n} {noun} need starting — press Fix all.",
+    "welcome_ok": "Hi, I'm Fogg. Setup takes about two minutes, and everything I need is running.",
+    "welcome_fix": "Hi, I'm Fogg. {n} {noun} need starting — press Fix all.",
     "welcome_fixed": "All running.",
     "model": "Pick the model that does my thinking. Claude Code needs no key.",
     "model_ok": "Model's answering.",
@@ -77,7 +77,7 @@ STEP_SCRIPTS: dict[str, str] = {
     "talk_missing": "You don't have a talk key yet. Press Install to bind {key}.",
     "ptt_ok": "Got it. From here you can say next instead of clicking.",
     "voice": "Set how fast I talk, and turn on hands-free if you want to call me by name.",
-    "wake_enabled": "Now say: fogg, what's the capital of Australia?",
+    "wake_enabled": "Now say: Fogg, what's the capital of Australia?",
     "wake_ok_caption": "Ask a follow-up — no name needed while the ring is lit.",
     "followup_ok": "That's a follow-up.",
     "music": "Pick where I should play music by default, like YouTube, cliamp, or Spotify.",
@@ -89,12 +89,12 @@ STEP_SCRIPTS: dict[str, str] = {
 }
 
 CHEAT_SHEET: tuple[tuple[str, str], ...] = (
-    ("Talk key or wake", 'Hold your talk key or say "fogg …"'),
+    ("Talk key or wake", 'Hold your talk key or say "Fogg …"'),
     ("Follow-ups", 'Keep talking after an answer · "stay with me" / "that\'s all"'),
     ("Desktop", '"volume down", "open Files", "switch to Chromium", "mute mic"'),
     ("Screen & clipboard", '"what\'s on my screen?", "summarize what I copied"'),
     ("Notes & timers", '"note down …", "set a 5 minute timer", "watch cargo"'),
-    ("Voice settings", '"open fogg settings", "use YouTube for music", "use Gemini"'),
+    ("Voice settings", '"open Fogg settings", "use YouTube for music", "use Gemini"'),
 )
 
 ROUTE_LABELS: dict[str, str] = {
@@ -970,9 +970,9 @@ class WizardEngine:
             if active_here == "ptt" and turn.via in ("wake", "follow"):
                 nudge = f"That used hands-free — try holding {self.talk_key_label}."
             elif active_here == "wake" and turn.via == "key":
-                nudge = 'That came through the talk key — try it with just your voice ("fogg …").'
+                nudge = 'That came through the talk key — try it with just your voice ("Fogg …").'
             elif active_here == "followup" and turn.via == "wake":
-                nudge = "That worked — next time skip saying fogg right after an answer."
+                nudge = "That worked — next time skip saying Fogg right after an answer."
             elif active_here == "followup" and turn.via == "key":
                 nudge = "That used the talk key — speak right after an answer without the key or name."
             elif active_here == "action":

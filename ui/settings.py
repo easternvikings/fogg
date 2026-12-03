@@ -261,7 +261,7 @@ def run_app(argv: list[str]) -> int:
 
     class FoggSettingsWindow(Adw.ApplicationWindow):
         def __init__(self, app: Adw.Application, page: str = "voice") -> None:
-            super().__init__(application=app, title="fogg Settings")
+            super().__init__(application=app, title="Fogg Settings")
             self.fogg = load_fogg()
             self.cfg = self.fogg.load_config()
             self._loading = True
@@ -443,7 +443,7 @@ def run_app(argv: list[str]) -> int:
                         self._mute_btn.set_active(muted)
                     self._mute_btn.set_icon_name("audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic")
                     self._mute_btn.set_tooltip_text(
-                        "Unmute fogg voice (Ctrl+M)" if muted else "Mute fogg voice (Ctrl+M)"
+                        "Unmute Fogg voice (Ctrl+M)" if muted else "Mute Fogg voice (Ctrl+M)"
                     )
                 if hasattr(self, "_voice_switch_row") and self._voice_switch_row.get_active() != bool(voice_on):
                     self._voice_switch_row.set_active(bool(voice_on))
@@ -1078,7 +1078,7 @@ def run_app(argv: list[str]) -> int:
             sidebar_toolbar = Adw.ToolbarView()
             sidebar_toolbar.add_css_class("fogg-sidebar")
             sidebar_header = Adw.HeaderBar(show_title=False)
-            brand = Gtk.Label(label="fogg", xalign=0, margin_start=6, margin_end=6)
+            brand = Gtk.Label(label="Fogg", xalign=0, margin_start=6, margin_end=6)
             brand.add_css_class("fogg-brand-title")
             sidebar_header.pack_start(brand)
             sidebar_toolbar.add_top_bar(sidebar_header)
@@ -1134,7 +1134,7 @@ def run_app(argv: list[str]) -> int:
             )
             sidebar_scroll.set_child(self._nav_list)
             sidebar_toolbar.set_content(sidebar_scroll)
-            self._split.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "fogg"))
+            self._split.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "Fogg"))
 
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
@@ -1158,7 +1158,7 @@ def run_app(argv: list[str]) -> int:
             self._mute_btn = Gtk.ToggleButton(
                 icon_name="audio-volume-high-symbolic" if voice_on else "audio-volume-muted-symbolic",
                 active=not voice_on,
-                tooltip_text="Mute fogg voice (Ctrl+M)" if voice_on else "Unmute fogg voice (Ctrl+M)",
+                tooltip_text="Mute Fogg voice (Ctrl+M)" if voice_on else "Unmute Fogg voice (Ctrl+M)",
             )
             self._mute_btn.add_css_class("flat")
             self._mute_btn.connect("toggled", self._on_header_mute_toggled)
@@ -1315,7 +1315,7 @@ def run_app(argv: list[str]) -> int:
 
             self._voice_deps_cb = _sync_voice_deps
             self._voice_switch_row = self._switch_row(
-                "Speak Answers Aloud", "Local Kokoro-82M voice output · toggle to mute/unmute fogg",
+                "Speak Answers Aloud", "Local Kokoro-82M voice output · toggle to mute/unmute Fogg",
                 "voice", "enabled", True, extra_cb=_sync_voice_deps, initial=voice_on,
                 shortcut=voice_shortcuts,
             )
@@ -1331,7 +1331,7 @@ def run_app(argv: list[str]) -> int:
             self._music_opts = music_player_combo_options(self.fogg)
             self._music_player_row = self._dropdown_row(
                 "Default Music Player",
-                "Service or app used when you ask fogg to play music",
+                "Service or app used when you ask Fogg to play music",
                 [lbl for lbl, _ in self._music_opts],
                 shortcut="Alt+P",
             )
@@ -1356,7 +1356,18 @@ def run_app(argv: list[str]) -> int:
             self._sys_mute_switch.connect("notify::active", self._on_sys_audio_mute_toggled)
             g_audio.add(self._sys_mute_switch)
 
+            pause_on = bool(self._get("audio", "pause_other", True))
             duck_on = bool(self._get("audio", "duck", True))
+            audio_vis = {"pause": pause_on, "duck": duck_on}
+
+            resume_row = self._switch_row(
+                "Resume Paused Media", "Automatically resume players when Fogg finishes",
+                "audio", "resume", True, shortcut="Alt+E",
+            )
+            followup_duck_row = self._switch_row(
+                "Keep Held for Follow-Ups", "Keep media paused or lowered during active Q&A follow-up windows",
+                "audio", "followup_duck", True, shortcut="Alt+F",
+            )
             duck_lvl_row, _, _ = self._slider_row(
                 "Other Audio Volume", "Volume of other apps while talking",
                 "audio", "duck_level", 25, 5, 100, 5, lambda v: f"{int(round(float(v)))}%",
@@ -1369,10 +1380,6 @@ def run_app(argv: list[str]) -> int:
                 [("App & Player Sliders", "visible"), ("System Audio Mixer (PipeWire)", "backend")],
                 "visible",
                 shortcut="Alt+V",
-            )
-            followup_duck_row = self._switch_row(
-                "Keep Ducked for Follow-Ups", "Keep music softly lowered during active Q&A follow-up windows",
-                "audio", "followup_duck", True, shortcut="Alt+F",
             )
             duck_fade_row, _, _ = self._slider_row(
                 "Duck Fade-Down", "Smooth volume ramp when you start talking (0 = instant)",
@@ -1387,24 +1394,37 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+R",
             )
 
-            def _sync_duck_deps(on: bool):
-                duck_lvl_row.set_visible(bool(on))
-                duck_mode_row.set_visible(bool(on))
-                followup_duck_row.set_visible(bool(on))
-                duck_fade_row.set_visible(bool(on))
-                restore_fade_row.set_visible(bool(on))
+            def _sync_audio_deps():
+                resume_row.set_visible(bool(audio_vis["pause"]))
+                followup_duck_row.set_visible(bool(audio_vis["pause"] or audio_vis["duck"]))
+                for row in (duck_lvl_row, duck_mode_row, duck_fade_row, restore_fade_row):
+                    row.set_visible(bool(audio_vis["duck"]))
+
+            def _on_pause_toggled(on: bool):
+                audio_vis["pause"] = bool(on)
+                _sync_audio_deps()
+
+            def _on_duck_toggled(on: bool):
+                audio_vis["duck"] = bool(on)
+                _sync_audio_deps()
 
             g_audio.add(self._switch_row(
-                "Lower Volume of Other Audio", "Quiet other apps while talking and restore afterwards",
-                "audio", "duck", True, extra_cb=_sync_duck_deps, initial=duck_on,
+                "Pause Media Players", "Pause Spotify, YouTube, and other players while talking and speaking",
+                "audio", "pause_other", True, extra_cb=_on_pause_toggled, initial=pause_on,
+                shortcut="Alt+M",
+            ))
+            g_audio.add(resume_row)
+            g_audio.add(followup_duck_row)
+            g_audio.add(self._switch_row(
+                "Lower Volume of Other Audio", "Fallback for apps without media pause (or when pausing is off)",
+                "audio", "duck", True, extra_cb=_on_duck_toggled, initial=duck_on,
                 shortcut="Alt+D",
             ))
             g_audio.add(duck_lvl_row)
             g_audio.add(duck_mode_row)
-            g_audio.add(followup_duck_row)
             g_audio.add(duck_fade_row)
             g_audio.add(restore_fade_row)
-            _sync_duck_deps(duck_on)
+            _sync_audio_deps()
 
             cues_on = bool(self._get("sounds", "enabled", True))
             cue_vol_row, _, _ = self._slider_row(
@@ -1424,29 +1444,14 @@ def run_app(argv: list[str]) -> int:
 
             g_adv = Adw.PreferencesGroup()
             exp = self._expander_row("Advanced", "Pacing, media playback, and TTS server", shortcut="Alt+A")
-            pause_on = bool(self._get("audio", "pause_other", False))
-            resume_row = self._switch_row(
-                "Resume Paused Media", "Resume media players after speaking",
-                "audio", "resume", True, shortcut="Alt+4", expander=exp,
-            )
-            resume_row.set_visible(pause_on)
-
             self._add_rows(exp, [
                 ("switch", "Trim Silence", "Strip dead air and tighten long pauses", "voice", "trim_silence", True, {"shortcut": "Alt+1"}),
                 ("slider", "Max Internal Pause", "", "voice", "max_pause_ms", 35, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (35, "35"), (100, "100"), (250, "250 ms")], {"shortcut": "Alt+2"}),
-            ])
-            exp.add_row(self._switch_row(
-                "Pause Media Players", "Pause media while talking instead of lowering volume",
-                "audio", "pause_other", False, extra_cb=lambda on: resume_row.set_visible(bool(on)), initial=pause_on,
-                shortcut="Alt+3", expander=exp,
-            ))
-            exp.add_row(resume_row)
-            self._add_rows(exp, [
-                ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True, {"shortcut": "Alt+5"}),
-                ("entry", "Ignored Players / Apps", "audio", "ignore", "", True, "Comma-separated", {"shortcut": "Alt+6"}),
-                ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1, {"shortcut": "Alt+7"}),
-                ("entry", "TTS Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream", {"shortcut": "Alt+8"}),
-                ("entry", "TTS Model", "voice", "model", "hexgrad/Kokoro-82M", {"shortcut": "Alt+9"}),
+                ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True, {"shortcut": "Alt+3"}),
+                ("entry", "Ignored Players / Apps", "audio", "ignore", "", True, "Comma-separated", {"shortcut": "Alt+4"}),
+                ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1, {"shortcut": "Alt+5"}),
+                ("entry", "TTS Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream", {"shortcut": "Alt+6"}),
+                ("entry", "TTS Model", "voice", "model", "hexgrad/Kokoro-82M", {"shortcut": "Alt+7"}),
             ])
             g_adv.add(exp)
             page.add(g_adv)
@@ -1455,7 +1460,7 @@ def run_app(argv: list[str]) -> int:
         def _test_voice(self) -> None:
             self._flush_pending()
             spd = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
-            phrase = f"Hello! This is fogg speaking at {spd:g}x speed."
+            phrase = f"Hello! This is Fogg speaking at {spd:g}x speed."
             if self._test_proc and self._test_proc.poll() is None:
                 try:
                     self._test_proc.terminate()
@@ -1532,20 +1537,14 @@ def run_app(argv: list[str]) -> int:
 
             wake_sc = ["Alt+W"] + talk_keys[:1]
             self._wake_switch = Adw.SwitchRow(
-                title=format_title_with_shortcut('Wake Word ("fogg")', wake_sc),
+                title=format_title_with_shortcut('Wake Word ("Fogg")', wake_sc),
                 subtitle="Checking listener…",
             )
             self._wake_switch.connect("notify::active", self._on_wake_toggled)
             self._bind_shortcut("Alt+W", self._wake_switch)
             g_wake.add(self._wake_switch)
             self._add_rows(g_wake, [
-                ("combo", "Wake Word Engine", "80ms streaming KWS ducks music instantly when trained", "wake", "engine", [
-                    ("Auto (80ms KWS + Whisper)", "auto"),
-                    ("Fast 80ms KWS", "kws"),
-                    ("Whisper Polling Only", "whisper"),
-                ], "auto", {"shortcut": "Alt+G"}),
-                ("switch", "Local Silero VAD", "Filter music/percussion locally before running Whisper", "wake", "local_vad", True, {"shortcut": "Alt+D"}),
-                ("combo", "Voice Barge-In", "Speak over fogg to interrupt", "wake", "barge_in", [
+                ("combo", "Voice Barge-In", "Speak over Fogg to interrupt", "wake", "barge_in", [
                     ("Auto (echo-cancelled mic)", "auto"),
                     ("Always On (headphones)", True),
                     ("Off (talk key only)", False),
@@ -1554,7 +1553,7 @@ def run_app(argv: list[str]) -> int:
             ])
             page.add(g_wake)
 
-            g_mic = Adw.PreferencesGroup(title="Microphone &amp; Background Music Isolation")
+            g_mic = Adw.PreferencesGroup(title="Microphone &amp; Echo Cancellation")
             aec_st = self.fogg.aec_status()
             aec_sub = (
                 "Stereo FL+FR speaker reference active"
@@ -1573,45 +1572,6 @@ def run_app(argv: list[str]) -> int:
             )
             self._bind_shortcut("Alt+A", aec_btn)
             g_mic.add(aec_row)
-
-            denoise_on = bool(self._get("audio", "denoise", False))
-            denoise_att_row, _, _ = self._slider_row(
-                "DeepFilterNet Attenuation", "Max background noise reduction (dB)",
-                "audio", "denoise_attenuation_db", 60.0, 10.0, 100.0, 5.0, lambda v: f"{int(round(float(v)))} dB",
-                True, [(20, "20 dB"), (60, "60 dB"), (100, "100 dB")],
-                shortcut="Alt+J",
-            )
-            denoise_att_row.set_visible(denoise_on)
-
-            def _on_denoise_switch(on: bool):
-                denoise_att_row.set_visible(bool(on))
-                self._run_audio_action(
-                    ["audio", "denoise", "on" if on else "off"],
-                    "Enabled post-AEC DeepFilterNet" if on else "Disabled DeepFilterNet",
-                )
-
-            g_mic.add(self._switch_row(
-                "Post-AEC DeepFilterNet Denoiser", "Neural noise suppression chained after echo cancellation",
-                "audio", "denoise", False, extra_cb=_on_denoise_switch, initial=denoise_on,
-                shortcut="Alt+N",
-            ))
-            g_mic.add(denoise_att_row)
-
-            vp_row = self._switch_row(
-                "Voiceprint Speaker Filter", "Ignore background vocals, podcasts, and TV during follow-ups",
-                "wake", "voiceprint", False, shortcut="Alt+P",
-            )
-            enroll_btn = Gtk.Button(label="Enroll [Alt+Shift+E]", valign=Gtk.Align.CENTER, tooltip_text="Enroll your voiceprint (Alt+Shift+E)")
-            enroll_btn.add_css_class("flat")
-            enroll_btn.connect("clicked", lambda _b: self._run_audio_action(["audio", "voiceprint", "enroll"], "Voiceprint enrolled"))
-            self._bind_shortcut("Alt+Shift+E", enroll_btn)
-            g_mic.add(vp_row)
-            enroll_row = Adw.ActionRow(
-                title=format_title_with_shortcut("Enroll Voiceprint", "Alt+Shift+E"),
-                subtitle="Record a short sample so fogg recognizes your voice",
-            )
-            enroll_row.add_suffix(enroll_btn)
-            g_mic.add(enroll_row)
             page.add(g_mic)
 
             g_speech = Adw.PreferencesGroup(title="Subtitles &amp; Vocabulary")
@@ -1707,7 +1667,7 @@ def run_app(argv: list[str]) -> int:
                 ("slider", "Speech Loudness Threshold", "Lower if missed; raise if noise wakes it", "wake", "loudness", 2.0, 1.0, 5.0, 0.1, lambda v: f"{float(v):.1f}x", {"shortcut": "Alt+Shift+T"}),
                 ("slider", "End-of-Speech Pause", "", "wake", "pause_s", 0.6, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f} s", {"shortcut": "Alt+Shift+P"}),
                 ("slider", "Unfinished Phrase Allowance", "", "wake", "unfinished_s", 1.6, 0.0, 5.0, 0.1, lambda v: f"{float(v):.1f} s", {"shortcut": "Alt+Shift+U"}),
-                ("spin", "Follow-Up Wait (s)", 'Wait after saying "fogg" alone', "wake", "follow_s", 6, 1, 30, 1, {"shortcut": "Alt+Shift+F"}),
+                ("spin", "Follow-Up Wait (s)", 'Wait after saying "Fogg" alone', "wake", "follow_s", 6, 1, 30, 1, {"shortcut": "Alt+Shift+F"}),
                 ("spin", "Question Reply Window (s)", "", "wake", "ask_s", 10, 0, 600, 5, {"shortcut": "Alt+Shift+Q"}),
                 ("spin", "Stay-With-Me Timeout (s)", "", "wake", "stay_s", 120, 10, 600, 10, {"shortcut": "Alt+Shift+S"}),
             ])
@@ -2133,7 +2093,7 @@ def run_app(argv: list[str]) -> int:
                 ], "monochrome", {"shortcut": "Alt+I"}),
                 ("slider", "Orb Size", "", "overlay", "size", 180, 80, 360, 10, lambda v: f"{int(v)} px", True, [(80, "80"), (180, "180"), (280, "280"), (360, "360")], {"shortcut": "Alt+S"}),
                 ("switch", "Show What Was Heard", "Display your transcript above the reply", "overlay", "show_heard", True, {"shortcut": "Alt+H"}),
-                ("switch", "Keep Caption While Active", "Keep text visible until fogg hides", "overlay", "keep_caption", True, {"shortcut": "Alt+K"}),
+                ("switch", "Keep Caption While Active", "Keep text visible until Fogg hides", "overlay", "keep_caption", True, {"shortcut": "Alt+K"}),
             ])
             page.add(g_main)
 
@@ -2141,10 +2101,10 @@ def run_app(argv: list[str]) -> int:
             ks = self.fogg.keys_settings(self.cfg)
             ap_row = self._combo_row(
                 "Press While Active",
-                "What pressing the activation button does while fogg is listening, thinking, or speaking",
+                "What pressing the activation button does while Fogg is listening, thinking, or speaking",
                 "keys", "active_press",
                 [
-                    ("Deactivate fogg (Toggle off)", "deactivate"),
+                    ("Deactivate Fogg (Toggle off)", "deactivate"),
                     ("Finish / Interrupt & Listen", "interrupt"),
                 ],
                 ks["active_press"],
@@ -2602,7 +2562,7 @@ def run_app(argv: list[str]) -> int:
             if hasattr(self, "_wake_switch"):
                 prev, self._loading = self._loading, True
                 self._wake_switch.set_active(wake_active)
-                self._wake_switch.set_subtitle('Active · listening for "fogg"' if wake_active else "Off · press talk key or enable")
+                self._wake_switch.set_subtitle('Active · listening for "Fogg"' if wake_active else "Off · press talk key or enable")
                 self._loading = prev
             if t3_status is not None:
                 self._apply_t3_status(t3_status)

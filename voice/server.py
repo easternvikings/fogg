@@ -545,7 +545,7 @@ class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     env = os.environ.get
-    p = argparse.ArgumentParser(description="Local streaming TTS server for fogg (Kokoro-82M)")
+    p = argparse.ArgumentParser(description="Local streaming TTS server for Fogg (Kokoro-82M)")
     p.add_argument("--host", default=env("FOGG_VOICE_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(env("FOGG_VOICE_PORT", "8177")))
     p.add_argument("--model", default=env("FOGG_VOICE_MODEL", DEFAULT_MODEL))

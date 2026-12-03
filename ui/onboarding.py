@@ -67,7 +67,7 @@ HYPR_BINDINGS_LUA_PATH = os.path.expanduser("~/.config/hypr/bindings.lua")
 def hyprland_binding_snippet() -> str:
     """Recommended Hyprland keybindings for push-to-talk / tap-to-latch."""
     return (
-        "# fogg voice layer (hold = push-to-talk, tap = latch)\n"
+        "# Fogg voice layer (hold = push-to-talk, tap = latch)\n"
         "bind  = SUPER ALT, SPACE, exec, ~/.local/bin/fogg down\n"
         "bindr = SUPER ALT, SPACE, exec, ~/.local/bin/fogg up\n"
     )
@@ -76,10 +76,10 @@ def hyprland_binding_snippet() -> str:
 def hyprland_lua_binding_snippet() -> str:
     """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua."""
     return (
-        "-- fogg voice layer (hold = push-to-talk, tap = latch)\n"
+        "-- Fogg voice layer (hold = push-to-talk, tap = latch)\n"
         "local fogg_bin = os.getenv(\"HOME\") .. \"/.local/bin/fogg\"\n"
-        "o.bind_hold(\"SUPER + CTRL + ALT + SHIFT + SPACE\", \"fogg: speak to the computer (tap: latch, hold: push-to-talk)\",\n"
-        "            fogg_bin .. \" down\", \"fogg: Layer + Talk released\", fogg_bin .. \" up\")\n"
+        "o.bind_hold(\"SUPER + CTRL + ALT + SHIFT + SPACE\", \"Fogg: speak to the computer (tap: latch, hold: push-to-talk)\",\n"
+        "            fogg_bin .. \" down\", \"Fogg: Layer + Talk released\", fogg_bin .. \" up\")\n"
     )
 
 
@@ -625,7 +625,7 @@ def run_app(argv: list[str]) -> int:
 
     class FoggOnboardingWindow(Adw.ApplicationWindow):
         def __init__(self, app: Adw.Application) -> None:
-            super().__init__(application=app, title="Set up fogg")
+            super().__init__(application=app, title="Set up Fogg")
             self.fogg = load_fogg()
             self.cfg = self.fogg.load_config()
             self._theme: dict[str, str] = {}
@@ -811,7 +811,7 @@ def run_app(argv: list[str]) -> int:
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
 
-            self._win_title = Adw.WindowTitle(title="Set up fogg", subtitle=f"Step 1 of {len(ONBOARDING_STEPS)} · Ready")
+            self._win_title = Adw.WindowTitle(title="Set up Fogg", subtitle=f"Step 1 of {len(ONBOARDING_STEPS)} · Ready")
             header.set_title_widget(self._win_title)
 
             self._mute_btn = Gtk.ToggleButton(
@@ -1188,7 +1188,7 @@ def run_app(argv: list[str]) -> int:
             page = Adw.PreferencesPage()
             g_key = Adw.PreferencesGroup(
                 title="Talk key",
-                description="Hold it to talk, or tap once to keep fogg listening.",
+                description="Hold it to talk, or tap once to keep Fogg listening.",
             )
             use_lua = os.path.isfile(HYPR_BINDINGS_LUA_PATH)
             self._bind_target_label = "~/.config/hypr/bindings.lua" if use_lua else "~/.config/hypr/bindings.conf"
@@ -1259,7 +1259,7 @@ def run_app(argv: list[str]) -> int:
             tv = Gtk.Button(label="Test voice", valign=Gtk.Align.CENTER)
             tv.connect("clicked", lambda _b: self._run_test_voice())
             self._voice_speed_row.add_suffix(tv)
-            self._wake_enable_row = self._switch('Hands-free wake word ("fogg")', 'Say "fogg" without pressing any key (runs locally)')
+            self._wake_enable_row = self._switch('Hands-free wake word ("Fogg")', 'Say "Fogg" without pressing any key (runs locally)')
             self._wake_enable_row.connect("notify::active", self._on_wake_switch_toggled)
             self._converse_row = self._spin("Follow-up window (seconds)", "Keep listening without the wake word after an answer (0 = off)", int(self.fogg.get_setting(self.cfg, "wake", "converse_s", 10)), 0, 300, 5)
             for r in (self._voice_on_row, self._voice_speed_row, self._wake_enable_row, self._converse_row):
@@ -1305,7 +1305,7 @@ def run_app(argv: list[str]) -> int:
 
             g_main = Adw.PreferencesGroup(
                 title="Default music player",
-                description='Choose which service or app fogg uses when you ask to play music. Say "use cliamp for music" anytime to switch.',
+                description='Choose which service or app Fogg uses when you ask to play music. Say "use cliamp for music" anytime to switch.',
             )
             players = {p["id"]: p for p in self.fogg.music_player_list(self.cfg)}
 
@@ -1498,7 +1498,7 @@ def run_app(argv: list[str]) -> int:
             g_status.add(self._t3_status_row)
             page.add(g_status)
 
-            g_why = Adw.PreferencesGroup(title="Why fogg + T3 Code work well together")
+            g_why = Adw.PreferencesGroup(title="Why Fogg + T3 Code work well together")
             for btitle, bdetail in rec["benefits"]:
                 g_why.add(Adw.ActionRow(title=btitle, subtitle=bdetail))
             page.add(g_why)
@@ -1573,7 +1573,7 @@ def run_app(argv: list[str]) -> int:
             self._summary_rows["talk"].set_subtitle(
                 f"{self.engine.talk_key_label} ({'bound' if self.engine.binding_ok else 'not bound'})"
             )
-            self._summary_rows["wake"].set_subtitle("On · say \"fogg\"" if self.engine.wake_active else "Off (talk key only)")
+            self._summary_rows["wake"].set_subtitle("On · say \"Fogg\"" if self.engine.wake_active else "Off (talk key only)")
             self._summary_rows["voice"].set_subtitle(
                 f"On · {float(vs.get('speed', 1.25)):.2f}x" if self.fogg.voice_enabled(self.cfg) else "Muted (captions only)"
             )
@@ -1742,7 +1742,7 @@ def run_app(argv: list[str]) -> int:
 
         def _run_test_voice(self) -> None:
             self._save_current_form(mark_done=False)
-            run_bg([FOGG_BIN, "voice", "test", "Hello! fogg is ready and tuned to your preferred speed."])
+            run_bg([FOGG_BIN, "voice", "test", "Hello! Fogg is ready and tuned to your preferred speed."])
 
         def _refresh_t3_async(self) -> None:
             self._t3_status_row.set_subtitle("Checking T3 Code…")
@@ -1831,7 +1831,7 @@ def run_app(argv: list[str]) -> int:
 
             # Header & footer buttons
             if cur == "finish":
-                self._win_title.set_title("Set up fogg")
+                self._win_title.set_title("Set up Fogg")
                 self._win_title.set_subtitle("Setup complete")
                 self._back_btn.set_visible(True)
                 self._settings_btn.set_visible(True)
@@ -1839,7 +1839,7 @@ def run_app(argv: list[str]) -> int:
             else:
                 step_num = cur_idx + 1
                 title = ONBOARDING_STEPS[cur_idx][1]
-                self._win_title.set_title("Set up fogg")
+                self._win_title.set_title("Set up Fogg")
                 self._win_title.set_subtitle(f"Step {step_num} of {len(ONBOARDING_STEPS)} · {title}")
                 self._back_btn.set_visible(cur_idx > 0)
                 self._settings_btn.set_visible(False)
