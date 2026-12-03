@@ -10734,11 +10734,13 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertNotIn("voice_toggle", last)
         self.assertFalse(last["style"]["voice_muted"])
 
-        # SparkOverlay must not render mute/unmute buttons under the orb or in the bubble,
-        # while keeping voiceMuted synced for Service.qml / top-bar indicator.
+        # SparkOverlay shows a passive "Fogg muted" label under the orb when muted,
+        # without clickable mute/unmute buttons, while keeping voiceMuted synced for Service.qml.
         with open(os.path.join(fogg.HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             qml = fh.read()
-        self.assertNotIn("voiceMutePill", qml)
+        self.assertIn("id: voiceMuteLabel", qml)
+        self.assertIn('text: "Fogg muted"', qml)
+        self.assertNotIn("Voice muted · Unmute", qml)
         self.assertNotIn("voiceToggleBtn", qml)
         self.assertNotIn("toggleVoiceMute", qml)
         self.assertIn("property bool voiceMuted:", qml)

@@ -996,6 +996,58 @@ Item {
             }
         }
 
+        // Passive muted indicator beneath the orb whenever Fogg's spoken voice is muted.
+        Rectangle {
+            id: voiceMuteLabel
+
+            readonly property bool muteToast: root.phase === "done"
+                                              && (root.caption === "Voice muted"
+                                                  || root.caption === "Fogg muted"
+                                                  || root.caption === "Voice off")
+            readonly property bool wanted: root.voiceMuted && !muteToast && !win.orbPeeking
+                                           && root.phase !== "idle" && win.visible
+
+            x: Math.round((parent.width - width) / 2)
+            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
+            width: muteLabelRow.width + 20
+            height: muteLabelRow.height + 8
+            radius: Math.min(height / 2, 12)
+            color: Qt.rgba(0.05, 0.045, 0.075, 0.86)
+            border.width: 1
+            border.color: Qt.rgba(1, 0.55, 0.45, 0.36)
+            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
+            visible: opacity > 0.004
+            z: 6
+
+            Behavior on opacity {
+                enabled: !root.fadingOut
+                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+            }
+
+            Row {
+                id: muteLabelRow
+
+                anchors.centerIn: parent
+                spacing: 6
+
+                Text {
+                    text: "󰖁"
+                    color: "#ffb4a6"
+                    font.pixelSize: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                    text: "Fogg muted"
+                    color: "#ffd6cc"
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+        }
+
         Rectangle {
             id: bubble
 
