@@ -405,4 +405,5 @@ def detect_hyprland_hotkeys() -> dict[str, list[str]]:
             _add("mute_audio", chord)
         elif desc == "audio" and (mod & 64):
             _add("audio_panel", chord)
+    found["talk"].sort(key=len)
     return found

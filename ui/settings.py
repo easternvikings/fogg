@@ -390,6 +390,9 @@ def run_app(argv: list[str]) -> int:
         def _bind_keyboard_shortcuts(self) -> None:
             for idx, pid in enumerate(self._page_ids, start=1):
                 self._global_shortcuts[(frozenset({"ctrl"}), str(idx))] = (lambda p=pid: self._select_page(p))
+            self._global_shortcuts[(frozenset({"ctrl"}), "m")] = self._toggle_voice_mute
+            self._global_shortcuts[(frozenset({"ctrl", "shift"}), "m")] = self._toggle_mic_mute
+            self._global_shortcuts[(frozenset({"ctrl", "shift"}), "a")] = self._toggle_system_audio_mute
 
             shift_digits = {
                 "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
@@ -566,6 +569,7 @@ def run_app(argv: list[str]) -> int:
                         hook()
                     except Exception:
                         pass
+                self._sync_voice_mute_ui(bool(self.fogg.voice_enabled(fresh)))
             finally:
                 self._loading = False
             return False
@@ -1004,32 +1008,16 @@ def run_app(argv: list[str]) -> int:
                 opts.append((str(cur), cur))
                 match_idx = len(opts) - 1
             labels = [lbl for lbl, _ in opts]
-            if subtitle:
-                row = self._dropdown_row(title, subtitle, labels, selected_idx=match_idx, shortcut=shortcut, expander=expander)
-                dd = row._dropdown
-                dd.connect("notify::selected", lambda d, _p: self._save_now(section, key, opts[d.get_selected()][1]) if 0 <= d.get_selected() < len(opts) else None)
+            row = self._dropdown_row(title, subtitle or "", labels, selected_idx=match_idx, shortcut=shortcut, expander=expander)
+            dd = row._dropdown
+            dd.connect("notify::selected", lambda d, _p: self._save_now(section, key, opts[d.get_selected()][1]) if 0 <= d.get_selected() < len(opts) else None)
 
-                def _sync_dd(new_val, d=dd, options_list=opts):
-                    idx = next((i for i, (_, v) in enumerate(options_list) if v == new_val or str(v).lower() == str(new_val).lower()), -1)
-                    if idx >= 0 and d.get_selected() != idx:
-                        d.set_selected(idx)
-
-                self._bound_syncers[(section, key)] = _sync_dd
-                return row
-
-            row = Adw.ComboRow(title=format_title_with_shortcut(title, shortcut))
-            self._configure_combo_row(row, use_subtitle=True)
-            row.set_model(Gtk.StringList.new(labels))
-            row.set_selected(match_idx)
-            row.connect("notify::selected", lambda r, _p: self._save_now(section, key, opts[r.get_selected()][1]) if 0 <= r.get_selected() < len(opts) else None)
-
-            def _sync_combo(new_val, r=row, options_list=opts):
+            def _sync_dd(new_val, d=dd, options_list=opts):
                 idx = next((i for i, (_, v) in enumerate(options_list) if v == new_val or str(v).lower() == str(new_val).lower()), -1)
-                if idx >= 0 and r.get_selected() != idx:
-                    r.set_selected(idx)
+                if idx >= 0 and d.get_selected() != idx:
+                    d.set_selected(idx)
 
-            self._bound_syncers[(section, key)] = _sync_combo
-            self._bind_shortcut(shortcut, row, expander=expander)
+            self._bound_syncers[(section, key)] = _sync_dd
             return row
 
         def _service_row(self, title, subtitle, btn_label, unit, label, shortcut=None, expander=None):
@@ -1815,10 +1803,11 @@ def run_app(argv: list[str]) -> int:
             self._model_preset_opts: list[tuple[str, str]] = []
 
             g_main = Adw.PreferencesGroup(title="Model")
-            self._model_test_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+            self._model_test_btn = Gtk.Button(label="Test [Alt+T]", valign=Gtk.Align.CENTER, tooltip_text="Test model connection (Alt+T)")
             self._model_test_btn.add_css_class("flat")
             self._model_test_btn.connect("clicked", lambda _b: self._test_model_connection())
             g_main.set_header_suffix(self._model_test_btn)
+            self._bind_shortcut("Alt+T", self._model_test_btn)
 
             cur_idx = next((i for i, (_, pid) in enumerate(self._model_prov_opts) if pid == self._active_model_prov), 0)
             self._model_prov_row = self._dropdown_row(
@@ -1826,16 +1815,16 @@ def run_app(argv: list[str]) -> int:
                 self.fogg.provider_spec(self._active_model_prov)["description"],
                 [lbl for lbl, _ in self._model_prov_opts],
                 selected_idx=cur_idx,
+                shortcut="Alt+P",
             )
             self._model_prov_row._dropdown.connect("notify::selected", self._on_model_provider_selected)
             g_main.add(self._model_prov_row)
 
-            self._model_preset_row = Adw.ComboRow(title="Model")
-            self._configure_combo_row(self._model_preset_row, use_subtitle=True)
-            self._model_preset_row.connect("notify::selected", self._on_model_preset_selected)
+            self._model_preset_row = self._dropdown_row("Model", "", [], shortcut="Alt+M")
+            self._model_preset_row._dropdown.connect("notify::selected", self._on_model_preset_selected)
             g_main.add(self._model_preset_row)
 
-            self._model_id_row = self._input_row("Custom Model ID", placeholder="e.g. gemini-2.5-flash")
+            self._model_id_row = self._input_row("Custom Model ID", placeholder="e.g. gemini-2.5-flash", shortcut="Alt+I")
             self._model_id_row._entry.connect("changed", lambda _e: self._on_model_field_changed("model", self._model_id_row._entry.get_text().strip(), False))
             self._model_id_row._entry.connect("activate", lambda _e: self._on_model_field_changed("model", self._model_id_row._entry.get_text().strip(), True))
             g_main.add(self._model_id_row)
@@ -1844,7 +1833,10 @@ def run_app(argv: list[str]) -> int:
             for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
                 getattr(key_box, f"set_margin_{side}")(px)
             key_head = Adw.WrapBox(child_spacing=8, line_spacing=4)
-            self._model_key_title = self._wrap_label("API Key", xalign=0.0, hexpand=True)
+            self._model_key_title = self._wrap_label(
+                format_title_with_shortcut("API Key", "Alt+K"),
+                xalign=0.0, hexpand=True, use_markup=True,
+            )
             self._model_key_badge = self._wrap_label("", css_classes=("fogg-value-pill",), xalign=0.0, valign=Gtk.Align.CENTER)
             key_head.append(self._model_key_title)
             key_head.append(self._model_key_badge)
@@ -1859,9 +1851,9 @@ def run_app(argv: list[str]) -> int:
             key_box.append(self._model_key_entry)
 
             key_actions = Adw.WrapBox(child_spacing=8, line_spacing=6)
-            key_save_btn = Gtk.Button(label="Save", valign=Gtk.Align.CENTER)
+            key_save_btn = Gtk.Button(label="Save [Alt+S]", valign=Gtk.Align.CENTER, tooltip_text="Save API key (Alt+S)")
             key_save_btn.add_css_class("suggested-action")
-            key_clear_btn = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
+            key_clear_btn = Gtk.Button(label="Clear [Alt+X]", valign=Gtk.Align.CENTER, tooltip_text="Clear saved API key (Alt+X)")
             key_clear_btn.add_css_class("flat")
             key_save_btn.connect("clicked", lambda _b: self._save_api_key(self._active_model_prov))
             key_clear_btn.connect("clicked", lambda _b: self._clear_api_key(self._active_model_prov))
@@ -1869,9 +1861,12 @@ def run_app(argv: list[str]) -> int:
             key_actions.append(key_clear_btn)
             key_box.append(key_actions)
             self._model_key_row = Adw.PreferencesRow(child=key_box, activatable=False)
+            self._bind_shortcut("Alt+K", self._model_key_entry)
+            self._bind_shortcut("Alt+S", key_save_btn)
+            self._bind_shortcut("Alt+X", key_clear_btn)
             g_main.add(self._model_key_row)
 
-            self._model_local_endpoint_row = self._input_row("API Endpoint URL", placeholder="http://127.0.0.1:11434/v1")
+            self._model_local_endpoint_row = self._input_row("API Endpoint URL", placeholder="http://127.0.0.1:11434/v1", shortcut="Alt+U")
             self._model_local_endpoint_row._entry.connect("changed", lambda _e: self._on_model_field_changed("endpoint", self._model_local_endpoint_row._entry.get_text().strip(), False))
             self._model_local_endpoint_row._entry.connect("activate", lambda _e: self._on_model_field_changed("endpoint", self._model_local_endpoint_row._entry.get_text().strip(), True))
             g_main.add(self._model_local_endpoint_row)
@@ -1880,6 +1875,7 @@ def run_app(argv: list[str]) -> int:
                 "Reasoning Effort",
                 "Low keeps routing fast",
                 [lbl for lbl, _ in EFFORT_OPTS],
+                shortcut="Alt+E",
             )
             self._model_effort_row._dropdown.connect("notify::selected", self._on_model_effort_selected)
             g_main.add(self._model_effort_row)
@@ -1888,72 +1884,76 @@ def run_app(argv: list[str]) -> int:
             g_agent = Adw.PreferencesGroup(title="Agent &amp; Safety")
             g_agent.add(self._switch_row(
                 "Voice Agent Harness", "Handle open-ended shell, file, and system tasks",
-                "harness", "enabled", True,
+                "harness", "enabled", True, shortcut="Alt+H",
             ))
             g_agent.add(self._switch_row(
                 "Confirm Risky Actions", 'Require spoken "yes" before destructive commands',
                 "safety", "confirm_destructive", True,
                 extra_cb=lambda val: self._save_now("harness", "confirm_destructive", val),
+                shortcut="Alt+C",
             ))
             page.add(g_agent)
 
             g_adv = Adw.PreferencesGroup()
-            exp_model = self._expander_row("Model &amp; Memory Advanced", "Endpoint, parameters, timeout, and context")
-            self._model_cloud_endpoint_row = self._input_row("API Endpoint URL")
+            exp_model = self._expander_row("Model &amp; Memory Advanced", "Endpoint, parameters, timeout, and context", shortcut="Alt+A", already_escaped=True)
+            self._model_cloud_endpoint_row = self._input_row("API Endpoint URL", shortcut="Alt+1", expander=exp_model)
             self._model_cloud_endpoint_row._entry.connect("changed", lambda _e: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row._entry.get_text().strip(), False))
             self._model_cloud_endpoint_row._entry.connect("activate", lambda _e: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row._entry.get_text().strip(), True))
             exp_model.add_row(self._model_cloud_endpoint_row)
 
             self._model_temp_row = Adw.SpinRow(
-                title="Temperature",
+                title=format_title_with_shortcut("Temperature", "Alt+2"),
                 adjustment=Gtk.Adjustment(value=0.0, lower=0.0, upper=2.0, step_increment=0.05, page_increment=0.2),
                 digits=2,
             )
             disable_scroll_wheel(self._model_temp_row, Gtk)
             self._model_temp_row.connect("notify::value", lambda r, _p: self._on_model_field_changed("temperature", round(r.get_value(), 2), False))
+            self._bind_shortcut("Alt+2", self._model_temp_row, expander=exp_model)
             exp_model.add_row(self._model_temp_row)
 
             self._model_max_tok_row = Adw.SpinRow(
-                title="Max Output Tokens",
+                title=format_title_with_shortcut("Max Output Tokens", "Alt+3"),
                 adjustment=Gtk.Adjustment(value=1024, lower=64, upper=32768, step_increment=64, page_increment=256),
                 digits=0,
             )
             disable_scroll_wheel(self._model_max_tok_row, Gtk)
             self._model_max_tok_row.connect("notify::value", lambda r, _p: self._on_model_field_changed("max_tokens", int(round(r.get_value())), False))
+            self._bind_shortcut("Alt+3", self._model_max_tok_row, expander=exp_model)
             exp_model.add_row(self._model_max_tok_row)
 
             self._model_prewarm_row = Adw.SwitchRow(
-                title="Prewarm Prompt",
+                title=format_title_with_shortcut("Prewarm Prompt", "Alt+4"),
                 subtitle="Send instructions while speaking (local KV cache)",
             )
             self._model_prewarm_row.connect("notify::active", lambda r, _p: self._on_model_field_changed("prewarm", r.get_active(), True))
+            self._bind_shortcut("Alt+4", self._model_prewarm_row, expander=exp_model)
             exp_model.add_row(self._model_prewarm_row)
 
             self._add_rows(exp_model, [
-                ("spin", "Decision Timeout (s)", "", "model", "timeout_s", 20, 5, 120, 1),
-                ("spin", "Memory Window (s)", "Keep recent exchanges in context (0 = off)", "conversation", "memory_s", 180, 0, 3600, 15),
-                ("spin", "Remembered Turns", "", "conversation", "turns", 4, 0, 20, 1),
-                ("entry", "Fallback Route", "fallback", "route", "", False, "Leave empty for none"),
+                ("spin", "Decision Timeout (s)", "", "model", "timeout_s", 20, 5, 120, 1, {"shortcut": "Alt+5"}),
+                ("spin", "Memory Window (s)", "Keep recent exchanges in context (0 = off)", "conversation", "memory_s", 180, 0, 3600, 15, {"shortcut": "Alt+6"}),
+                ("spin", "Remembered Turns", "", "conversation", "turns", 4, 0, 20, 1, {"shortcut": "Alt+7"}),
+                ("entry", "Fallback Route", "fallback", "route", "", False, "Leave empty for none", {"shortcut": "Alt+8"}),
             ])
             g_adv.add(exp_model)
 
-            exp_agent = self._expander_row("Harness &amp; Safety Rules", "Overrides, permissions, and protected actions")
+            exp_agent = self._expander_row("Harness &amp; Safety Rules", "Overrides, permissions, and protected actions", shortcut="Alt+R", already_escaped=True)
             self._add_rows(exp_agent, [
-                ("combo", "Harness Provider", "Inherit follows the main provider", "harness", "provider", provider_combo_options(include_inherit=True), ""),
-                ("entry", "Harness Model Override", "harness", "model", ""),
-                ("combo", "Harness Reasoning Effort", "", "harness", "effort", EFFORT_OPTS, "medium"),
+                ("combo", "Harness Provider", "Inherit follows the main provider", "harness", "provider", provider_combo_options(include_inherit=True), "", {"shortcut": "Alt+Shift+1"}),
+                ("entry", "Harness Model Override", "harness", "model", "", {"shortcut": "Alt+Shift+2"}),
+                ("combo", "Harness Reasoning Effort", "", "harness", "effort", EFFORT_OPTS, "medium", {"shortcut": "Alt+Shift+3"}),
                 ("combo", "Permission Mode", "Claude Code tool permission policy", "harness", "permission_mode", [
                     ("Bypass Permissions", "bypassPermissions"), ("Auto", "auto"),
                     ("Accept Edits", "acceptEdits"), ("Don't Ask", "dontAsk"), ("Plan Only", "plan"),
-                ], "bypassPermissions"),
-                ("entry", "Working Directory", "harness", "cwd", "~"),
-                ("spin", "Task Timeout (s)", "", "harness", "timeout_s", 120, 15, 600, 15),
-                ("spin", "Session Keep-Alive (s)", "", "harness", "session_ttl_s", 600, 0, 3600, 30),
-                ("spin", "Max Tool Steps (API / Local)", "", "harness", "max_steps", 8, 1, 25, 1),
-                ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")]),
-                ("entry", "Always-Confirm Routes", "safety", "confirm_routes", "lock", True, "Comma-separated"),
-                ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close", True, "Comma-separated route:arg entries"),
-                ("entry", "Extra Risky Regex Patterns", "safety", "extra_patterns", "", True, "Comma-separated"),
+                ], "bypassPermissions", {"shortcut": "Alt+Shift+4"}),
+                ("entry", "Working Directory", "harness", "cwd", "~", {"shortcut": "Alt+Shift+5"}),
+                ("spin", "Task Timeout (s)", "", "harness", "timeout_s", 120, 15, 600, 15, {"shortcut": "Alt+Shift+6"}),
+                ("spin", "Session Keep-Alive (s)", "", "harness", "session_ttl_s", 600, 0, 3600, 30, {"shortcut": "Alt+Shift+7"}),
+                ("spin", "Max Tool Steps (API / Local)", "", "harness", "max_steps", 8, 1, 25, 1, {"shortcut": "Alt+Shift+8"}),
+                ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")], {"shortcut": "Alt+Shift+9"}),
+                ("entry", "Always-Confirm Routes", "safety", "confirm_routes", "lock", True, "Comma-separated", {"shortcut": "Alt+Shift+R"}),
+                ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close", True, "Comma-separated route:arg entries", {"shortcut": "Alt+Shift+A"}),
+                ("entry", "Extra Risky Regex Patterns", "safety", "extra_patterns", "", True, "Comma-separated", {"shortcut": "Alt+Shift+P"}),
             ])
             g_adv.add(exp_agent)
             page.add(g_adv)
@@ -1984,10 +1984,10 @@ def run_app(argv: list[str]) -> int:
 
                 presets = list(spec["presets"]) + [("Custom model ID…", "__custom__")]
                 self._model_preset_opts = presets
-                self._model_preset_row.set_model(Gtk.StringList.new([lbl for lbl, _ in presets]))
+                self._model_preset_row._dropdown.set_model(Gtk.StringList.new([lbl for lbl, _ in presets]))
                 cur_model = ps["model"]
                 match_idx = next((i for i, (_, mid) in enumerate(presets) if mid == cur_model), len(presets) - 1)
-                self._model_preset_row.set_selected(match_idx)
+                self._model_preset_row._dropdown.set_selected(match_idx)
                 is_custom = presets[match_idx][1] == "__custom__"
                 self._model_id_row._entry.set_text(cur_model)
                 self._model_id_row.set_visible(is_custom)
@@ -1995,7 +1995,7 @@ def run_app(argv: list[str]) -> int:
                 show_key = prov != "claude"
                 self._model_key_row.set_visible(show_key)
                 if show_key:
-                    self._model_key_title.set_text(f"{spec['short_label']} API Key")
+                    self._model_key_title.set_markup(format_title_with_shortcut(f"{spec['short_label']} API Key", "Alt+K"))
                     self._model_key_entry.set_text("")
                     self._refresh_active_api_key_badge()
 
@@ -2111,7 +2111,7 @@ def run_app(argv: list[str]) -> int:
 
                 def _done():
                     self._model_test_btn.set_sensitive(True)
-                    self._model_test_btn.set_label("Test")
+                    self._model_test_btn.set_label("Test [Alt+T]")
                     self._toast(msg[:140], timeout=4)
                     return False
 
@@ -2123,16 +2123,17 @@ def run_app(argv: list[str]) -> int:
 
         def _build_overlay_page(self) -> Adw.PreferencesPage:
             page = Adw.PreferencesPage(title="Overlay", icon_name="preferences-desktop-display-symbolic")
+            talk_keys = self._system_hotkeys.get("talk") or []
 
             g_main = Adw.PreferencesGroup(title="Spark &amp; Captions")
             self._add_rows(g_main, [
                 ("combo", "Top-Bar Icon", "Monochrome adapts to the active Omarchy theme", "overlay", "tray_icon", [
                     ("Monochrome (Theme-adaptive)", "monochrome"),
                     ("Color (Spark Orb)", "color"),
-                ], "monochrome"),
-                ("slider", "Orb Size", "", "overlay", "size", 180, 80, 360, 10, lambda v: f"{int(v)} px", True, [(80, "80"), (180, "180"), (280, "280"), (360, "360")]),
-                ("switch", "Show What Was Heard", "Display your transcript above the reply", "overlay", "show_heard", True),
-                ("switch", "Keep Caption While Active", "Keep text visible until fogg hides", "overlay", "keep_caption", True),
+                ], "monochrome", {"shortcut": "Alt+I"}),
+                ("slider", "Orb Size", "", "overlay", "size", 180, 80, 360, 10, lambda v: f"{int(v)} px", True, [(80, "80"), (180, "180"), (280, "280"), (360, "360")], {"shortcut": "Alt+S"}),
+                ("switch", "Show What Was Heard", "Display your transcript above the reply", "overlay", "show_heard", True, {"shortcut": "Alt+H"}),
+                ("switch", "Keep Caption While Active", "Keep text visible until fogg hides", "overlay", "keep_caption", True, {"shortcut": "Alt+K"}),
             ])
             page.add(g_main)
 
@@ -2147,24 +2148,28 @@ def run_app(argv: list[str]) -> int:
                     ("Finish / Interrupt & Listen", "interrupt"),
                 ],
                 ks["active_press"],
+                shortcut=["Alt+P"] + talk_keys[:2],
             )
             dt_opts = [
                 ("Mute / Unmute Spoken Voice", "mute_voice"),
                 ("Run Custom Command", "command"),
                 ("Disabled", "off"),
             ]
+            dt_sc = ["Alt+D"] + ([f"2× {talk_keys[0]}"] if talk_keys else [])
             dt_row = self._combo_row(
                 "Double-Tap Action",
                 "Two quick taps on the activation button",
                 "keys", "double_tap_action",
                 dt_opts,
                 ks["double_tap_action"],
+                shortcut=dt_sc,
             )
             dt_cmd_row = self._cmd_entry_row(
                 "Custom Double-Tap Command",
                 "keys", "double_tap",
                 subtitle="Command run when Double-Tap Action is set to Custom Command",
                 placeholder="e.g. ~/.local/bin/voxtype-lang toggle",
+                shortcut="Alt+M",
             )
             dt_cmd_row.set_visible(ks["double_tap_action"] == "command")
 
@@ -2177,15 +2182,15 @@ def run_app(argv: list[str]) -> int:
             g_keys.add(dt_row)
             g_keys.add(dt_cmd_row)
             self._add_rows(g_keys, [
-                ("spin", "Double-Tap Window (ms)", "Max gap between two taps", "keys", "double_ms", 400, 100, 1500, 25),
-                ("spin", "Tap-to-Latch Threshold (ms)", "Shorter presses tap; longer holds push-to-talk", "keys", "tap_ms", 250, 50, 1000, 25),
+                ("spin", "Double-Tap Window (ms)", "Max gap between two taps", "keys", "double_ms", 400, 100, 1500, 25, {"shortcut": "Alt+W"}),
+                ("spin", "Tap-to-Latch Threshold (ms)", "Shorter presses tap; longer holds push-to-talk", "keys", "tap_ms", 250, 50, 1000, 25, {"shortcut": "Alt+L"}),
             ])
             page.add(g_keys)
 
             g_more = Adw.PreferencesGroup()
             defaults = ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
             cur = (list(self._get("overlay", "colors", defaults)) + defaults)[:4]
-            exp_colors = self._expander_row("Orb Colors", "Four shader palette colors")
+            exp_colors = self._expander_row("Orb Colors", "Four shader palette colors", shortcut="Alt+C")
             preview_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
             self._color_entries = []
             self._color_dots = []
@@ -2199,7 +2204,7 @@ def run_app(argv: list[str]) -> int:
                 swatch = Gtk.DrawingArea(content_width=22, content_height=22, valign=Gtk.Align.CENTER)
                 swatch._hex_color = str(cur[idx])
                 swatch.set_draw_func(self._draw_swatch)
-                erow = self._input_row(lbl, placeholder=defaults[idx], prefix=swatch)
+                erow = self._input_row(lbl, placeholder=defaults[idx], prefix=swatch, shortcut=f"Alt+{idx + 1}", expander=exp_colors)
                 erow._entry.set_text(str(cur[idx]))
                 self._color_entries.append((erow._entry, swatch))
                 erow._entry.connect("changed", lambda _e, i=idx: self._on_color_changed(i))
@@ -2208,14 +2213,14 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[("overlay", "colors")] = self._sync_colors
             g_more.add(exp_colors)
 
-            exp_adv = self._expander_row("Timing &amp; Rendering", "Position, reactivity, CPU mode, and typing delay")
+            exp_adv = self._expander_row("Timing &amp; Rendering", "Position, reactivity, CPU mode, and typing delay", shortcut="Alt+T", already_escaped=True)
             self._add_rows(exp_adv, [
-                ("slider", "Bottom Margin", "", "overlay", "bottom", 56, 0, 240, 4, lambda v: f"{int(v)} px", True),
-                ("slider", "Voice Reactivity", "", "overlay", "sensitivity", 1.0, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f}x"),
-                ("spin", "Result Hold Duration (ms)", "", "overlay", "done_ms", 1300, 300, 10000, 100),
-                ("spin", "Reading Time per Char (ms)", "", "overlay", "answer_ms_per_char", 55, 10, 200, 5),
-                ("switch", "Software Rendering (CPU)", "Restart overlay after changing", "overlay", "software", False),
-                ("spin", "Typing Character Delay (ms)", "", "typing", "delay_ms", 1, 0, 50, 1),
+                ("slider", "Bottom Margin", "", "overlay", "bottom", 56, 0, 240, 4, lambda v: f"{int(v)} px", True, {"shortcut": "Alt+5"}),
+                ("slider", "Voice Reactivity", "", "overlay", "sensitivity", 1.0, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f}x", {"shortcut": "Alt+6"}),
+                ("spin", "Result Hold Duration (ms)", "", "overlay", "done_ms", 1300, 300, 10000, 100, {"shortcut": "Alt+7"}),
+                ("spin", "Reading Time per Char (ms)", "", "overlay", "answer_ms_per_char", 55, 10, 200, 5, {"shortcut": "Alt+8"}),
+                ("switch", "Software Rendering (CPU)", "Restart overlay after changing", "overlay", "software", False, {"shortcut": "Alt+9"}),
+                ("spin", "Typing Character Delay (ms)", "", "typing", "delay_ms", 1, 0, 50, 1, {"shortcut": "Alt+0"}),
             ])
             g_more.add(exp_adv)
             page.add(g_more)
@@ -2269,10 +2274,11 @@ def run_app(argv: list[str]) -> int:
             page = Adw.PreferencesPage(title="System", icon_name="preferences-system-symbolic")
 
             self._learned_group = Adw.PreferencesGroup(title="Learned Preferences")
-            self._learned_clear_btn = Gtk.Button(label="Clear All", valign=Gtk.Align.CENTER)
+            self._learned_clear_btn = Gtk.Button(label="Clear All [Alt+X]", valign=Gtk.Align.CENTER, tooltip_text="Clear all learned preferences (Alt+X)")
             self._learned_clear_btn.add_css_class("flat")
             self._learned_clear_btn.connect("clicked", lambda _b: self._on_clear_learned_rules())
             self._learned_group.set_header_suffix(self._learned_clear_btn)
+            self._bind_shortcut("Alt+X", self._learned_clear_btn)
 
             add_rule_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
             add_rule_btn.add_css_class("suggested-action")
@@ -2281,6 +2287,7 @@ def run_app(argv: list[str]) -> int:
                 "Add a Preference Rule",
                 placeholder="e.g. Keep replies short",
                 suffix=add_rule_btn,
+                shortcut="Alt+A",
             )
             self._learned_add_row._entry.connect("activate", lambda _e: self._on_add_learned_rule())
             self._learned_group.add(self._learned_add_row)
@@ -2294,6 +2301,7 @@ def run_app(argv: list[str]) -> int:
             exp_core = self._expander_row(
                 "Built-in Core Behavior",
                 f"{len(core_rules)} always-active rules",
+                shortcut="Alt+B",
             )
             for rule in core_rules:
                 crow = Adw.ActionRow(title=GLib.markup_escape_text(rule))
@@ -2301,11 +2309,11 @@ def run_app(argv: list[str]) -> int:
                 exp_core.add_row(crow)
             g_core.add(exp_core)
 
-            self._services_exp = self._expander_row("Background Services", "Checking status…")
-            self._voice_status_row = self._service_row("Voice TTS", "Checking…", "Restart", self.fogg.VOICE_UNIT, "Voice server")
-            self._stt_status_row = self._service_row("Whisper Live STT", "Checking…", "Restart", self.fogg.STT_UNIT, "Subtitles server")
-            self._wake_status_row = self._service_row("Wake Listener", "Checking…", "Restart", self.fogg.WAKE_UNIT, "Wake listener")
-            self._overlay_status_row = self._service_row("Spark Overlay", "Checking…", "Restart", self.fogg.UNIT, "Overlay")
+            self._services_exp = self._expander_row("Background Services", "Checking status…", shortcut="Alt+S")
+            self._voice_status_row = self._service_row("Voice TTS", "Checking…", "Restart", self.fogg.VOICE_UNIT, "Voice server", shortcut="Alt+1", expander=self._services_exp)
+            self._stt_status_row = self._service_row("Whisper Live STT", "Checking…", "Restart", self.fogg.STT_UNIT, "Subtitles server", shortcut="Alt+2", expander=self._services_exp)
+            self._wake_status_row = self._service_row("Wake Listener", "Checking…", "Restart", self.fogg.WAKE_UNIT, "Wake listener", shortcut="Alt+3", expander=self._services_exp)
+            self._overlay_status_row = self._service_row("Spark Overlay", "Checking…", "Restart", self.fogg.UNIT, "Overlay", shortcut="Alt+4", expander=self._services_exp)
             for srow in (self._voice_status_row, self._stt_status_row, self._wake_status_row, self._overlay_status_row):
                 self._services_exp.add_row(srow)
             g_core.add(self._services_exp)
@@ -2318,52 +2326,62 @@ def run_app(argv: list[str]) -> int:
             g_dev = Adw.PreferencesGroup(title="Self-Upgrades (Dev)")
             self._t3_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
             self._t3_badge.add_css_class("fogg-value-pill")
-            self._t3_action_btn = Gtk.Button(label="Open T3 Code", valign=Gtk.Align.CENTER)
+            self._t3_action_btn = Gtk.Button(label="Open T3 Code", valign=Gtk.Align.CENTER, tooltip_text="Open or install T3 Code (Alt+T)")
             self._t3_action_btn.connect("clicked", self._on_t3_action)
             self._t3_status_row = self._status_action_row(
-                "T3 Code", "Checking…", self._t3_badge, [self._t3_action_btn],
+                "T3 Code", "Checking…", self._t3_badge, [self._t3_action_btn], shortcut="Alt+T",
             )
+            self._bind_shortcut("Alt+T", self._t3_action_btn)
 
             self._deploy_status = self.fogg.deploy_status(self.cfg, check_changes=False)
             self._deploy_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
             self._deploy_badge.add_css_class("fogg-value-pill")
-            self._deploy_btn = Gtk.Button(label="Deploy Now", valign=Gtk.Align.CENTER)
+            self._deploy_btn = Gtk.Button(label="Deploy Now", valign=Gtk.Align.CENTER, tooltip_text="Promote dev changes to live (Alt+D)")
             self._deploy_btn.connect("clicked", self._on_deploy_action)
-            self._rollback_btn = Gtk.Button(label="Roll Back", valign=Gtk.Align.CENTER)
+            self._rollback_btn = Gtk.Button(label="Roll Back", valign=Gtk.Align.CENTER, tooltip_text="Roll back live worktree (Alt+Shift+R)")
             self._rollback_btn.add_css_class("flat")
             self._rollback_btn.connect("clicked", self._on_rollback_action)
             self._deploy_status_row = self._status_action_row(
                 "Live Environment", "Checking…", self._deploy_badge, [self._deploy_btn, self._rollback_btn],
+                shortcut=("Alt+D", "Alt+Shift+R"),
             )
+            self._bind_shortcut("Alt+D", self._deploy_btn)
+            self._bind_shortcut("Alt+Shift+R", self._rollback_btn)
 
-            exp_evolve = self._expander_row("Self-Upgrade Options", "Auto-promote, fallback terminal, thread mode, and overrides")
+            exp_evolve = self._expander_row("Self-Upgrade Options", "Auto-promote, fallback terminal, thread mode, and overrides", shortcut="Alt+O")
             self._auto_promote_switch = self._switch_row(
                 "Auto-Promote After Tests",
                 "Automatically promote verified dev changes to the live worktree",
                 "self_improve", "auto_promote", True,
                 extra_cb=lambda _on: self._refresh_server_statuses_async(),
                 initial=bool(si.get("auto_promote", True)),
+                shortcut="Alt+5", expander=exp_evolve,
             )
             exp_evolve.add_row(self._auto_promote_switch)
             self._deploy_paths_row = Adw.ActionRow(
-                title="Dev Repo &amp; Live Worktree",
+                title=format_title_with_shortcut("Dev Repo &amp; Live Worktree", "Alt+6", already_escaped=True),
                 subtitle=GLib.markup_escape_text(f"Dev: {si['repo']}  ·  Live: {si['live_dir']}"),
             )
+            self._bind_shortcut("Alt+6", self._deploy_paths_row, expander=exp_evolve)
             exp_evolve.add_row(self._deploy_paths_row)
             self._add_rows(exp_evolve, [
                 ("combo", "When T3 Code Is Unavailable", "", "self_improve", "fallback", [
                     ("Open in Terminal", "terminal"), ("Disabled (Error only)", "none"),
-                ], si["fallback"]),
+                ], si["fallback"], {"shortcut": "Alt+7"}),
             ])
-            self._t3_fallback_row = Adw.ActionRow(title="Detected Terminal Fallback", subtitle="Checking…")
+            self._t3_fallback_row = Adw.ActionRow(
+                title=format_title_with_shortcut("Detected Terminal Fallback", "Alt+8"),
+                subtitle="Checking…",
+            )
+            self._bind_shortcut("Alt+8", self._t3_fallback_row, expander=exp_evolve)
             exp_evolve.add_row(self._t3_fallback_row)
             self._add_rows(exp_evolve, [
                 ("combo", "T3 Code Thread Mode", "", "self_improve", "thread_mode", [
                     ("Persistent (reuse thread)", "persistent"), ("Fresh thread per request", "per_request"),
-                ], si["thread_mode"]),
-                ("spin", "Context Log Turns", "Recent dialogue turns attached to T3 prompts (0 = minimal)", "self_improve", "context_turns", 0, 0, 12, 1),
-                ("cmd", "Terminal Command Override", "self_improve", "terminal_command"),
-                ("cmd", "Agent CLI Override", "self_improve", "agent_command"),
+                ], si["thread_mode"], {"shortcut": "Alt+9"}),
+                ("spin", "Context Log Turns", "Recent dialogue turns attached to T3 prompts (0 = minimal)", "self_improve", "context_turns", 0, 0, 12, 1, {"shortcut": "Alt+0"}),
+                ("cmd", "Terminal Command Override", "self_improve", "terminal_command", {"shortcut": "Alt+Shift+1"}),
+                ("cmd", "Agent CLI Override", "self_improve", "agent_command", {"shortcut": "Alt+Shift+2"}),
             ])
 
             g_dev.add(self._switch_row(
@@ -2371,6 +2389,7 @@ def run_app(argv: list[str]) -> int:
                 "self_improve", "enabled", False,
                 extra_cb=lambda on: exp_evolve.set_visible(bool(on)),
                 initial=evolve_on,
+                shortcut="Alt+E",
             ))
             g_dev.add(self._deploy_status_row)
             g_dev.add(self._t3_status_row)
@@ -2441,7 +2460,9 @@ def run_app(argv: list[str]) -> int:
             self._t3_status = st or {}
             fmt = format_t3_status_summary(self._t3_status)
             if hasattr(self, "_t3_status_row"):
-                self._t3_status_row._title_lbl.set_text(fmt["title"])
+                self._t3_status_row._title_lbl.set_markup(
+                    format_title_with_shortcut(fmt["title"], getattr(self._t3_status_row, "_shortcut", None))
+                )
                 self._t3_status_row._sub_lbl.set_text(fmt["subtitle"])
                 self._t3_badge.set_text(fmt["badge"])
                 self._t3_action_btn.set_label(fmt["action_label"])
@@ -2527,14 +2548,38 @@ def run_app(argv: list[str]) -> int:
                     service_active(self.fogg.UNIT),
                     self.fogg.t3_code_status(self.cfg, check_running=True),
                     self.fogg.deploy_status(self.cfg, check_changes=True),
+                    self.fogg.system_audio_muted() if hasattr(self.fogg, "system_audio_muted") else False,
+                    self.fogg.mic_is_muted() if hasattr(self.fogg, "mic_is_muted") else False,
                 )
 
             threading.Thread(target=_probe, daemon=True).start()
             return False
 
-        def _apply_server_statuses(self, voice_info, stt_ep, wake_active: bool, overlay_active: bool, t3_status=None, deploy_st=None) -> bool:
+        def _apply_server_statuses(
+            self, voice_info, stt_ep, wake_active: bool, overlay_active: bool,
+            t3_status=None, deploy_st=None, sys_audio_muted: bool = False, mic_muted: bool = False,
+        ) -> bool:
             voice_ready = bool(voice_info and voice_info.get("ready"))
             stt_ready = bool(stt_ep)
+            self._sync_voice_mute_ui(bool(self.fogg.voice_enabled(self.cfg)))
+            if hasattr(self, "_sys_mute_switch"):
+                self._sys_mute_syncing = True
+                try:
+                    self._sys_mute_switch.set_active(bool(sys_audio_muted))
+                    self._sys_mute_switch.set_subtitle(
+                        "System audio output is muted" if sys_audio_muted else "System audio output is active"
+                    )
+                finally:
+                    self._sys_mute_syncing = False
+            if hasattr(self, "_mic_mute_switch"):
+                self._mic_mute_syncing = True
+                try:
+                    self._mic_mute_switch.set_active(bool(mic_muted))
+                    self._mic_mute_switch.set_subtitle(
+                        "Microphone is muted" if mic_muted else "Microphone is active"
+                    )
+                finally:
+                    self._mic_mute_syncing = False
             if hasattr(self, "_services_exp"):
                 self._services_exp.set_subtitle(
                     format_services_summary(voice_ready, stt_ready, wake_active, overlay_active)

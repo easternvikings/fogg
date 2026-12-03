@@ -10163,13 +10163,89 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         self.assertNotIn("set_title_lines(3)", src)
         self.assertNotIn("set_title_lines(4)", src)
         self.assertNotIn('title="Dev Repo & Live Worktree"', src)
-        self.assertIn('title="Dev Repo &amp; Live Worktree"', src)
+        self.assertIn("Dev Repo &amp; Live Worktree", src)
 
         # Theme CSS uses relative em font sizing so badges/pills scale cleanly with DPI/text scale.
         css = ui_pkg.build_theme_css(ui_pkg.DEFAULT_THEME)
         self.assertIn(".fogg-value-pill", css)
         self.assertIn("font-size: 0.85em;", css)
         self.assertIn("font-size: 1.15em;", css)
+
+    def test_settings_floating_mute_and_hotkeys(self):
+        import sys
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import ui as ui_pkg
+        from ui import settings as ui_settings
+
+        # Shortcut formatting & parsing helpers.
+        markup = ui_settings.format_title_with_shortcut("Voice & Audio", "Ctrl+1")
+        self.assertIn("Voice &amp; Audio", markup)
+        self.assertIn("[Ctrl+1]", markup)
+        multi = ui_settings.format_title_with_shortcut("Mute Microphone", ("Ctrl+Shift+M", "Mic Mute Key"))
+        self.assertIn("[Ctrl+Shift+M]", multi)
+        self.assertIn("[Mic Mute Key]", multi)
+        self.assertEqual(ui_settings.parse_shortcut_spec("Ctrl+Shift+M"), (frozenset({"ctrl", "shift"}), "m"))
+        self.assertEqual(ui_settings.parse_shortcut_spec("Alt+1"), (frozenset({"alt"}), "1"))
+        self.assertIsNone(ui_settings.parse_shortcut_spec(""))
+
+        # Every page has a Ctrl+N shortcut and page aliases include mute/mic/hotkeys.
+        for pid, _title, _icon in ui_settings.SETTINGS_PAGES:
+            self.assertIn(pid, ui_settings.PAGE_SHORTCUTS)
+        self.assertEqual(ui_settings.resolve_page_id("mute"), "voice")
+        self.assertEqual(ui_settings.resolve_page_id("mic"), "listening")
+        self.assertEqual(ui_settings.resolve_page_id("hotkeys"), "overlay")
+
+        # Hyprland chord formatting drops redundant self-modifier (e.g. ALT + Alt_R -> Right Alt).
+        self.assertEqual(ui_pkg._format_hypr_chord(8, "Alt_R"), "Right Alt")
+        self.assertEqual(ui_pkg._format_hypr_chord(77, "SPACE"), "Super+Ctrl+Alt+Shift+Space")
+        self.assertEqual(ui_pkg._format_hypr_chord(0, "XF86AudioMicMute"), "Mic Mute Key")
+        self.assertEqual(ui_pkg._format_hypr_chord(0, "XF86AudioMute"), "Mute Key")
+
+        # Settings window wires floating/centering, mute controls, and keyboard shortcuts.
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("float_center_on_hyprland", src)
+        self.assertIn("self._mute_btn", src)
+        self.assertIn("self._sys_mute_switch", src)
+        self.assertIn("self._mic_mute_switch", src)
+        self.assertIn("self._bind_keyboard_shortcuts()", src)
+        self.assertGreaterEqual(src.count("shortcut="), 40)
+
+        # CLI `fogg mute` / `fogg voice mute|unmute|toggle` persist and toggle cleanly.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_dir = os.path.join(tmp.name, "cfg")
+        state_dir = os.path.join(tmp.name, "state")
+        run_dir = os.path.join(tmp.name, "run")
+        os.makedirs(cfg_dir)
+        os.makedirs(state_dir)
+        os.makedirs(run_dir)
+        cfg_path = os.path.join(cfg_dir, "config.toml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write("[voice]\nenabled = true\n")
+        with mock.patch.multiple(fogg, CONFIG_DIR=cfg_dir, STATE_DIR=state_dir, RUN=run_dir), \
+             mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}), \
+             mock.patch.object(fogg, "_overlay_voice_status"):
+            cfg = fogg.load_config()
+            self.assertTrue(fogg.voice_enabled(cfg))
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(fogg.cmd_mute(cfg, ["on"]), 0)
+            self.assertIn("muted", out.getvalue().lower())
+            self.assertFalse(fogg.voice_enabled(cfg))
+            out2 = io.StringIO()
+            with mock.patch("sys.stdout", out2):
+                self.assertEqual(fogg.cmd_mute(cfg, ["toggle"]), 0)
+            self.assertTrue(fogg.voice_enabled(cfg))
+            out3 = io.StringIO()
+            with mock.patch("sys.stdout", out3):
+                self.assertEqual(fogg.cmd_voice(cfg, ["mute"]), 0)
+            self.assertFalse(fogg.voice_enabled(cfg))
+            out4 = io.StringIO()
+            with mock.patch("sys.stdout", out4):
+                self.assertEqual(fogg.cmd_voice(cfg, ["unmute"]), 0)
+            self.assertTrue(fogg.voice_enabled(cfg))
 
 
 class TestBackgroundMusicOptimization(unittest.TestCase):
