@@ -9658,11 +9658,29 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         for token in ("voiceSpeed", "recentReplies", "setVoiceSpeed", "copyReply", "testVoice", "openBugId"):
             self.assertIn(token, svc_qml, f"Missing expected service helper in Service.qml: {token}")
 
-        # Deploy detects Omarchy plugin asset/QML changes.
+        # Deploy detects Omarchy plugin asset/QML changes and rescans omarchy-shell cleanly.
         plan = fogg._affected_services(["BarWidget.qml"])
         self.assertTrue(plan["omarchy_plugin"])
+        plan_svg = fogg._affected_services(["assets/icons/fogg-symbolic.svg"])
+        self.assertTrue(plan_svg["omarchy_plugin"])
         plan_py = fogg._affected_services(["fogg_core/core.py"])
         self.assertFalse(plan_py["omarchy_plugin"])
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            os.makedirs(os.path.join(tmp_cfg, "omarchy", "plugins", "suns.fogg"))
+            fake_run = mock.MagicMock(return_value=mock.MagicMock(returncode=0))
+            with mock.patch("shutil.which", return_value="/usr/bin/omarchy-shell"), \
+                 mock.patch("subprocess.run", fake_run), \
+                 mock.patch.object(fogg, "_svc_active", return_value=False):
+                restarted, _ = fogg._restart_affected_services(
+                    ["assets/icons/fogg-symbolic.svg"], HERE, config_home=tmp_cfg, restart_services=True,
+                )
+            self.assertIn("omarchy-shell:suns.fogg", restarted)
+            fake_run.assert_called_once_with(
+                ["omarchy-shell", "shell", "rescanPlugins"],
+                stdout=mock.ANY,
+                stderr=mock.ANY,
+                timeout=4,
+            )
 
     def test_t3_code_status_omits_sudo_pacman_fallback(self):
         cfg = {"self_improve": {"enabled": False, "repo": HERE}}

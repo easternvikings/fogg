@@ -1865,6 +1865,7 @@ def _restart_affected_services(changed_files, live_dir, *, config_home=None, res
                     restarted.append(unit)
         if plan.get("omarchy_plugin"):
             import shutil
+            import subprocess
             cfg_home = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
             plugin_dir = os.path.join(cfg_home, "omarchy", "plugins", "suns.fogg")
             if os.path.exists(plugin_dir) and shutil.which("omarchy-shell"):
