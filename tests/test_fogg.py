@@ -5373,15 +5373,34 @@ class TestSettingsAndTray(unittest.TestCase):
         self.assertEqual(light_rgbs, {(0x4C, 0x4F, 0x69)})
 
         # Pure-Python fallback also renders cleanly (distinct on/muted) and matches theme RGB.
-        fb = ui_tray._render_monochrome_fallback(24, (0x12, 0x34, 0x56), voice_on=True, wake_on=True)
-        fb_mut = ui_tray._render_monochrome_fallback(24, (0x12, 0x34, 0x56), voice_on=False, wake_on=False)
-        self.assertEqual(len(fb), 24 * 24 * 4)
-        self.assertEqual(len(fb_mut), 24 * 24 * 4)
+        fb = ui_tray._render_monochrome_fallback(48, (0x12, 0x34, 0x56), voice_on=True, wake_on=True)
+        fb_mut = ui_tray._render_monochrome_fallback(48, (0x12, 0x34, 0x56), voice_on=False, wake_on=False)
+        self.assertEqual(len(fb), 48 * 48 * 4)
+        self.assertEqual(len(fb_mut), 48 * 48 * 4)
         self.assertNotEqual(fb, fb_mut)
         fb_rgbs = {(fb[i + 1], fb[i + 2], fb[i + 3]) for i in range(0, len(fb), 4) if fb[i] > 0}
         self.assertEqual(fb_rgbs, {(0x12, 0x34, 0x56)})
         fb_mut_rgbs = {(fb_mut[i + 1], fb_mut[i + 2], fb_mut[i + 3]) for i in range(0, len(fb_mut), 4) if fb_mut[i] > 0}
         self.assertEqual(fb_mut_rgbs, {(0x12, 0x34, 0x56)})
+
+        # Verify solid-circle negative-cutout Fehu geometry and muted backslash slash on both SVG and fallback.
+        svg_act48 = ui_tray.render_monochrome_icon(48, color=dark_fg, voice_on=True)
+        svg_mut48 = ui_tray.render_monochrome_icon(48, color=dark_fg, voice_on=False)
+        alpha_at = lambda buf, vx, vy: buf[(int(vy / 24.0 * 48) * 48 + int(vx / 24.0 * 48)) * 4]
+        for act_buf, mut_buf in ((svg_act48, svg_mut48), (fb, fb_mut)):
+            # Active: solid circle interior filled, negative-space Fehu stem & diagonal branches transparent.
+            self.assertGreater(alpha_at(act_buf, 4.0, 12.0), 200)
+            self.assertGreater(alpha_at(act_buf, 16.5, 14.0), 200)
+            self.assertEqual(alpha_at(act_buf, 9.0, 12.0), 0)
+            self.assertEqual(alpha_at(act_buf, 14.0, 4.3), 0)
+            self.assertEqual(alpha_at(act_buf, 16.0, 9.2), 0)
+            self.assertEqual(alpha_at(act_buf, 2.2, 2.2), 0)
+            # Muted: same circle cutout with a `\` diagonal slash + knockout gap through it.
+            self.assertGreater(alpha_at(mut_buf, 4.0, 12.0), 200)
+            self.assertGreater(alpha_at(mut_buf, 2.2, 2.2), 200)
+            self.assertGreater(alpha_at(mut_buf, 12.0, 12.0), 200)
+            self.assertGreater(alpha_at(mut_buf, 21.8, 21.8), 200)
+            self.assertEqual(alpha_at(mut_buf, 16.5, 14.0), 0)
 
         # Bar foreground helper prefers shell.toml [bar].text, falling back to colors.toml foreground.
         shell_toml = os.path.join(self.tmp.name, "shell.toml")
