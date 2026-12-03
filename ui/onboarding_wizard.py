@@ -107,7 +107,6 @@ ROUTE_LABELS: dict[str, str] = {
     "media": "media",
     "music_player": "music player",
     "media_check": "media check",
-    "audio_duck": "audio duck",
     "device": "device",
     "nightlight": "night light",
     "windows": "windows",
@@ -133,7 +132,7 @@ ROUTE_LABELS: dict[str, str] = {
     "ignore": "ignored",
 }
 
-DESK_CONTROL_ROUTES = frozenset({"volume", "media", "device", "nightlight", "audio_duck", "music_player"})
+DESK_CONTROL_ROUTES = frozenset({"volume", "media", "device", "nightlight", "music_player"})
 DESK_APP_ROUTES = frozenset({"open_app", "windows", "workspace", "window", "open_url"})
 
 _HARNESS_APP_RE = re.compile(r"\b(?:open|launch|start|switch\s+to|focus)\b", re.I)

@@ -473,7 +473,7 @@ class Spark:
 FOLLOWUP_ANSWER_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
     "harness", "model", "followup_window", "caption_bubble", "tray_icon", "barge_in",
-    "activation_key", "media_check", "audio_duck", "audio_enhance", "music_player", "bug_report",
+    "activation_key", "media_check", "audio_enhance", "music_player", "bug_report",
 )
 # Conversational, Q&A, and fogg-setting replies (never start external media playback):
 # keep the follow-up listening window open even while background audio/music is playing.
@@ -483,7 +483,7 @@ FOLLOWUP_CONVERSATIONAL_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
     "notes", "timer", "watch", "model",
     "followup_window", "caption_bubble", "tray_icon", "barge_in", "activation_key",
-    "media_check", "audio_duck", "audio_enhance", "music_player", "bug_report",
+    "media_check", "audio_enhance", "music_player", "bug_report",
 )
 
 
@@ -1733,7 +1733,7 @@ def cmd_listen(cfg, argv):
                     keep_for_followup = bool(
                         is_confirm
                         or (window_s > 0 and expect_reply and media_playing
-                            and audio_settings(state["cfg"])["followup_duck"])
+                            and audio_settings(state["cfg"])["followup_pause"])
                     )
                     if not dry and not keep_for_followup:
                         audio_release(state["cfg"], "fogg-wake")

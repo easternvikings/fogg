@@ -89,8 +89,8 @@ WINDOW_SHORTCUTS = {
 }
 
 PAGE_ALIASES = {
-    "voice": "voice", "tts": "voice", "audio": "voice", "duck": "voice",
-    "ducking": "voice", "sound": "voice", "sounds": "voice", "mute": "voice",
+    "voice": "voice", "tts": "voice", "audio": "voice",
+    "sound": "voice", "sounds": "voice", "mute": "voice",
     "music": "voice", "music_player": "voice", "player": "voice", "media": "voice",
     "listening": "listening", "listen": "listening", "wake": "listening",
     "subtitles": "listening", "captions": "listening", "stt": "listening",
@@ -1357,56 +1357,20 @@ def run_app(argv: list[str]) -> int:
             g_audio.add(self._sys_mute_switch)
 
             pause_on = bool(self._get("audio", "pause_other", True))
-            duck_on = bool(self._get("audio", "duck", True))
-            audio_vis = {"pause": pause_on, "duck": duck_on}
 
             resume_row = self._switch_row(
                 "Resume Paused Media", "Automatically resume players when Fogg finishes",
                 "audio", "resume", True, shortcut="Alt+E",
             )
-            followup_duck_row = self._switch_row(
-                "Keep Held for Follow-Ups", "Keep media paused or lowered during active Q&A follow-up windows",
-                "audio", "followup_duck", True, shortcut="Alt+F",
+            followup_pause_row = self._switch_row(
+                "Keep Media Paused for Follow-Ups", "Keep paused media paused during active Q&A follow-up windows",
+                "audio", "followup_pause", True, shortcut="Alt+F",
             )
-            duck_lvl_row, _, _ = self._slider_row(
-                "Other Audio Volume", "Volume of other apps while talking",
-                "audio", "duck_level", 25, 5, 100, 5, lambda v: f"{int(round(float(v)))}%",
-                True, [(5, "5%"), (25, "25%"), (50, "50%"), (100, "100%")],
-                shortcut="Alt+O",
-            )
-            duck_mode_row = self._combo_row(
-                "Volume Control Method", "Adjust player sliders directly or the system audio mixer",
-                "audio", "duck_mode",
-                [("App & Player Sliders", "visible"), ("System Audio Mixer (PipeWire)", "backend")],
-                "visible",
-                shortcut="Alt+V",
-            )
-            duck_fade_row, _, _ = self._slider_row(
-                "Duck Fade-Down", "Smooth volume ramp when you start talking (0 = instant)",
-                "audio", "duck_fade_ms", 160, 0, 600, 20, lambda v: f"{int(v)} ms" if int(v) > 0 else "Instant",
-                True, [(0, "0"), (160, "160 ms"), (300, "300"), (600, "600 ms")],
-                shortcut="Alt+G",
-            )
-            restore_fade_row, _, _ = self._slider_row(
-                "Restore Fade-Up", "Gentle volume ramp back to normal after replying",
-                "audio", "restore_fade_ms", 500, 0, 1500, 50, lambda v: f"{int(v)} ms" if int(v) > 0 else "Instant",
-                True, [(0, "0"), (500, "500 ms"), (1000, "1.0 s"), (1500, "1.5 s")],
-                shortcut="Alt+R",
-            )
-
-            def _sync_audio_deps():
-                resume_row.set_visible(bool(audio_vis["pause"]))
-                followup_duck_row.set_visible(bool(audio_vis["pause"] or audio_vis["duck"]))
-                for row in (duck_lvl_row, duck_mode_row, duck_fade_row, restore_fade_row):
-                    row.set_visible(bool(audio_vis["duck"]))
 
             def _on_pause_toggled(on: bool):
-                audio_vis["pause"] = bool(on)
-                _sync_audio_deps()
-
-            def _on_duck_toggled(on: bool):
-                audio_vis["duck"] = bool(on)
-                _sync_audio_deps()
+                vis = bool(on)
+                resume_row.set_visible(vis)
+                followup_pause_row.set_visible(vis)
 
             g_audio.add(self._switch_row(
                 "Pause Media Players", "Pause Spotify, YouTube, and other players while talking and speaking",
@@ -1414,17 +1378,8 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+M",
             ))
             g_audio.add(resume_row)
-            g_audio.add(followup_duck_row)
-            g_audio.add(self._switch_row(
-                "Lower Volume of Other Audio", "Fallback for apps without media pause (or when pausing is off)",
-                "audio", "duck", True, extra_cb=_on_duck_toggled, initial=duck_on,
-                shortcut="Alt+D",
-            ))
-            g_audio.add(duck_lvl_row)
-            g_audio.add(duck_mode_row)
-            g_audio.add(duck_fade_row)
-            g_audio.add(restore_fade_row)
-            _sync_audio_deps()
+            g_audio.add(followup_pause_row)
+            _on_pause_toggled(pause_on)
 
             cues_on = bool(self._get("sounds", "enabled", True))
             cue_vol_row, _, _ = self._slider_row(

@@ -64,8 +64,8 @@ SETTING_RULES = {
         ("voice", "enabled"), ("voice", "trim_silence"),
         ("subtitles", "enabled"), ("subtitles", "gpu"),
         ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"),
-        ("audio", "duck"), ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
-        ("audio", "followup_duck"),
+        ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
+        ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
@@ -103,10 +103,6 @@ SETTING_RULES = {
     ("model.local", "temperature"): ("float", 0.0, 2.0, 2),
     ("model.local", "max_tokens"): ("int", 16, 32768, None),
     ("sounds", "volume"): ("float", 0.0, 1.0, 2),
-    ("audio", "duck_level"): ("int", 5, 100, None),
-    ("audio", "duck_mode"): ("duck_mode", None, None, None),
-    ("audio", "duck_fade_ms"): ("int", 0, 2000, None),
-    ("audio", "restore_fade_ms"): ("int", 0, 3000, None),
     ("audio", "music_player"): ("music_player", None, None, None),
     ("keys", "tap_ms"): ("int", 50, 2000, None),
     ("keys", "double_ms"): ("int", 100, 3000, None),
@@ -207,8 +203,6 @@ def normalize_setting(section, key, value):
             return value
         s = str(value).strip().lower()
         return "auto" if s == "auto" else _parse_bool_value(s)
-    if kind == "duck_mode":
-        return _parse_duck_mode(value)
     if kind == "music_player":
         return normalize_music_player(value, default="")
     if kind == "tray_icon":
@@ -430,19 +424,6 @@ def apply_setting(section, key, value, path=None):
         set_subtitles(bool(val))
     elif section == "self_improve" and key == "enabled":
         set_self_improve(bool(val))
-    elif section == "audio" and key in ("duck", "duck_level", "duck_mode") and audio_has_saved_state():
-        try:
-            import tomllib
-            target = path or user_config_path(create=False)
-            if os.path.isfile(target):
-                with open(target, "rb") as f:
-                    live_cfg = tomllib.load(f)
-                live_cfg["_path"] = target
-            else:
-                live_cfg = {"audio": {key: val}}
-            audio_sync_active_duck(live_cfg)
-        except Exception:
-            pass
     return val
 
 
@@ -815,7 +796,7 @@ CORE_BEHAVIOR_RULES = (
     "After completing a task with a visible result on screen (e.g. opening a window, app, note, or file), stay completely silent with no 'Done' unless there is an error, partial failure, caveat, or important detail to report, in which case briefly say it. For non-visible background tasks, just say 'Done' (or briefly state any caveat or important detail).",
     "Everything in Fogg must be controllable by voice: never tell the user to edit files or settings manually, and every new Fogg feature must include a voice command.",
     "If asked to open an app or window that is already open or focused, do not silently reopen it; say briefly that it is already open.",
-    "Anything Fogg changes (volume, ducking, settings, system state) must go through user-visible, adjustable UI or controls so the user can see and change it in real time; never hidden internal adjustments.",
+    "Anything Fogg changes (volume, settings, system state) must go through user-visible, adjustable UI or controls so the user can see and change it in real time; never hidden internal adjustments.",
 )
 
 
@@ -2627,8 +2608,6 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(barge_in_run(cfg, state=val("state"), dry=dry))
     elif action == "media_check":
         result.update(media_check_run(cfg, state=val("state"), dry=dry))
-    elif action == "audio_duck":
-        result.update(audio_duck_run(cfg, op=val("op"), level=val("level"), mode=val("mode"), dry=dry))
     elif action == "audio_enhance":
         result.update(audio_enhance_run(cfg, target=val("target"), op=val("op"), value=val("value"), dry=dry))
     elif action == "music_player":
@@ -3210,7 +3189,7 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
                 is_confirm = bool(fo.get("confirm"))
                 expect_reply = bool(fo.get("expect_reply"))
                 has_media = audio_will_resume_mpris(cfg) or other_audio_playing(cfg)
-                if is_confirm or (win_s > 0 and expect_reply and has_media and audio_settings(cfg)["followup_duck"]):
+                if is_confirm or (win_s > 0 and expect_reply and has_media and audio_settings(cfg)["followup_pause"]):
                     lpid = read("listening")
                     audio_hold(cfg, "fogg-wake", pid=int(lpid) if lpid.isdigit() else 0)
                     keep_for_followup = True
@@ -3519,8 +3498,60 @@ def _run_double_tap_action(cfg, ks):
         overlay("idle", reason="cancel")
 
 
+def _defer_key_audio_hold(ks):
+    """When double-tap is enabled, wait until a press can no longer become a double-tap before pausing other audio."""
+    return bool(_double_tap_enabled(ks))
+
+
+def _key_audio_hold_ready_locked(ks, session, now):
+    """Return 'ready', 'wait', or 'cancelled' for a deferred `fogg-key` audio hold."""
+    if read("recording") != session or read("release") == session or read("claimed") == session:
+        return "cancelled"
+    mode = read("mode")
+    pressed = read_ms("pressed")
+    last_tap = read_ms("last_tap")
+    if mode == "started" and pressed > 0:
+        return "ready" if (now - pressed) >= ks["tap_ms"] else "wait"
+    if last_tap > 0:
+        return "ready" if (now - last_tap) >= ks["double_ms"] else "wait"
+    if session.isdigit() and (now - int(session)) >= ks["tap_ms"]:
+        return "ready"
+    return "wait"
+
+
+def _start_deferred_key_audio_hold(cfg, session, stop_event):
+    """Spawn a helper thread that acquires `fogg-key` once double-tap can no longer happen."""
+    import threading
+
+    ks = keys_settings(cfg)
+    if not _defer_key_audio_hold(ks):
+        return None
+
+    def _wait_and_hold():
+        while not stop_event.is_set():
+            with locked("lock"):
+                if stop_event.is_set():
+                    return
+                status = _key_audio_hold_ready_locked(ks, session, now_ms())
+            if status == "cancelled":
+                return
+            if status == "ready":
+                if stop_event.is_set() or read("recording") != session or read("release") == session:
+                    return
+                audio_hold(cfg, "fogg-key")
+                if stop_event.is_set() or read("recording") != session:
+                    audio_release(cfg, "fogg-key")
+                return
+            stop_event.wait(0.015)
+
+    t = threading.Thread(target=_wait_and_hold, name="fogg-key-audio-defer", daemon=True)
+    t.start()
+    return t
+
+
 def cmd_down(cfg):
     ks = keys_settings(cfg)
+    defer_audio = _defer_key_audio_hold(ks)
     todo, session, carrying = None, str(now_ms()), False
     with locked("lock"):
         now = now_ms()
@@ -3562,16 +3593,19 @@ def cmd_down(cfg):
             else:
                 remove("interrupt")
             try:
-                audio_hold(cfg, "fogg-key")
+                if not defer_audio:
+                    audio_hold(cfg, "fogg-key")
                 start_recording(session)
             except Problem as e:
-                audio_release(cfg, "fogg-key")
+                if not defer_audio:
+                    audio_release(cfg, "fogg-key")
                 write("mode", "ignore")
                 overlay_start()
                 overlay("error", text=str(e), hold=2600)
                 return 1
             except BaseException:
-                audio_release(cfg, "fogg-key")
+                if not defer_audio:
+                    audio_release(cfg, "fogg-key")
                 write("mode", "ignore")
                 raise
             write("pressed", now)
@@ -3587,7 +3621,8 @@ def cmd_down(cfg):
         try:
             after_start(cfg, session, carrying)
         except BaseException:
-            audio_release(cfg, "fogg-key")
+            if not defer_audio:
+                audio_release(cfg, "fogg-key")
             raise
     return 0
 
@@ -3614,6 +3649,7 @@ def cmd_up(cfg):
 
 def cmd_toggle(cfg):
     ks = keys_settings(cfg)
+    defer_audio = _defer_key_audio_hold(ks)
     todo, session, carrying = None, str(now_ms()), False
     with locked("lock"):
         now = now_ms()
@@ -3648,15 +3684,18 @@ def cmd_toggle(cfg):
             if not free or read("speaking"):
                 write("hush", "stop")
             try:
-                audio_hold(cfg, "fogg-key")
+                if not defer_audio:
+                    audio_hold(cfg, "fogg-key")
                 start_recording(session)
             except Problem as e:
-                audio_release(cfg, "fogg-key")
+                if not defer_audio:
+                    audio_release(cfg, "fogg-key")
                 overlay_start()
                 overlay("error", text=str(e), hold=2600)
                 return 1
             except BaseException:
-                audio_release(cfg, "fogg-key")
+                if not defer_audio:
+                    audio_release(cfg, "fogg-key")
                 raise
             write("last_tap", now)
             todo = "started"
@@ -3670,7 +3709,8 @@ def cmd_toggle(cfg):
         try:
             after_start(cfg, session, carrying)
         except BaseException:
-            audio_release(cfg, "fogg-key")
+            if not defer_audio:
+                audio_release(cfg, "fogg-key")
             raise
     return 0
 
@@ -3694,10 +3734,15 @@ def cmd_worker(cfg, session):
     then waits for one of three things: the key coming up (release), the
     recorder stopping by itself at its time limit, or the recording being
     cancelled. The first two it finishes; after the third it just leaves."""
+    import threading
+
     brain = None
     live = None
+    stop_audio_defer = threading.Event()
+    audio_defer_thread = None
     write("worker", f"{os.getpid()} {session}")
     try:
+        audio_defer_thread = _start_deferred_key_audio_hold(cfg, session, stop_audio_defer)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
         want_stream_stt = speech_settings(cfg)["stream"]
         if want_partials or want_stream_stt:
@@ -3716,6 +3761,10 @@ def cmd_worker(cfg, session):
                 seen_recording = True
             stopped_itself = state != "recording" and (seen_recording or time.monotonic() - started > 3)
             if read("release") == session or stopped_itself:
+                stop_audio_defer.set()
+                if audio_defer_thread is not None:
+                    audio_defer_thread.join(timeout=0.5)
+                    audio_defer_thread = None
                 write("claimed", session)
                 preheard = ""
                 if live is not None:
@@ -3736,6 +3785,9 @@ def cmd_worker(cfg, session):
         except Exception:
             pass
     finally:
+        stop_audio_defer.set()
+        if audio_defer_thread is not None:
+            audio_defer_thread.join(timeout=0.5)
         if live:
             live.stop()
         if brain:

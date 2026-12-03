@@ -30,10 +30,11 @@ Item {
   property bool voiceEnabled: true
   property bool voiceActive: false
   property real voiceSpeed: 1.25
-  property string voiceName: ""
+  property string voiceName: "af_heart"
+  property var voiceSpeakers: []
   property bool subtitlesEnabled: true
   property bool subtitlesActive: false
-  property bool duckEnabled: true
+  property bool pauseOther: true
   property bool overlayLive: true
   property bool onboardingCompleted: true
   property bool hasLastReply: false
@@ -41,6 +42,9 @@ Item {
   property var recentReplies: []
   property string openBugId: ""
   property string modelLabel: ""
+  property string modelProvider: "claude"
+  property string modelId: ""
+  property var providers: []
   property string activePress: "deactivate"
   property string doubleTapAction: "mute_voice"
 
@@ -87,10 +91,10 @@ Item {
     runAction(["subtitles", next ? "on" : "off"])
   }
 
-  function toggleDuck() {
-    var next = !root.duckEnabled
-    root.duckEnabled = next
-    runAction(["audio", "duck", next ? "on" : "off"])
+  function togglePauseOther() {
+    var next = !root.pauseOther
+    root.pauseOther = next
+    runAction(["config", "set", "audio.pause_other", next ? "true" : "false"])
   }
 
   function setVoiceSpeed(speed) {
@@ -98,6 +102,31 @@ Item {
     if (!isFinite(num) || num < 0.5 || num > 2.5) return
     root.voiceSpeed = num
     runAction(["config", "set", "voice.speed", String(num)])
+  }
+
+  function setVoiceSpeaker(speakerId) {
+    var id = String(speakerId || "").trim().slice(0, 64)
+    if (!id) return
+    root.voiceName = id
+    runAction(["config", "set", "voice.speaker", id])
+  }
+
+  function setModel(providerId, modelId) {
+    var prov = String(providerId || "").trim().slice(0, 32)
+    var mod = String(modelId || "").trim().slice(0, 96)
+    if (!prov) return
+    root.modelProvider = prov
+    if (mod) root.modelId = mod
+    var list = root.providers || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === prov) {
+        root.modelLabel = list[i].label + (mod ? (" (" + mod + ")") : (list[i].model ? (" (" + list[i].model + ")") : ""))
+        break
+      }
+    }
+    var args = ["model", "use", prov]
+    if (mod) args.push(mod)
+    runAction(args)
   }
 
   function testVoice() {
@@ -167,10 +196,24 @@ Item {
         const parsedSpeed = Number(data.voice_speed)
         if (isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.5)
           root.voiceSpeed = parsedSpeed
-        root.voiceName = String(data.voice_name || "").slice(0, 64)
+        root.voiceName = String(data.voice_name || "af_heart").slice(0, 64)
+        const rawSpeakers = Array.isArray(data.voice_speakers) ? data.voice_speakers : []
+        const boundedSpeakers = []
+        for (var sp = 0; sp < rawSpeakers.length && boundedSpeakers.length < 32; sp++) {
+          const item = rawSpeakers[sp]
+          if (!item || !item.id) continue
+          boundedSpeakers.push({
+            id: String(item.id).slice(0, 64),
+            name: String(item.name || item.id).slice(0, 48),
+            region: String(item.region || "").slice(0, 16),
+            gender: String(item.gender || "").slice(0, 16),
+            flagship: Boolean(item.flagship)
+          })
+        }
+        if (boundedSpeakers.length > 0) root.voiceSpeakers = boundedSpeakers
         root.subtitlesEnabled = Boolean(data.subtitles_enabled)
         root.subtitlesActive = Boolean(data.subtitles_active)
-        root.duckEnabled = Boolean(data.duck_enabled)
+        root.pauseOther = data.pause_other !== undefined ? Boolean(data.pause_other) : true
         root.overlayLive = Boolean(data.overlay_live)
         root.onboardingCompleted = Boolean(data.onboarding_completed)
         root.hasLastReply = Boolean(data.has_last_reply)
@@ -186,6 +229,36 @@ Item {
         root.recentReplies = bounded
         root.openBugId = String(data.open_bug_id || "").slice(0, 64)
         root.modelLabel = String(data.model_label || "").slice(0, 80)
+        root.modelProvider = String(data.model_provider || "claude").slice(0, 32)
+        root.modelId = String(data.model_id || "").slice(0, 96)
+        const rawProviders = Array.isArray(data.providers) ? data.providers : []
+        const boundedProviders = []
+        for (var pr = 0; pr < rawProviders.length && boundedProviders.length < 12; pr++) {
+          const prov = rawProviders[pr]
+          if (!prov || !prov.id) continue
+          const rawPresets = Array.isArray(prov.presets) ? prov.presets : []
+          const presets = []
+          for (var pm = 0; pm < rawPresets.length && presets.length < 8; pm++) {
+            const preset = rawPresets[pm]
+            if (!preset || !preset.id) continue
+            presets.push({
+              id: String(preset.id).slice(0, 96),
+              label: String(preset.label || preset.id).slice(0, 80)
+            })
+          }
+          boundedProviders.push({
+            id: String(prov.id).slice(0, 32),
+            label: String(prov.label || prov.id).slice(0, 64),
+            short_label: String(prov.short_label || prov.label || prov.id).slice(0, 32),
+            model: String(prov.model || "").slice(0, 96),
+            active: Boolean(prov.active),
+            ready: Boolean(prov.ready),
+            needs_key: Boolean(prov.needs_key),
+            key_configured: Boolean(prov.key_configured),
+            presets: presets
+          })
+        }
+        if (boundedProviders.length > 0) root.providers = boundedProviders
         root.activePress = String(data.active_press || "deactivate")
         root.doubleTapAction = String(data.double_tap_action || "mute_voice")
         root.statusLoaded = true

@@ -258,13 +258,8 @@ volume = 0.5               # of the system volume, 0 to 1
 
 [audio]
 pause_other = true          # pause MPRIS media players (Spotify, YouTube, mpv, ...) while talking and speaking
-resume = true               # automatically resume paused MPRIS players when fogg finishes
-followup_duck = true        # keep media paused or lowered during active Q&A / question follow-up windows
-duck = true                 # fallback: lower volume of non-MPRIS apps (or all apps when pause_other = false) and restore afterwards
-duck_level = 25             # ducked volume as a percentage of each player/stream's original volume (5 to 100)
-duck_mode = "visible"       # "visible" (YouTube/HTML5 browser UI + MPRIS volume, PipeWire fallback) or "backend" (PipeWire streams)
-duck_fade_ms = 160          # smooth fade-down duration in ms when ducking starts (0 = instant)
-restore_fade_ms = 500       # gentle fade-up duration in ms when restoring ducked audio (0 = instant)
+resume = true               # automatically resume paused MPRIS players when Fogg finishes
+followup_pause = true       # keep paused MPRIS media paused during active Q&A / question follow-up windows
 verify_playback = true      # after media play/play_pause, verify audible output and auto-fix muted streams or wrong-player targeting
 music_player = "youtube"    # default service/app for music play requests (youtube, youtube_music, cliamp, spotify, mpv, apple_music, soundcloud, tidal, vlc, auto, or custom)
 ignore = []
@@ -384,22 +379,6 @@ action = "media_check"
 [route.args.state]
 description = "on to enable, off to disable, toggle to flip, or status to check"
 map = { on = "on", off = "off", toggle = "toggle", status = "status" }
-optional = true
-
-[[route]]
-name = "audio_duck"
-description = "Control or check pausing or lowering other apps' audio while talking to Fogg (pause-vs-duck, follow-up hold, duck level, smooth fades, and visible vs mixer mode): 'pause music when I talk', 'don't pause music when I talk', 'duck music instead of pausing', 'keep music paused for follow-ups', 'resume music before follow-ups', 'stop lowering other audio', 'lower volume of other audio', 'turn off ducking', 'enable audio ducking', 'toggle ducking', 'lower other audio to 20 percent', 'set duck level to 20 percent', 'use player sliders', 'switch to backend ducking', 'use smooth ducking', 'make ducking instant', 'is ducking on?'."
-action = "audio_duck"
-[route.args.op]
-description = "operation: status, on, off, toggle, set, increase, decrease, mode, pause_on, pause_off, pause_toggle, followup_on, followup_off, smooth, instant, or fade"
-map = { status = "status", on = "on", off = "off", toggle = "toggle", set = "set", increase = "increase", decrease = "decrease", mode = "mode", pause_on = "pause_on", pause_off = "pause_off", pause_toggle = "pause_toggle", followup_on = "followup_on", followup_off = "followup_off", smooth = "smooth", instant = "instant", fade = "fade" }
-optional = true
-[route.args.level]
-description = "target duck volume percentage (5 to 100, e.g. 20 or '30%'), fade ms for fade, or delta for increase/decrease (default 10)"
-optional = true
-[route.args.mode]
-description = "visible to adjust app/player UI volume (YouTube, HTML5, MPRIS) with audio panel fallback, or backend for PipeWire audio panel/mixer stream ducking"
-map = { visible = "visible", backend = "backend" }
 optional = true
 
 [[route]]

@@ -69,12 +69,10 @@
                         manage isolated live git worktree, gated promote, and rollback
     fogg announce [--quiet] TEXT...
                         speak/show an asynchronous update once Fogg is idle
-    fogg audio duck|music|bridge|pause|resume|restore|status|verify [ARGS...]
-                        duck (lower) other apps' audio visibly (browser UI /
-                        MPRIS) or via PipeWire backend while talking and
-                        reliably restore afterwards, view or change the default
-                        music player, manage the browser bridge, or toggle
-                        media playback auto-verification
+    fogg audio music|aec|pause|resume|restore|status|verify [ARGS...]
+                        pause/resume MPRIS media while talking, view or change
+                        the default music player, manage stereo PipeWire echo
+                        cancellation, or toggle media playback auto-verification
 
 For a program that works through Fogg (a route's command, say), so that it
 shows and speaks in the same place instead of opening a window of its own:

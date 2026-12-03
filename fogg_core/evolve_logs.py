@@ -1541,6 +1541,139 @@ def _migrate_config_brand_casing(toml_text):
     return "".join(out)
 
 
+_DEPRECATED_ROUTES = frozenset({"audio_duck"})
+_DEPRECATED_KEYS = frozenset({
+    ("audio", "duck"),
+    ("audio", "duck_level"),
+    ("audio", "duck_mode"),
+    ("audio", "duck_fade_ms"),
+    ("audio", "restore_fade_ms"),
+    ("audio", "followup_duck"),
+})
+
+
+def _strip_deprecated_config(toml_text, *, remove_routes=(), remove_keys=()):
+    """Remove deprecated [[route]] blocks and [section] keys while preserving comments and formatting."""
+    import re
+    import tomllib
+
+    rem_routes = set(remove_routes or ())
+    rem_keys = set(remove_keys or ())
+    if not rem_routes and not rem_keys:
+        return toml_text, []
+
+    removed = []
+    lines = toml_text.splitlines(keepends=True)
+
+    # 1. Remove deprecated [[route]] blocks (including their nested [route.*] tables).
+    if rem_routes:
+        starts = [i for i, ln in enumerate(lines) if ln.strip() == "[[route]]"]
+        drop_ranges = []
+        for idx, start in enumerate(starts):
+            end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
+            cut = end
+            for j in range(start + 1, end):
+                s = lines[j].strip()
+                if s.startswith("[") and not s.startswith("[route.") and not s.startswith("[[route."):
+                    cut = j
+                    break
+            block_end = cut
+            while block_end > start and (not lines[block_end - 1].strip() or lines[block_end - 1].lstrip().startswith("#")):
+                block_end -= 1
+            raw = "".join(lines[start:block_end]).rstrip() + "\n"
+            try:
+                parsed = tomllib.loads(raw)
+            except tomllib.TOMLDecodeError:
+                continue
+            rlist = parsed.get("route")
+            if isinstance(rlist, list) and rlist and isinstance(rlist[0], dict):
+                name = str(rlist[0].get("name") or "").strip()
+                if name in rem_routes:
+                    # Also eat trailing blank lines immediately following the removed block.
+                    while block_end < cut and not lines[block_end].strip():
+                        block_end += 1
+                    drop_ranges.append((start, block_end))
+                    removed.append(f"-route.{name}")
+        for start, end in reversed(drop_ranges):
+            del lines[start:end]
+
+    # 2. Remove deprecated scalar keys inside matching [section] blocks.
+    if rem_keys:
+        out = []
+        section = ""
+        for ln in lines:
+            stripped = ln.strip()
+            if stripped.startswith("[[") and stripped.endswith("]]"):
+                section = ""
+                out.append(ln)
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped[1:-1].strip()
+                out.append(ln)
+                continue
+            if section:
+                m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*=", ln)
+                if m and (section, m.group(1)) in rem_keys:
+                    removed.append(f"-{section}.{m.group(1)}")
+                    continue
+            out.append(ln)
+        lines = out
+
+    return "".join(lines), removed
+
+
+def _cleanup_legacy_browser_bridge(config_home=None):
+    """Remove any legacy Fogg Chromium audio-ducking bridge manifests and --load-extension flag."""
+    import shutil
+    cfg_home = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
+    removed = False
+    for rel_hdir in (
+        os.path.join("chromium", "NativeMessagingHosts"),
+        os.path.join("google-chrome", "NativeMessagingHosts"),
+        os.path.join("BraveSoftware", "Brave-Browser", "NativeMessagingHosts"),
+    ):
+        mpath = os.path.join(cfg_home, rel_hdir, "com.fogg.media_bridge.json")
+        if os.path.isfile(mpath):
+            try:
+                os.unlink(mpath)
+                removed = True
+            except OSError:
+                pass
+
+    flags_file = os.path.join(cfg_home, "chromium-flags.conf")
+    if os.path.isfile(flags_file):
+        try:
+            with open(flags_file, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            changed = False
+            new_lines = []
+            for line in lines:
+                stripped = line.strip()
+                if stripped.startswith("--load-extension="):
+                    raw_val = stripped[len("--load-extension="):]
+                    parts = [p.strip() for p in raw_val.split(",") if p.strip()]
+                    kept = [
+                        p for p in parts
+                        if not p.replace("\\", "/").rstrip("/").endswith("/browser/chromium-extension")
+                    ]
+                    if len(kept) != len(parts):
+                        changed = True
+                        if kept:
+                            new_lines.append("--load-extension=" + ",".join(kept))
+                        continue
+                new_lines.append(line)
+            if changed:
+                shutil.copy2(flags_file, f"{flags_file}.bak.{int(time.time())}")
+                tmp_f = f"{flags_file}.tmp.{os.getpid()}"
+                with open(tmp_f, "w", encoding="utf-8") as f:
+                    f.write("\n".join(new_lines) + ("\n" if new_lines else ""))
+                os.replace(tmp_f, flags_file)
+                removed = True
+        except OSError:
+            pass
+    return removed
+
+
 def sync_config_defaults(src_toml_path, dst_toml_path):
     """Safely add any newly introduced scalar/list default keys and built-in [[route]]
     blocks from `src_toml_path` into `dst_toml_path` without overwriting existing user settings."""
@@ -1589,6 +1722,15 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
 
     _collect(src, dst, "")
 
+    # Preserve legacy audio.followup_duck value when migrating to audio.followup_pause.
+    if ("audio", "followup_pause") in missing and isinstance(dst.get("audio"), dict) and "followup_duck" in dst["audio"]:
+        missing[("audio", "followup_pause")] = bool(dst["audio"]["followup_duck"])
+
+    src_routes = {
+        str(r.get("name")).strip()
+        for r in (src.get("route") or ())
+        if isinstance(r, dict) and r.get("name")
+    }
     existing_routes = {
         str(r.get("name")).strip()
         for r in (dst.get("route") or ())
@@ -1599,13 +1741,20 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
         for name, block in _extract_route_blocks(src_text)
         if name not in existing_routes
     ]
+    remove_routes = {name for name in _DEPRECATED_ROUTES if name in existing_routes and name not in src_routes}
+    remove_keys = {
+        (sec, key)
+        for sec, key in _DEPRECATED_KEYS
+        if isinstance(dst.get(sec), dict) and key in dst[sec]
+        and not (isinstance(src.get(sec), dict) and key in src[sec])
+    }
 
     with open(dst_toml_path, "r", encoding="utf-8") as f:
         dst_text = f.read()
     migrated_text = _migrate_config_brand_casing(dst_text)
     needs_brand_migration = migrated_text != dst_text
 
-    if not missing and not missing_routes and not needs_brand_migration:
+    if not missing and not missing_routes and not remove_routes and not remove_keys and not needs_brand_migration:
         return []
     try:
         shutil.copy2(dst_toml_path, dst_toml_path + ".bak")
@@ -1617,10 +1766,15 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
         update_config(missing, path=dst_toml_path)
         added.extend(f"{sec}.{key}" for (sec, key) in sorted(missing))
 
-    if missing_routes or needs_brand_migration:
+    if missing_routes or remove_routes or remove_keys or needs_brand_migration:
         with open(dst_toml_path, "r", encoding="utf-8") as f:
             cur_text = f.read()
         new_text = _migrate_config_brand_casing(cur_text) if needs_brand_migration else cur_text
+        stripped_items = []
+        if remove_routes or remove_keys:
+            new_text, stripped_items = _strip_deprecated_config(
+                new_text, remove_routes=remove_routes, remove_keys=remove_keys,
+            )
         if missing_routes:
             blocks_text = "\n\n".join(blk.strip() for _, blk in missing_routes) + "\n"
             # Prefer inserting right before the catch-all `ignore` route if present.
@@ -1646,6 +1800,7 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
             os.replace(tmp_path, dst_toml_path)
             if needs_brand_migration and _migrate_config_brand_casing(cur_text) != cur_text:
                 added.append("brand.Fogg")
+            added.extend(stripped_items)
             added.extend(f"route.{name}" for name, _ in missing_routes)
 
     return added
@@ -1654,7 +1809,6 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
 def _affected_services(changed_files):
     """Map changed repo paths to the systemd user units and runtime hooks that need refreshing."""
     units = []
-    browser_changed = False
     config_changed = False
     omarchy_plugin_changed = False
 
@@ -1676,12 +1830,9 @@ def _affected_services(changed_files):
             _add(UNIT)
         if p in ("BarWidget.qml", "Service.qml", "manifest.json") or p.startswith(("overlay/", "assets/")):
             omarchy_plugin_changed = True
-        if p.startswith("browser/"):
-            browser_changed = True
 
     return {
         "units": units,
-        "browser_bridge": browser_changed,
         "config_changed": config_changed,
         "omarchy_plugin": omarchy_plugin_changed,
     }
@@ -1745,7 +1896,7 @@ def _write_desktop_entries(target_dir, data_home=None):
 
 
 def _point_runtime_to(target_dir, old_dirs=(), *, bin_dir=None, config_home=None, data_home=None, restart_services=True):
-    """Repoint CLI symlink, icons, desktop launchers, systemd units, and browser bridge to `target_dir`."""
+    """Repoint CLI symlink, icons, desktop launchers, and systemd units to `target_dir`."""
     import glob
     import json
     import shutil
@@ -1772,8 +1923,18 @@ def _point_runtime_to(target_dir, old_dirs=(), *, bin_dir=None, config_home=None
 
     icon_dir = os.path.join(dat_home, "icons", "hicolor", "scalable", "apps")
     os.makedirs(icon_dir, exist_ok=True)
-    for icon in glob.glob(os.path.join(target_dir, "assets", "icons", "fogg*-symbolic.svg")):
-        dst = os.path.join(icon_dir, os.path.basename(icon))
+    live_icons = {
+        os.path.basename(icon): icon
+        for icon in glob.glob(os.path.join(target_dir, "assets", "icons", "fogg*-symbolic.svg"))
+    }
+    for existing in glob.glob(os.path.join(icon_dir, "fogg*-symbolic.svg")):
+        if os.path.basename(existing) not in live_icons:
+            try:
+                os.unlink(existing)
+            except OSError:
+                pass
+    for name, icon in live_icons.items():
+        dst = os.path.join(icon_dir, name)
         tmp_i = f"{dst}.tmp.{os.getpid()}"
         os.symlink(icon, tmp_i)
         os.replace(tmp_i, dst)
@@ -1796,60 +1957,13 @@ def _point_runtime_to(target_dir, old_dirs=(), *, bin_dir=None, config_home=None
                 if r.returncode == 0:
                     restarted.append(unit)
 
-    # Update existing browser bridge native messaging hosts & chromium-flags.conf if already installed
-    bridge_updated = False
-    new_host_bin = os.path.join(target_dir, "browser", "fogg-browser-bridge")
-    new_ext_dir = os.path.join(target_dir, "browser", "chromium-extension")
-    if os.path.isfile(new_host_bin):
-        for rel_hdir in (
-            os.path.join("chromium", "NativeMessagingHosts"),
-            os.path.join("google-chrome", "NativeMessagingHosts"),
-            os.path.join("BraveSoftware", "Brave-Browser", "NativeMessagingHosts"),
-        ):
-            mpath = os.path.join(cfg_home, rel_hdir, f"{BROWSER_BRIDGE_HOST_NAME}.json")
-            if os.path.isfile(mpath):
-                try:
-                    with open(mpath, encoding="utf-8") as f:
-                        mdata = json.load(f)
-                    if mdata.get("path") != new_host_bin:
-                        mdata["path"] = new_host_bin
-                        tmp_m = f"{mpath}.tmp.{os.getpid()}"
-                        with open(tmp_m, "w", encoding="utf-8") as f:
-                            json.dump(mdata, f, indent=2)
-                            f.write("\n")
-                        os.replace(tmp_m, mpath)
-                        bridge_updated = True
-                except (OSError, ValueError):
-                    pass
-
-    flags_file = os.path.join(cfg_home, "chromium-flags.conf")
-    if os.path.isfile(flags_file) and os.path.isdir(new_ext_dir):
-        try:
-            with open(flags_file, encoding="utf-8") as f:
-                ftext = f.read()
-            new_ftext = ftext
-            for old in old_dirs:
-                if not old:
-                    continue
-                for cand in {os.path.abspath(os.path.expanduser(old)), os.path.realpath(os.path.expanduser(old))}:
-                    old_ext = os.path.join(cand, "browser", "chromium-extension")
-                    if old_ext != new_ext_dir and old_ext in new_ftext:
-                        new_ftext = new_ftext.replace(old_ext, new_ext_dir)
-            if new_ftext != ftext:
-                shutil.copy2(flags_file, f"{flags_file}.bak.{int(time.time())}")
-                tmp_f = f"{flags_file}.tmp.{os.getpid()}"
-                with open(tmp_f, "w", encoding="utf-8") as f:
-                    f.write(new_ftext)
-                os.replace(tmp_f, flags_file)
-                bridge_updated = True
-        except OSError:
-            pass
+    # Remove any legacy Fogg browser audio-ducking bridge manifests & flags if still present.
+    _cleanup_legacy_browser_bridge(config_home=cfg_home)
 
     return {
         "bin": fogg_link,
         "rewritten_units": rewritten_units,
         "restarted_units": restarted,
-        "bridge_updated": bridge_updated,
     }
 
 
@@ -2054,6 +2168,8 @@ def deploy_promote(cfg, *, source=None, message="", skip_tests=False, force=Fals
                 added_defaults = sync_config_defaults(os.path.join(live_dir, "config.toml"), cfg_dst)
             except Problem:
                 added_defaults = []
+
+        _cleanup_legacy_browser_bridge(config_home=config_home)
 
         if restart_services and config_home is None and any(
             p in ("install.sh", "fogg_core/evolve_logs.py") for p in changed_files

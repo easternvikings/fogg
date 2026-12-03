@@ -27,7 +27,7 @@ or inspect logs directly (`journalctl`, `~/.local/share/Steam/logs/`, `~/steam-*
 or chart), capture it with `fogg vision capture [--scope window|screen|all] --out /tmp/fogg-screen.jpg` and inspect \
 the image with the Read tool. Only capture when visual context is actually needed.
 - User-visible, adjustable changes (system-wide): whenever you change any system, desktop, app, or Fogg setting \
-(volume, ducking, brightness, theme, night light, Bluetooth, Wi-Fi/network, notifications, audio outputs or app \
+(volume, brightness, theme, night light, Bluetooth, Wi-Fi/network, notifications, audio outputs or app \
 streams, media playback, or app/desktop preferences), ALWAYS apply it through the actual user-visible UI, official \
 desktop controls, or persisted settings reflected in the UI (e.g. `omarchy-*` commands with OSD, `omarchy-shell` \
 indicators/panels, PipeWire mixer streams shown in the Audio Panel, player UI/MPRIS, app/desktop config files, or \
@@ -1813,6 +1813,61 @@ def cmd_keys(cfg, argv):
     return 0
 
 
+VOICE_SPEAKER_CATALOG = (
+    {"id": "af_heart", "name": "Heart", "region": "US", "gender": "Female", "flagship": True},
+    {"id": "af_bella", "name": "Bella", "region": "US", "gender": "Female", "flagship": False},
+    {"id": "af_nicole", "name": "Nicole", "region": "US", "gender": "Female", "flagship": False},
+    {"id": "af_sarah", "name": "Sarah", "region": "US", "gender": "Female", "flagship": False},
+    {"id": "af_sky", "name": "Sky", "region": "US", "gender": "Female", "flagship": False},
+    {"id": "am_michael", "name": "Michael", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "am_fenrir", "name": "Fenrir", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "am_echo", "name": "Echo", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "am_eric", "name": "Eric", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "am_liam", "name": "Liam", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "am_onyx", "name": "Onyx", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "am_puck", "name": "Puck", "region": "US", "gender": "Male", "flagship": False},
+    {"id": "bf_emma", "name": "Emma", "region": "UK", "gender": "Female", "flagship": False},
+    {"id": "bf_isabella", "name": "Isabella", "region": "UK", "gender": "Female", "flagship": False},
+    {"id": "bm_george", "name": "George", "region": "UK", "gender": "Male", "flagship": False},
+    {"id": "bm_lewis", "name": "Lewis", "region": "UK", "gender": "Male", "flagship": False},
+    {"id": "bm_fable", "name": "Fable", "region": "UK", "gender": "Male", "flagship": False},
+)
+
+
+def _providers_snapshot(cfg):
+    """Build compact provider + model preset catalog for inline bar-widget switching."""
+    p = _providers()
+    active_prov = provider_of(cfg)
+    out = []
+    for pid in p.PROVIDER_ORDER:
+        spec = p.PROVIDERS[pid]
+        ps = provider_settings(cfg, pid)
+        ks = provider_key_status(cfg, pid)
+        cur_model = str(ps.get("model") or spec.get("default_model") or "").strip()
+        presets = []
+        seen = set()
+        for lbl, mid in spec.get("presets", ())[:6]:
+            mid_s = str(mid or "").strip()
+            if not mid_s or mid_s in seen:
+                continue
+            seen.add(mid_s)
+            presets.append({"id": mid_s, "label": str(lbl or mid_s)})
+        if cur_model and cur_model not in seen:
+            presets.insert(0, {"id": cur_model, "label": cur_model})
+        out.append({
+            "id": pid,
+            "label": str(spec.get("label") or pid),
+            "short_label": str(spec.get("short_label") or spec.get("label") or pid),
+            "model": cur_model,
+            "active": pid == active_prov,
+            "ready": (not bool(ks.get("needs_key"))) or bool(ks.get("configured")),
+            "needs_key": bool(ks.get("needs_key")),
+            "key_configured": bool(ks.get("configured")),
+            "presets": presets,
+        })
+    return out
+
+
 def status_snapshot(cfg):
     """Fast local status snapshot for the Omarchy bar widget and CLI."""
     raw_replies = recent_replies(limit=3)
@@ -1831,6 +1886,7 @@ def status_snapshot(cfg):
     wake_cfg = cfg.get("wake", {}) if isinstance(cfg.get("wake"), dict) else {}
     vs = voice_settings(cfg)
     ks = keys_settings(cfg)
+    client = model_client(cfg)
     open_bug = latest_bug_report(only_open=True)
     open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
     raw_wake = str(wake_cfg.get("word") or (wake_cfg.get("words") or ["Fogg"])[0] or "Fogg").strip() or "Fogg"
@@ -1842,12 +1898,16 @@ def status_snapshot(cfg):
         "voice_active": _svc_active(VOICE_UNIT),
         "voice_speed": float(vs.get("speed", 1.25)),
         "voice_name": str(vs.get("speaker") or "").strip(),
+        "voice_speakers": [dict(s) for s in VOICE_SPEAKER_CATALOG],
         "subtitles_enabled": subtitles_enabled(cfg),
         "subtitles_active": _svc_active(STT_UNIT),
-        "duck_enabled": bool(audio_cfg.get("duck", True)),
+        "pause_other": bool(audio_cfg.get("pause_other", True)),
         "overlay_live": overlay_send({"state": "ping"}),
         "onboarding_completed": onboarding_completed(),
-        "model_label": model_client(cfg).describe(),
+        "model_label": client.describe(),
+        "model_provider": str(client.provider or ""),
+        "model_id": str(client.model or ""),
+        "providers": _providers_snapshot(cfg),
         "last_reply": reply_text[:160],
         "has_last_reply": bool(reply_text),
         "recent_replies": reply_list,
@@ -1868,9 +1928,9 @@ def cmd_status(cfg, argv):
     print(f"overlay:   {'live' if snap['overlay_live'] else 'off'}")
     print(f"wake word: {'on' if snap['wake_active'] else 'off'}")
     print(f"voice:     {'on' if snap['voice_enabled'] else 'off'} (service {'active' if snap['voice_active'] else 'inactive'})")
-    print(f"subtitles: {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
-    print(f"ducking:   {'on' if snap['duck_enabled'] else 'off'}")
-    print(f"model:     {snap['model_label']}")
+    print(f"subtitles:   {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
+    print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
+    print(f"model:       {snap['model_label']}")
     return 0
 
 

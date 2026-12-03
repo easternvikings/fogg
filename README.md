@@ -6,7 +6,7 @@ Fogg is its own voice layer: what you say is never typed into the focused window
 
 ## Features
 
-- **Native Omarchy shell plugin (`suns.fogg`)**: hosts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell instance) plus a theme-aware `bar-widget` (horizontal & vertical bars) with live state indicators and quick toggles for wake word, voice replies, live subtitles, audio ducking, Settings, and Setup.
+- **Native Omarchy shell plugin (`suns.fogg`)**: hosts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell instance) plus a theme-aware `bar-widget` (horizontal & vertical bars) with live state indicators and quick toggles for wake word, voice replies, live subtitles, pause media, Settings, and Setup.
 - **Streaming speech & replies**: warm local `whisper-server` (`fogg-stt.service`) for real-time live subtitles and low-latency push-to-talk finalization (with automatic `voxtype` fallback), plus live token streaming into captions and TTS.
 - **Local streaming voice**: Kokoro-82M TTS (`voice/server.py`, `fogg-voice.service`) with native neural speed, graceful text-only subtitle fallback on failure, PipeWire playback, orb animation, and voice/key barge-in.
 - **Hands-free wake word**: always-on listener (`fogg-listen.service`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`), follow-up listening window (`converse_s`), and `"Fogg, stay with me"` mode.
@@ -20,7 +20,6 @@ Fogg is its own voice layer: what you say is never typed into the focused window
   - **Notes, timers & watchers** (`notes`, `timer`, `watch`): personal scratchpad notes, spoken countdown timers, and background process/port/file watchers that announce via `fogg announce`.
   - **Log inspection & voice harness** (`logs`, `harness`): inspect Steam/Proton, systemd journal, and Fogg logs, or run full multi-step computer tasks with live progress above the spark.
 - **Guided setup & native UI**: GTK4/Libadwaita onboarding wizard (`fogg setup`, with `--cli` fallback) and Settings window (`fogg settings`), all styled live from the active Omarchy theme.
-- **Audio ducking**: automatically lowers other apps' volume (default 25%) while you speak and while Fogg replies, visibly adjusting YouTube/HTML5 browser sliders (via the optional Chromium bridge) and MPRIS players first with PipeWire fallback, respecting any manual volume adjustments made during ducking, and reliably restoring afterwards, with voice controls (`audio_duck`) to toggle, adjust level, or switch between visible and backend modes.
 
 ## Installation
 
@@ -48,7 +47,7 @@ From a local checkout of this repository, run:
 fogg setup
 ```
 
-`install.sh` links `~/.local/bin/fogg`, copies default `config.toml` to `~/.config/fogg/config.toml` only if missing, and installs `.desktop` launcher entries. Pass `--standalone` if running outside `omarchy-shell` to enable `fogg-overlay.service` and `fogg-tray.service`, and `--with-browser-bridge` (or run `fogg audio bridge install` later) to opt into the Chromium visible-slider ducking bridge.
+`install.sh` links `~/.local/bin/fogg`, copies default `config.toml` to `~/.config/fogg/config.toml` only if missing, and installs `.desktop` launcher entries. Pass `--standalone` if running outside `omarchy-shell` to enable `fogg-overlay.service` and `fogg-tray.service`.
 
 ### Keybinding
 
@@ -90,7 +89,7 @@ No root privileges are required to install, enable, or use Fogg. All background 
 - **Kokoro-82M TTS** (`voice/server.py`, `fogg-voice.service`): local spoken replies (Fogg gracefully falls back to on-screen captions when disabled or unavailable)
 - **`grim`**: Hyprland window/screen capture for `vision`
 - **GTK4 + Libadwaita + `python-gobject`**: graphical `fogg setup` and `fogg settings` windows (`fogg setup --cli` and `fogg config` work without GTK)
-- **`playerctl`**: MPRIS media control and audio ducking
+- **`playerctl`**: MPRIS media control and pause/resume while talking
 - **LLM provider**: Claude Code CLI (`claude`), an API key for Anthropic / Gemini / OpenAI / OpenRouter, or a local OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio)
 - **T3 Code** (`t3code-bin`): optional companion for background self-upgrade threads
 
@@ -180,7 +179,6 @@ config.toml          Default configuration and routes
 voice/server.py      Local streaming TTS HTTP server (Kokoro-82M)
 ui/                  GTK4/Libadwaita onboarding, settings, bug report, and standalone tray
 overlay/             Quickshell spark overlay (SparkOverlay.qml, shell.qml, spark.frag)
-browser/             Optional Chromium audio-ducking bridge extension
 pipewire/            Optional PipeWire WebRTC echo-cancellation drop-in
 install.sh           User installer for CLI symlink, desktop entries, and optional standalone services
 uninstall.sh         User uninstaller for services, CLI symlink, and desktop entries

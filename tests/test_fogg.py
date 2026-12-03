@@ -152,7 +152,7 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("caption_bubble", routes)
             self.assertIn("barge_in", routes)
             self.assertIn("media_check", routes)
-            self.assertIn("audio_duck", routes)
+            self.assertNotIn("audio_duck", routes)
             self.assertIn("music_player", routes)
             self.assertIn("voice", routes)
             self.assertIn("logs", routes)
@@ -172,7 +172,7 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("audio_enhance", routes)
             self.assertNotIn("evolve", routes)
             self.assertNotIn("learn", routes)
-            self.assertEqual(len(routes), 41)
+            self.assertEqual(len(routes), 40)
 
     def test_routes_d_dropins_append_override_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -652,8 +652,6 @@ class TestTurnTaking(unittest.TestCase):
             VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
-            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
-            _sink_inputs_restore=mock.MagicMock(return_value={}),
         )
         self.patcher.start()
 
@@ -1272,7 +1270,7 @@ class TestTurnTaking(unittest.TestCase):
             "overlay": {"show_heard": True, "done_ms": 300},
             "voice": {"enabled": False},
             "sounds": {"enabled": False},
-            "audio": {"duck": False, "pause_other": False},
+            "audio": {"pause_other": False},
         }
 
         with mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:1/inference"), \
@@ -2899,7 +2897,7 @@ class TestAudioPause(unittest.TestCase):
         self.server.close()
         self.tmp.cleanup()
 
-    def test_parse_sink_inputs_and_duck_filtering(self):
+    def test_parse_sink_inputs_and_active_stream_filtering(self):
         sample = """Sink Input #10
 \tCorked: no
 \tMute: no
@@ -2936,236 +2934,111 @@ Sink Input #14
 \t\tapplication.process.binary = "discord"
 \t\tmedia.class = "Stream/Output/Audio"
 """
-        vol_calls = []
-        mute_calls = []
+        mutating_calls = []
 
         def fake_run(argv, **kw):
             if argv[:3] == ["pactl", "list", "sink-inputs"]:
                 return mock.MagicMock(returncode=0, stdout=sample)
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                vol_calls.append((int(argv[2]), argv[3:]))
-                return mock.MagicMock(returncode=0, stdout="")
-            if argv[:2] == ["pactl", "set-sink-input-mute"]:
-                mute_calls.append((int(argv[2]), argv[3]))
-                return mock.MagicMock(returncode=0, stdout="")
+            if argv[:2] in (["pactl", "set-sink-input-volume"], ["pactl", "set-sink-input-mute"]):
+                mutating_calls.append(argv)
             return mock.MagicMock(returncode=0, stdout="")
 
         with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
              mock.patch("subprocess.run", side_effect=fake_run):
-            got = fogg._sink_inputs_duck_active(ignore=["discord"], duck_level=25)
-            # Already-ducked stream must NEVER be ducked a second time.
-            got2 = fogg._sink_inputs_duck_active(ignore=["discord"], duck_level=25, existing_ducked=got)
-        self.assertEqual(list(got.keys()), ["10"])
-        self.assertEqual(got["10"]["volumes"], [65536, 49152])
-        self.assertEqual(got["10"]["ducked_volumes"], [16384, 12288])
-        self.assertEqual(got["10"]["restore_id"], "sink-input-by-application-name:Chromium")
-        self.assertEqual(vol_calls, [(10, ["16384", "12288"])])
-        self.assertEqual(mute_calls, [])
-        self.assertEqual(got2, {})
+            items = fogg._active_sink_input_items(ignore=["discord"])
+        self.assertEqual([it["id"] for it in items], [10])
+        self.assertEqual(items[0]["volumes"], [65536, 49152])
+        self.assertEqual(mutating_calls, [])
 
-    def test_duck_and_restore_exact_volumes_write_ahead_and_unmute_guard(self):
-        events = []
-        current_vol = [65536, 65536]
-        current_mute = [False]
-
-        def render_sink():
-            m = "yes" if current_mute[0] else "no"
-            p0 = int(round(current_vol[0] * 100 / 65536))
-            p1 = int(round(current_vol[1] * 100 / 65536))
-            return (
-                "Sink Input #6090\n"
-                "\tCorked: no\n"
-                f"\tMute: {m}\n"
-                f"\tVolume: front-left: {current_vol[0]} / {p0}% / 0.00 dB,   front-right: {current_vol[1]} / {p1}% / 0.00 dB\n"
-                "\t        balance 0.00\n"
-                "\tProperties:\n"
-                '\t\tapplication.name = "Chromium"\n'
-                '\t\tapplication.process.binary = "chromium"\n'
-                '\t\tapplication.process.id = "127827"\n'
-                '\t\tmedia.class = "Stream/Output/Audio"\n'
-                '\t\tmodule-stream-restore.id = "sink-input-by-application-name:Chromium"\n'
-            )
+    def test_audio_hold_never_changes_app_volumes_and_pauses_mpris_only(self):
+        vol_or_mute_calls = []
 
         def fake_run(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=render_sink())
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                # Verify state was ALREADY written to disk before first duck call!
-                events.append(("vol", int(argv[2]), argv[3:], os.path.exists(fogg._audio_state_path())))
-                current_vol[:] = [int(v) for v in argv[3:]]
-                return mock.MagicMock(returncode=0, stdout="")
-            if argv[:2] == ["pactl", "set-sink-input-mute"]:
-                events.append(("mute", int(argv[2]), argv[3]))
-                current_mute[0] = (argv[3] == "1")
-                return mock.MagicMock(returncode=0, stdout="")
+            if argv[:2] in (["pactl", "set-sink-input-volume"], ["pactl", "set-sink-input-mute"]):
+                vol_or_mute_calls.append(argv)
             return mock.MagicMock(returncode=0, stdout="")
 
-        cfg = {"audio": {"duck": True, "duck_level": 25, "pause_other": False, "resume": True}}
+        # When pause_other=False, audio_hold does nothing and leaves all apps untouched.
+        cfg_off = {"audio": {"pause_other": False, "resume": True}}
         with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch.object(fogg, "_mpris_pause_playing") as m_pause:
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
+            self.assertFalse(fogg.audio_hold(cfg_off, "fogg-turn", pid=os.getpid()))
             m_pause.assert_not_called()
-            self.assertEqual(current_vol, [16384, 16384])
-            # Write-ahead: audio_duck.json existed BEFORE pactl set-sink-input-volume ran.
-            self.assertEqual(events[0], ("vol", 6090, ["16384", "16384"], True))
-            # Simulate stream getting unexpectedly muted mid-interaction -> restore must also unmute it!
-            current_mute[0] = True
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-        self.assertEqual(current_vol, [65536, 65536])
-        self.assertFalse(current_mute[0])
+        self.assertEqual(vol_or_mute_calls, [])
+
+        # When pause_other=True, audio_hold only pauses/resumes MPRIS players and never alters volumes.
+        cfg_on = {"audio": {"pause_other": True, "resume": True}}
+        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.spotify"]) as m_pause, \
+             mock.patch.object(fogg, "_mpris_resume") as m_resume:
+            self.assertTrue(fogg.audio_hold(cfg_on, "fogg-turn", pid=os.getpid()))
+            m_pause.assert_called_once()
+            self.assertTrue(fogg.audio_release(cfg_on, "fogg-turn"))
+            m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.spotify"])
+        self.assertEqual(vol_or_mute_calls, [])
         self.assertFalse(os.path.exists(fogg._audio_state_path()))
 
-    def test_duck_restore_matches_recreated_stream_via_stream_restore_id(self):
-        # Chromium closes #6090 mid-turn and opens #6095 with WirePlumber's remembered 25% volume.
-        recreated = (
-            "Sink Input #6095\n"
-            "\tCorked: no\n"
-            "\tMute: no\n"
-            "\tVolume: front-left: 16384 / 25% / -36.12 dB,   front-right: 16384 / 25% / -36.12 dB\n"
-            "\tProperties:\n"
-            '\t\tapplication.name = "Chromium"\n'
-            '\t\tapplication.process.binary = "chromium"\n'
-            '\t\tapplication.process.id = "127827"\n'
-            '\t\tmedia.class = "Stream/Output/Audio"\n'
-            '\t\tmodule-stream-restore.id = "sink-input-by-application-name:Chromium"\n'
-        )
-        vol_calls = []
+    def test_audio_pause_crash_error_and_timeout_recovery(self):
+        cfg = {"audio": {"pause_other": True, "resume": True}}
 
-        def fake_run(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=recreated)
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                vol_calls.append((int(argv[2]), argv[3:]))
-                return mock.MagicMock(returncode=0, stdout="")
-            return mock.MagicMock(returncode=0, stdout="")
-
-        ducked = {
-            "6090": {
-                "id": 6090,
-                "volumes": [65536, 65536],
-                "volume_pct": 100,
-                "mute": False,
-                "ducked_volumes": [16384, 16384],
-                "ducked_pct": 25,
-                "app_name": "Chromium",
-                "binary": "chromium",
-                "pid": "127827",
-                "restore_id": "sink-input-by-application-name:Chromium",
-            }
-        }
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            rem = fogg._sink_inputs_restore(ducked)
-        self.assertEqual(rem, {})
-        self.assertEqual(vol_calls, [(6095, ["65536", "65536"])])
-
-        # If the user already raised the recreated stream manually to 80%, don't clobber it.
-        vol_calls.clear()
-        manual_vol = recreated.replace("16384 / 25%", "52429 / 80%")
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=lambda argv, **kw: mock.MagicMock(returncode=0, stdout=manual_vol if argv[:3] == ["pactl", "list", "sink-inputs"] else "")):
-            rem2 = fogg._sink_inputs_restore(ducked)
-        self.assertEqual(rem2, {})
-        self.assertEqual(vol_calls, [])
-
-    def test_duck_crash_error_timeout_transient_failure_and_legacy_recovery(self):
-        cfg = {"audio": {"duck": True, "duck_level": 25, "pause_other": False, "resume": True}}
-        ducked_rec = {
-            "6090": {
-                "id": 6090, "volumes": [65536, 65536], "volume_pct": 100, "mute": False,
-                "ducked_volumes": [16384, 16384], "ducked_pct": 25,
-                "app_name": "Chromium", "binary": "chromium", "pid": "127827",
-                "restore_id": "sink-input-by-application-name:Chromium",
-            }
-        }
-        sink_out = (
-            "Sink Input #6090\n\tCorked: no\n\tMute: no\n"
-            "\tVolume: front-left: 16384 / 25% / -36.12 dB,   front-right: 16384 / 25% / -36.12 dB\n"
-            '\tProperties:\n\t\tapplication.name = "Chromium"\n'
-        )
-
-        # 1. Crash recovery: dead PID in persisted STATE_DIR/audio_duck.json is restored on audio_recover().
-        fogg._audio_save({"holders": {"fogg-turn": {"pid": 999999, "at": time.time()}},
-                          "mpris": [], "ducked": dict(ducked_rec), "sink_inputs": [], "paused_at": time.time(), "audible": True})
-        restored = []
-
-        def fake_ok(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=sink_out)
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                restored.append((int(argv[2]), argv[3:]))
-                return mock.MagicMock(returncode=0, stdout="")
-            return mock.MagicMock(returncode=0, stdout="")
-
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_ok), \
+        # 1. Crash recovery: dead PID in persisted state resumes paused MPRIS player.
+        fogg._audio_save({
+            "holders": {"fogg-turn": {"pid": 999999, "at": time.time()}},
+            "mpris": ["org.mpris.MediaPlayer2.spotify"],
+            "paused_at": time.time(),
+            "audible": True,
+        })
+        with mock.patch.object(fogg, "_mpris_resume") as m_resume, \
              mock.patch.object(fogg, "_pid_alive", return_value=False):
             self.assertTrue(fogg.audio_recover(cfg))
-        self.assertEqual(restored, [(6090, ["65536", "65536"])])
+        m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.spotify"])
         self.assertFalse(fogg.audio_has_saved_state())
 
-        # 2. Transient PipeWire failure preserves state until next recovery succeeds.
-        fogg._audio_save({"holders": {"fogg-turn": {"pid": 999999, "at": time.time()}},
-                          "mpris": [], "ducked": dict(ducked_rec), "sink_inputs": [], "paused_at": time.time(), "audible": True})
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=1, stdout="")), \
-             mock.patch.object(fogg, "_pid_alive", return_value=False):
-            fogg.audio_recover(cfg)
-        self.assertTrue(fogg.audio_has_saved_state())  # kept for retry!
-        restored.clear()
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_ok):
-            self.assertTrue(fogg.audio_recover(cfg))
-        self.assertEqual(restored, [(6090, ["65536", "65536"])])
-        self.assertFalse(fogg.audio_has_saved_state())
-
-        # 3. Error inside audio_paused context manager still restores ducked stream.
-        restored.clear()
-        with mock.patch.object(fogg, "_sink_inputs_duck_active", return_value=dict(ducked_rec)), \
-             mock.patch.object(fogg, "_sink_inputs_restore", side_effect=lambda d, **kw: (restored.append(dict(d)), {})[1]):
+        # 2. Error inside audio_paused context manager still resumes paused MPRIS player.
+        with mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.mpv"]), \
+             mock.patch.object(fogg, "_mpris_resume") as m_resume:
             with self.assertRaises(RuntimeError):
                 with fogg.audio_paused(cfg, "fogg-say"):
                     raise RuntimeError("boom")
-        self.assertEqual(len(restored), 1)
-        self.assertIn("6090", restored[0])
+        m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.mpv"])
 
-        # 4. Timed-out fogg-key (voxtype idle > 10s) is pruned and restored by audio_recover().
-        fogg._audio_save({"holders": {"fogg-key": {"pid": 0, "at": time.time() - 30.0}},
-                          "mpris": [], "ducked": dict(ducked_rec), "sink_inputs": [], "paused_at": time.time() - 30.0, "audible": True})
-        restored.clear()
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_ok), \
+        # 3. Timed-out fogg-key (voxtype idle > 10s) is pruned and resumed by audio_recover().
+        fogg._audio_save({
+            "holders": {"fogg-key": {"pid": 0, "at": time.time() - 30.0}},
+            "mpris": ["org.mpris.MediaPlayer2.chromium"],
+            "paused_at": time.time() - 30.0,
+            "audible": True,
+        })
+        with mock.patch.object(fogg, "_mpris_resume") as m_resume, \
              mock.patch.object(fogg, "voxtype_state", return_value="idle"):
             self.assertTrue(fogg.audio_recover(cfg))
-        self.assertEqual(restored, [(6090, ["65536", "65536"])])
+        m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.chromium"])
 
-        # 5. Legacy RUN/audio_pause.json with muted sink_inputs is unmuted on recovery.
-        fogg.write("audio_pause.json", json.dumps({"holders": {}, "mpris": [], "sink_inputs": [6090]}))
-        unmuted = []
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=lambda argv, **kw: (unmuted.append(argv), mock.MagicMock(returncode=0, stdout=""))[1]):
-            self.assertTrue(fogg.audio_recover(cfg))
-        self.assertIn(["pactl", "set-sink-input-mute", "6090", "0"], unmuted)
-        self.assertFalse(fogg.audio_has_saved_state())
+        # 4. Legacy audio_duck.json is cleaned up without touching stream volumes.
+        legacy_duck = os.path.join(self.state_dir, "audio_duck.json")
+        with open(legacy_duck, "w", encoding="utf-8") as fh:
+            json.dump({"holders": {}, "mpris": [], "ducked": {"6090": {"id": 6090}}}, fh)
+        with mock.patch("subprocess.run") as m_sub:
+            self.assertFalse(fogg.audio_recover(cfg))
+        m_sub.assert_not_called()
+        self.assertFalse(os.path.exists(legacy_duck))
 
     def test_reference_counted_holders_overlap_and_resume(self):
         m_pause = mock.MagicMock(return_value=["org.mpris.MediaPlayer2.chromium.instance1"])
         m_resume = mock.MagicMock()
-        duck_rec = {"256": {"id": 256, "volumes": [65536, 65536], "volume_pct": 100, "mute": False, "ducked_volumes": [16384, 16384], "ducked_pct": 25}}
-        m_duck = mock.MagicMock(return_value=duck_rec)
-        m_restore = mock.MagicMock(return_value={})
-        cfg = {"audio": {"duck": True, "duck_level": 25, "pause_other": True, "resume": True}}
+        cfg = {"audio": {"pause_other": True, "resume": True}}
 
-        with mock.patch.object(fogg, "_mpris_pause_playing", m_pause), \
+        with mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "_mpris_pause_playing", m_pause), \
              mock.patch.object(fogg, "_mpris_resume", m_resume), \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", m_duck), \
-             mock.patch.object(fogg, "_sink_inputs_restore", m_restore), \
              mock.patch.object(fogg, "spawn") as m_spawn:
-            # 1. Layer + Talk goes down -> pauses Chromium + ducks sink 256.
+            # 1. Layer + Talk goes down -> pauses Chromium.
             fogg.audio_hold(cfg, "fogg-key")
             self.assertEqual(m_pause.call_count, 1)
-            self.assertEqual(m_duck.call_count, 1)
 
             # 2. voxtype pre_recording fires immediately -> reuses hold without re-scanning.
             fogg.audio_hold(cfg, "dictation")
@@ -3177,28 +3050,23 @@ Sink Input #14
             self.assertFalse(fogg.audio_release(cfg, "fogg-key"))
             self.assertFalse(fogg.audio_release(cfg, "dictation"))
             m_resume.assert_not_called()
-            m_restore.assert_not_called()
 
-            # 4. fogg finishes speaking and releases fogg-turn -> restores & resumes!
+            # 4. Fogg finishes speaking and releases fogg-turn -> resumes!
             self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            m_restore.assert_called_once_with(duck_rec, legacy_muted_ids=[])
             m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.chromium.instance1"])
 
-    def test_resume_false_still_restores_ducked_sinks_but_leaves_mpris_paused(self):
-        cfg = {"audio": {"duck": True, "duck_level": 25, "pause_other": True, "resume": False}}
-        duck_rec = {"77": {"id": 77, "volumes": [65536], "volume_pct": 100, "mute": False, "ducked_volumes": [16384], "ducked_pct": 25}}
-        with mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.spotify"]), \
-             mock.patch.object(fogg, "_mpris_resume") as m_resume, \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value=duck_rec), \
-             mock.patch.object(fogg, "_sink_inputs_restore", return_value={}) as m_restore:
+    def test_resume_false_leaves_mpris_paused(self):
+        cfg = {"audio": {"pause_other": True, "resume": False}}
+        with mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.spotify"]), \
+             mock.patch.object(fogg, "_mpris_resume") as m_resume:
             fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid())
             fogg.audio_release(cfg, "fogg-turn")
-        m_restore.assert_called_once_with(duck_rec, legacy_muted_ids=[])
         m_resume.assert_not_called()
 
     def test_media_play_pause_route_respects_already_paused_media(self):
         cfg = {
-            "audio": {"duck": True, "duck_level": 25, "pause_other": True, "resume": True},
+            "audio": {"pause_other": True, "resume": True},
             "route": [{
                 "name": "media",
                 "run": ["omarchy-shell", "media", "{action}"],
@@ -3206,11 +3074,9 @@ Sink Input #14
                 "args": {"action": {"map": {"play_pause": "playPause", "next": "next"}}},
             }],
         }
-        duck_rec = {"99": {"id": 99, "volumes": [65536], "volume_pct": 100, "mute": False, "ducked_volumes": [16384], "ducked_pct": 25}}
-        with mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.chromium"]), \
+        with mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.chromium"]), \
              mock.patch.object(fogg, "_mpris_resume") as m_resume, \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value=duck_rec), \
-             mock.patch.object(fogg, "_sink_inputs_restore", return_value={}) as m_restore, \
              mock.patch.object(fogg, "run_command") as m_run, \
              mock.patch.object(fogg, "decide", return_value=([("media", {"action": "play_pause"})], {})):
             # Media was playing before user said "pause" -> drop MPRIS resume & skip toggle.
@@ -3218,13 +3084,11 @@ Sink Input #14
                 fogg.handle(cfg, "pause the music", window={"class": "", "title": ""})
             m_run.assert_not_called()
             m_resume.assert_not_called()
-            m_restore.assert_called_once_with(duck_rec, legacy_muted_ids=[])
 
         # Media was NOT playing before user said "play" -> run toggle normally and verify playback!
-        with mock.patch.object(fogg, "_mpris_pause_playing", return_value=[]), \
+        with mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=[]), \
              mock.patch.object(fogg, "_mpris_resume"), \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value={}), \
-             mock.patch.object(fogg, "_sink_inputs_restore", return_value={}), \
              mock.patch.object(fogg, "run_command") as m_run, \
              mock.patch.object(fogg, "verify_media_playback", return_value={"ok": True, "fixes": [], "issue": "", "player": "Chromium", "status": "Playing"}) as m_verify, \
              mock.patch.object(fogg, "decide", return_value=([("media", {"action": "play_pause"})], {})):
@@ -3234,11 +3098,10 @@ Sink Input #14
             m_verify.assert_called_once()
 
     def test_stale_pid_holder_is_pruned_on_status_and_release(self):
-        cfg = {"audio": {"duck": True, "duck_level": 25, "pause_other": True, "resume": True}}
-        with mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.mpv"]), \
+        cfg = {"audio": {"pause_other": True, "resume": True}}
+        with mock.patch.object(fogg, "other_audio_playing", return_value=True), \
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.mpv"]), \
              mock.patch.object(fogg, "_mpris_resume") as m_resume, \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value={}), \
-             mock.patch.object(fogg, "_sink_inputs_restore", return_value={}), \
              mock.patch.object(fogg, "_pid_alive", return_value=False):
             fogg.audio_hold(cfg, "fogg-turn", pid=999999)
             self.assertTrue(fogg.audio_release(cfg, "other-holder"))
@@ -3441,7 +3304,7 @@ Sink Input #14
             self.assertTrue(fogg.audio_settings(cfg)["verify_playback"])
             routes = fogg.routes_of(cfg)
             self.assertIn("media_check", routes)
-            self.assertIn("audio_duck", routes)
+            self.assertNotIn("audio_duck", routes)
             route = routes["media_check"]
 
             # Status reports on by default.
@@ -3472,8 +3335,25 @@ Sink Input #14
             self.assertIn("off", buf.getvalue().lower())
             self.assertFalse(fogg.audio_settings(fogg.load_config())["verify_playback"])
 
-    def test_audio_duck_voice_route_and_cli(self):
+    def test_audio_ducking_removed_completely(self):
         import shutil
+        import tomllib
+
+        # No ducking helpers, routes, or browser bridge directory remain.
+        for attr in (
+            "audio_duck_run",
+            "audio_sync_active_duck",
+            "_sink_inputs_duck_active",
+            "_sink_inputs_restore",
+            "_browser_bridge_duck_active",
+            "_mpris_volumes_duck_active",
+            "browser_bridge_install",
+            "_parse_duck_mode",
+            "_parse_duck_level",
+        ):
+            self.assertFalse(hasattr(fogg, attr), f"Unexpected leftover ducking symbol: {attr}")
+        self.assertFalse(os.path.exists(os.path.join(HERE, "browser")))
+
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg_path = os.path.join(tmp.name, "config.toml")
@@ -3481,524 +3361,82 @@ Sink Input #14
 
         with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}):
             cfg = fogg.load_config()
-            self.assertTrue(fogg.audio_settings(cfg)["duck"])
-            self.assertEqual(fogg.audio_settings(cfg)["duck_level"], 25)
-            self.assertTrue(fogg.audio_settings(cfg)["pause_other"])
-            self.assertTrue(fogg.audio_settings(cfg)["followup_duck"])
-            routes = fogg.routes_of(cfg)
-            self.assertIn("audio_duck", routes)
-            route = routes["audio_duck"]
+            s = fogg.audio_settings(cfg)
+            self.assertTrue(s["pause_other"])
+            self.assertTrue(s["followup_pause"])
+            for key in ("duck", "duck_level", "duck_mode", "duck_fade_ms", "restore_fade_ms"):
+                self.assertNotIn(key, s)
+            self.assertNotIn("audio_duck", fogg.routes_of(cfg))
 
-            # Status reports on at 25% by default.
-            st = fogg.perform(cfg, route, {"op": "status"}, "is ducking on?")
-            self.assertEqual(st["kind"], "answer")
-            self.assertIn("on at 25%", st["answer"].lower())
-
-            # Set duck level via voice route.
-            s20 = fogg.perform(cfg, route, {"op": "set", "level": "20%"}, "set duck level to 20 percent")
-            self.assertIn("20%", s20["answer"])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 20)
-
-            # Fractional & clamped values work cleanly.
-            s15 = fogg.perform(cfg, route, {"level": "0.15"}, "duck audio to 15%")
-            self.assertIn("15%", s15["answer"])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 15)
-
-            s_min = fogg.perform(cfg, route, {"op": "set", "level": "0"}, "set duck level to 0")
-            self.assertIn("5%", s_min["answer"])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 5)
-
-            # Increase / decrease adjust by 10% by default.
-            inc = fogg.perform(cfg, route, {"op": "increase"}, "raise duck level")
-            self.assertIn("15%", inc["answer"])
-            dec = fogg.perform(cfg, route, {"op": "decrease", "level": "5"}, "lower duck level by 5")
-            self.assertIn("10%", dec["answer"])
-
-            # Toggle flips off and persists.
-            off = fogg.perform(cfg, route, {"op": "toggle"}, "toggle ducking")
-            self.assertIn("off", off["answer"].lower())
-            self.assertFalse(fogg.audio_settings(fogg.load_config())["duck"])
-
-            # Dry run does not mutate config.
-            dry = fogg.perform(cfg, route, {"op": "on", "level": "30"}, "turn on ducking at 30%", dry=True)
-            self.assertIn("Would turn", dry["answer"])
-            self.assertFalse(fogg.audio_settings(fogg.load_config())["duck"])
-
-            # Turn back on at 30% via voice route.
-            on30 = fogg.perform(cfg, route, {"op": "on", "level": "30%"}, "enable ducking at 30 percent")
-            self.assertIn("on at 30%", on30["answer"].lower())
-            self.assertTrue(fogg.audio_settings(fogg.load_config())["duck"])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 30)
-
-            # CLI `fogg audio duck 25` & `fogg audio status` work too.
+            # CLI `fogg audio duck` and `fogg audio bridge` are rejected; `fogg audio status` mentions no ducking.
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(fogg.cmd_audio(cfg, ["duck", "status"]), 1)
+                self.assertEqual(fogg.cmd_audio(cfg, ["bridge", "status"]), 1)
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
-                rc = fogg.cmd_audio(cfg, ["duck", "25"])
-            self.assertEqual(rc, 0)
-            self.assertIn("25%", buf.getvalue())
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 25)
+                self.assertEqual(fogg.cmd_audio(cfg, ["status"]), 0)
+            self.assertNotIn("duck", buf.getvalue().lower())
 
-            buf2 = io.StringIO()
-            with mock.patch("sys.stdout", buf2):
-                rc2 = fogg.cmd_audio(cfg, ["status"])
-            self.assertEqual(rc2, 0)
-            self.assertIn("ducking on at 25%", buf2.getvalue().lower())
+        # Settings UI and QML bar widget contain no ducking controls.
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            settings_src = fh.read()
+        self.assertNotIn("duck_level", settings_src)
+        self.assertNotIn("duck_mode", settings_src)
+        self.assertNotIn("Lower Volume of Other Audio", settings_src)
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_src = fh.read()
+        self.assertNotIn("Audio ducking", bar_src)
 
-    def test_visible_ducking_browser_bridge_skips_pipewire_and_restores(self):
-        import socket as _socket
-        import threading
-
-        short_run = tempfile.TemporaryDirectory(dir="/tmp", prefix="fb-")
-        self.addCleanup(short_run.cleanup)
-        bridge_dir = os.path.join(short_run.name, "browser_bridge")
-        os.makedirs(bridge_dir, exist_ok=True)
-        sock_path = os.path.join(bridge_dir, "bridge-fake.sock")
-        seen = []
-        stop_ev = threading.Event()
-
-        srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        srv.bind(sock_path)
-        srv.listen(8)
-        srv.settimeout(0.1)
-
-        def _serve():
-            while not stop_ev.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except _socket.timeout:
-                    continue
-                except OSError:
-                    break
-                with conn:
-                    raw = conn.recv(4096).decode("utf-8").strip()
-                    if not raw:
-                        continue
-                    req = json.loads(raw)
-                    seen.append(req)
-                    cmd = req.get("cmd")
-                    if cmd == "ping":
-                        resp = {"ok": True, "browser": "chromium", "browser_binary": "chromium", "browser_pid": 127612, "audible_tabs": 1}
-                    elif cmd == "duck":
-                        resp = {
-                            "ok": True,
-                            "browser_binary": "chromium",
-                            "browser_pid": 127612,
-                            "count": 1,
-                            "ducked_tabs": [{"tabId": 42, "title": "Pink Floyd - YouTube", "count": 1}],
-                        }
-                    elif cmd == "restore":
-                        resp = {"ok": True, "restored": 1, "skipped_manual": 0}
-                    else:
-                        resp = {"ok": False}
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-
-        t = threading.Thread(target=_serve, daemon=True)
-        t.start()
-        self.addCleanup(lambda: (stop_ev.set(), srv.close(), t.join(timeout=1.0)))
-
-        # Chromium AND mpv are both playing in PipeWire; Chromium should be visibly ducked via
-        # browser bridge (and skipped in PipeWire), while mpv falls back to PipeWire.
-        pw_vols = {10: [65536, 65536], 20: [65536, 65536]}
-
-        def render_sinks():
-            return (
-                f"Sink Input #10\n\tCorked: no\n\tMute: no\n"
-                f"\tVolume: front-left: {pw_vols[10][0]} / 100%, front-right: {pw_vols[10][1]} / 100%\n"
-                f'\tProperties:\n\t\tapplication.name = "Chromium"\n\t\tapplication.process.binary = "chromium"\n'
-                f'\t\tmedia.class = "Stream/Output/Audio"\n'
-                f"Sink Input #20\n\tCorked: no\n\tMute: no\n"
-                f"\tVolume: front-left: {pw_vols[20][0]} / 100%, front-right: {pw_vols[20][1]} / 100%\n"
-                f'\tProperties:\n\t\tapplication.name = "mpv"\n\t\tapplication.process.binary = "mpv"\n'
-                f'\t\tmedia.class = "Stream/Output/Audio"\n'
+        # sync_config_defaults strips legacy audio_duck route & ducking keys while migrating followup_duck.
+        legacy_cfg = os.path.join(tmp.name, "legacy.toml")
+        with open(legacy_cfg, "w", encoding="utf-8") as fh:
+            fh.write(
+                "[audio]\n"
+                "pause_other = true\n"
+                "resume = true\n"
+                "duck = true\n"
+                "duck_level = 25\n"
+                "duck_mode = \"visible\"\n"
+                "duck_fade_ms = 160\n"
+                "restore_fade_ms = 500\n"
+                "followup_duck = false\n\n"
+                "[[route]]\n"
+                "name = \"audio_duck\"\n"
+                "description = \"Control ducking.\"\n"
+                "action = \"audio_duck\"\n"
+                "[route.args.op]\n"
+                "map = { status = \"status\" }\n"
+                "optional = true\n\n"
+                "[[route]]\n"
+                "name = \"ignore\"\n"
+                "action = \"none\"\n"
             )
+        changes = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), legacy_cfg)
+        self.assertIn("-route.audio_duck", changes)
+        self.assertIn("-audio.duck", changes)
+        with open(legacy_cfg, "rb") as fh:
+            parsed = tomllib.load(fh)
+        for key in ("duck", "duck_level", "duck_mode", "duck_fade_ms", "restore_fade_ms", "followup_duck"):
+            self.assertNotIn(key, parsed["audio"])
+        self.assertFalse(parsed["audio"]["followup_pause"])
+        self.assertNotIn("audio_duck", [r["name"] for r in parsed["route"]])
 
-        def fake_run(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=render_sinks())
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                sid = int(argv[2])
-                pw_vols[sid] = [int(v) for v in argv[3:]]
-                return mock.MagicMock(returncode=0, stdout="")
-            return mock.MagicMock(returncode=0, stdout="")
-
-        cfg = {"audio": {"duck": True, "duck_level": 25, "duck_mode": "visible", "pause_other": False, "resume": True}}
-        with mock.patch.object(fogg, "RUN", short_run.name), \
-             mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/pactl" if x == "pactl" else None), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            # Chromium PipeWire stream untouched; mpv fell back to PipeWire ducking!
-            self.assertEqual(pw_vols[10], [65536, 65536])
-            self.assertEqual(pw_vols[20], [16384, 16384])
-            self.assertTrue(any(r.get("cmd") == "duck" and r.get("level") == 25 for r in seen))
-
-            # Release restores both the browser bridge tab and mpv's PipeWire stream.
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            self.assertEqual(pw_vols[10], [65536, 65536])
-            self.assertEqual(pw_vols[20], [65536, 65536])
-            restore_reqs = [r for r in seen if r.get("cmd") == "restore"]
-            self.assertEqual(len(restore_reqs), 1)
-            self.assertEqual(restore_reqs[0]["tabs"], [42])
-            self.assertFalse(os.path.exists(fogg._audio_state_path()))
-
-    def test_visible_ducking_mpris_volume_readback_and_manual_override(self):
-        # Spotify supports writable MPRIS Volume; Chromium returns read-only stub 1.0.
-        mpris_vols = {
-            "org.mpris.MediaPlayer2.spotify": 0.80,
-            "org.mpris.MediaPlayer2.chromium.instance1": 1.0,
-        }
-        players = [
-            {"bus": "org.mpris.MediaPlayer2.spotify", "name": "spotify", "pid": 500, "comm": "spotify", "identity": "Spotify", "status": "Playing", "has_track": True, "backend": "busctl"},
-            {"bus": "org.mpris.MediaPlayer2.chromium.instance1", "name": "chromium.instance1", "pid": 600, "comm": "chromium", "identity": "Chromium", "status": "Playing", "has_track": True, "backend": "busctl"},
-        ]
-
-        def fake_get_vol(player):
-            return mpris_vols.get(player["bus"])
-
-        def fake_set_vol(player, vol):
-            bus = player["bus"]
-            # Chromium silently ignores MPRIS Volume writes (stays at 1.0).
-            if "spotify" in bus:
-                mpris_vols[bus] = float(vol)
-            return True
-
-        with mock.patch.object(fogg, "_mpris_list_players", return_value=players), \
-             mock.patch.object(fogg, "_mpris_player_get_volume", side_effect=fake_get_vol), \
-             mock.patch.object(fogg, "_mpris_player_set_volume", side_effect=fake_set_vol):
-            ducked = fogg._mpris_volumes_duck_active(duck_level=25)
-            # Only Spotify verified readback; Chromium stub was rejected so PipeWire fallback handles it!
-            self.assertEqual(list(ducked.keys()), ["org.mpris.MediaPlayer2.spotify"])
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.spotify"], 0.20, places=3)
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.chromium.instance1"], 1.0, places=3)
-
-            # Normal restore puts Spotify back to 0.80.
-            rem = fogg._mpris_volumes_restore(ducked)
-            self.assertEqual(rem, {})
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.spotify"], 0.80, places=3)
-
-            # Duck again, then user manually raises Spotify to 0.65 -> restore must NOT overwrite it!
-            ducked2 = fogg._mpris_volumes_duck_active(duck_level=25)
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.spotify"], 0.20, places=3)
-            mpris_vols["org.mpris.MediaPlayer2.spotify"] = 0.65
-            rem2 = fogg._mpris_volumes_restore(ducked2)
-            self.assertEqual(rem2, {})
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.spotify"], 0.65, places=3)
-
-    def test_pipewire_restore_respects_manual_volume_override_on_same_stream_id(self):
-        current_vol = [65536, 65536]
-
-        def render_sink():
-            p = int(round(current_vol[0] * 100 / 65536))
-            return (
-                "Sink Input #6090\n\tCorked: no\n\tMute: no\n"
-                f"\tVolume: front-left: {current_vol[0]} / {p}%, front-right: {current_vol[1]} / {p}%\n"
-                '\tProperties:\n\t\tapplication.name = "Chromium"\n\t\tapplication.process.binary = "chromium"\n'
-                '\t\tmedia.class = "Stream/Output/Audio"\n'
-            )
-
-        def fake_run(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=render_sink())
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                current_vol[:] = [int(v) for v in argv[3:]]
-                return mock.MagicMock(returncode=0, stdout="")
-            return mock.MagicMock(returncode=0, stdout="")
-
-        cfg = {"audio": {"duck": True, "duck_level": 25, "duck_mode": "backend", "pause_other": False, "resume": True}}
-        with mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertEqual(current_vol, [16384, 16384])
-            # User manually turns stream volume up to 80% during ducking.
-            current_vol[:] = [52429, 52429]
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-        # Must respect the user's manual 80% volume instead of overwriting back to 100%!
-        self.assertEqual(current_vol, [52429, 52429])
-        self.assertFalse(os.path.exists(fogg._audio_state_path()))
-
-    def test_backend_duck_mode_skips_visible_mechanisms(self):
-        cfg = {"audio": {"duck": True, "duck_level": 25, "duck_mode": "backend", "pause_other": False, "resume": True}}
-        with mock.patch.object(fogg, "_browser_bridge_duck_active") as m_br, \
-             mock.patch.object(fogg, "_mpris_volumes_duck_active") as m_mp, \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value={}) as m_pw:
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-        m_br.assert_not_called()
-        m_mp.assert_not_called()
-        m_pw.assert_called_once()
-
-    def test_audio_duck_mode_voice_route_and_cli(self):
-        import shutil
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cfg_path = os.path.join(tmp.name, "config.toml")
-        shutil.copy2(os.path.join(HERE, "config.toml"), cfg_path)
-
-        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}):
-            cfg = fogg.load_config()
-            self.assertEqual(fogg.audio_settings(cfg)["duck_mode"], "visible")
-            route = fogg.routes_of(cfg)["audio_duck"]
-
-            # Status mentions visible mode.
-            st = fogg.perform(cfg, route, {"op": "status"}, "what ducking mode am I using?")
-            self.assertIn("visible", st["answer"].lower())
-
-            # Switch to backend via mode arg.
-            b = fogg.perform(cfg, route, {"op": "mode", "mode": "backend"}, "switch to backend ducking")
-            self.assertIn("backend", b["answer"].lower())
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_mode"], "backend")
-
-            # Dry run to visible does not mutate config.
-            dry = fogg.perform(cfg, route, {"mode": "visible"}, "use visible ducking", dry=True)
-            self.assertIn("Would set", dry["answer"])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_mode"], "backend")
-
-            # Switch back to visible via mode arg alone.
-            v = fogg.perform(cfg, route, {"mode": "visible"}, "use visible ducking")
-            self.assertIn("visible", v["answer"].lower())
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_mode"], "visible")
-
-            # CLI `fogg audio duck backend` and `fogg audio duck visible`.
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
-                self.assertEqual(fogg.cmd_audio(cfg, ["duck", "backend"]), 0)
-            self.assertIn("backend", buf.getvalue().lower())
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_mode"], "backend")
-
-            buf2 = io.StringIO()
-            with mock.patch("sys.stdout", buf2):
-                self.assertEqual(fogg.cmd_audio(cfg, ["duck", "visible"]), 0)
-            self.assertIn("visible", buf2.getvalue().lower())
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_mode"], "visible")
-
-    def test_browser_bridge_install_uninstall_and_native_protocol(self):
-        import struct
-        import subprocess
-        import sys
-        import threading
-
-        tmp_cfg = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp_cfg.cleanup)
-        flags_path = os.path.join(tmp_cfg.name, "chromium-flags.conf")
-        with open(flags_path, "w", encoding="utf-8") as f:
-            f.write("--ozone-platform=wayland\n--load-extension=/opt/ext-a,/opt/ext-b\n")
-
-        info = fogg.browser_bridge_install(config_home=tmp_cfg.name)
-        self.assertTrue(info["flags_changed"])
-        self.assertEqual(len(info["hosts"]), 1)
-        with open(info["hosts"][0], encoding="utf-8") as f:
-            manifest = json.load(f)
-        self.assertEqual(manifest["name"], fogg.BROWSER_BRIDGE_HOST_NAME)
-        self.assertIn(fogg.BROWSER_BRIDGE_EXT_ID, manifest["allowed_origins"][0])
-        with open(flags_path, encoding="utf-8") as f:
-            flags_text = f.read()
-        self.assertIn("/opt/ext-a,/opt/ext-b,", flags_text)
-        self.assertIn("browser/chromium-extension", flags_text)
-
-        # Idempotent re-install does not duplicate extension entry.
-        info2 = fogg.browser_bridge_install(config_home=tmp_cfg.name)
-        self.assertFalse(info2["flags_changed"])
-
-        st = fogg.browser_bridge_status(config_home=tmp_cfg.name)
-        self.assertTrue(st["flags_configured"])
-        self.assertEqual(len(st["installed_hosts"]), 1)
-
-        # Uninstall restores flags cleanly and deletes host manifest.
-        un = fogg.browser_bridge_uninstall(config_home=tmp_cfg.name)
-        self.assertTrue(un["flags_changed"])
-        self.assertFalse(os.path.exists(info["hosts"][0]))
-        with open(flags_path, encoding="utf-8") as f:
-            self.assertNotIn("chromium-extension", f.read())
-
-        # End-to-end native messaging bridge subprocess test.
-        short_rt = tempfile.TemporaryDirectory(dir="/tmp", prefix="fbr-")
-        self.addCleanup(short_rt.cleanup)
-        bridge_script = os.path.join(HERE, "browser", "fogg-browser-bridge")
-        env = dict(os.environ, XDG_RUNTIME_DIR=short_rt.name)
-        proc = subprocess.Popen(
-            [sys.executable, bridge_script],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env,
-        )
-        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=2)))
-
-        sock_path = os.path.join(short_rt.name, "fogg", "browser_bridge", f"bridge-{proc.pid}.sock")
-        deadline = time.monotonic() + 3.0
-        while not os.path.exists(sock_path) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue(os.path.exists(sock_path))
-
-        # Simulate Chromium extension replying to one native message on stdin/stdout.
-        def _fake_extension():
-            hdr = proc.stdout.read(4)
-            (length,) = struct.unpack("<I", hdr)
-            req = json.loads(proc.stdout.read(length).decode("utf-8"))
-            reply = {"id": req["id"], "ok": True, "count": 1, "ducked_tabs": [{"tabId": 7}]}
-            raw = json.dumps(reply).encode("utf-8")
-            proc.stdin.write(struct.pack("<I", len(raw)) + raw)
-            proc.stdin.flush()
-
-        ext_t = threading.Thread(target=_fake_extension, daemon=True)
-        ext_t.start()
-        resp = fogg._browser_bridge_call(sock_path, {"cmd": "duck", "level": 25}, timeout=2.0)
-        ext_t.join(timeout=2.0)
-        self.assertIsNotNone(resp)
-        self.assertTrue(resp["ok"])
-        self.assertEqual(resp["count"], 1)
-        self.assertEqual(resp["ducked_tabs"], [{"tabId": 7}])
-        proc.stdin.close()
-        proc.stdout.close()
-        proc.stderr.close()
-        proc.wait(timeout=3.0)
-        self.assertFalse(os.path.exists(sock_path))
-
-    def test_manual_panel_volume_change_learns_and_persists_duck_level(self):
-        import shutil
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cfg_path = os.path.join(tmp.name, "config.toml")
-        shutil.copy2(os.path.join(HERE, "config.toml"), cfg_path)
-
-        current_vol = [65536, 65536]
-
-        def render_sink():
-            p = int(round(current_vol[0] * 100 / 65536))
-            return (
-                "Sink Input #6100\n\tCorked: no\n\tMute: no\n"
-                f"\tVolume: front-left: {current_vol[0]} / {p}%, front-right: {current_vol[1]} / {p}%\n"
-                '\tProperties:\n\t\tapplication.name = "Chromium"\n\t\tapplication.process.binary = "chromium"\n'
-                '\t\tmedia.class = "Stream/Output/Audio"\n'
-            )
-
-        def fake_run(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=render_sink())
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                current_vol[:] = [int(v) for v in argv[3:]]
-                return mock.MagicMock(returncode=0, stdout="")
-            return mock.MagicMock(returncode=0, stdout="")
-
-        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}), \
-             mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            cfg = fogg.load_config()
-            cfg["audio"]["duck_mode"] = "backend"
-            self.assertEqual(fogg.audio_settings(cfg)["duck_level"], 25)
-
-            # 1. Duck from 100% -> 25%; user nudges panel slider by a single 5% notch (25% -> 30%).
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertEqual(current_vol, [16384, 16384])
-            current_vol[:] = [19661, 19661]  # 30%
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            # User's 30% panel adjustment is respected AND stored as the new duck_level!
-            self.assertEqual(current_vol, [19661, 19661])
-            self.assertEqual(fogg.audio_settings(cfg)["duck_level"], 30)
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 30)
-
-            # 2. Duck from 100% -> 30%; user raises slider to 50% -> learned as 50%.
-            current_vol[:] = [65536, 65536]
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertEqual(current_vol, [19661, 19661])
-            current_vol[:] = [32768, 32768]  # 50%
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            self.assertEqual(current_vol, [32768, 32768])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 50)
-
-            # 3. User drags slider all the way back to 100% -> respected, but duck_level stays 50 (not disabled to 100).
-            current_vol[:] = [65536, 65536]
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertEqual(current_vol, [32768, 32768])
-            current_vol[:] = [65536, 65536]  # 100%
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            self.assertEqual(current_vol, [65536, 65536])
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 50)
-
-    def test_live_duck_level_and_toggle_sync_active_streams(self):
-        import shutil
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cfg_path = os.path.join(tmp.name, "config.toml")
-        shutil.copy2(os.path.join(HERE, "config.toml"), cfg_path)
-
-        current_vol = [65536, 65536]
-
-        def render_sink():
-            p = int(round(current_vol[0] * 100 / 65536))
-            return (
-                "Sink Input #6200\n\tCorked: no\n\tMute: no\n"
-                f"\tVolume: front-left: {current_vol[0]} / {p}%, front-right: {current_vol[1]} / {p}%\n"
-                '\tProperties:\n\t\tapplication.name = "Chromium"\n\t\tapplication.process.binary = "chromium"\n'
-                '\t\tmedia.class = "Stream/Output/Audio"\n'
-            )
-
-        def fake_run(argv, **kw):
-            if argv[:3] == ["pactl", "list", "sink-inputs"]:
-                return mock.MagicMock(returncode=0, stdout=render_sink())
-            if argv[:2] == ["pactl", "set-sink-input-volume"]:
-                current_vol[:] = [int(v) for v in argv[3:]]
-                return mock.MagicMock(returncode=0, stdout="")
-            return mock.MagicMock(returncode=0, stdout="")
-
-        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}), \
-             mock.patch("shutil.which", return_value="/usr/bin/pactl"), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            cfg = fogg.load_config()
-            cfg["audio"]["duck_mode"] = "backend"
-            # Hold starts -> ducks 100% -> 25%.
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertEqual(current_vol, [16384, 16384])
-
-            # Changing duck_level via Settings (apply_setting) updates the live PipeWire stream to 50%!
-            self.assertEqual(fogg.apply_setting("audio", "duck_level", 50, path=cfg_path), 50)
-            self.assertEqual(current_vol, [32768, 32768])
-
-            # Changing duck_level via voice route (audio_duck_run) updates it live to 40%!
-            fogg.audio_duck_run(cfg, op="set", level="40%")
-            self.assertEqual(current_vol, [26214, 26214])
-
-            # Normal release still restores cleanly to original 100% (not treated as manual override).
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            self.assertEqual(current_vol, [65536, 65536])
-
-            # Turning ducking off via Settings while ducked restores the stream immediately!
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertEqual(current_vol, [26214, 26214])
-            self.assertFalse(fogg.apply_setting("audio", "duck", False, path=cfg_path))
-            self.assertEqual(current_vol, [65536, 65536])
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-
-    def test_mpris_and_panel_alias_duck_learning(self):
-        import shutil
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cfg_path = os.path.join(tmp.name, "config.toml")
-        shutil.copy2(os.path.join(HERE, "config.toml"), cfg_path)
-
-        mpris_vols = {"org.mpris.MediaPlayer2.spotify": 1.0}
-        players = [{
-            "bus": "org.mpris.MediaPlayer2.spotify", "name": "spotify", "pid": 500,
-            "comm": "spotify", "identity": "Spotify", "status": "Playing",
-            "has_track": True, "backend": "busctl",
-        }]
-
-        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}), \
-             mock.patch.object(fogg, "_mpris_list_players", return_value=players), \
-             mock.patch.object(fogg, "_mpris_player_get_volume", side_effect=lambda p: mpris_vols.get(p["bus"])), \
-             mock.patch.object(fogg, "_mpris_player_set_volume", side_effect=lambda p, v: (mpris_vols.__setitem__(p["bus"], float(v)), True)[1]), \
-             mock.patch.object(fogg, "_browser_bridge_duck_active", return_value={}), \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value={}):
-            cfg = fogg.load_config()
-            self.assertTrue(fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid()))
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.spotify"], 0.25, places=3)
-            # User raises Spotify to 0.60 while ducked -> respected & saved as duck_level = 60.
-            mpris_vols["org.mpris.MediaPlayer2.spotify"] = 0.60
-            self.assertTrue(fogg.audio_release(cfg, "fogg-turn"))
-            self.assertAlmostEqual(mpris_vols["org.mpris.MediaPlayer2.spotify"], 0.60, places=3)
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_level"], 60)
-
-            # Voice route "panel" and "mixer" aliases map cleanly to backend (PipeWire panel) mode.
-            res = fogg.audio_duck_run(cfg, op="panel")
-            self.assertIn("backend", res["answer"].lower())
-            self.assertEqual(fogg.audio_settings(fogg.load_config())["duck_mode"], "backend")
-            self.assertEqual(fogg._parse_duck_mode("mixer"), "backend")
+        # Legacy Chromium bridge cleanup removes Fogg manifest and extension entry while preserving others.
+        cfg_home = os.path.join(tmp.name, "xdg_cfg")
+        host_dir = os.path.join(cfg_home, "chromium", "NativeMessagingHosts")
+        os.makedirs(host_dir, exist_ok=True)
+        host_file = os.path.join(host_dir, "com.fogg.media_bridge.json")
+        with open(host_file, "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        flags_file = os.path.join(cfg_home, "chromium-flags.conf")
+        with open(flags_file, "w", encoding="utf-8") as fh:
+            fh.write("--ozone-platform=wayland\n--load-extension=/opt/keep-a,/home/u/.local/share/fogg/live/browser/chromium-extension,/opt/keep-b\n")
+        self.assertTrue(fogg._cleanup_legacy_browser_bridge(config_home=cfg_home))
+        self.assertFalse(os.path.exists(host_file))
+        with open(flags_file, encoding="utf-8") as fh:
+            cleaned_flags = fh.read()
+        self.assertIn("--load-extension=/opt/keep-a,/opt/keep-b", cleaned_flags)
+        self.assertNotIn("chromium-extension", cleaned_flags)
 
 
 class TestLiveSubtitles(unittest.TestCase):
@@ -4019,8 +3457,6 @@ class TestLiveSubtitles(unittest.TestCase):
             VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
-            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
-            _sink_inputs_restore=mock.MagicMock(return_value={}),
         )
         self.patcher.start()
 
@@ -4183,8 +3619,6 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
             VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
-            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
-            _sink_inputs_restore=mock.MagicMock(return_value={}),
         )
         self.patcher.start()
 
@@ -4795,8 +4229,6 @@ class TestLogInspectionAndVoiceHarness(unittest.TestCase):
             VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
-            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
-            _sink_inputs_restore=mock.MagicMock(return_value={}),
         )
         self.patcher.start()
 
@@ -5337,12 +4769,12 @@ class TestSettingsAndTray(unittest.TestCase):
         import ui as ui_pkg
         from ui import tray as ui_tray
 
-        # Symbolic SVGs exist, use currentColor, and map cleanly to voice on/muted states (no wake dot).
+        # Single plain-circle symbolic SVG exists, uses currentColor, and no separate muted SVG icon is shipped.
         expected_names = {
             (True, False): "fogg-symbolic",
-            (False, False): "fogg-muted-symbolic",
+            (False, False): "fogg-symbolic",
             (True, True): "fogg-symbolic",
-            (False, True): "fogg-muted-symbolic",
+            (False, True): "fogg-symbolic",
         }
         for (voice_on, wake_on), name in expected_names.items():
             self.assertEqual(ui_tray.symbolic_icon_name(voice_on, wake_on), name)
@@ -5354,8 +4786,9 @@ class TestSettingsAndTray(unittest.TestCase):
             self.assertIn("http://www.w3.org/2000/svg", svg)
             self.assertNotIn("<mask", svg)
             self.assertNotIn("<use", svg)
+        self.assertFalse(os.path.exists(os.path.join(ui_tray.ICONS_DIR, "fogg-muted-symbolic.svg")))
 
-        # Monochrome rasterization produces distinct voice on/muted states and adapts RGB to Omarchy theme color.
+        # Monochrome rasterization stays a plain circle regardless of voice/wake state and adapts RGB to Omarchy theme color.
         dark_fg = "#cacccc"
         light_fg = "#4c4f69"
         px_def = ui_tray.render_monochrome_icon(32, color=dark_fg, voice_on=True, wake_on=False)
@@ -5365,7 +4798,8 @@ class TestSettingsAndTray(unittest.TestCase):
         for buf in (px_def, px_mut, px_wake, px_light):
             self.assertEqual(len(buf), 32 * 32 * 4)
         self.assertEqual(px_def, px_wake)
-        self.assertEqual(len({px_def, px_mut, px_light}), 3)
+        self.assertEqual(px_def, px_mut)
+        self.assertNotEqual(px_def, px_light)
 
         # Every opaque/semi-opaque pixel uses the requested theme foreground RGB.
         light_rgbs = {
@@ -5375,42 +4809,28 @@ class TestSettingsAndTray(unittest.TestCase):
         }
         self.assertEqual(light_rgbs, {(0x4C, 0x4F, 0x69)})
 
-        # Pure-Python fallback also renders cleanly (distinct on/muted) and matches theme RGB.
+        # Pure-Python fallback also renders the same plain circle and matches theme RGB.
         fb = ui_tray._render_monochrome_fallback(48, (0x12, 0x34, 0x56), voice_on=True, wake_on=True)
         fb_mut = ui_tray._render_monochrome_fallback(48, (0x12, 0x34, 0x56), voice_on=False, wake_on=False)
         self.assertEqual(len(fb), 48 * 48 * 4)
-        self.assertEqual(len(fb_mut), 48 * 48 * 4)
-        self.assertNotEqual(fb, fb_mut)
+        self.assertEqual(fb, fb_mut)
         fb_rgbs = {(fb[i + 1], fb[i + 2], fb[i + 3]) for i in range(0, len(fb), 4) if fb[i] > 0}
         self.assertEqual(fb_rgbs, {(0x12, 0x34, 0x56)})
-        fb_mut_rgbs = {(fb_mut[i + 1], fb_mut[i + 2], fb_mut[i + 3]) for i in range(0, len(fb_mut), 4) if fb_mut[i] > 0}
-        self.assertEqual(fb_mut_rgbs, {(0x12, 0x34, 0x56)})
 
-        # Verify plain-circle active geometry and diagonally-split muted geometry on both SVG and fallback.
+        # Verify plain-circle geometry on both SVG and fallback (filled inside r=11.5, transparent outside).
         svg_act48 = ui_tray.render_monochrome_icon(48, color=dark_fg, voice_on=True)
         svg_mut48 = ui_tray.render_monochrome_icon(48, color=dark_fg, voice_on=False)
+        self.assertEqual(svg_act48, svg_mut48)
         alpha_at = lambda buf, vx, vy: buf[(int(vy / 24.0 * 48) * 48 + int(vx / 24.0 * 48)) * 4]
-        for act_buf, mut_buf in ((svg_act48, svg_mut48), (fb, fb_mut)):
-            # Active: plain solid circle filled everywhere inside r=11.5 and transparent outside.
-            self.assertGreater(alpha_at(act_buf, 12.0, 12.0), 200)
-            self.assertGreater(alpha_at(act_buf, 4.0, 12.0), 200)
-            self.assertGreater(alpha_at(act_buf, 16.0, 8.0), 200)
-            self.assertGreater(alpha_at(act_buf, 8.0, 16.0), 200)
-            self.assertGreater(alpha_at(act_buf, 6.0, 6.0), 200)
-            self.assertGreater(alpha_at(act_buf, 18.0, 18.0), 200)
-            self.assertEqual(alpha_at(act_buf, 2.0, 2.0), 0)
-            self.assertEqual(alpha_at(act_buf, 22.0, 22.0), 0)
-            # Muted: two circle halves separated by a 2.50-unit diagonal gap along top-left -> bottom-right.
-            self.assertGreater(alpha_at(mut_buf, 16.0, 8.0), 200)
-            self.assertGreater(alpha_at(mut_buf, 8.0, 16.0), 200)
-            self.assertGreater(alpha_at(mut_buf, 4.0, 12.0), 200)
-            self.assertGreater(alpha_at(mut_buf, 20.0, 12.0), 200)
-            self.assertEqual(alpha_at(mut_buf, 12.0, 12.0), 0)
-            self.assertEqual(alpha_at(mut_buf, 6.0, 6.0), 0)
-            self.assertEqual(alpha_at(mut_buf, 18.0, 18.0), 0)
-            self.assertEqual(alpha_at(mut_buf, 12.5, 11.5), 0)
-            self.assertEqual(alpha_at(mut_buf, 2.0, 2.0), 0)
-            self.assertEqual(alpha_at(mut_buf, 22.0, 22.0), 0)
+        for buf in (svg_act48, fb):
+            self.assertGreater(alpha_at(buf, 12.0, 12.0), 200)
+            self.assertGreater(alpha_at(buf, 4.0, 12.0), 200)
+            self.assertGreater(alpha_at(buf, 16.0, 8.0), 200)
+            self.assertGreater(alpha_at(buf, 8.0, 16.0), 200)
+            self.assertGreater(alpha_at(buf, 6.0, 6.0), 200)
+            self.assertGreater(alpha_at(buf, 18.0, 18.0), 200)
+            self.assertEqual(alpha_at(buf, 2.0, 2.0), 0)
+            self.assertEqual(alpha_at(buf, 22.0, 22.0), 0)
 
         # Bar foreground helper prefers shell.toml [bar].text, falling back to colors.toml foreground.
         shell_toml = os.path.join(self.tmp.name, "shell.toml")
@@ -5436,11 +4856,12 @@ class TestSettingsAndTray(unittest.TestCase):
         self.assertIn("monochrome", res_toggle["answer"].lower())
         self.assertEqual(cfg["overlay"]["tray_icon"], "monochrome")
 
-        # Route is wired in default config.toml and BarWidget.qml references the symbolic SVGs.
+        # Route is wired in default config.toml and BarWidget.qml uses only the plain-circle SVG (no muted variant).
         self.assertTrue(any(r.get("name") == "tray_icon" and r.get("action") == "tray_icon" for r in cfg.get("route", [])))
         with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as f:
             bar_qml = f.read()
         self.assertIn("fogg-symbolic.svg", bar_qml)
+        self.assertNotIn("fogg-muted-symbolic.svg", bar_qml)
         self.assertIn("MultiEffect", bar_qml)
 
 
@@ -6270,18 +5691,15 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
              mock.patch.object(fogg, "_mpris_any_playing", return_value=True):
             self.assertTrue(fogg.other_audio_playing({}))
 
-        # audio_hold skips ducking apps already paused via MPRIS (when pause_other=True) and tracks audibility.
+        # audio_hold pauses playing MPRIS apps (when pause_other=True) and tracks audibility without changing volumes.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         with mock.patch.object(fogg, "RUN", tmp.name), \
              mock.patch.object(fogg, "STATE_DIR", tmp.name), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False), \
-             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.chromium.instance123"]), \
-             mock.patch.object(fogg, "_sink_inputs_duck_active", return_value={}) as m_duck:
-            fogg.audio_hold({"audio": {"duck": True, "duck_level": 25, "pause_other": True, "resume": True, "ignore": ["discord"]}}, "fogg-turn", pid=os.getpid())
-            self.assertEqual(m_duck.call_count, 1)
-            self.assertEqual(m_duck.call_args.kwargs["ignore"], ["discord", "chromium"])
-            self.assertEqual(m_duck.call_args.kwargs["duck_level"], 25)
+             mock.patch.object(fogg, "_mpris_pause_playing", return_value=["org.mpris.MediaPlayer2.chromium.instance123"]) as m_pause:
+            fogg.audio_hold({"audio": {"pause_other": True, "resume": True, "ignore": ["discord"]}}, "fogg-turn", pid=os.getpid())
+            m_pause.assert_called_once_with(["discord"])
             # Muted Chromium tab was not audible -> audio_will_resume_mpris returns False.
             self.assertFalse(fogg.audio_will_resume_mpris({"audio": {"resume": True}}))
 
@@ -7378,12 +6796,8 @@ class TestDesktopSkills(unittest.TestCase):
         self.assertEqual(osd_calls[0]["icon"], "volume-medium")
         self.assertTrue(osd_calls[0]["refresh_indicators"])
 
-        # System-wide UI-first principle is baked into harness and repo AGENTS.md (not repeated in every evolve prompt).
+        # System-wide UI-first principle is baked into the harness prompt (not repeated in every evolve prompt).
         self.assertIn("User-visible, adjustable changes (system-wide)", fogg.HARNESS_BASE_PROMPT)
-        with open(os.path.join(HERE, "AGENTS.md"), encoding="utf-8") as f:
-            agents_md = f.read()
-        self.assertIn("user-visible UI", agents_md)
-        self.assertIn("ui/settings.py", agents_md)
         ev_prompt = fogg.build_evolve_prompt({}, "test upgrade", "test spoken")
         self.assertIn("test upgrade", ev_prompt)
         self.assertNotIn("## Instructions", ev_prompt)
@@ -8988,8 +8402,6 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
             VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
-            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
-            _sink_inputs_restore=mock.MagicMock(return_value={}),
         )
         self.patcher.start()
 
@@ -9588,7 +9000,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "voice": {"enabled": True, "speed": 1.5, "speaker": "af_heart"},
             "wake": {"word": "fogg"},
             "subtitles": {"enabled": False},
-            "audio": {"duck": True},
+            "audio": {"pause_other": True},
             "model": {"provider": "claude", "model": "haiku"},
         }
         with mock.patch.object(fogg, "_svc_active", side_effect=lambda u: u == fogg.WAKE_UNIT), \
@@ -9603,7 +9015,8 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(snap["voice_speed"], 1.5)
             self.assertEqual(snap["voice_name"], "af_heart")
             self.assertFalse(snap["subtitles_enabled"])
-            self.assertTrue(snap["duck_enabled"])
+            self.assertTrue(snap["pause_other"])
+            self.assertNotIn("duck_enabled", snap)
             self.assertTrue(snap["overlay_live"])
             self.assertTrue(snap["has_last_reply"])
             self.assertEqual(snap["last_reply"], "Hello from fogg")
@@ -9707,7 +9120,6 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             user_cfg = os.path.join(cfg_home, "fogg", "config.toml")
             os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
             os.makedirs(os.path.join(repo, "voice"), exist_ok=True)
-            os.makedirs(os.path.join(repo, "browser", "chromium-extension"), exist_ok=True)
             os.makedirs(os.path.join(cfg_home, "systemd", "user"), exist_ok=True)
             os.makedirs(os.path.join(cfg_home, "chromium", "NativeMessagingHosts"), exist_ok=True)
             os.makedirs(os.path.dirname(user_cfg), exist_ok=True)
@@ -9717,10 +9129,6 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
                 f.write("#!/usr/bin/env python3\nVERSION = 'v1'\n")
             with open(os.path.join(repo, "voice", "server.py"), "w", encoding="utf-8") as f:
                 f.write("VOICE_VER = 1\n")
-            with open(os.path.join(repo, "browser", "fogg-browser-bridge"), "w", encoding="utf-8") as f:
-                f.write("#!/bin/sh\nexit 0\n")
-            with open(os.path.join(repo, "browser", "chromium-extension", "manifest.json"), "w", encoding="utf-8") as f:
-                f.write("{}\n")
             with open(os.path.join(repo, "config.toml"), "w", encoding="utf-8") as f:
                 f.write("[voice]\nenabled = true\nspeed = 1.0\n\n[self_improve]\nenabled = false\nauto_promote = true\n")
             with open(os.path.join(repo, "tests", "test_smoke.py"), "w", encoding="utf-8") as f:
@@ -9728,7 +9136,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             with open(user_cfg, "w", encoding="utf-8") as f:
                 f.write("[voice]\nenabled = false\nspeed = 1.4\n\n[self_improve]\nenabled = true\n")
 
-            # Existing systemd unit & chromium bridge pointing to dev repo
+            # Existing systemd unit & legacy chromium bridge pointing to dev repo
             u_listen = os.path.join(cfg_home, "systemd", "user", "fogg-listen.service")
             with open(u_listen, "w", encoding="utf-8") as f:
                 f.write(f"[Service]\nExecStart={repo}/fogg listen\n")
@@ -9766,10 +9174,10 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(os.path.realpath(os.path.join(bin_dir, "fogg")), os.path.realpath(os.path.join(live_dir, "fogg")))
             with open(u_listen, encoding="utf-8") as f:
                 self.assertIn(os.path.realpath(live_dir), f.read())
-            with open(m_bridge, encoding="utf-8") as f:
-                self.assertIn(os.path.realpath(live_dir), json.load(f)["path"])
+            # Legacy audio-ducking browser bridge manifest & flag are cleaned up automatically.
+            self.assertFalse(os.path.exists(m_bridge))
             with open(c_flags, encoding="utf-8") as f:
-                self.assertIn(os.path.realpath(live_dir), f.read())
+                self.assertNotIn("chromium-extension", f.read())
 
             st1 = fogg.deploy_status(cfg, check_changes=True, bin_dir=bin_dir)
             self.assertTrue(st1["isolated"])
@@ -10031,7 +9439,7 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg_path = os.path.join(self.tmp.name, "config.toml")
         with open(self.cfg_path, "w", encoding="utf-8") as fh:
-            fh.write('[model]\nprovider = "claude"\n[audio]\nduck = true\nmusic_player = "youtube"\n')
+            fh.write('[model]\nprovider = "claude"\n[audio]\npause_other = true\nmusic_player = "youtube"\n')
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -10154,7 +9562,7 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         with open(dst_path, "w", encoding="utf-8") as fh:
             fh.write(
                 '[model]\nprovider = "claude"\n\n'
-                '[audio]\nduck = false\nduck_level = 40\n\n'
+                '[audio]\npause_other = false\nresume = false\n\n'
                 '[[route]]\nname = "answer"\naction = "answer"\n\n'
                 '[[route]]\nname = "ignore"\naction = "none"\n'
             )
@@ -10166,8 +9574,8 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         with open(dst_path, "rb") as fh:
             parsed = tomllib.load(fh)
         # User overrides preserved
-        self.assertFalse(parsed["audio"]["duck"])
-        self.assertEqual(parsed["audio"]["duck_level"], 40)
+        self.assertFalse(parsed["audio"]["pause_other"])
+        self.assertFalse(parsed["audio"]["resume"])
         # New setting and route added
         self.assertEqual(parsed["audio"]["music_player"], "youtube")
         route_names = [r["name"] for r in parsed["route"]]
@@ -10383,45 +9791,6 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
         self.assertEqual(fogg.split_wake("I walked through the fog today", pat, allow_mid=True), (False, "I walked through the fog today"))
         self.assertEqual(fogg.split_wake("The fog is thick outside", pat, allow_mid=True), (False, "The fog is thick outside"))
 
-    def test_smooth_duck_fade_and_extended_audio_duck_voice_controls(self):
-        steps_seen = []
-        def fake_set(sid, volumes=None, pct=None):
-            steps_seen.append((sid, volumes, pct))
-            return True
-
-        with mock.patch.object(fogg, "_pactl_set_sink_input_volume", side_effect=fake_set), \
-             mock.patch("time.sleep"):
-            ok = fogg._pactl_ramp_sink_inputs([(42, [65536, 65536], [16384, 16384], 100, 25)], fade_ms=160, ease="out")
-        self.assertEqual(ok, {42})
-        self.assertGreaterEqual(len(steps_seen), 3)
-        self.assertEqual(steps_seen[-1], (42, [16384, 16384], None))
-        # Volumes strictly decreased monotonically toward 16384.
-        vols = [v[0] for _, v, _ in steps_seen]
-        self.assertEqual(vols, sorted(vols, reverse=True))
-
-        # Voice route ops: pause_on, pause_off, followup_on/off, smooth/instant
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cfg_file = os.path.join(tmp.name, "config.toml")
-        with open(cfg_file, "w", encoding="utf-8") as fh:
-            fh.write("[audio]\nduck = true\nduck_level = 25\nduck_mode = \"visible\"\n")
-        cfg = {"_path": cfg_file, "audio": {"duck": True, "duck_level": 25, "duck_mode": "visible"}}
-        with mock.patch.object(fogg, "user_config_path", return_value=cfg_file), \
-             mock.patch.object(fogg, "config_path", return_value=cfg_file):
-            r1 = fogg.audio_duck_run(cfg, op="pause_on")
-            self.assertIn("pause", r1["answer"].lower())
-            self.assertTrue(cfg["audio"]["pause_other"])
-            r2 = fogg.audio_duck_run(cfg, op="pause_off")
-            self.assertFalse(cfg["audio"]["pause_other"])
-            r3 = fogg.audio_duck_run(cfg, op="followup_on")
-            self.assertTrue(cfg["audio"]["followup_duck"])
-            r4 = fogg.audio_duck_run(cfg, op="instant")
-            self.assertEqual(cfg["audio"]["duck_fade_ms"], 0)
-            self.assertEqual(cfg["audio"]["restore_fade_ms"], 0)
-            r5 = fogg.audio_duck_run(cfg, op="smooth", level="200")
-            self.assertEqual(cfg["audio"]["duck_fade_ms"], 200)
-            self.assertEqual(cfg["audio"]["restore_fade_ms"], 600)
-
     def test_push_to_talk_subtitles_defaults_to_auto_aec_and_normalizes(self):
         ss = fogg.subtitles_settings({})
         self.assertEqual(ss["device"], "auto")
@@ -10483,7 +9852,7 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(converse_s=0.9, ask_s=0.9)
-        cfg["audio"] = {"pause_other": True, "resume": True, "followup_duck": True, "duck": True, "duck_level": 25}
+        cfg["audio"] = {"pause_other": True, "resume": True, "followup_pause": True}
 
         with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
                                  VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
@@ -10520,7 +9889,7 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
         self.addCleanup(overlay_srv.close)
 
         cfg = self._base_listen_cfg(converse_s=10, ask_s=10)
-        cfg["audio"] = {"pause_other": True, "resume": True, "followup_duck": True, "duck": True, "duck_level": 25}
+        cfg["audio"] = {"pause_other": True, "resume": True, "followup_pause": True}
         ev_ans = {"heard": "What's the weather?", "spoken": True,
                   "did": [{"route": "answer", "args": {"text": "18 degrees and sunny."}}]}
         holds = []
@@ -10568,8 +9937,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
-            _sink_inputs_duck_active=mock.MagicMock(return_value={}),
-            _sink_inputs_restore=mock.MagicMock(return_value={}),
         )
         self.patcher.start()
 
@@ -10838,6 +10205,124 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(self.server.messages[-1]["text"], "Voice muted")
         self.assertGreaterEqual(m_vox.call_count, 1)
 
+    def test_double_tap_mute_does_not_pause_other_audio_but_hold_and_latch_do(self):
+        import threading
+
+        cfg = self._cfg(tap_ms=250, double_ms=400, double_tap_action="mute_voice")
+        fogg.set_voice_persisted(True, cfg)
+        clock = [300_000]
+
+        def fake_start(sess):
+            fogg.write("recording", sess)
+
+        # 1. Double-tap via cmd_down/cmd_up to mute AND unmute must never call audio_hold.
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype"), \
+             mock.patch.object(fogg, "audio_hold") as m_hold:
+            # Double-tap 1: mute
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            sess = fogg.read("recording")
+            stop_ev = threading.Event()
+            t = fogg._start_deferred_key_audio_hold(cfg, sess, stop_ev)
+            self.assertIsNotNone(t)
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            clock[0] += 150
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 70
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            t.join(timeout=1.0)
+            self.assertFalse(fogg.voice_enabled(cfg))
+
+            # Double-tap 2: unmute
+            clock[0] += 1000
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            sess2 = fogg.read("recording")
+            stop_ev2 = threading.Event()
+            t2 = fogg._start_deferred_key_audio_hold(cfg, sess2, stop_ev2)
+            clock[0] += 70
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            clock[0] += 140
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 70
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            t2.join(timeout=1.0)
+            self.assertTrue(fogg.voice_enabled(cfg))
+
+        m_hold.assert_not_called()
+
+        # 2. Double-tap via cmd_toggle also never calls audio_hold.
+        clock[0] += 2000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype"), \
+             mock.patch.object(fogg, "audio_hold") as m_hold:
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+            clock[0] += 160
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+        self.assertFalse(fogg.voice_enabled(cfg))
+        m_hold.assert_not_called()
+
+        # 3. Push-to-talk hold (>= tap_ms) acquires audio_hold once tap_ms elapses.
+        clock[0] += 2000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "audio_hold") as m_hold:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            sess = fogg.read("recording")
+            ks = fogg.keys_settings(cfg)
+            self.assertEqual(fogg._key_audio_hold_ready_locked(ks, sess, clock[0] + 100), "wait")
+            self.assertEqual(fogg._key_audio_hold_ready_locked(ks, sess, clock[0] + 250), "ready")
+            stop_ev = threading.Event()
+            clock[0] += 260
+            t = fogg._start_deferred_key_audio_hold(cfg, sess, stop_ev)
+            t.join(timeout=1.0)
+            m_hold.assert_called_once_with(cfg, "fogg-key")
+        fogg.remove("recording")
+        fogg.remove("mode")
+
+        # 4. Single tap-to-latch acquires audio_hold once double_ms elapses without a second tap.
+        clock[0] += 2000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "audio_hold") as m_hold:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            sess = fogg.read("recording")
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+            ks = fogg.keys_settings(cfg)
+            self.assertEqual(fogg._key_audio_hold_ready_locked(ks, sess, clock[0] + 200), "wait")
+            self.assertEqual(fogg._key_audio_hold_ready_locked(ks, sess, clock[0] + 400), "ready")
+            clock[0] += 420
+            stop_ev = threading.Event()
+            t = fogg._start_deferred_key_audio_hold(cfg, sess, stop_ev)
+            t.join(timeout=1.0)
+            m_hold.assert_called_once_with(cfg, "fogg-key")
+        fogg.remove("recording")
+        fogg.remove("last_tap")
+
+        # 5. When double-tap is disabled, cmd_down acquires audio_hold immediately.
+        cfg_off = self._cfg(double_tap_action="off")
+        clock[0] += 2000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "audio_hold") as m_hold:
+            self.assertEqual(fogg.cmd_down(cfg_off), 0)
+            m_hold.assert_called_once_with(cfg_off, "fogg-key")
+        fogg.remove("recording")
+        fogg.remove("mode")
+
     def test_activation_key_and_voice_routes_and_cli(self):
         cfg = self._cfg()
         # Shipped config.toml defaults & route presence
@@ -10924,11 +10409,6 @@ class BrandCapitalizationTests(unittest.TestCase):
         self.assertEqual(manifest["name"], "Fogg")
         self.assertEqual(manifest["barWidget"]["displayName"], "Fogg")
 
-        with open(os.path.join(HERE, "browser", "chromium-extension", "manifest.json"), encoding="utf-8") as fh:
-            ext = json.load(fh)
-        self.assertEqual(ext["name"], "Fogg Media Bridge")
-        self.assertIn("Allows Fogg", ext["description"])
-
         with open(os.path.join(HERE, "pipewire", "99-fogg-echo-cancel.conf"), encoding="utf-8") as fh:
             pw_aec = fh.read()
         self.assertIn('node.name = "fogg-echo-cancel-source"', pw_aec)
@@ -10973,7 +10453,7 @@ class BrandCapitalizationTests(unittest.TestCase):
                     'prompt = """\nYou are fogg, the voice layer.\n'
                     '- Start with "fogg", keep `~/.config/fogg/config.toml` and `fogg deploy` intact.\n"""\n\n'
                     '[self_improve]\nthread_title = "fogg · Self-Evolution"\n\n'
-                    '[audio]\nduck_level = 33\n\n'
+                    '[audio]\npause_other = false\n\n'
                     '[[route]]\nname = "voice"\n'
                     'description = "Mute fogg or check fogg\'s voice (see `fogg voice status` or suns.fogg)."\n'
                     'action = "voice"\n\n'
@@ -10989,7 +10469,7 @@ class BrandCapitalizationTests(unittest.TestCase):
             self.assertIn("`~/.config/fogg/config.toml`", parsed["model"]["prompt"])
             self.assertIn("`fogg deploy`", parsed["model"]["prompt"])
             self.assertEqual(parsed["self_improve"]["thread_title"], "Fogg · Self-Evolution")
-            self.assertEqual(parsed["audio"]["duck_level"], 33)
+            self.assertFalse(parsed["audio"]["pause_other"])
             voice_route = next(r for r in parsed["route"] if r["name"] == "voice")
             self.assertEqual(
                 voice_route["description"],

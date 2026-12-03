@@ -13,7 +13,6 @@
 # Options:
 #   --live                  isolate live fogg in a ~/.local/share/fogg/live git worktree
 #   --standalone            also install & enable fogg-overlay.service and fogg-tray.service
-#   --with-browser-bridge   also install the optional Chromium audio-ducking bridge
 #
 # It does not touch your Hyprland keybindings or Omarchy shell config. See README.md.
 
@@ -22,14 +21,12 @@ here=$(dirname "$(readlink -f "$0")")
 
 LIVE=0
 STANDALONE=0
-WITH_BRIDGE=0
 for arg in "$@"; do
   case "$arg" in
     --live) LIVE=1 ;;
     --standalone) STANDALONE=1 ;;
-    --with-browser-bridge) WITH_BRIDGE=1 ;;
     -h|--help)
-      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -45,6 +42,7 @@ done
 
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.config/fogg/routes.d ~/.config/systemd/user
 ln -sfn "$here/fogg" ~/.local/bin/fogg
+rm -f ~/.local/share/icons/hicolor/scalable/apps/fogg-muted-symbolic.svg
 for icon in "$here"/assets/icons/fogg*-symbolic.svg; do
   [[ -f "$icon" ]] && ln -sfn "$icon" ~/.local/share/icons/hicolor/scalable/apps/"$(basename "$icon")"
 done
@@ -139,14 +137,6 @@ fi
 
 echo
 ~/.local/bin/fogg check || true
-
-if (( WITH_BRIDGE )); then
-  ~/.local/bin/fogg audio bridge install || true
-elif [[ -d ~/.config/chromium || -f ~/.config/chromium-flags.conf ]]; then
-  echo
-  echo "Optional: for visible browser-slider audio ducking in Chromium, run:"
-  echo "  fogg audio bridge install"
-fi
 
 echo
 if ! command -v t3 >/dev/null 2>&1 && ! command -v t3code >/dev/null 2>&1; then

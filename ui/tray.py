@@ -69,8 +69,8 @@ MENU_XML = """<node><interface name="com.canonical.dbusmenu">
 
 
 def symbolic_icon_name(voice_on: bool = True, wake_on: bool = False) -> str:
-    """Return the freedesktop symbolic icon name for the current fogg tray state."""
-    return "fogg-symbolic" if voice_on else "fogg-muted-symbolic"
+    """Return the freedesktop symbolic icon name for Fogg's toolbar/tray icon."""
+    return "fogg-symbolic"
 
 
 def normalize_tray_icon(raw: object) -> str:
@@ -122,13 +122,12 @@ def _render_monochrome_fallback(
     voice_on: bool = True,
     wake_on: bool = False,
 ) -> bytes:
-    """Pure-Python fallback matching Fogg's plain-circle icon (diagonally split when muted)."""
+    """Pure-Python fallback matching Fogg's plain-circle icon."""
     buf = bytearray(size * size * 4)
     r, g, b = rgb
     scale = 24.0 / max(float(size), 1.0)
     aa = max(0.55, scale * 0.75)
     clamp = lambda v: max(0, min(255, int(round(v))))
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
 
     idx = 0
     for py in range(size):
@@ -138,13 +137,7 @@ def _render_monochrome_fallback(
             vx = (px + 0.5) * scale
             dx = vx - 12.0
             dist = math.hypot(dx, dy)
-            disk_a = max(0.0, min(1.0, 0.5 + (11.50 - dist) / aa))
-            if voice_on:
-                alpha = disk_a
-            else:
-                band = abs(dx - dy) * inv_sqrt2
-                split_a = max(0.0, min(1.0, 0.5 + (band - 1.25) / aa))
-                alpha = disk_a * split_a
+            alpha = max(0.0, min(1.0, 0.5 + (11.50 - dist) / aa))
             a_u = clamp(alpha * 255.0)
             if a_u:
                 buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = a_u, r, g, b
@@ -159,7 +152,7 @@ def render_monochrome_icon(
     wake_on: bool = False,
     icons_dir: str = ICONS_DIR,
 ) -> bytes:
-    """Render Fogg's monochrome symbolic plain-circle icon (diagonally split when muted) tinted to `color` as ARGB32."""
+    """Render Fogg's monochrome symbolic plain-circle icon tinted to `color` as ARGB32."""
     rgb = parse_hex_rgb(color, (202, 204, 204))
     svg_path = os.path.join(icons_dir, f"{symbolic_icon_name(voice_on, wake_on)}.svg")
     try:
@@ -395,7 +388,7 @@ class FoggTrayDaemon:
         if tray_icon == "color":
             key = ("color", new_state["colors"], new_state["voice_on"], new_state["wake_on"])
         else:
-            key = ("monochrome", new_state["theme_fg"], new_state["voice_on"])
+            key = ("monochrome", new_state["theme_fg"])
         icon_changed = key != self._icon_cache_key
         if icon_changed:
             self._icon_cache_key = key

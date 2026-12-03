@@ -23,7 +23,7 @@ BarWidget {
   readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.25
   readonly property bool subtitlesEnabled: foggService ? foggService.subtitlesEnabled : true
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
-  readonly property bool duckEnabled: foggService ? foggService.duckEnabled : true
+  readonly property bool pauseOther: foggService ? foggService.pauseOther : true
   readonly property bool overlayLive: foggService ? foggService.overlayLive : true
   readonly property bool hasLastReply: foggService ? foggService.hasLastReply : false
   readonly property string lastReply: foggService ? foggService.lastReply : ""
@@ -62,7 +62,7 @@ BarWidget {
   readonly property color urgentColor: root.bar ? root.bar.urgent : Commons.Color.urgent
   readonly property string widgetFontFamily: root.bar && root.bar.fontFamily ? root.bar.fontFamily : Style.font.family
 
-  readonly property string iconFile: voiceEnabled ? "fogg-symbolic.svg" : "fogg-muted-symbolic.svg"
+  readonly property string iconFile: "fogg-symbolic.svg"
 
   readonly property color iconColor: {
     if (isError) return urgentColor
@@ -87,7 +87,7 @@ BarWidget {
   }
 
   readonly property int enabledControlsCount:
-    (wakeActive ? 1 : 0) + (voiceEnabled ? 1 : 0) + (subtitlesEnabled ? 1 : 0) + (duckEnabled ? 1 : 0)
+    (wakeActive ? 1 : 0) + (voiceEnabled ? 1 : 0) + (subtitlesEnabled ? 1 : 0) + (pauseOther ? 1 : 0)
 
   readonly property string tooltipText: {
     var tip = "Fogg · " + statusText
@@ -165,9 +165,9 @@ BarWidget {
     else root.runFallback(["subtitles", root.subtitlesEnabled ? "off" : "on"])
   }
 
-  function triggerToggleDuck() {
-    if (root.foggService) root.foggService.toggleDuck()
-    else root.runFallback(["audio", "duck", root.duckEnabled ? "off" : "on"])
+  function triggerTogglePauseOther() {
+    if (root.foggService) root.foggService.togglePauseOther()
+    else root.runFallback(["config", "set", "audio.pause_other", root.pauseOther ? "false" : "true"])
   }
 
   function triggerSetSpeed(preset) {
@@ -212,7 +212,7 @@ BarWidget {
     rows.push([{ kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
     if (modelLabel !== "") rows.push([{ kind: "model", id: "model" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
-    rows.push([{ kind: "tile", id: "subtitles" }, { kind: "tile", id: "duck" }])
+    rows.push([{ kind: "tile", id: "subtitles" }, { kind: "tile", id: "pauseMedia" }])
     var speedRow = []
     for (var s = 0; s < speedPresets.length; s++)
       speedRow.push({ kind: "speed", id: String(s), preset: speedPresets[s] })
@@ -283,7 +283,7 @@ BarWidget {
       if (t.id === "wake") triggerToggleWake()
       else if (t.id === "voice") triggerToggleVoice()
       else if (t.id === "subtitles") triggerToggleSubtitles()
-      else if (t.id === "duck") triggerToggleDuck()
+      else if (t.id === "pauseMedia") triggerTogglePauseOther()
     } else if (t.kind === "speed") {
       triggerSetSpeed(t.preset)
     } else if (t.kind === "testVoice") {
@@ -740,14 +740,14 @@ BarWidget {
 
             ControlTile {
               width: controlGrid.tileWidth
-              glyph: root.duckEnabled ? "󰎈" : "󰎋"
-              title: "Audio ducking"
-              subtitle: root.duckEnabled ? "Auto-lower" : "Off"
-              active: root.duckEnabled
-              hasCursor: root.hasKey("tile", "duck")
-              tooltipText: root.duckEnabled ? "Keep other media volume unchanged while talking" : "Lower other media while talking"
-              onHovered: root.pointAt("tile", "duck")
-              onClicked: root.triggerToggleDuck()
+              glyph: root.pauseOther ? "󰏤" : "󰐊"
+              title: "Pause media"
+              subtitle: root.pauseOther ? "While talking" : "Off"
+              active: root.pauseOther
+              hasCursor: root.hasKey("tile", "pauseMedia")
+              tooltipText: root.pauseOther ? "Keep media playing while talking" : "Pause media players while talking"
+              onHovered: root.pointAt("tile", "pauseMedia")
+              onClicked: root.triggerTogglePauseOther()
             }
           }
         }
