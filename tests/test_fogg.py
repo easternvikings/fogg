@@ -5348,6 +5348,8 @@ class TestSettingsAndTray(unittest.TestCase):
                 svg = f.read()
             self.assertIn('fill="currentColor"', svg)
             self.assertIn("http://www.w3.org/2000/svg", svg)
+            self.assertNotIn("<mask", svg)
+            self.assertNotIn("<use", svg)
 
         # Monochrome rasterization produces distinct voice on/muted states and adapts RGB to Omarchy theme color.
         dark_fg = "#cacccc"
@@ -5369,11 +5371,16 @@ class TestSettingsAndTray(unittest.TestCase):
         }
         self.assertEqual(light_rgbs, {(0x4C, 0x4F, 0x69)})
 
-        # Pure-Python fallback also renders cleanly and matches theme RGB.
+        # Pure-Python fallback also renders cleanly (distinct on/muted) and matches theme RGB.
         fb = ui_tray._render_monochrome_fallback(24, (0x12, 0x34, 0x56), voice_on=True, wake_on=True)
+        fb_mut = ui_tray._render_monochrome_fallback(24, (0x12, 0x34, 0x56), voice_on=False, wake_on=False)
         self.assertEqual(len(fb), 24 * 24 * 4)
+        self.assertEqual(len(fb_mut), 24 * 24 * 4)
+        self.assertNotEqual(fb, fb_mut)
         fb_rgbs = {(fb[i + 1], fb[i + 2], fb[i + 3]) for i in range(0, len(fb), 4) if fb[i] > 0}
         self.assertEqual(fb_rgbs, {(0x12, 0x34, 0x56)})
+        fb_mut_rgbs = {(fb_mut[i + 1], fb_mut[i + 2], fb_mut[i + 3]) for i in range(0, len(fb_mut), 4) if fb_mut[i] > 0}
+        self.assertEqual(fb_mut_rgbs, {(0x12, 0x34, 0x56)})
 
         # Bar foreground helper prefers shell.toml [bar].text, falling back to colors.toml foreground.
         shell_toml = os.path.join(self.tmp.name, "shell.toml")
