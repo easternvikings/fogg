@@ -152,7 +152,7 @@ class OpenWakeWordBackbone:
         self.reset()
 
     def reset(self):
-        self._pcm_buf = np.zeros(0, dtype=np.float32)
+        self._pcm_buf = np.zeros(480, dtype=np.float32)
         self._mel_buf = collections.deque(maxlen=256)
         self._mel_since_emb = 0
         self._emb_buf = collections.deque(maxlen=16)
@@ -163,8 +163,9 @@ class OpenWakeWordBackbone:
             return []
         self._pcm_buf = np.concatenate((self._pcm_buf, pcm_f32_int16_scale.astype(np.float32)))
         windows = []
-        while self._pcm_buf.size >= 1280:
-            chunk = self._pcm_buf[:1280]
+        # openWakeWord feeds 1280 new samples + 480 context samples (1760 total -> 8 mel frames).
+        while self._pcm_buf.size >= 1760:
+            chunk = self._pcm_buf[:1760]
             self._pcm_buf = self._pcm_buf[1280:]
             mel = self.mel_sess.run(None, {self.mel_in: chunk[None, :]})[0]
             mel = np.squeeze(mel)
@@ -189,9 +190,11 @@ class OpenWakeWordBackbone:
     def extract_windows_offline(self, pcm_int16: np.ndarray) -> list[np.ndarray]:
         """Extract all (16, 96) embedding windows from a complete 16kHz int16 clip."""
         self.reset()
-        # Pad with brief silence so short wake clips produce full 16-frame context windows.
-        pad = np.zeros(int(RATE * 0.45), dtype=np.float32)
-        arr = np.concatenate((pad, pcm_int16.astype(np.float32), pad))
+        # 16 embedding frames need ~2.0s of context; pad short clips cleanly so
+        # the wake utterance lands squarely inside the final embedding windows.
+        lead_pad = np.zeros(int(RATE * 1.35), dtype=np.float32)
+        tail_pad = np.zeros(int(RATE * 0.45), dtype=np.float32)
+        arr = np.concatenate((lead_pad, pcm_int16.astype(np.float32), tail_pad))
         return self.feed_pcm(arr)
 
 

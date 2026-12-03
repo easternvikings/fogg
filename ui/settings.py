@@ -1293,12 +1293,20 @@ def run_app(argv: list[str]) -> int:
 
         def _build_voice_page(self) -> Adw.PreferencesPage:
             page = Adw.PreferencesPage(title="Voice & Audio", icon_name="audio-speakers-symbolic")
+            hotkeys = self._system_hotkeys
+            talk_keys = hotkeys.get("talk") or []
+            audio_mute_keys = hotkeys.get("mute_audio") or []
+            ks = self.fogg.keys_settings(self.cfg) if hasattr(self.fogg, "keys_settings") else {}
+            voice_shortcuts: list[str] = ["Ctrl+M"]
+            if ks.get("double_tap_action") == "mute_voice" and talk_keys:
+                voice_shortcuts.append(f"2× {talk_keys[0]}")
 
             g_voice = Adw.PreferencesGroup(title="Voice")
-            test_btn = Gtk.Button(label="Test Voice", valign=Gtk.Align.CENTER)
+            test_btn = Gtk.Button(label="Test Voice [Alt+T]", valign=Gtk.Align.CENTER, tooltip_text="Speak a sample phrase (Alt+T)")
             test_btn.add_css_class("flat")
             test_btn.connect("clicked", lambda _b: self._test_voice())
             g_voice.set_header_suffix(test_btn)
+            self._bind_shortcut("Alt+T", test_btn)
 
             voice_on = bool(self.fogg.voice_enabled(self.cfg))
             cur_speed = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
@@ -1307,18 +1315,23 @@ def run_app(argv: list[str]) -> int:
                 "voice", "speed", cur_speed, 0.70, 2.00, 0.05, lambda v: f"{float(v):.2f}x",
                 marks=[(0.70, "0.7x"), (1.00, "1.0x"), (1.25, "1.25x"), (1.50, "1.5x"), (2.00, "2.0x")],
                 pill_class="fogg-speed-pill",
+                shortcut="Alt+S",
             )
-            speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_heart")
-            lang_row = self._combo_row("Language", "", "voice", "language", [(l, l) for l in VOICE_LANGUAGES], "English")
+            speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_heart", shortcut="Alt+K")
+            lang_row = self._combo_row("Language", "", "voice", "language", [(l, l) for l in VOICE_LANGUAGES], "English", shortcut="Alt+L")
 
             def _sync_voice_deps(on: bool):
                 for w in (speed_row, speaker_row, lang_row, test_btn):
                     w.set_sensitive(bool(on))
+                self._sync_voice_mute_ui(bool(on))
 
-            g_voice.add(self._switch_row(
-                "Speak Answers Aloud", "Local Kokoro-82M voice output",
+            self._voice_deps_cb = _sync_voice_deps
+            self._voice_switch_row = self._switch_row(
+                "Speak Answers Aloud", "Local Kokoro-82M voice output · toggle to mute/unmute fogg",
                 "voice", "enabled", True, extra_cb=_sync_voice_deps, initial=voice_on,
-            ))
+                shortcut=voice_shortcuts,
+            )
+            g_voice.add(self._voice_switch_row)
             g_voice.add(speed_row)
             g_voice.add(speaker_row)
             g_voice.add(lang_row)
@@ -1332,9 +1345,12 @@ def run_app(argv: list[str]) -> int:
                 "Default Music Player",
                 "Service or app used when you ask fogg to play music",
                 [lbl for lbl, _ in self._music_opts],
+                shortcut="Alt+P",
             )
             self._music_player_row._dropdown.connect("notify::selected", self._on_music_player_selected)
-            self._music_custom_row = self._input_row("Custom Music Player", placeholder="e.g. Spotify, Tidal, mpv")
+            self._music_custom_row = self._input_row(
+                "Custom Music Player", placeholder="e.g. Spotify, Tidal, mpv", shortcut="Alt+U",
+            )
             self._music_custom_row._entry.connect("changed", self._on_music_custom_changed)
             self._music_custom_row._entry.connect("activate", lambda _e: self._on_music_custom_changed(_e, immediate=True))
             g_music.add(self._music_player_row)
@@ -1344,31 +1360,43 @@ def run_app(argv: list[str]) -> int:
             page.add(g_music)
 
             g_audio = Adw.PreferencesGroup(title="Audio &amp; Cues")
+            sys_mute_keys = ["Ctrl+Shift+A"] + audio_mute_keys[:1]
+            self._sys_mute_switch = Adw.SwitchRow(
+                title=format_title_with_shortcut("Mute System Audio", sys_mute_keys),
+                subtitle="Checking audio output…",
+            )
+            self._sys_mute_switch.connect("notify::active", self._on_sys_audio_mute_toggled)
+            g_audio.add(self._sys_mute_switch)
+
             duck_on = bool(self._get("audio", "duck", True))
             duck_lvl_row, _, _ = self._slider_row(
                 "Other Audio Volume", "Volume of other apps while talking",
                 "audio", "duck_level", 25, 5, 100, 5, lambda v: f"{int(round(float(v)))}%",
                 True, [(5, "5%"), (25, "25%"), (50, "50%"), (100, "100%")],
+                shortcut="Alt+O",
             )
             duck_mode_row = self._combo_row(
                 "Volume Control Method", "Adjust player sliders directly or the system audio mixer",
                 "audio", "duck_mode",
                 [("App & Player Sliders", "visible"), ("System Audio Mixer (PipeWire)", "backend")],
                 "visible",
+                shortcut="Alt+V",
             )
             followup_duck_row = self._switch_row(
                 "Keep Ducked for Follow-Ups", "Keep music softly lowered during active Q&A follow-up windows",
-                "audio", "followup_duck", True,
+                "audio", "followup_duck", True, shortcut="Alt+F",
             )
             duck_fade_row, _, _ = self._slider_row(
                 "Duck Fade-Down", "Smooth volume ramp when you start talking (0 = instant)",
                 "audio", "duck_fade_ms", 160, 0, 600, 20, lambda v: f"{int(v)} ms" if int(v) > 0 else "Instant",
                 True, [(0, "0"), (160, "160 ms"), (300, "300"), (600, "600 ms")],
+                shortcut="Alt+G",
             )
             restore_fade_row, _, _ = self._slider_row(
                 "Restore Fade-Up", "Gentle volume ramp back to normal after replying",
                 "audio", "restore_fade_ms", 500, 0, 1500, 50, lambda v: f"{int(v)} ms" if int(v) > 0 else "Instant",
                 True, [(0, "0"), (500, "500 ms"), (1000, "1.0 s"), (1500, "1.5 s")],
+                shortcut="Alt+R",
             )
 
             def _sync_duck_deps(on: bool):
@@ -1381,6 +1409,7 @@ def run_app(argv: list[str]) -> int:
             g_audio.add(self._switch_row(
                 "Lower Volume of Other Audio", "Quiet other apps while talking and restore afterwards",
                 "audio", "duck", True, extra_cb=_sync_duck_deps, initial=duck_on,
+                shortcut="Alt+D",
             ))
             g_audio.add(duck_lvl_row)
             g_audio.add(duck_mode_row)
@@ -1394,36 +1423,42 @@ def run_app(argv: list[str]) -> int:
                 "Cue Volume", "",
                 "sounds", "volume", 0.5, 0.0, 1.0, 0.05, lambda v: f"{int(round(float(v) * 100))}%",
                 False, [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")],
+                shortcut="Alt+Q",
             )
             g_audio.add(self._switch_row(
                 "Sound Cues", "Soft chimes for wake word and errors",
                 "sounds", "enabled", True, extra_cb=lambda on: cue_vol_row.set_visible(bool(on)), initial=cues_on,
+                shortcut="Alt+C",
             ))
             g_audio.add(cue_vol_row)
             cue_vol_row.set_visible(cues_on)
             page.add(g_audio)
 
             g_adv = Adw.PreferencesGroup()
-            exp = self._expander_row("Advanced", "Pacing, media playback, and TTS server")
+            exp = self._expander_row("Advanced", "Pacing, media playback, and TTS server", shortcut="Alt+A")
             pause_on = bool(self._get("audio", "pause_other", False))
-            resume_row = self._switch_row("Resume Paused Media", "Resume media players after speaking", "audio", "resume", True)
+            resume_row = self._switch_row(
+                "Resume Paused Media", "Resume media players after speaking",
+                "audio", "resume", True, shortcut="Alt+4", expander=exp,
+            )
             resume_row.set_visible(pause_on)
 
             self._add_rows(exp, [
-                ("switch", "Trim Silence", "Strip dead air and tighten long pauses", "voice", "trim_silence", True),
-                ("slider", "Max Internal Pause", "", "voice", "max_pause_ms", 35, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (35, "35"), (100, "100"), (250, "250 ms")]),
+                ("switch", "Trim Silence", "Strip dead air and tighten long pauses", "voice", "trim_silence", True, {"shortcut": "Alt+1"}),
+                ("slider", "Max Internal Pause", "", "voice", "max_pause_ms", 35, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (35, "35"), (100, "100"), (250, "250 ms")], {"shortcut": "Alt+2"}),
             ])
             exp.add_row(self._switch_row(
                 "Pause Media Players", "Pause media while talking instead of lowering volume",
                 "audio", "pause_other", False, extra_cb=lambda on: resume_row.set_visible(bool(on)), initial=pause_on,
+                shortcut="Alt+3", expander=exp,
             ))
             exp.add_row(resume_row)
             self._add_rows(exp, [
-                ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True),
-                ("entry", "Ignored Players / Apps", "audio", "ignore", "", True, "Comma-separated"),
-                ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1),
-                ("entry", "TTS Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream"),
-                ("entry", "TTS Model", "voice", "model", "hexgrad/Kokoro-82M"),
+                ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True, {"shortcut": "Alt+5"}),
+                ("entry", "Ignored Players / Apps", "audio", "ignore", "", True, "Comma-separated", {"shortcut": "Alt+6"}),
+                ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1, {"shortcut": "Alt+7"}),
+                ("entry", "TTS Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream", {"shortcut": "Alt+8"}),
+                ("entry", "TTS Model", "voice", "model", "hexgrad/Kokoro-82M", {"shortcut": "Alt+9"}),
             ])
             g_adv.add(exp)
             page.add(g_adv)
@@ -1495,24 +1530,39 @@ def run_app(argv: list[str]) -> int:
 
         def _build_listening_page(self) -> Adw.PreferencesPage:
             page = Adw.PreferencesPage(title="Listening", icon_name="audio-input-microphone-symbolic")
+            hotkeys = self._system_hotkeys
+            mic_mute_keys = ["Ctrl+Shift+M"] + (hotkeys.get("mute_mic") or [])[:1]
+            talk_keys = hotkeys.get("talk") or []
 
-            g_wake = Adw.PreferencesGroup(title="Wake Word")
-            self._wake_switch = Adw.SwitchRow(title='Wake Word ("fogg")', subtitle="Checking listener…")
+            g_wake = Adw.PreferencesGroup(title="Wake Word &amp; Microphone")
+            self._mic_mute_switch = Adw.SwitchRow(
+                title=format_title_with_shortcut("Mute Microphone", mic_mute_keys),
+                subtitle="Checking microphone…",
+            )
+            self._mic_mute_switch.connect("notify::active", self._on_mic_mute_toggled)
+            g_wake.add(self._mic_mute_switch)
+
+            wake_sc = ["Alt+W"] + talk_keys[:1]
+            self._wake_switch = Adw.SwitchRow(
+                title=format_title_with_shortcut('Wake Word ("fogg")', wake_sc),
+                subtitle="Checking listener…",
+            )
             self._wake_switch.connect("notify::active", self._on_wake_toggled)
+            self._bind_shortcut("Alt+W", self._wake_switch)
             g_wake.add(self._wake_switch)
             self._add_rows(g_wake, [
                 ("combo", "Wake Word Engine", "80ms streaming KWS ducks music instantly when trained", "wake", "engine", [
                     ("Auto (80ms KWS + Whisper)", "auto"),
                     ("Fast 80ms KWS", "kws"),
                     ("Whisper Polling Only", "whisper"),
-                ], "auto"),
-                ("switch", "Local Silero VAD", "Filter music/percussion locally before running Whisper", "wake", "local_vad", True),
+                ], "auto", {"shortcut": "Alt+G"}),
+                ("switch", "Local Silero VAD", "Filter music/percussion locally before running Whisper", "wake", "local_vad", True, {"shortcut": "Alt+D"}),
                 ("combo", "Voice Barge-In", "Speak over fogg to interrupt", "wake", "barge_in", [
                     ("Auto (echo-cancelled mic)", "auto"),
                     ("Always On (headphones)", True),
                     ("Off (talk key only)", False),
-                ], "auto"),
-                ("spin", "Follow-Up Window (s)", "Keep listening after replies (0 = off)", "wake", "converse_s", 10, 0, 600, 5),
+                ], "auto", {"shortcut": "Alt+B"}),
+                ("spin", "Follow-Up Window (s)", "Keep listening after replies (0 = off)", "wake", "converse_s", 10, 0, 600, 5, {"shortcut": "Alt+F"}),
             ])
             page.add(g_wake)
 
@@ -1523,11 +1573,17 @@ def run_app(argv: list[str]) -> int:
                 if (aec_st["aec_active"] and aec_st["stereo_ref"])
                 else ("Active (mono reference — click Repair for stereo)" if aec_st["aec_active"] else "Inactive")
             )
-            aec_row = Adw.ActionRow(title="PipeWire Echo Cancellation", subtitle=aec_sub)
+            aec_badge = Gtk.Label(
+                label="Stereo" if (aec_st["aec_active"] and aec_st["stereo_ref"]) else ("Active" if aec_st["aec_active"] else "Off"),
+                valign=Gtk.Align.CENTER,
+            )
+            aec_badge.add_css_class("fogg-value-pill")
             aec_btn = Gtk.Button(label="Repair / Apply Stereo AEC", valign=Gtk.Align.CENTER)
-            aec_btn.add_css_class("flat")
             aec_btn.connect("clicked", lambda _b: self._run_audio_action(["audio", "aec", "repair"], "Applied stereo PipeWire AEC"))
-            aec_row.add_suffix(aec_btn)
+            aec_row = self._status_action_row(
+                "PipeWire Echo Cancellation", aec_sub, aec_badge, [aec_btn], shortcut="Alt+A",
+            )
+            self._bind_shortcut("Alt+A", aec_btn)
             g_mic.add(aec_row)
 
             denoise_on = bool(self._get("audio", "denoise", False))
@@ -1535,6 +1591,7 @@ def run_app(argv: list[str]) -> int:
                 "DeepFilterNet Attenuation", "Max background noise reduction (dB)",
                 "audio", "denoise_attenuation_db", 60.0, 10.0, 100.0, 5.0, lambda v: f"{int(round(float(v)))} dB",
                 True, [(20, "20 dB"), (60, "60 dB"), (100, "100 dB")],
+                shortcut="Alt+J",
             )
             denoise_att_row.set_visible(denoise_on)
 
@@ -1548,51 +1605,70 @@ def run_app(argv: list[str]) -> int:
             g_mic.add(self._switch_row(
                 "Post-AEC DeepFilterNet Denoiser", "Neural noise suppression chained after echo cancellation",
                 "audio", "denoise", False, extra_cb=_on_denoise_switch, initial=denoise_on,
+                shortcut="Alt+N",
             ))
             g_mic.add(denoise_att_row)
 
             vp_row = self._switch_row(
                 "Voiceprint Speaker Filter", "Ignore background vocals, podcasts, and TV during follow-ups",
-                "wake", "voiceprint", False,
+                "wake", "voiceprint", False, shortcut="Alt+P",
             )
-            enroll_btn = Gtk.Button(label="Enroll Voice", valign=Gtk.Align.CENTER)
+            enroll_btn = Gtk.Button(label="Enroll [Alt+Shift+E]", valign=Gtk.Align.CENTER, tooltip_text="Enroll your voiceprint (Alt+Shift+E)")
             enroll_btn.add_css_class("flat")
             enroll_btn.connect("clicked", lambda _b: self._run_audio_action(["audio", "voiceprint", "enroll"], "Voiceprint enrolled"))
-            vp_row.add_suffix(enroll_btn)
+            self._bind_shortcut("Alt+Shift+E", enroll_btn)
             g_mic.add(vp_row)
+            enroll_row = Adw.ActionRow(
+                title=format_title_with_shortcut("Enroll Voiceprint", "Alt+Shift+E"),
+                subtitle="Record a short sample so fogg recognizes your voice",
+            )
+            enroll_row.add_suffix(enroll_btn)
+            g_mic.add(enroll_row)
             page.add(g_mic)
 
             g_speech = Adw.PreferencesGroup(title="Subtitles &amp; Vocabulary")
             g_speech.add(self._switch_row(
                 "Live Subtitles", "Show words live above the spark while speaking",
                 "subtitles", "enabled", True, initial=self.fogg.subtitles_enabled(self.cfg),
+                shortcut="Alt+L",
             ))
 
             vb = self.fogg.vocabulary_settings(self.cfg)
             vocab_on = bool(vb["enabled"])
             app_count = len(self.fogg._vocab_app_names(self.cfg, limit=100))
 
-            vocab_words_row = self._entry_row("Custom Words", "vocabulary", "words", "", as_list=True, subtitle="Comma-separated")
+            vocab_words_row = self._entry_row(
+                "Custom Words", "vocabulary", "words", "", as_list=True, subtitle="Comma-separated", shortcut="Alt+C",
+            )
             vocab_words_row._entry.connect("changed", lambda _e: self._refresh_vocab_test())
 
             self._vocab_reps: dict[str, str] = dict(vb["replacements"])
             self._vocab_rep_rows: list[Adw.ActionRow] = []
-            self._vocab_reps_exp = self._expander_row("Mishearing Replacements", self._vocab_reps_summary())
+            self._vocab_reps_exp = self._expander_row("Mishearing Replacements", self._vocab_reps_summary(), shortcut="Alt+R")
             self._vocab_reps_exp.add_row(self._switch_row(
                 "Include Installed Apps", f"Bias Whisper toward desktop apps ({app_count} found)",
                 "vocabulary", "include_apps", True, extra_cb=lambda _v: self._refresh_vocab_test(),
+                shortcut="Alt+I", expander=self._vocab_reps_exp,
             ))
-            self._vocab_test_entry = self._input_row("Test Phrase", placeholder="Type a phrase to preview corrections…")
+            self._vocab_test_entry = self._input_row(
+                "Test Phrase", placeholder="Type a phrase to preview corrections…",
+                shortcut="Alt+T", expander=self._vocab_reps_exp,
+            )
             self._vocab_test_result = Adw.ActionRow(title="Corrected Output", subtitle="", visible=False)
             self._vocab_test_entry._entry.connect("changed", lambda _e: self._refresh_vocab_test())
             self._vocab_reps_exp.add_row(self._vocab_test_entry)
             self._vocab_reps_exp.add_row(self._vocab_test_result)
 
-            self._vocab_src_entry = self._input_row("Heard As", placeholder="e.g. omarchi")
+            self._vocab_src_entry = self._input_row(
+                "Heard As", placeholder="e.g. omarchi", shortcut="Alt+H", expander=self._vocab_reps_exp,
+            )
             add_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
             add_btn.add_css_class("suggested-action")
             add_btn.connect("clicked", lambda _b: self._add_vocab_replacement())
-            self._vocab_dst_entry = self._input_row("Replace With", placeholder="e.g. Omarchy", suffix=add_btn)
+            self._vocab_dst_entry = self._input_row(
+                "Replace With", placeholder="e.g. Omarchy", suffix=add_btn,
+                shortcut="Alt+E", expander=self._vocab_reps_exp,
+            )
             self._vocab_dst_entry._entry.connect("activate", lambda _e: self._add_vocab_replacement())
             self._vocab_reps_exp.add_row(self._vocab_src_entry)
             self._vocab_reps_exp.add_row(self._vocab_dst_entry)
@@ -1606,6 +1682,7 @@ def run_app(argv: list[str]) -> int:
             g_speech.add(self._switch_row(
                 "Custom Vocabulary", "Bias recognition for your names, projects, and apps",
                 "vocabulary", "enabled", True, extra_cb=_sync_vocab_deps, initial=vocab_on,
+                shortcut="Alt+V",
             ))
             g_speech.add(vocab_words_row)
             g_speech.add(self._vocab_reps_exp)
@@ -1613,38 +1690,38 @@ def run_app(argv: list[str]) -> int:
             page.add(g_speech)
 
             g_adv = Adw.PreferencesGroup()
-            exp_stt = self._expander_row("Speech &amp; Subtitles Advanced", "Streaming, Whisper, and microphone")
+            exp_stt = self._expander_row("Speech &amp; Subtitles Advanced", "Streaming, Whisper, and microphone", shortcut="Alt+S", already_escaped=True)
             self._add_rows(exp_stt, [
-                ("switch", "Stream Speech Recognition", "Finalize transcripts from local Whisper", "speech", "stream", True),
-                ("switch", "Stream Replies Live", "Show answer words as the model writes", "speech", "stream_replies", True),
-                ("switch", "Early Clause Streaming", "Start speaking long opening clauses early", "speech", "stream_clauses", True),
-                ("switch", "GPU Acceleration", "Restart Whisper after changing", "subtitles", "gpu", True),
-                ("slider", "Refresh Interval", "", "subtitles", "interval_ms", 75, 50, 500, 25, lambda v: f"{int(v)} ms", True, [(50, "50"), (150, "150"), (300, "300"), (500, "500 ms")]),
-                ("slider", "Minimum Audio Length", "", "subtitles", "min_audio_ms", 160, 120, 800, 20, lambda v: f"{int(v)} ms", True),
-                ("slider", "VAD Threshold", "Higher filters more background noise", "subtitles", "vad_threshold", 0.35, 0.05, 0.95, 0.05, lambda v: f"{float(v):.2f}"),
-                ("spin", "Max Displayed Characters", "", "subtitles", "max_chars", 280, 60, 800, 20),
-                ("entry", "Language", "subtitles", "language", "en"),
-                ("entry", "Spelling Hint", "subtitles", "hint", "Fogg."),
-                ("entry", "Microphone Device", "subtitles", "device", "auto"),
-                ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin"),
-                ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference"),
-                ("entry", "Secondary STT URL", "subtitles", "lt_url", "", False, "Optional"),
-                ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5),
+                ("switch", "Stream Speech Recognition", "Finalize transcripts from local Whisper", "speech", "stream", True, {"shortcut": "Alt+1"}),
+                ("switch", "Stream Replies Live", "Show answer words as the model writes", "speech", "stream_replies", True, {"shortcut": "Alt+2"}),
+                ("switch", "Early Clause Streaming", "Start speaking long opening clauses early", "speech", "stream_clauses", True, {"shortcut": "Alt+3"}),
+                ("switch", "GPU Acceleration", "Restart Whisper after changing", "subtitles", "gpu", True, {"shortcut": "Alt+4"}),
+                ("slider", "Refresh Interval", "", "subtitles", "interval_ms", 75, 50, 500, 25, lambda v: f"{int(v)} ms", True, [(50, "50"), (150, "150"), (300, "300"), (500, "500 ms")], {"shortcut": "Alt+5"}),
+                ("slider", "Minimum Audio Length", "", "subtitles", "min_audio_ms", 160, 120, 800, 20, lambda v: f"{int(v)} ms", True, {"shortcut": "Alt+6"}),
+                ("slider", "VAD Threshold", "Higher filters more background noise", "subtitles", "vad_threshold", 0.35, 0.05, 0.95, 0.05, lambda v: f"{float(v):.2f}", {"shortcut": "Alt+7"}),
+                ("spin", "Max Displayed Characters", "", "subtitles", "max_chars", 280, 60, 800, 20, {"shortcut": "Alt+8"}),
+                ("entry", "Language", "subtitles", "language", "en", {"shortcut": "Alt+9"}),
+                ("entry", "Spelling Hint", "subtitles", "hint", "Fogg.", {"shortcut": "Alt+0"}),
+                ("entry", "Microphone Device", "subtitles", "device", "auto", {"shortcut": "Alt+Shift+1"}),
+                ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin", {"shortcut": "Alt+Shift+2"}),
+                ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference", {"shortcut": "Alt+Shift+3"}),
+                ("entry", "Secondary STT URL", "subtitles", "lt_url", "", False, "Optional", {"shortcut": "Alt+Shift+4"}),
+                ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5, {"shortcut": "Alt+Shift+5"}),
             ])
             g_adv.add(exp_stt)
 
-            exp_wake = self._expander_row("Wake Word Tuning", "Words, sensitivity, and turn timings")
+            exp_wake = self._expander_row("Wake Word Tuning", "Words, sensitivity, and turn timings", shortcut="Alt+K")
             self._add_rows(exp_wake, [
-                ("entry", "Wake Words", "wake", "words", "fogg, fog", True, "Comma-separated"),
-                ("entry", "Wake Language", "wake", "language", "en"),
-                ("entry", "Wake Spelling Hint", "wake", "hint", "Assistant name: Fogg. Commands start with Fogg or Hey Fogg."),
-                ("entry", "Wake Microphone Device", "wake", "device", "auto"),
-                ("slider", "Speech Loudness Threshold", "Lower if missed; raise if noise wakes it", "wake", "loudness", 2.0, 1.0, 5.0, 0.1, lambda v: f"{float(v):.1f}x"),
-                ("slider", "End-of-Speech Pause", "", "wake", "pause_s", 0.6, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f} s"),
-                ("slider", "Unfinished Phrase Allowance", "", "wake", "unfinished_s", 1.6, 0.0, 5.0, 0.1, lambda v: f"{float(v):.1f} s"),
-                ("spin", "Follow-Up Wait (s)", 'Wait after saying "fogg" alone', "wake", "follow_s", 6, 1, 30, 1),
-                ("spin", "Question Reply Window (s)", "", "wake", "ask_s", 10, 0, 600, 5),
-                ("spin", "Stay-With-Me Timeout (s)", "", "wake", "stay_s", 120, 10, 600, 10),
+                ("entry", "Wake Words", "wake", "words", "fogg, fog", True, "Comma-separated", {"shortcut": "Alt+Shift+W"}),
+                ("entry", "Wake Language", "wake", "language", "en", {"shortcut": "Alt+Shift+L"}),
+                ("entry", "Wake Spelling Hint", "wake", "hint", "Assistant name: Fogg. Commands start with Fogg or Hey Fogg.", {"shortcut": "Alt+Shift+H"}),
+                ("entry", "Wake Microphone Device", "wake", "device", "auto", {"shortcut": "Alt+Shift+D"}),
+                ("slider", "Speech Loudness Threshold", "Lower if missed; raise if noise wakes it", "wake", "loudness", 2.0, 1.0, 5.0, 0.1, lambda v: f"{float(v):.1f}x", {"shortcut": "Alt+Shift+T"}),
+                ("slider", "End-of-Speech Pause", "", "wake", "pause_s", 0.6, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f} s", {"shortcut": "Alt+Shift+P"}),
+                ("slider", "Unfinished Phrase Allowance", "", "wake", "unfinished_s", 1.6, 0.0, 5.0, 0.1, lambda v: f"{float(v):.1f} s", {"shortcut": "Alt+Shift+U"}),
+                ("spin", "Follow-Up Wait (s)", 'Wait after saying "fogg" alone', "wake", "follow_s", 6, 1, 30, 1, {"shortcut": "Alt+Shift+F"}),
+                ("spin", "Question Reply Window (s)", "", "wake", "ask_s", 10, 0, 600, 5, {"shortcut": "Alt+Shift+Q"}),
+                ("spin", "Stay-With-Me Timeout (s)", "", "wake", "stay_s", 120, 10, 600, 10, {"shortcut": "Alt+Shift+S"}),
             ])
             g_adv.add(exp_wake)
             page.add(g_adv)
