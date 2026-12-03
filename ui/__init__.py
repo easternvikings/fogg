@@ -105,12 +105,12 @@ window {{ background-color: {bg}; color: {fg}; }}
 .fogg-sidebar listview, .fogg-sidebar list {{ background-color: transparent; }}
 .fogg-sidebar row {{ border-radius: 8px; margin: 2px 8px; padding: 4px 8px; }}
 .fogg-sidebar row:selected {{ background-color: alpha({accent}, 0.22); color: {fg}; }}
-.fogg-brand-title {{ font-size: 16px; font-weight: 800; letter-spacing: 0.5px; }}
-.fogg-brand-sub {{ font-size: 11px; color: {dim_fg}; }}
-.fogg-speed-pill {{ background-color: alpha({accent}, 0.20); color: {accent}; border: 1px solid alpha({accent}, 0.45); border-radius: 999px; padding: 3px 12px; font-family: monospace; font-weight: 700; font-size: 14px; }}
-.fogg-value-pill {{ background-color: alpha({muted}, 0.35); color: {fg}; border-radius: 6px; padding: 2px 9px; font-family: monospace; font-size: 12px; }}
-.fogg-saved-badge {{ color: {green}; font-size: 12px; font-weight: 600; padding: 2px 8px; }}
-.fogg-preset-btn {{ padding: 3px 10px; min-height: 26px; font-family: monospace; font-size: 12px; }}
+.fogg-brand-title {{ font-size: 1.15em; font-weight: 800; letter-spacing: 0.5px; }}
+.fogg-brand-sub {{ font-size: 0.85em; color: {dim_fg}; }}
+.fogg-speed-pill {{ background-color: alpha({accent}, 0.20); color: {accent}; border: 1px solid alpha({accent}, 0.45); border-radius: 999px; padding: 3px 12px; font-family: monospace; font-weight: 700; font-size: 1.0em; }}
+.fogg-value-pill {{ background-color: alpha({muted}, 0.35); color: {fg}; border-radius: 6px; padding: 2px 9px; font-family: monospace; font-size: 0.85em; }}
+.fogg-saved-badge {{ color: {green}; font-size: 0.85em; font-weight: 600; padding: 2px 8px; }}
+.fogg-preset-btn {{ padding: 3px 10px; min-height: 26px; font-family: monospace; font-size: 0.85em; }}
 .fogg-swatch {{ border-radius: 6px; border: 1px solid alpha({fg}, 0.28); min-width: 24px; min-height: 24px; }}
 """
 

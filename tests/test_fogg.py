@@ -10108,6 +10108,48 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         res_dev = fogg.device_run({}, "settings", target="music", dry=True)
         self.assertIn("voice", res_dev["label"])
 
+    def test_settings_responsive_layout_invariants(self):
+        import sys
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from ui import settings as ui_settings
+        import ui as ui_pkg
+
+        # Minimum window dimensions allow narrow/tiled screens & high scaling; breakpoint collapses sidebar.
+        min_w, min_h = ui_settings.SETTINGS_MIN_SIZE
+        def_w, def_h = ui_settings.SETTINGS_DEFAULT_SIZE
+        self.assertLessEqual(min_w, 360)
+        self.assertLessEqual(min_h, 400)
+        self.assertGreaterEqual(def_w, min_w)
+        self.assertGreaterEqual(def_h, min_h)
+        self.assertIn("max-width:", ui_settings.SETTINGS_COLLAPSE_BREAKPOINT)
+
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            src = fh.read()
+
+        # Responsive split-view breakpoint, non-homogeneous stack, and wrapping helpers.
+        self.assertIn("Adw.Breakpoint.new(", src)
+        self.assertIn('bp.add_setter(self._split, "collapsed", True)', src)
+        self.assertIn("hhomogeneous=False", src)
+        self.assertIn("vhomogeneous=False", src)
+        self.assertIn("Pango.WrapMode.WORD_CHAR", src)
+        self.assertIn("Adw.WrapBox(", src)
+        self.assertIn("_dropdown_row(", src)
+        self.assertIn("_input_row(", src)
+        self.assertIn("_status_action_row(", src)
+
+        # No fixed line-count truncation on rules, and no unescaped ampersand in Dev Repo row title.
+        self.assertNotIn("set_title_lines(3)", src)
+        self.assertNotIn("set_title_lines(4)", src)
+        self.assertNotIn('title="Dev Repo & Live Worktree"', src)
+        self.assertIn('title="Dev Repo &amp; Live Worktree"', src)
+
+        # Theme CSS uses relative em font sizing so badges/pills scale cleanly with DPI/text scale.
+        css = ui_pkg.build_theme_css(ui_pkg.DEFAULT_THEME)
+        self.assertIn(".fogg-value-pill", css)
+        self.assertIn("font-size: 0.85em;", css)
+        self.assertIn("font-size: 1.15em;", css)
+
 
 if __name__ == "__main__":
     unittest.main()

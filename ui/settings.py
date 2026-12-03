@@ -54,6 +54,10 @@ VOICE_LANGUAGES = [
 ]
 EFFORT_OPTS = [("Low", "low"), ("Medium", "medium"), ("High", "high")]
 
+SETTINGS_DEFAULT_SIZE = (880, 620)
+SETTINGS_MIN_SIZE = (320, 360)
+SETTINGS_COLLAPSE_BREAKPOINT = "max-width: 680sp"
+
 SETTINGS_PAGES = (
     ("voice", "Voice & Audio", "audio-speakers-symbolic"),
     ("listening", "Listening", "audio-input-microphone-symbolic"),
@@ -188,9 +192,9 @@ def _parse_page_arg(argv: list[str]) -> str:
 
 def run_app(argv: list[str]) -> int:
     import gi
-    for ns, ver in (("GLib", "2.0"), ("Gio", "2.0"), ("Gdk", "4.0"), ("Gtk", "4.0"), ("Adw", "1")):
+    for ns, ver in (("GLib", "2.0"), ("Gio", "2.0"), ("Gdk", "4.0"), ("Gtk", "4.0"), ("Adw", "1"), ("Pango", "1.0")):
         gi.require_version(ns, ver)
-    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
     initial_page = _parse_page_arg(argv)
 
@@ -210,8 +214,8 @@ def run_app(argv: list[str]) -> int:
             self._config_monitor = None
             self._test_proc = None
 
-            self.set_default_size(820, 580)
-            self.set_size_request(640, 460)
+            self.set_default_size(*SETTINGS_DEFAULT_SIZE)
+            self.set_size_request(*SETTINGS_MIN_SIZE)
             self._apply_theme()
             self._watch_theme()
             self._register_actions()
@@ -372,9 +376,11 @@ def run_app(argv: list[str]) -> int:
                 self._toast(text, timeout=4)
             if not hasattr(self, "_saved_label"):
                 return
-            self._saved_label.set_text(text if is_error else (badge or "Saved ✓"))
+            self._saved_badge_full = "Error" if is_error else (badge or "Saved ✓")
+            self._saved_label.set_text(self._saved_badge_full)
             self._saved_label.set_tooltip_text(text)
-            self._saved_label.set_visible(True)
+            collapsed = hasattr(self, "_split") and self._split.get_collapsed()
+            self._saved_label.set_visible(not collapsed)
             if self._saved_timer_id:
                 GLib.source_remove(self._saved_timer_id)
             self._saved_timer_id = GLib.timeout_add(2200, self._hide_saved)
@@ -390,6 +396,180 @@ def run_app(argv: list[str]) -> int:
             return False
 
         # ----------------------------------------------- widget helpers --
+
+        def _wrap_label(
+            self, text: str = "", *, css_classes=(), xalign: float = 0.0,
+            hexpand: bool = False, valign=None, justify=None,
+        ) -> Gtk.Label:
+            lbl = Gtk.Label(
+                label=text,
+                xalign=xalign,
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+                hexpand=hexpand,
+            )
+            if valign is not None:
+                lbl.set_valign(valign)
+            if justify is not None:
+                lbl.set_justify(justify)
+            for cls in css_classes:
+                lbl.add_css_class(cls)
+            return lbl
+
+        def _make_combo_selected_factory(self, xalign: float = 0.0) -> Gtk.SignalListItemFactory:
+            factory = Gtk.SignalListItemFactory()
+            justify = Gtk.Justification.RIGHT if xalign >= 0.5 else Gtk.Justification.LEFT
+
+            def _setup(_f, item):
+                lbl = self._wrap_label(
+                    xalign=xalign,
+                    hexpand=True,
+                    justify=justify,
+                )
+                item.set_child(lbl)
+
+            def _bind(_f, item):
+                obj = item.get_item()
+                lbl = item.get_child()
+                if lbl is not None:
+                    lbl.set_text(obj.get_string() if obj is not None else "")
+
+            factory.connect("setup", _setup)
+            factory.connect("bind", _bind)
+            return factory
+
+        def _make_combo_list_factory(self, combo) -> Gtk.SignalListItemFactory:
+            factory = Gtk.SignalListItemFactory()
+
+            def _setup(_f, item):
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                lbl = self._wrap_label(xalign=0.0, hexpand=True)
+                chk = Gtk.Image.new_from_icon_name("object-select-symbolic")
+                chk.set_valign(Gtk.Align.CENTER)
+                box.append(lbl)
+                box.append(chk)
+                item.set_child(box)
+                item._combo_lbl = lbl
+                item._combo_chk = chk
+                item._combo_sig = None
+
+            def _bind(_f, item):
+                obj = item.get_item()
+                item._combo_lbl.set_text(obj.get_string() if obj is not None else "")
+
+                def _sync_chk(*_):
+                    item._combo_chk.set_opacity(1.0 if combo.get_selected_item() == obj else 0.0)
+
+                _sync_chk()
+                item._combo_sig = combo.connect("notify::selected-item", _sync_chk)
+
+            def _unbind(_f, item):
+                sig = getattr(item, "_combo_sig", None)
+                if sig:
+                    combo.disconnect(sig)
+                    item._combo_sig = None
+
+            factory.connect("setup", _setup)
+            factory.connect("bind", _bind)
+            factory.connect("unbind", _unbind)
+            return factory
+
+        def _configure_combo_row(self, row: Adw.ComboRow, *, use_subtitle: bool = False) -> Adw.ComboRow:
+            row.set_list_factory(self._make_combo_list_factory(row))
+            if use_subtitle:
+                row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+                row.set_use_subtitle(True)
+            else:
+                row.set_factory(self._make_combo_selected_factory(xalign=1.0))
+            return row
+
+        def _dropdown_row(self, title: str, subtitle: str, labels: list[str], selected_idx: int = 0) -> Adw.PreferencesRow:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
+                getattr(box, f"set_margin_{side}")(px)
+
+            title_lbl = self._wrap_label(title, xalign=0.0, hexpand=True)
+            box.append(title_lbl)
+
+            sub_lbl = self._wrap_label(subtitle or "", css_classes=("caption", "dim-label"), xalign=0.0, hexpand=True)
+            sub_lbl.set_visible(bool(subtitle))
+            box.append(sub_lbl)
+
+            dd = Gtk.DropDown(model=Gtk.StringList.new(labels), hexpand=True)
+            dd.set_factory(self._make_combo_selected_factory(xalign=0.0))
+            dd.set_list_factory(self._make_combo_list_factory(dd))
+            if 0 <= selected_idx < len(labels):
+                dd.set_selected(selected_idx)
+            box.append(dd)
+
+            row = Adw.PreferencesRow(child=box, activatable=False)
+            row._dropdown = dd
+            row._title_lbl = title_lbl
+            row._sub_lbl = sub_lbl
+            return row
+
+        def _input_row(
+            self, title: str, subtitle: str = "", placeholder: str = "", *,
+            prefix=None, suffix=None, password: bool = False,
+        ) -> Adw.PreferencesRow:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
+                getattr(box, f"set_margin_{side}")(px)
+
+            title_lbl = self._wrap_label(title, xalign=0.0, hexpand=True)
+            box.append(title_lbl)
+
+            sub_lbl = None
+            if subtitle:
+                sub_lbl = self._wrap_label(subtitle, css_classes=("caption", "dim-label"), xalign=0.0, hexpand=True)
+                box.append(sub_lbl)
+
+            input_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            if prefix is not None:
+                input_box.append(prefix)
+
+            if password:
+                entry = Gtk.PasswordEntry(show_peek_icon=True, hexpand=True, placeholder_text=placeholder)
+            else:
+                entry = Gtk.Entry(hexpand=True, placeholder_text=placeholder)
+            input_box.append(entry)
+
+            if suffix is not None:
+                input_box.append(suffix)
+            box.append(input_box)
+
+            row = Adw.PreferencesRow(child=box, activatable=False)
+            row._entry = entry
+            row._title_lbl = title_lbl
+            row._sub_lbl = sub_lbl
+            return row
+
+        def _status_action_row(
+            self, title: str, subtitle: str, badge_label: Gtk.Label, buttons: list[Gtk.Button],
+        ) -> Adw.PreferencesRow:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
+                getattr(box, f"set_margin_{side}")(px)
+
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            title_lbl = self._wrap_label(title, xalign=0.0, hexpand=True)
+            head.append(title_lbl)
+            head.append(badge_label)
+            box.append(head)
+
+            sub_lbl = self._wrap_label(subtitle, css_classes=("caption", "dim-label"), xalign=0.0, hexpand=True)
+            box.append(sub_lbl)
+
+            actions = Adw.WrapBox(child_spacing=8, line_spacing=6, margin_top=2)
+            for btn in buttons:
+                actions.append(btn)
+            box.append(actions)
+
+            row = Adw.PreferencesRow(child=box, activatable=False)
+            row._title_lbl = title_lbl
+            row._sub_lbl = sub_lbl
+            row._actions_box = actions
+            return row
 
         def _switch_row(self, title, subtitle, section, key, default, extra_cb=None, initial=None):
             row = Adw.SwitchRow(title=title, subtitle=subtitle or "")
@@ -414,12 +594,9 @@ def run_app(argv: list[str]) -> int:
 
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
-            labels.append(Gtk.Label(label=title, xalign=0))
+            labels.append(self._wrap_label(title, xalign=0.0, hexpand=True))
             if subtitle:
-                lbl_sub = Gtk.Label(label=subtitle, xalign=0, wrap=True)
-                lbl_sub.add_css_class("caption")
-                lbl_sub.add_css_class("dim-label")
-                labels.append(lbl_sub)
+                labels.append(self._wrap_label(subtitle, css_classes=("caption", "dim-label"), xalign=0.0, hexpand=True))
             top.append(labels)
 
             pill = Gtk.Label(label=fmt(val), valign=Gtk.Align.CENTER)
@@ -475,53 +652,55 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[(section, key)] = _sync_spin
             return row
 
-        def _entry_row(self, title, section, key, default="", as_list=False):
-            row = Adw.EntryRow(title=title)
+        def _entry_row(self, title, section, key, default="", as_list=False, subtitle="", placeholder=""):
+            row = self._input_row(title, subtitle=subtitle, placeholder=placeholder)
+            entry = row._entry
             val = self._get(section, key, default)
             text = (", ".join(str(x) for x in val) if isinstance(val, (list, tuple)) else str(val or "")) if as_list else str(val if val is not None else default)
-            row.set_text(text)
+            entry.set_text(text)
 
             def _commit(immediate=False):
-                raw = row.get_text()
+                raw = entry.get_text()
                 out = [p.strip() for p in raw.split(",") if p.strip()] if as_list else raw
                 (self._save_now if immediate else self._save_debounced)(section, key, out)
 
-            row.connect("changed", lambda _r: _commit(False))
-            row.connect("entry-activated", lambda _r: _commit(True))
+            entry.connect("changed", lambda _e: _commit(False))
+            entry.connect("activate", lambda _e: _commit(True))
 
-            def _sync_entry(new_val, r=row):
-                if r.has_focus():
+            def _sync_entry(new_val, e=entry):
+                if e.has_focus():
                     return
                 new_text = (", ".join(str(x) for x in new_val) if isinstance(new_val, (list, tuple)) else str(new_val or "")) if as_list else str(new_val if new_val is not None else default)
-                if r.get_text() != new_text:
-                    r.set_text(new_text)
+                if e.get_text() != new_text:
+                    e.set_text(new_text)
 
             self._bound_syncers[(section, key)] = _sync_entry
             return row
 
-        def _cmd_entry_row(self, title: str, section: str, key: str):
-            row = Adw.EntryRow(title=title)
+        def _cmd_entry_row(self, title: str, section: str, key: str, subtitle: str = "", placeholder: str = ""):
+            row = self._input_row(title, subtitle=subtitle, placeholder=placeholder)
+            entry = row._entry
             val = self._get(section, key, [])
             text = " ".join(shlex.quote(str(x)) for x in val if str(x).strip()) if isinstance(val, (list, tuple)) else str(val or "")
-            row.set_text(text)
+            entry.set_text(text)
 
             def _commit(immediate=False):
-                raw = row.get_text().strip()
+                raw = entry.get_text().strip()
                 try:
                     out = shlex.split(raw) if raw else []
                 except ValueError:
                     out = [raw] if raw else []
                 (self._save_now if immediate else self._save_debounced)(section, key, out)
 
-            row.connect("changed", lambda _r: _commit(False))
-            row.connect("entry-activated", lambda _r: _commit(True))
+            entry.connect("changed", lambda _e: _commit(False))
+            entry.connect("activate", lambda _e: _commit(True))
 
-            def _sync_cmd(new_val, r=row):
-                if r.has_focus():
+            def _sync_cmd(new_val, e=entry):
+                if e.has_focus():
                     return
                 new_text = " ".join(shlex.quote(str(x)) for x in new_val if str(x).strip()) if isinstance(new_val, (list, tuple)) else str(new_val or "")
-                if r.get_text() != new_text:
-                    r.set_text(new_text)
+                if e.get_text() != new_text:
+                    e.set_text(new_text)
 
             self._bound_syncers[(section, key)] = _sync_cmd
             return row
@@ -533,7 +712,23 @@ def run_app(argv: list[str]) -> int:
             if match_idx < 0:
                 opts.append((str(cur), cur))
                 match_idx = len(opts) - 1
-            row = Adw.ComboRow(title=title, subtitle=subtitle or "", model=Gtk.StringList.new([lbl for lbl, _ in opts]))
+            labels = [lbl for lbl, _ in opts]
+            if subtitle:
+                row = self._dropdown_row(title, subtitle, labels, selected_idx=match_idx)
+                dd = row._dropdown
+                dd.connect("notify::selected", lambda d, _p: self._save_now(section, key, opts[d.get_selected()][1]) if 0 <= d.get_selected() < len(opts) else None)
+
+                def _sync_dd(new_val, d=dd, options_list=opts):
+                    idx = next((i for i, (_, v) in enumerate(options_list) if v == new_val or str(v).lower() == str(new_val).lower()), -1)
+                    if idx >= 0 and d.get_selected() != idx:
+                        d.set_selected(idx)
+
+                self._bound_syncers[(section, key)] = _sync_dd
+                return row
+
+            row = Adw.ComboRow(title=title)
+            self._configure_combo_row(row, use_subtitle=True)
+            row.set_model(Gtk.StringList.new(labels))
             row.set_selected(match_idx)
             row.connect("notify::selected", lambda r, _p: self._save_now(section, key, opts[r.get_selected()][1]) if 0 <= r.get_selected() < len(opts) else None)
 
@@ -577,15 +772,25 @@ def run_app(argv: list[str]) -> int:
         # --------------------------------------------------- main layout --
 
         def _build_ui(self) -> None:
-            self._split = Adw.NavigationSplitView(min_sidebar_width=185, max_sidebar_width=210)
+            self._split = Adw.NavigationSplitView(
+                min_sidebar_width=170,
+                max_sidebar_width=230,
+                sidebar_width_fraction=0.25,
+            )
 
-            sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            sidebar.add_css_class("fogg-sidebar")
-            brand = Gtk.Label(label="fogg", xalign=0, margin_top=14, margin_bottom=10, margin_start=16, margin_end=12)
+            sidebar_toolbar = Adw.ToolbarView()
+            sidebar_toolbar.add_css_class("fogg-sidebar")
+            sidebar_header = Adw.HeaderBar(show_title=False)
+            brand = Gtk.Label(label="fogg", xalign=0, margin_start=6, margin_end=6)
             brand.add_css_class("fogg-brand-title")
-            sidebar.append(brand)
+            sidebar_header.pack_start(brand)
+            sidebar_toolbar.add_top_bar(sidebar_header)
 
-            self._nav_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, vexpand=True)
+            self._nav_list = Gtk.ListBox(
+                selection_mode=Gtk.SelectionMode.SINGLE,
+                activate_on_single_click=True,
+                vexpand=True,
+            )
             builders = {
                 "voice": self._build_voice_page,
                 "listening": self._build_listening_page,
@@ -597,21 +802,34 @@ def run_app(argv: list[str]) -> int:
             self._page_ids = [p[0] for p in self._pages]
             self._page_titles = {p[0]: p[1] for p in self._pages}
 
-            self._stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
+            self._stack = Gtk.Stack(
+                transition_type=Gtk.StackTransitionType.CROSSFADE,
+                transition_duration=120,
+                hhomogeneous=False,
+                vhomogeneous=False,
+            )
             for pid, title, icon_name, builder in self._pages:
                 row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_top=4, margin_bottom=4)
                 icon = Gtk.Image.new_from_icon_name(icon_name)
                 icon.set_pixel_size(16)
+                icon.set_valign(Gtk.Align.CENTER)
                 row_box.append(icon)
-                row_box.append(Gtk.Label(label=title, xalign=0))
+                row_box.append(self._wrap_label(title, xalign=0.0, hexpand=True))
                 lrow = Gtk.ListBoxRow(child=row_box)
                 lrow.page_id = pid
                 self._nav_list.append(lrow)
                 self._stack.add_named(builder(), pid)
 
             self._nav_list.connect("row-selected", self._on_nav_selected)
-            sidebar.append(self._nav_list)
-            self._split.set_sidebar(Adw.NavigationPage.new(sidebar, "fogg"))
+            self._nav_list.connect("row-activated", self._on_nav_activated)
+            sidebar_scroll = Gtk.ScrolledWindow(
+                hscrollbar_policy=Gtk.PolicyType.NEVER,
+                vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                vexpand=True,
+            )
+            sidebar_scroll.set_child(self._nav_list)
+            sidebar_toolbar.set_content(sidebar_scroll)
+            self._split.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "fogg"))
 
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
@@ -630,6 +848,7 @@ def run_app(argv: list[str]) -> int:
             menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="More options")
             header.pack_end(menu_btn)
 
+            self._saved_badge_full = "Saved ✓"
             self._saved_label = Gtk.Label(label="Saved ✓", visible=False)
             self._saved_label.add_css_class("fogg-saved-badge")
             header.pack_end(self._saved_label)
@@ -638,9 +857,18 @@ def run_app(argv: list[str]) -> int:
             toolbar.set_content(self._stack)
             self._split.set_content(Adw.NavigationPage.new(toolbar, "Settings"))
 
+            bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(SETTINGS_COLLAPSE_BREAKPOINT))
+            bp.add_setter(self._split, "collapsed", True)
+            self.add_breakpoint(bp)
+            self._split.connect("notify::collapsed", self._on_split_collapsed_changed)
+
             self._toast_overlay = Adw.ToastOverlay()
             self._toast_overlay.set_child(self._split)
             self.set_content(self._toast_overlay)
+
+        def _on_split_collapsed_changed(self, split, _p) -> None:
+            if hasattr(self, "_saved_label") and self._saved_timer_id:
+                self._saved_label.set_visible(not split.get_collapsed())
 
         def _select_page(self, pid: str) -> None:
             pid = resolve_page_id(pid)
@@ -651,12 +879,20 @@ def run_app(argv: list[str]) -> int:
                 self._nav_list.select_row(row)
             self._stack.set_visible_child_name(pid)
             self._header_title.set_title(self._page_titles.get(pid, "Settings"))
+            self._split.set_show_content(True)
 
         def _on_nav_selected(self, _lb, row) -> None:
             if row is not None:
                 pid = getattr(row, "page_id", "voice")
                 self._stack.set_visible_child_name(pid)
                 self._header_title.set_title(self._page_titles.get(pid, "Settings"))
+
+        def _on_nav_activated(self, _lb, row) -> None:
+            if row is not None:
+                pid = getattr(row, "page_id", "voice")
+                self._stack.set_visible_child_name(pid)
+                self._header_title.set_title(self._page_titles.get(pid, "Settings"))
+                self._split.set_show_content(True)
 
         def _confirm_reset_defaults(self) -> None:
             dlg = Adw.AlertDialog(
@@ -758,15 +994,15 @@ def run_app(argv: list[str]) -> int:
             g_music = Adw.PreferencesGroup(title="Music")
             self._music_syncing = False
             self._music_opts = music_player_combo_options(self.fogg)
-            self._music_player_row = Adw.ComboRow(
-                title="Default Music Player",
-                subtitle="Service or app used when you ask fogg to play music",
-                model=Gtk.StringList.new([lbl for lbl, _ in self._music_opts]),
+            self._music_player_row = self._dropdown_row(
+                "Default Music Player",
+                "Service or app used when you ask fogg to play music",
+                [lbl for lbl, _ in self._music_opts],
             )
-            self._music_player_row.connect("notify::selected", self._on_music_player_selected)
-            self._music_custom_row = Adw.EntryRow(title="Custom Music Player")
-            self._music_custom_row.connect("changed", self._on_music_custom_changed)
-            self._music_custom_row.connect("entry-activated", lambda _r: self._on_music_custom_changed(_r, immediate=True))
+            self._music_player_row._dropdown.connect("notify::selected", self._on_music_player_selected)
+            self._music_custom_row = self._input_row("Custom Music Player", placeholder="e.g. Spotify, Tidal, mpv")
+            self._music_custom_row._entry.connect("changed", self._on_music_custom_changed)
+            self._music_custom_row._entry.connect("activate", lambda _e: self._on_music_custom_changed(_e, immediate=True))
             g_music.add(self._music_player_row)
             g_music.add(self._music_custom_row)
             self._sync_music_player_widgets()
@@ -830,7 +1066,7 @@ def run_app(argv: list[str]) -> int:
             exp.add_row(resume_row)
             self._add_rows(exp, [
                 ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True),
-                ("entry", "Ignored Players / Apps (comma-separated)", "audio", "ignore", "", True),
+                ("entry", "Ignored Players / Apps", "audio", "ignore", "", True, "Comma-separated"),
                 ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1),
                 ("entry", "TTS Streaming URL", "voice", "url", "http://127.0.0.1:8177/stream"),
                 ("entry", "TTS Model", "voice", "model", "hexgrad/Kokoro-82M"),
@@ -864,35 +1100,39 @@ def run_app(argv: list[str]) -> int:
             self._music_syncing = True
             try:
                 idx = next((i for i, (_, pid) in enumerate(self._music_opts) if pid == cur), len(self._music_opts) - 1)
-                self._music_player_row.set_selected(idx)
+                self._music_player_row._dropdown.set_selected(idx)
                 is_custom = idx == len(self._music_opts) - 1
                 self._music_custom_row.set_visible(is_custom)
-                if is_custom and not self._music_custom_row.has_focus():
-                    self._music_custom_row.set_text(cur)
-                self._music_player_row.set_subtitle(spec["description"])
+                if is_custom and not self._music_custom_row._entry.has_focus():
+                    self._music_custom_row._entry.set_text(cur)
+                self._music_player_row._sub_lbl.set_text(spec["description"])
+                self._music_player_row._sub_lbl.set_visible(bool(spec["description"]))
             finally:
                 self._music_syncing = False
 
-        def _on_music_player_selected(self, row, _p) -> None:
+        def _on_music_player_selected(self, dd, _p) -> None:
             if self._loading or self._music_syncing:
                 return
-            idx = row.get_selected()
+            idx = dd.get_selected()
             if not (0 <= idx < len(self._music_opts)):
                 return
             pid = self._music_opts[idx][1]
             if pid == "__custom__":
                 self._music_custom_row.set_visible(True)
-                self._music_player_row.set_subtitle("Enter any desktop app or web service name below")
-                self._music_custom_row.grab_focus()
+                self._music_player_row._sub_lbl.set_text("Enter any desktop app or web service name below")
+                self._music_player_row._sub_lbl.set_visible(True)
+                self._music_custom_row._entry.grab_focus()
                 return
             self._music_custom_row.set_visible(False)
-            self._music_player_row.set_subtitle(self.fogg.music_player_spec(pid)["description"])
+            desc = self.fogg.music_player_spec(pid)["description"]
+            self._music_player_row._sub_lbl.set_text(desc)
+            self._music_player_row._sub_lbl.set_visible(bool(desc))
             self._save_now("audio", "music_player", pid)
 
-        def _on_music_custom_changed(self, _row, immediate: bool = False) -> None:
+        def _on_music_custom_changed(self, _entry, immediate: bool = False) -> None:
             if self._loading or self._music_syncing:
                 return
-            val = self._music_custom_row.get_text().strip()
+            val = self._music_custom_row._entry.get_text().strip()
             if not val:
                 return
             (self._save_now if immediate else self._save_debounced)("audio", "music_player", val)
@@ -926,8 +1166,8 @@ def run_app(argv: list[str]) -> int:
             vocab_on = bool(vb["enabled"])
             app_count = len(self.fogg._vocab_app_names(self.cfg, limit=100))
 
-            vocab_words_row = self._entry_row("Custom Words (comma-separated)", "vocabulary", "words", "", as_list=True)
-            vocab_words_row.connect("changed", lambda _r: self._refresh_vocab_test())
+            vocab_words_row = self._entry_row("Custom Words", "vocabulary", "words", "", as_list=True, subtitle="Comma-separated")
+            vocab_words_row._entry.connect("changed", lambda _e: self._refresh_vocab_test())
 
             self._vocab_reps: dict[str, str] = dict(vb["replacements"])
             self._vocab_rep_rows: list[Adw.ActionRow] = []
@@ -936,19 +1176,18 @@ def run_app(argv: list[str]) -> int:
                 "Include Installed Apps", f"Bias Whisper toward desktop apps ({app_count} found)",
                 "vocabulary", "include_apps", True, extra_cb=lambda _v: self._refresh_vocab_test(),
             ))
-            self._vocab_test_entry = Adw.EntryRow(title="Test a phrase…")
+            self._vocab_test_entry = self._input_row("Test Phrase", placeholder="Type a phrase to preview corrections…")
             self._vocab_test_result = Adw.ActionRow(title="Corrected Output", subtitle="", visible=False)
-            self._vocab_test_entry.connect("changed", lambda _r: self._refresh_vocab_test())
+            self._vocab_test_entry._entry.connect("changed", lambda _e: self._refresh_vocab_test())
             self._vocab_reps_exp.add_row(self._vocab_test_entry)
             self._vocab_reps_exp.add_row(self._vocab_test_result)
 
-            self._vocab_src_entry = Adw.EntryRow(title="Heard As (e.g. omarchi)")
-            self._vocab_dst_entry = Adw.EntryRow(title="Replace With (e.g. Omarchy)")
+            self._vocab_src_entry = self._input_row("Heard As", placeholder="e.g. omarchi")
             add_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
             add_btn.add_css_class("suggested-action")
             add_btn.connect("clicked", lambda _b: self._add_vocab_replacement())
-            self._vocab_dst_entry.add_suffix(add_btn)
-            self._vocab_dst_entry.connect("entry-activated", lambda _r: self._add_vocab_replacement())
+            self._vocab_dst_entry = self._input_row("Replace With", placeholder="e.g. Omarchy", suffix=add_btn)
+            self._vocab_dst_entry._entry.connect("activate", lambda _e: self._add_vocab_replacement())
             self._vocab_reps_exp.add_row(self._vocab_src_entry)
             self._vocab_reps_exp.add_row(self._vocab_dst_entry)
             self._rebuild_vocab_rep_rows()
@@ -983,14 +1222,14 @@ def run_app(argv: list[str]) -> int:
                 ("entry", "Microphone Device", "subtitles", "device", "@DEFAULT_SOURCE@"),
                 ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin"),
                 ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference"),
-                ("entry", "Secondary STT URL (optional)", "subtitles", "lt_url", ""),
+                ("entry", "Secondary STT URL", "subtitles", "lt_url", "", False, "Optional"),
                 ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5),
             ])
             g_adv.add(exp_stt)
 
             exp_wake = self._expander_row("Wake Word Tuning", "Words, sensitivity, and turn timings")
             self._add_rows(exp_wake, [
-                ("entry", "Wake Words (comma-separated)", "wake", "words", "fogg, fog", True),
+                ("entry", "Wake Words", "wake", "words", "fogg, fog", True, "Comma-separated"),
                 ("entry", "Wake Language", "wake", "language", "en"),
                 ("entry", "Wake Spelling Hint", "wake", "hint", "Assistant name: Fogg. Commands start with Fogg or Hey Fogg."),
                 ("entry", "Wake Microphone Device", "wake", "device", "auto"),
@@ -1024,12 +1263,12 @@ def run_app(argv: list[str]) -> int:
             self._vocab_reps_exp.set_subtitle(self._vocab_reps_summary())
 
         def _add_vocab_replacement(self) -> None:
-            src, dst = self._vocab_src_entry.get_text().strip(), self._vocab_dst_entry.get_text().strip()
+            src, dst = self._vocab_src_entry._entry.get_text().strip(), self._vocab_dst_entry._entry.get_text().strip()
             if not src or not dst:
                 return
             self._vocab_reps[src] = dst
-            self._vocab_src_entry.set_text("")
-            self._vocab_dst_entry.set_text("")
+            self._vocab_src_entry._entry.set_text("")
+            self._vocab_dst_entry._entry.set_text("")
             self._save_now("vocabulary", "replacements", dict(self._vocab_reps))
             self._rebuild_vocab_rep_rows()
             self._refresh_vocab_test()
@@ -1049,7 +1288,7 @@ def run_app(argv: list[str]) -> int:
 
         def _refresh_vocab_test(self) -> None:
             if hasattr(self, "_vocab_test_entry") and hasattr(self, "_vocab_test_result"):
-                sample = self._vocab_test_entry.get_text().strip()
+                sample = self._vocab_test_entry._entry.get_text().strip()
                 self._vocab_test_result.set_visible(bool(sample))
                 if sample:
                     self._vocab_test_result.set_subtitle(GLib.markup_escape_text(self.fogg.apply_vocabulary(self.cfg, sample)))
@@ -1081,51 +1320,68 @@ def run_app(argv: list[str]) -> int:
             self._model_test_btn.connect("clicked", lambda _b: self._test_model_connection())
             g_main.set_header_suffix(self._model_test_btn)
 
-            self._model_prov_row = Adw.ComboRow(
-                title="Provider",
-                subtitle=self.fogg.provider_spec(self._active_model_prov)["description"],
-                model=Gtk.StringList.new([lbl for lbl, _ in self._model_prov_opts]),
-            )
             cur_idx = next((i for i, (_, pid) in enumerate(self._model_prov_opts) if pid == self._active_model_prov), 0)
-            self._model_prov_row.set_selected(cur_idx)
-            self._model_prov_row.connect("notify::selected", self._on_model_provider_selected)
+            self._model_prov_row = self._dropdown_row(
+                "Provider",
+                self.fogg.provider_spec(self._active_model_prov)["description"],
+                [lbl for lbl, _ in self._model_prov_opts],
+                selected_idx=cur_idx,
+            )
+            self._model_prov_row._dropdown.connect("notify::selected", self._on_model_provider_selected)
             g_main.add(self._model_prov_row)
 
             self._model_preset_row = Adw.ComboRow(title="Model")
+            self._configure_combo_row(self._model_preset_row, use_subtitle=True)
             self._model_preset_row.connect("notify::selected", self._on_model_preset_selected)
             g_main.add(self._model_preset_row)
 
-            self._model_id_row = Adw.EntryRow(title="Custom Model ID")
-            self._model_id_row.connect("changed", lambda _r: self._on_model_field_changed("model", self._model_id_row.get_text().strip(), False))
-            self._model_id_row.connect("entry-activated", lambda _r: self._on_model_field_changed("model", self._model_id_row.get_text().strip(), True))
+            self._model_id_row = self._input_row("Custom Model ID", placeholder="e.g. gemini-2.5-flash")
+            self._model_id_row._entry.connect("changed", lambda _e: self._on_model_field_changed("model", self._model_id_row._entry.get_text().strip(), False))
+            self._model_id_row._entry.connect("activate", lambda _e: self._on_model_field_changed("model", self._model_id_row._entry.get_text().strip(), True))
             g_main.add(self._model_id_row)
 
-            self._model_key_row = Adw.PasswordEntryRow(title="API Key")
-            self._model_key_badge = Gtk.Label(valign=Gtk.Align.CENTER)
-            self._model_key_badge.add_css_class("fogg-value-pill")
+            key_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for side, px in (("top", 10), ("bottom", 10), ("start", 14), ("end", 14)):
+                getattr(key_box, f"set_margin_{side}")(px)
+            key_head = Adw.WrapBox(child_spacing=8, line_spacing=4)
+            self._model_key_title = self._wrap_label("API Key", xalign=0.0, hexpand=True)
+            self._model_key_badge = self._wrap_label("", css_classes=("fogg-value-pill",), xalign=0.0, valign=Gtk.Align.CENTER)
+            key_head.append(self._model_key_title)
+            key_head.append(self._model_key_badge)
+            key_box.append(key_head)
+
+            self._model_key_entry = Gtk.PasswordEntry(
+                show_peek_icon=True,
+                hexpand=True,
+                placeholder_text="Paste API key…",
+            )
+            self._model_key_entry.connect("activate", lambda _e: self._save_api_key(self._active_model_prov))
+            key_box.append(self._model_key_entry)
+
+            key_actions = Adw.WrapBox(child_spacing=8, line_spacing=6)
             key_save_btn = Gtk.Button(label="Save", valign=Gtk.Align.CENTER)
             key_save_btn.add_css_class("suggested-action")
             key_clear_btn = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER)
             key_clear_btn.add_css_class("flat")
             key_save_btn.connect("clicked", lambda _b: self._save_api_key(self._active_model_prov))
             key_clear_btn.connect("clicked", lambda _b: self._clear_api_key(self._active_model_prov))
-            self._model_key_row.connect("entry-activated", lambda _r: self._save_api_key(self._active_model_prov))
-            self._model_key_row.add_suffix(self._model_key_badge)
-            self._model_key_row.add_suffix(key_save_btn)
-            self._model_key_row.add_suffix(key_clear_btn)
+            key_actions.append(key_save_btn)
+            key_actions.append(key_clear_btn)
+            key_box.append(key_actions)
+            self._model_key_row = Adw.PreferencesRow(child=key_box, activatable=False)
             g_main.add(self._model_key_row)
 
-            self._model_local_endpoint_row = Adw.EntryRow(title="API Endpoint URL")
-            self._model_local_endpoint_row.connect("changed", lambda _r: self._on_model_field_changed("endpoint", self._model_local_endpoint_row.get_text().strip(), False))
-            self._model_local_endpoint_row.connect("entry-activated", lambda _r: self._on_model_field_changed("endpoint", self._model_local_endpoint_row.get_text().strip(), True))
+            self._model_local_endpoint_row = self._input_row("API Endpoint URL", placeholder="http://127.0.0.1:11434/v1")
+            self._model_local_endpoint_row._entry.connect("changed", lambda _e: self._on_model_field_changed("endpoint", self._model_local_endpoint_row._entry.get_text().strip(), False))
+            self._model_local_endpoint_row._entry.connect("activate", lambda _e: self._on_model_field_changed("endpoint", self._model_local_endpoint_row._entry.get_text().strip(), True))
             g_main.add(self._model_local_endpoint_row)
 
-            self._model_effort_row = Adw.ComboRow(
-                title="Reasoning Effort",
-                subtitle="Low keeps routing fast",
-                model=Gtk.StringList.new([lbl for lbl, _ in EFFORT_OPTS]),
+            self._model_effort_row = self._dropdown_row(
+                "Reasoning Effort",
+                "Low keeps routing fast",
+                [lbl for lbl, _ in EFFORT_OPTS],
             )
-            self._model_effort_row.connect("notify::selected", self._on_model_effort_selected)
+            self._model_effort_row._dropdown.connect("notify::selected", self._on_model_effort_selected)
             g_main.add(self._model_effort_row)
             page.add(g_main)
 
@@ -1143,9 +1399,9 @@ def run_app(argv: list[str]) -> int:
 
             g_adv = Adw.PreferencesGroup()
             exp_model = self._expander_row("Model &amp; Memory Advanced", "Endpoint, parameters, timeout, and context")
-            self._model_cloud_endpoint_row = Adw.EntryRow(title="API Endpoint URL")
-            self._model_cloud_endpoint_row.connect("changed", lambda _r: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row.get_text().strip(), False))
-            self._model_cloud_endpoint_row.connect("entry-activated", lambda _r: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row.get_text().strip(), True))
+            self._model_cloud_endpoint_row = self._input_row("API Endpoint URL")
+            self._model_cloud_endpoint_row._entry.connect("changed", lambda _e: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row._entry.get_text().strip(), False))
+            self._model_cloud_endpoint_row._entry.connect("activate", lambda _e: self._on_model_field_changed("endpoint", self._model_cloud_endpoint_row._entry.get_text().strip(), True))
             exp_model.add_row(self._model_cloud_endpoint_row)
 
             self._model_temp_row = Adw.SpinRow(
@@ -1177,7 +1433,7 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Decision Timeout (s)", "", "model", "timeout_s", 20, 5, 120, 1),
                 ("spin", "Memory Window (s)", "Keep recent exchanges in context (0 = off)", "conversation", "memory_s", 180, 0, 3600, 15),
                 ("spin", "Remembered Turns", "", "conversation", "turns", 4, 0, 20, 1),
-                ("entry", "Fallback Route (empty = none)", "fallback", "route", ""),
+                ("entry", "Fallback Route", "fallback", "route", "", False, "Leave empty for none"),
             ])
             g_adv.add(exp_model)
 
@@ -1195,9 +1451,9 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Session Keep-Alive (s)", "", "harness", "session_ttl_s", 600, 0, 3600, 30),
                 ("spin", "Max Tool Steps (API / Local)", "", "harness", "max_steps", 8, 1, 25, 1),
                 ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")]),
-                ("entry", "Always-Confirm Routes (comma-separated)", "safety", "confirm_routes", "lock", True),
-                ("entry", "Always-Confirm Actions (route:arg)", "safety", "confirm_actions", "window:close", True),
-                ("entry", "Extra Risky Regex Patterns", "safety", "extra_patterns", "", True),
+                ("entry", "Always-Confirm Routes", "safety", "confirm_routes", "lock", True, "Comma-separated"),
+                ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close", True, "Comma-separated route:arg entries"),
+                ("entry", "Extra Risky Regex Patterns", "safety", "extra_patterns", "", True, "Comma-separated"),
             ])
             g_adv.add(exp_agent)
             page.add(g_adv)
@@ -1211,8 +1467,8 @@ def run_app(argv: list[str]) -> int:
             idx = next((i for i, (_, pid) in enumerate(self._model_prov_opts) if pid == new_prov), 0)
             self._model_syncing = True
             try:
-                if self._model_prov_row.get_selected() != idx:
-                    self._model_prov_row.set_selected(idx)
+                if self._model_prov_row._dropdown.get_selected() != idx:
+                    self._model_prov_row._dropdown.set_selected(idx)
             finally:
                 self._model_syncing = False
             self._sync_model_provider_widgets(new_prov)
@@ -1223,7 +1479,8 @@ def run_app(argv: list[str]) -> int:
                 self._active_model_prov = prov
                 spec = self.fogg.provider_spec(prov)
                 ps = self.fogg.provider_settings(self.cfg, prov)
-                self._model_prov_row.set_subtitle(spec["description"])
+                self._model_prov_row._sub_lbl.set_text(spec["description"])
+                self._model_prov_row._sub_lbl.set_visible(bool(spec["description"]))
 
                 presets = list(spec["presets"]) + [("Custom model ID…", "__custom__")]
                 self._model_preset_opts = presets
@@ -1232,14 +1489,14 @@ def run_app(argv: list[str]) -> int:
                 match_idx = next((i for i, (_, mid) in enumerate(presets) if mid == cur_model), len(presets) - 1)
                 self._model_preset_row.set_selected(match_idx)
                 is_custom = presets[match_idx][1] == "__custom__"
-                self._model_id_row.set_text(cur_model)
+                self._model_id_row._entry.set_text(cur_model)
                 self._model_id_row.set_visible(is_custom)
 
                 show_key = prov != "claude"
                 self._model_key_row.set_visible(show_key)
                 if show_key:
-                    self._model_key_row.set_title(f"{spec['short_label']} API Key")
-                    self._model_key_row.set_text("")
+                    self._model_key_title.set_text(f"{spec['short_label']} API Key")
+                    self._model_key_entry.set_text("")
                     self._refresh_active_api_key_badge()
 
                 show_effort = bool(spec.get("supports_effort"))
@@ -1247,7 +1504,7 @@ def run_app(argv: list[str]) -> int:
                 if show_effort:
                     eff = ps.get("effort", "low")
                     e_idx = next((i for i, (_, v) in enumerate(EFFORT_OPTS) if v == eff), 0)
-                    self._model_effort_row.set_selected(e_idx)
+                    self._model_effort_row._dropdown.set_selected(e_idx)
 
                 is_http = bool(spec.get("supports_endpoint"))
                 is_local = prov == "local"
@@ -1257,8 +1514,8 @@ def run_app(argv: list[str]) -> int:
                 self._model_max_tok_row.set_visible(is_http)
                 self._model_prewarm_row.set_visible(bool(spec.get("supports_prewarm")))
                 if is_http:
-                    self._model_local_endpoint_row.set_text(ps["endpoint"])
-                    self._model_cloud_endpoint_row.set_text(ps["endpoint"])
+                    self._model_local_endpoint_row._entry.set_text(ps["endpoint"])
+                    self._model_cloud_endpoint_row._entry.set_text(ps["endpoint"])
                     self._model_temp_row.set_value(max(0.0, min(2.0, float(ps["temperature"]))))
                     self._model_max_tok_row.set_value(max(64, min(32768, int(ps["max_tokens"]))))
                     self._model_prewarm_row.set_active(bool(ps.get("prewarm", False)))
@@ -1292,11 +1549,11 @@ def run_app(argv: list[str]) -> int:
             mid = self._model_preset_opts[idx][1]
             if mid == "__custom__":
                 self._model_id_row.set_visible(True)
-                self._model_id_row.grab_focus()
+                self._model_id_row._entry.grab_focus()
                 return
             self._model_syncing = True
             try:
-                self._model_id_row.set_text(mid)
+                self._model_id_row._entry.set_text(mid)
                 self._model_id_row.set_visible(False)
             finally:
                 self._model_syncing = False
@@ -1318,13 +1575,13 @@ def run_app(argv: list[str]) -> int:
             (self._save_now if immediate else self._save_debounced)(sec, key, value)
 
         def _save_api_key(self, prov: str) -> None:
-            raw = self._model_key_row.get_text().strip()
+            raw = self._model_key_entry.get_text().strip()
             if not raw:
                 self._flash_saved("Enter an API key first", is_error=True)
                 return
             try:
                 self.fogg.set_provider_api_key(prov, raw)
-                self._model_key_row.set_text("")
+                self._model_key_entry.set_text("")
                 self._refresh_active_api_key_badge()
                 self._flash_saved(f"Saved {self.fogg.provider_spec(prov)['short_label']} API key")
             except Exception as e:
@@ -1333,7 +1590,7 @@ def run_app(argv: list[str]) -> int:
         def _clear_api_key(self, prov: str) -> None:
             try:
                 self.fogg.set_provider_api_key(prov, "")
-                self._model_key_row.set_text("")
+                self._model_key_entry.set_text("")
                 self._refresh_active_api_key_badge()
                 self._flash_saved(f"Cleared {self.fogg.provider_spec(prov)['short_label']} key")
             except Exception as e:
@@ -1393,14 +1650,13 @@ def run_app(argv: list[str]) -> int:
                 preview_box.append(dot)
                 self._color_dots.append(dot)
 
-                erow = Adw.EntryRow(title=lbl)
-                erow.set_text(str(cur[idx]))
                 swatch = Gtk.DrawingArea(content_width=22, content_height=22, valign=Gtk.Align.CENTER)
                 swatch._hex_color = str(cur[idx])
                 swatch.set_draw_func(self._draw_swatch)
-                erow.add_prefix(swatch)
-                self._color_entries.append((erow, swatch))
-                erow.connect("changed", lambda _r, i=idx: self._on_color_changed(i))
+                erow = self._input_row(lbl, placeholder=defaults[idx], prefix=swatch)
+                erow._entry.set_text(str(cur[idx]))
+                self._color_entries.append((erow._entry, swatch))
+                erow._entry.connect("changed", lambda _e, i=idx: self._on_color_changed(i))
                 exp_colors.add_row(erow)
             exp_colors.add_suffix(preview_box)
             self._bound_syncers[("overlay", "colors")] = self._sync_colors
@@ -1474,12 +1730,15 @@ def run_app(argv: list[str]) -> int:
             self._learned_clear_btn.connect("clicked", lambda _b: self._on_clear_learned_rules())
             self._learned_group.set_header_suffix(self._learned_clear_btn)
 
-            self._learned_add_row = Adw.EntryRow(title="Add a preference rule…")
             add_rule_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
             add_rule_btn.add_css_class("suggested-action")
             add_rule_btn.connect("clicked", lambda _b: self._on_add_learned_rule())
-            self._learned_add_row.connect("entry-activated", lambda _r: self._on_add_learned_rule())
-            self._learned_add_row.add_suffix(add_rule_btn)
+            self._learned_add_row = self._input_row(
+                "Add a Preference Rule",
+                placeholder="e.g. Keep replies short",
+                suffix=add_rule_btn,
+            )
+            self._learned_add_row._entry.connect("activate", lambda _e: self._on_add_learned_rule())
             self._learned_group.add(self._learned_add_row)
             self._learned_rule_rows: list[Adw.ActionRow] = []
             self._rebuild_learned_rules_rows()
@@ -1494,7 +1753,6 @@ def run_app(argv: list[str]) -> int:
             )
             for rule in core_rules:
                 crow = Adw.ActionRow(title=GLib.markup_escape_text(rule))
-                crow.set_title_lines(4)
                 crow.set_activatable(False)
                 exp_core.add_row(crow)
             g_core.add(exp_core)
@@ -1514,31 +1772,25 @@ def run_app(argv: list[str]) -> int:
             evolve_on = bool(self.fogg.self_improve_enabled(self.cfg))
 
             g_dev = Adw.PreferencesGroup(title="Self-Upgrades (Dev)")
-            self._t3_status_row = Adw.ActionRow(title="T3 Code", subtitle="Checking…")
             self._t3_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
             self._t3_badge.add_css_class("fogg-value-pill")
-            self._t3_status_row.add_suffix(self._t3_badge)
-
             self._t3_action_btn = Gtk.Button(label="Open T3 Code", valign=Gtk.Align.CENTER)
-            self._t3_action_btn.add_css_class("flat")
             self._t3_action_btn.connect("clicked", self._on_t3_action)
-            self._t3_status_row.add_suffix(self._t3_action_btn)
+            self._t3_status_row = self._status_action_row(
+                "T3 Code", "Checking…", self._t3_badge, [self._t3_action_btn],
+            )
 
             self._deploy_status = self.fogg.deploy_status(self.cfg, check_changes=False)
-            self._deploy_status_row = Adw.ActionRow(title="Live Environment", subtitle="Checking…")
             self._deploy_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
             self._deploy_badge.add_css_class("fogg-value-pill")
-            self._deploy_status_row.add_suffix(self._deploy_badge)
-
             self._deploy_btn = Gtk.Button(label="Deploy Now", valign=Gtk.Align.CENTER)
-            self._deploy_btn.add_css_class("flat")
             self._deploy_btn.connect("clicked", self._on_deploy_action)
-            self._deploy_status_row.add_suffix(self._deploy_btn)
-
             self._rollback_btn = Gtk.Button(label="Roll Back", valign=Gtk.Align.CENTER)
             self._rollback_btn.add_css_class("flat")
             self._rollback_btn.connect("clicked", self._on_rollback_action)
-            self._deploy_status_row.add_suffix(self._rollback_btn)
+            self._deploy_status_row = self._status_action_row(
+                "Live Environment", "Checking…", self._deploy_badge, [self._deploy_btn, self._rollback_btn],
+            )
 
             exp_evolve = self._expander_row("Self-Upgrade Options", "Auto-promote, fallback terminal, thread mode, and overrides")
             self._auto_promote_switch = self._switch_row(
@@ -1550,7 +1802,7 @@ def run_app(argv: list[str]) -> int:
             )
             exp_evolve.add_row(self._auto_promote_switch)
             self._deploy_paths_row = Adw.ActionRow(
-                title="Dev Repo & Live Worktree",
+                title="Dev Repo &amp; Live Worktree",
                 subtitle=GLib.markup_escape_text(f"Dev: {si['repo']}  ·  Live: {si['live_dir']}"),
             )
             exp_evolve.add_row(self._deploy_paths_row)
@@ -1605,7 +1857,6 @@ def run_app(argv: list[str]) -> int:
                 return
             for rule in rules:
                 row = Adw.ActionRow(title=GLib.markup_escape_text(rule))
-                row.set_title_lines(3)
                 rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove preference")
                 rm.add_css_class("flat")
                 rm.connect("clicked", lambda _b, r_txt=rule: self._on_remove_learned_rule(r_txt))
@@ -1614,12 +1865,12 @@ def run_app(argv: list[str]) -> int:
                 self._learned_rule_rows.append(row)
 
         def _on_add_learned_rule(self) -> None:
-            text = self._learned_add_row.get_text().strip()
+            text = self._learned_add_row._entry.get_text().strip()
             if not text:
                 return
             try:
                 self.fogg.learned_apply(self.cfg, "add", text)
-                self._learned_add_row.set_text("")
+                self._learned_add_row._entry.set_text("")
                 self._rebuild_learned_rules_rows()
                 self._flash_saved("Saved · learned.md")
             except Exception as e:
@@ -1646,8 +1897,8 @@ def run_app(argv: list[str]) -> int:
             self._t3_status = st or {}
             fmt = format_t3_status_summary(self._t3_status)
             if hasattr(self, "_t3_status_row"):
-                self._t3_status_row.set_title(GLib.markup_escape_text(fmt["title"]))
-                self._t3_status_row.set_subtitle(GLib.markup_escape_text(fmt["subtitle"]))
+                self._t3_status_row._title_lbl.set_text(fmt["title"])
+                self._t3_status_row._sub_lbl.set_text(fmt["subtitle"])
                 self._t3_badge.set_text(fmt["badge"])
                 self._t3_action_btn.set_label(fmt["action_label"])
             if hasattr(self, "_t3_fallback_row"):
@@ -1670,7 +1921,7 @@ def run_app(argv: list[str]) -> int:
             self._deploy_status = ds or {}
             fmt = format_deploy_status_summary(self._deploy_status)
             if hasattr(self, "_deploy_status_row"):
-                self._deploy_status_row.set_subtitle(GLib.markup_escape_text(fmt["subtitle"]))
+                self._deploy_status_row._sub_lbl.set_text(fmt["subtitle"])
                 self._deploy_badge.set_text(fmt["badge"])
                 self._deploy_btn.set_label(fmt["deploy_label"])
                 self._deploy_btn.set_sensitive(bool(fmt["deploy_sensitive"]))
@@ -1747,14 +1998,14 @@ def run_app(argv: list[str]) -> int:
             if hasattr(self, "_voice_status_row"):
                 if voice_ready:
                     self._voice_status_row.set_subtitle(
-                        f"Ready · {voice_info.get('backend') or 'kokoro'} · {voice_info.get('speaker', '')}"
+                        GLib.markup_escape_text(f"Ready · {voice_info.get('backend') or 'kokoro'} · {voice_info.get('speaker', '')}")
                     )
                 elif voice_info:
-                    self._voice_status_row.set_subtitle(f"Status: {voice_info.get('status', 'starting')}")
+                    self._voice_status_row.set_subtitle(GLib.markup_escape_text(f"Status: {voice_info.get('status', 'starting')}"))
                 else:
                     self._voice_status_row.set_subtitle("Stopped")
             if hasattr(self, "_stt_status_row"):
-                self._stt_status_row.set_subtitle(f"Running · {stt_ep[0]}" if stt_ready else "Stopped")
+                self._stt_status_row.set_subtitle(GLib.markup_escape_text(f"Running · {stt_ep[0]}") if stt_ready else "Stopped")
             if hasattr(self, "_wake_status_row"):
                 self._wake_status_row.set_subtitle("Active" if wake_active else "Stopped")
             if hasattr(self, "_overlay_status_row"):
