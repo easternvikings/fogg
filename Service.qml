@@ -26,8 +26,11 @@ Item {
   property bool statusLoaded: false
   property bool busy: false
   property bool wakeActive: false
+  property string wakeWord: "fogg"
   property bool voiceEnabled: true
   property bool voiceActive: false
+  property real voiceSpeed: 1.25
+  property string voiceName: ""
   property bool subtitlesEnabled: true
   property bool subtitlesActive: false
   property bool duckEnabled: true
@@ -35,6 +38,8 @@ Item {
   property bool onboardingCompleted: true
   property bool hasLastReply: false
   property string lastReply: ""
+  property var recentReplies: []
+  property string openBugId: ""
   property string modelLabel: ""
   property string activePress: "deactivate"
   property string doubleTapAction: "mute_voice"
@@ -88,8 +93,24 @@ Item {
     runAction(["audio", "duck", next ? "on" : "off"])
   }
 
+  function setVoiceSpeed(speed) {
+    var num = Number(speed)
+    if (!isFinite(num) || num < 0.5 || num > 2.5) return
+    root.voiceSpeed = num
+    runAction(["config", "set", "voice.speed", String(num)])
+  }
+
+  function testVoice() {
+    Quickshell.execDetached([root.foggBin, "voice", "test"])
+  }
+
   function copyLastReply() {
     Quickshell.execDetached([root.foggBin, "copy"])
+  }
+
+  function copyReply(oneBasedIndex) {
+    var idx = Math.max(1, Math.min(10, parseInt(String(oneBasedIndex || 1), 10) || 1))
+    Quickshell.execDetached([root.foggBin, "copy", String(idx), "--quiet"])
   }
 
   function openSettings(page) {
@@ -104,7 +125,13 @@ Item {
   }
 
   function openBugReport() {
-    sparkOverlay.openBugReport()
+    if (root.bugId !== "") {
+      sparkOverlay.openBugReport()
+    } else if (root.openBugId !== "") {
+      Quickshell.execDetached([root.foggBin, "bug", "open", "--bug", root.openBugId])
+    } else {
+      Quickshell.execDetached([root.foggBin, "bug", "open"])
+    }
   }
 
   Overlay.SparkOverlay {
@@ -134,16 +161,31 @@ Item {
       try {
         const data = JSON.parse(raw)
         root.wakeActive = Boolean(data.wake_active)
+        root.wakeWord = String(data.wake_word || "fogg").slice(0, 32)
         root.voiceEnabled = Boolean(data.voice_enabled)
         root.voiceActive = Boolean(data.voice_active)
+        const parsedSpeed = Number(data.voice_speed)
+        if (isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.5)
+          root.voiceSpeed = parsedSpeed
+        root.voiceName = String(data.voice_name || "").slice(0, 64)
         root.subtitlesEnabled = Boolean(data.subtitles_enabled)
         root.subtitlesActive = Boolean(data.subtitles_active)
         root.duckEnabled = Boolean(data.duck_enabled)
         root.overlayLive = Boolean(data.overlay_live)
         root.onboardingCompleted = Boolean(data.onboarding_completed)
         root.hasLastReply = Boolean(data.has_last_reply)
-        root.lastReply = String(data.last_reply || "")
-        root.modelLabel = String(data.model_label || "")
+        root.lastReply = String(data.last_reply || "").slice(0, 160)
+        const rawReplies = Array.isArray(data.recent_replies) ? data.recent_replies : []
+        const bounded = []
+        for (var i = 0; i < rawReplies.length && bounded.length < 3; i++) {
+          const item = String(rawReplies[i] || "").trim().slice(0, 160)
+          if (item.length > 0) bounded.push(item)
+        }
+        if (bounded.length === 0 && root.lastReply !== "")
+          bounded.push(root.lastReply)
+        root.recentReplies = bounded
+        root.openBugId = String(data.open_bug_id || "").slice(0, 64)
+        root.modelLabel = String(data.model_label || "").slice(0, 80)
         root.activePress = String(data.active_press || "deactivate")
         root.doubleTapAction = String(data.double_tap_action || "mute_voice")
         root.statusLoaded = true

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "suns.fogg",
-  "name": "fogg",
+  "name": "Fogg",
   "version": "1.0.0",
   "author": "Teodoras Grigaliūnas",
   "license": "MIT",
@@ -17,7 +17,7 @@
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "fogg",
+    "displayName": "Fogg",
     "description": "Voice layer status and quick controls",
     "category": "Productivity",
     "defaultSection": "right",
