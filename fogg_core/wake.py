@@ -5,7 +5,7 @@
 # server then writes down the first moment of it, and only speech that begins
 # with the wake word goes any further. Everything else is dropped unsaved.
 
-WAKE_UNIT = "fogg-listen.service"
+WAKE_UNIT = f"{_UNIT_PREFIX}listen.service"
 RATE = 16000
 FRAME = 480             # samples: 30 ms
 FRAME_S = FRAME / RATE
@@ -2318,6 +2318,10 @@ def cmd_check(cfg):
         line(bool(shutil.which("grim")),
              f"screen vision (grim, {vs['provider']}/{vs['model'] or 'default'}, scope {vs['default_scope']})",
              "Install grim for Hyprland screen capture")
+    if IS_DEV_SANDBOX:
+        line(True, f"environment (dev sandbox · code {HERE} · config {CONFIG_DIR} · runtime {RUN})")
+    else:
+        line(True, f"environment (prod · code {HERE} · config {CONFIG_DIR})")
     if self_improve_enabled(cfg):
         si = self_improve_settings(cfg)
         t3s = t3_code_status(cfg)
@@ -2330,12 +2334,6 @@ def cmd_check(cfg):
         else:
             line(False, f"self-improve dev mode (repo {si['repo']})",
                  f"Install T3 Code ({t3s['install_hint']}) or a terminal (foot/kitty/alacritty) for fallback")
-        ds = deploy_status(cfg, check_changes=False)
-        if ds["isolated"]:
-            ap = "auto-promote on" if ds["auto_promote"] else "auto-promote off"
-            line(True, f"live worktree ({ds['live_dir']} @ {ds['live_short']}, {ap})")
-        else:
-            line(True, f"live environment (direct from {HERE} · run `fogg deploy init` to isolate)")
     for name, route in routes.items():
         if "run" in route:
             cmd = os.path.expanduser(route["run"][0])

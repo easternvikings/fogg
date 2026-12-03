@@ -3,22 +3,66 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-RUN = os.path.expanduser(os.environ.get("FOGG_RUNTIME_DIR") or os.path.join(RUNTIME, "fogg"))
-CONFIG_DIR = os.path.expanduser(
-    os.environ.get("FOGG_CONFIG_DIR")
-    or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "fogg")
-)
-STATE_DIR = os.path.expanduser(
-    os.environ.get("FOGG_STATE_DIR")
-    or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "fogg")
-)
+PROD_INSTALL_DIR = os.path.realpath(os.path.expanduser(os.environ.get("FOGG_PROD_DIR") or "/usr/lib/fogg"))
+
+
+def resolve_runtime_paths(here=None, *, prod_dir=None, env=None):
+    """Resolve runtime environment ('prod' | 'dev') and sandboxed paths.
+
+    When Fogg is installed as a system package at `prod_dir` (/usr/lib/fogg),
+    running from any other checkout (such as ~/Work/fogg or a git worktree)
+    automatically isolates runtime/config/state dirs and systemd unit names
+    into the `fogg-dev` profile unless FOGG_ENV=prod is explicitly set.
+    """
+    environ = os.environ if env is None else env
+    cur = os.path.realpath(here or HERE)
+    pdir = os.path.realpath(os.path.expanduser(prod_dir or environ.get("FOGG_PROD_DIR") or "/usr/lib/fogg"))
+    override = str(environ.get("FOGG_ENV") or "").strip().lower()
+    if override in ("dev", "development", "sandbox"):
+        env_name, is_dev = "dev", True
+    elif override in ("prod", "production", "live"):
+        env_name, is_dev = "prod", False
+    elif cur != pdir and os.path.isfile(os.path.join(pdir, "fogg")):
+        env_name, is_dev = "dev", True
+    else:
+        env_name, is_dev = "prod", False
+
+    profile = "fogg-dev" if is_dev else "fogg"
+    unit_prefix = "fogg-dev-" if is_dev else "fogg-"
+    runtime_base = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    xdg_config = environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    xdg_state = environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    run_dir = os.path.expanduser(environ.get("FOGG_RUNTIME_DIR") or os.path.join(runtime_base, profile))
+    cfg_dir = os.path.expanduser(environ.get("FOGG_CONFIG_DIR") or os.path.join(xdg_config, profile))
+    state_dir = os.path.expanduser(environ.get("FOGG_STATE_DIR") or os.path.join(xdg_state, profile))
+    return {
+        "env": env_name,
+        "is_dev": is_dev,
+        "profile": profile,
+        "unit_prefix": unit_prefix,
+        "prod_dir": pdir,
+        "install_dir": cur,
+        "runtime_base": runtime_base,
+        "run_dir": run_dir,
+        "config_dir": cfg_dir,
+        "state_dir": state_dir,
+    }
+
+
+_RUNTIME_PATHS = resolve_runtime_paths()
+RUNTIME_ENV = _RUNTIME_PATHS["env"]
+IS_DEV_SANDBOX = _RUNTIME_PATHS["is_dev"]
+_UNIT_PREFIX = _RUNTIME_PATHS["unit_prefix"]
+RUNTIME = _RUNTIME_PATHS["runtime_base"]
+RUN = _RUNTIME_PATHS["run_dir"]
+CONFIG_DIR = _RUNTIME_PATHS["config_dir"]
+STATE_DIR = _RUNTIME_PATHS["state_dir"]
 HEARD = os.path.join(RUN, "heard.txt")
 SOCK = os.path.join(RUN, "overlay.sock")
 LOG = os.path.join(STATE_DIR, "log.jsonl")
 VOXTYPE_STATE = os.path.join(RUNTIME, "voxtype", "state")
-UNIT = "fogg-overlay.service"
-TRAY_UNIT = "fogg-tray.service"
+UNIT = f"{_UNIT_PREFIX}overlay.service"
+TRAY_UNIT = f"{_UNIT_PREFIX}tray.service"
 
 
 class Problem(Exception):
@@ -145,7 +189,7 @@ SETTING_RULES = {
     ("watch", "poll_s"): ("float", 0.25, 30.0, 2),
     ("watch", "max_hours"): ("float", 0.1, 72.0, 1),
     ("self_improve", "context_turns"): ("int", 0, 20, None),
-    ("self_improve", "auto_promote"): ("bool", None, None, None),
+    ("self_improve", "worktree"): ("bool", None, None, None),
 }
 
 
@@ -543,7 +587,7 @@ def routes_of(cfg):
         name = r.get("name")
         if not name:
             continue
-        if r.get("action") in ("evolve", "learn", "deploy") and not evolve_on:
+        if r.get("action") in ("evolve", "learn") and not evolve_on:
             continue
         if r.get("enabled", True):
             out[name] = r
@@ -2557,13 +2601,6 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             if not dry:
                 learned_apply(cfg, op, rule)
             result.update(kind="answer", label=reply, answer=reply, learned={"op": op, "rule": rule})
-    elif action == "deploy":
-        if not self_improve_enabled(cfg):
-            raise Problem("Self-improvement mode is disabled")
-        op = (values.get("op") or "status").strip().lower()
-        msg = val("message")
-        res = deploy_run(cfg, op=op, message=msg, dry=dry)
-        result.update(res, deploy={"op": op, "message": msg})
     elif action == "launch":
         app = find_app(desktop_apps(), values.get("name", ""))
         if not app:

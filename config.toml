@@ -153,9 +153,7 @@ timeout_s = 4.0
 # Dev-only self-improvement (`fogg evolve on|off`). Keep false in production.
 enabled = false
 repo = ""
-live_dir = "~/.local/share/fogg/live"
-live_branch = "live"
-auto_promote = true
+worktree = true             # start T3 Code threads in isolated git worktrees
 # t3_command = ["t3"]
 thread_mode = "persistent"
 thread_title = "Fogg · Self-Evolution"

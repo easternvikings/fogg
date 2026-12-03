@@ -11,22 +11,21 @@
 # fogg-overlay.service / fogg-tray.service units are not enabled unless you pass --standalone.
 #
 # Options:
-#   --live                  isolate live fogg in a ~/.local/share/fogg/live git worktree
 #   --standalone            also install & enable fogg-overlay.service and fogg-tray.service
 #
+# On Arch / Omarchy, prefer `bin/install` to install Fogg as an immutable system package
+# under /usr/lib/fogg (keeping dev checkouts auto-sandboxed).
 # It does not touch your Hyprland keybindings or Omarchy shell config. See README.md.
 
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 
-LIVE=0
 STANDALONE=0
 for arg in "$@"; do
   case "$arg" in
-    --live) LIVE=1 ;;
     --standalone) STANDALONE=1 ;;
     -h|--help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -128,11 +127,6 @@ EOF
   sleep 0.3
 else
   echo "Omarchy plugin suns.fogg is active — omarchy-shell hosts the spark overlay and bar widget."
-fi
-
-if (( LIVE )); then
-  "$here/fogg" deploy init --source "$here" --skip-tests
-  here=$(dirname "$(readlink -f ~/.local/bin/fogg)")
 fi
 
 echo

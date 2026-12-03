@@ -1088,11 +1088,22 @@ def _split_setting_key(spec):
 
 
 def cmd_config(cfg, argv):
-    """fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | reset"""
+    """fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset"""
     import json
     what = argv[0] if argv else "path"
     if what == "path":
         print(user_config_path(create=False))
+        return 0
+    if what == "sync":
+        dst = user_config_path(create=True)
+        src = os.path.join(HERE, "config.toml")
+        changes = sync_config_defaults(src, dst)
+        if not IS_DEV_SANDBOX:
+            _cleanup_legacy_browser_bridge()
+        if changes:
+            print(f"Synced {dst}: {', '.join(changes)}")
+        else:
+            print(f"Config is up to date: {dst}")
         return 0
     if what == "reset":
         info = reset_config()
@@ -1127,7 +1138,7 @@ def cmd_config(cfg, argv):
         applied = apply_setting(section, key, val)
         print(f"{section}.{key} = {_toml_format_value(applied)}")
         return 0
-    print("Usage: fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | reset", file=sys.stderr)
+    print("Usage: fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset", file=sys.stderr)
     return 1
 
 
@@ -1275,11 +1286,15 @@ def _bug_git_commit():
     try:
         r = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"],
                            capture_output=True, text=True, timeout=2)
-        if r.returncode == 0:
+        if r.returncode == 0 and (r.stdout or "").strip():
             return (r.stdout or "").strip()
     except Exception:
         pass
-    return ""
+    try:
+        with open(os.path.join(HERE, "VERSION"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 def _bug_recent_logs(limit=5):
@@ -1915,6 +1930,10 @@ def status_snapshot(cfg):
         "open_bug_id": open_bug_id,
         "active_press": ks["active_press"],
         "double_tap_action": ks["double_tap_action"],
+        "env": RUNTIME_ENV,
+        "is_dev_sandbox": IS_DEV_SANDBOX,
+        "install_dir": HERE,
+        "config_dir": CONFIG_DIR,
     }
 
 
@@ -1925,9 +1944,11 @@ def cmd_status(cfg, argv):
     if "--json" in argv:
         print(json.dumps(snap))
         return 0
-    print(f"overlay:   {'live' if snap['overlay_live'] else 'off'}")
-    print(f"wake word: {'on' if snap['wake_active'] else 'off'}")
-    print(f"voice:     {'on' if snap['voice_enabled'] else 'off'} (service {'active' if snap['voice_active'] else 'inactive'})")
+    env_label = f"dev sandbox ({snap['install_dir']} · config {snap['config_dir']})" if snap["is_dev_sandbox"] else f"prod ({snap['install_dir']})"
+    print(f"environment: {env_label}")
+    print(f"overlay:     {'live' if snap['overlay_live'] else 'off'}")
+    print(f"wake word:   {'on' if snap['wake_active'] else 'off'}")
+    print(f"voice:       {'on' if snap['voice_enabled'] else 'off'} (service {'active' if snap['voice_active'] else 'inactive'})")
     print(f"subtitles:   {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
     print(f"model:       {snap['model_label']}")
@@ -1990,7 +2011,6 @@ def main(argv):
         "keys": cmd_keys,
         "subtitles": cmd_subtitles,
         "evolve": cmd_evolve,
-        "deploy": cmd_deploy,
         "logs": cmd_logs,
         "vision": cmd_vision,
         "clipboard": cmd_clipboard,

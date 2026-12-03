@@ -1,0 +1,186 @@
+#!/bin/bash
+# Verify, build, and install Fogg as an immutable Arch package (/usr/lib/fogg + /usr/bin/fogg).
+#
+# Run this explicitly when you want to promote changes from your dev repo into
+# production. Coding agents develop in git worktrees with an auto-sandboxed
+# dev runtime and cannot modify /usr/lib/fogg without sudo.
+#
+# Options:
+#   --build-only          verify & build the Arch package without installing
+#   --skip-tests          skip offline unit tests (syntax check still runs)
+#   --no-restart          install package without restarting active user services
+#   --pkg-out DIR         copy the built .pkg.tar.* archive into DIR
+#   --sudo-pass-file FILE read sudo password from FILE via `sudo -S -p ''`
+
+set -euo pipefail
+
+REPO_ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
+BUILD_ONLY=0
+SKIP_TESTS=0
+NO_RESTART=0
+PKG_OUT=""
+SUDO_PASS_FILE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --build-only) BUILD_ONLY=1; shift ;;
+    --skip-tests) SKIP_TESTS=1; shift ;;
+    --no-restart) NO_RESTART=1; shift ;;
+    --pkg-out) PKG_OUT="${2:-}"; shift 2 ;;
+    --sudo-pass-file) SUDO_PASS_FILE="${2:-}"; shift 2 ;;
+    -h|--help)
+      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+run_sudo() {
+  if [[ -n "$SUDO_PASS_FILE" ]]; then
+    sudo -S -p '' "$@" < "$SUDO_PASS_FILE"
+  else
+    sudo "$@"
+  fi
+}
+
+echo "==> Checking Python syntax"
+python3 -m py_compile \
+  "$REPO_ROOT/fogg" \
+  "$REPO_ROOT/providers.py" \
+  "$REPO_ROOT"/fogg_core/*.py \
+  "$REPO_ROOT"/ui/*.py \
+  "$REPO_ROOT"/voice/*.py
+
+if command -v omarchy >/dev/null 2>&1; then
+  echo "==> Validating Omarchy plugin manifest"
+  omarchy plugin validate "$REPO_ROOT"
+fi
+
+if (( ! SKIP_TESTS )); then
+  echo "==> Running offline unit tests"
+  (cd "$REPO_ROOT" && python3 -m unittest discover -s tests)
+fi
+
+TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/fogg-pkgbuild.XXXXXX")"
+trap 'rm -rf "$TMP_BUILD"' EXIT
+
+cp "$REPO_ROOT/pkgbuild/PKGBUILD" "$TMP_BUILD/PKGBUILD"
+
+echo "==> Building Arch package"
+(
+  cd "$TMP_BUILD"
+  FOGG_SRC_DIR="$REPO_ROOT" PKGDEST="$TMP_BUILD" BUILDDIR="$TMP_BUILD/build" \
+    makepkg -fc --noconfirm
+)
+
+PKG_FILE="$(find "$TMP_BUILD" -maxdepth 1 -type f -name 'fogg-*.pkg.tar.*' ! -name '*.sig' | head -n 1)"
+if [[ -z "$PKG_FILE" || ! -f "$PKG_FILE" ]]; then
+  echo "ERROR: Built package not found in $TMP_BUILD" >&2
+  exit 1
+fi
+
+if [[ -n "$PKG_OUT" ]]; then
+  mkdir -p "$PKG_OUT"
+  cp "$PKG_FILE" "$PKG_OUT/"
+  echo "==> Saved package: $PKG_OUT/$(basename "$PKG_FILE")"
+fi
+
+if (( BUILD_ONLY )); then
+  echo "==> Build-only complete: $(basename "$PKG_FILE")"
+  exit 0
+fi
+
+echo "==> Installing $(basename "$PKG_FILE") via pacman"
+run_sudo pacman -U --noconfirm "$PKG_FILE"
+
+if command -v omarchy >/dev/null 2>&1; then
+  omarchy plugin validate /usr/lib/fogg
+fi
+
+echo "==> Syncing user config & desktop integration"
+/usr/bin/fogg config sync || true
+
+# Clean stale ~/.local/bin/fogg symlink if it points to a dev checkout or old live worktree
+if [[ -L "$HOME/.local/bin/fogg" ]]; then
+  link_target="$(readlink -f "$HOME/.local/bin/fogg" || true)"
+  if [[ -z "$link_target" || "$link_target" == "$HOME/.local/share/fogg/live/"* || "$link_target" == "$REPO_ROOT/"* ]]; then
+    rm -f "$HOME/.local/bin/fogg"
+  fi
+fi
+
+# Clean redundant user desktop/icon files pointing to old live worktree (now provided in /usr/share)
+for dfile in "$HOME/.local/share/applications/fogg-settings.desktop" "$HOME/.local/share/applications/fogg-setup.desktop"; do
+  if [[ -f "$dfile" ]] && grep -qE "(\.local/share/fogg/live|$REPO_ROOT)" "$dfile"; then
+    rm -f "$dfile"
+  fi
+done
+for icon in "$HOME"/.local/share/icons/hicolor/scalable/apps/fogg*-symbolic.svg; do
+  [[ -L "$icon" ]] || continue
+  itarget="$(readlink -f "$icon" || true)"
+  if [[ -z "$itarget" || "$itarget" == "$HOME/.local/share/fogg/live/"* || "$itarget" == "$REPO_ROOT/"* ]]; then
+    rm -f "$icon"
+  fi
+done
+
+# Point enabled Omarchy shell plugin symlink to immutable /usr/lib/fogg
+PLUGIN_LINK="$HOME/.config/omarchy/plugins/suns.fogg"
+if [[ -L "$PLUGIN_LINK" ]]; then
+  ln -sfn /usr/lib/fogg "$PLUGIN_LINK"
+fi
+
+# Sync PipeWire AEC config if user already uses it
+PW_DST="$HOME/.config/pipewire/pipewire.conf.d/99-fogg-echo-cancel.conf"
+PW_SRC="/usr/lib/fogg/pipewire/99-fogg-echo-cancel.conf"
+if [[ -f "$PW_DST" && -f "$PW_SRC" ]] && ! cmp -s "$PW_SRC" "$PW_DST"; then
+  cp "$PW_SRC" "$PW_DST"
+fi
+
+# Repoint any user systemd unit overrides away from old live worktree / dev checkout to /usr/lib/fogg
+UNITS_CHANGED=0
+for u in fogg-overlay.service fogg-tray.service fogg-listen.service fogg-voice.service; do
+  ufile="$HOME/.config/systemd/user/$u"
+  [[ -f "$ufile" ]] || continue
+  if grep -qE "(\.local/share/fogg/live|$REPO_ROOT)" "$ufile"; then
+    python3 - "$ufile" "$REPO_ROOT" <<'PY'
+import os, re, sys
+ufile, repo = sys.argv[1], os.path.realpath(sys.argv[2])
+with open(ufile, "r", encoding="utf-8") as f:
+    text = f.read()
+new_text = text
+for old in (os.path.expanduser("~/.local/share/fogg/live"), repo):
+    if old and old in new_text:
+        new_text = new_text.replace(old, "/usr/lib/fogg")
+new_text = re.sub(r"(ExecStart=)(?:[^\s]+)(/fogg(?:\s|$))", r"\1/usr/lib/fogg\2", new_text)
+new_text = re.sub(r"(ExecStart=[^\n]*?\s)(?:[^\s]+)(/voice/server\.py(?:\s|$))", r"\1/usr/lib/fogg\2", new_text)
+if new_text != text:
+    with open(ufile, "w", encoding="utf-8") as f:
+        f.write(new_text)
+PY
+    UNITS_CHANGED=1
+  fi
+done
+
+if (( UNITS_CHANGED )); then
+  systemctl --user daemon-reload
+fi
+
+if (( ! NO_RESTART )); then
+  for u in fogg-listen.service fogg-voice.service fogg-overlay.service fogg-tray.service; do
+    if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+      echo "==> Restarting $u"
+      systemctl --user restart "$u"
+    fi
+  done
+  if [[ -e "$PLUGIN_LINK" ]] && command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  fi
+fi
+
+echo
+/usr/bin/fogg check || true
+echo
+echo "Installed Fogg $(cat /usr/lib/fogg/VERSION) to /usr/lib/fogg."

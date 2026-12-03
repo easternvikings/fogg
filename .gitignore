@@ -2,3 +2,7 @@ __pycache__/
 *.py[cod]
 *.bak
 .pytest_cache/
+pkgbuild/src/
+pkgbuild/pkg/
+pkgbuild/*.pkg.tar.*
+pkgbuild/*.log

@@ -1562,7 +1562,7 @@ def cmd_speak(cfg, argv):
 # when configured, or the wake listener's own server) straight to the spark overlay.
 # Wake-word listening (`cmd_listen`) uses the same `"partial"` overlay state.
 
-STT_UNIT = "fogg-stt.service"
+STT_UNIT = f"{_UNIT_PREFIX}stt.service"
 
 
 def subtitles_state_path():

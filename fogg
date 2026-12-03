@@ -40,6 +40,8 @@
                         spoken countdown timers with voice announcements
     fogg harness status|reset|run|log
                         general voice agent harness with full system tools
+    fogg task list|cancel [ID|NAME|all]|mode [background|abort|toggle|status]
+                        inspect or control running background tasks and interrupt mode
     fogg overlay        run the on-screen spark (the systemd unit runs this)
     fogg tray [run|start|stop|restart|status]
                         run or manage the persistent top-bar system tray icon
@@ -48,8 +50,8 @@
                         run the first-run onboarding setup wizard
     fogg vocab [list|add|remove|replace|unreplace|test]
                         manage custom vocabulary for names and app names
-    fogg config path|get SECTION.KEY|set SECTION.KEY VALUE
-                        read or update a setting in ~/.config/fogg/config.toml
+    fogg config path|get SECTION.KEY|set SECTION.KEY VALUE|sync|reset
+                        read, update, sync defaults, or reset ~/.config/fogg/config.toml
     fogg model [status|list|use PROVIDER [MODEL]|key status|set|clear|test]
                         manage active LLM provider, model, and per-provider API keys
     fogg wake on|off    listen for the word "Fogg", so no key is needed; or stop
@@ -65,8 +67,6 @@
                         stream live subtitles above the spark while you speak
     fogg evolve on|off|status|now|rules|forget|clear|thread|reset|log
                         dev-only self-improvement mode backed by T3 Code & learned rules
-    fogg deploy [promote|init|status|rollback|auto|log]
-                        manage isolated live git worktree, gated promote, and rollback
     fogg announce [--quiet] TEXT...
                         speak/show an asynchronous update once Fogg is idle
     fogg audio music|aec|pause|resume|restore|status|verify [ARGS...]

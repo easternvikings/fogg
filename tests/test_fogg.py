@@ -34,10 +34,21 @@ def load_fogg_module():
     # Sandbox all desktop/user paths at import time so no test can accidentally
     # emit popups to the live overlay socket or write to ~/.local/state/fogg/log.jsonl.
     sandbox_runtime = os.path.join(_TEST_SANDBOX.name, "runtime")
+    mod.RUNTIME_ENV = "prod"
+    mod.IS_DEV_SANDBOX = False
+    mod._UNIT_PREFIX = "fogg-"
+    mod.UNIT = "fogg-overlay.service"
+    mod.TRAY_UNIT = "fogg-tray.service"
+    mod.WAKE_UNIT = "fogg-listen.service"
+    mod.VOICE_UNIT = "fogg-voice.service"
+    mod.STT_UNIT = "fogg-stt.service"
     mod.RUNTIME = sandbox_runtime
     mod.RUN = os.path.join(sandbox_runtime, "fogg")
     mod.CONFIG_DIR = os.path.join(_TEST_SANDBOX.name, "config")
     mod.STATE_DIR = os.path.join(_TEST_SANDBOX.name, "state")
+    os.makedirs(mod.RUN, exist_ok=True)
+    os.makedirs(mod.CONFIG_DIR, exist_ok=True)
+    os.makedirs(mod.STATE_DIR, exist_ok=True)
     mod.HEARD = os.path.join(mod.RUN, "heard.txt")
     mod.SOCK = os.path.join(mod.RUN, "overlay.sock")
     mod.LOG = os.path.join(mod.STATE_DIR, "log.jsonl")
@@ -9123,30 +9134,6 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         ):
             self.assertIn(token, svc_qml, f"Missing expected service helper in Service.qml: {token}")
 
-        # Deploy detects Omarchy plugin asset/QML changes and rescans omarchy-shell cleanly.
-        plan = fogg._affected_services(["BarWidget.qml"])
-        self.assertTrue(plan["omarchy_plugin"])
-        plan_svg = fogg._affected_services(["assets/icons/fogg-symbolic.svg"])
-        self.assertTrue(plan_svg["omarchy_plugin"])
-        plan_py = fogg._affected_services(["fogg_core/core.py"])
-        self.assertFalse(plan_py["omarchy_plugin"])
-        with tempfile.TemporaryDirectory() as tmp_cfg:
-            os.makedirs(os.path.join(tmp_cfg, "omarchy", "plugins", "suns.fogg"))
-            fake_run = mock.MagicMock(return_value=mock.MagicMock(returncode=0))
-            with mock.patch("shutil.which", return_value="/usr/bin/omarchy-shell"), \
-                 mock.patch("subprocess.run", fake_run), \
-                 mock.patch.object(fogg, "_svc_active", return_value=False):
-                restarted, _ = fogg._restart_affected_services(
-                    ["assets/icons/fogg-symbolic.svg"], HERE, config_home=tmp_cfg, restart_services=True,
-                )
-            self.assertIn("omarchy-shell:suns.fogg", restarted)
-            fake_run.assert_called_once_with(
-                ["omarchy-shell", "shell", "rescanPlugins"],
-                stdout=mock.ANY,
-                stderr=mock.ANY,
-                timeout=4,
-            )
-
     def test_t3_code_status_omits_sudo_pacman_fallback(self):
         cfg = {"self_improve": {"enabled": False, "repo": HERE}}
         with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/pacman" if c == "pacman" else None):
@@ -9160,182 +9147,163 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         self.assertNotIn("os.replace(tmp, p)", script)
         self.assertNotIn("omarchy.tray", script)
 
-    def test_deploy_worktree_init_promote_rollback_lifecycle(self):
+    def test_dev_auto_sandbox_and_prod_package_isolation(self):
         import subprocess
-        import tomllib
-        with tempfile.TemporaryDirectory(prefix="fogg-deploy-test-") as td:
-            repo = os.path.join(td, "dev-repo")
-            live_dir = os.path.join(td, "live-wt")
-            bin_dir = os.path.join(td, "bin")
-            cfg_home = os.path.join(td, "config")
-            dat_home = os.path.join(td, "share")
-            user_cfg = os.path.join(cfg_home, "fogg", "config.toml")
-            os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
-            os.makedirs(os.path.join(repo, "voice"), exist_ok=True)
-            os.makedirs(os.path.join(cfg_home, "systemd", "user"), exist_ok=True)
-            os.makedirs(os.path.join(cfg_home, "chromium", "NativeMessagingHosts"), exist_ok=True)
-            os.makedirs(os.path.dirname(user_cfg), exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="fogg-env-test-") as td:
+            prod_dir = os.path.join(td, "usr-lib-fogg")
+            dev_dir = os.path.join(td, "dev-checkout")
+            os.makedirs(prod_dir)
+            os.makedirs(dev_dir)
+            with open(os.path.join(prod_dir, "fogg"), "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env python3\n")
+            base_env = {
+                "XDG_RUNTIME_DIR": os.path.join(td, "run"),
+                "XDG_CONFIG_HOME": os.path.join(td, "cfg"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+            }
 
-            # Seed a minimal repo with a passing smoke test
-            with open(os.path.join(repo, "fogg"), "w", encoding="utf-8") as f:
-                f.write("#!/usr/bin/env python3\nVERSION = 'v1'\n")
-            with open(os.path.join(repo, "voice", "server.py"), "w", encoding="utf-8") as f:
-                f.write("VOICE_VER = 1\n")
-            with open(os.path.join(repo, "config.toml"), "w", encoding="utf-8") as f:
-                f.write("[voice]\nenabled = true\nspeed = 1.0\n\n[self_improve]\nenabled = false\nauto_promote = true\n")
-            with open(os.path.join(repo, "tests", "test_smoke.py"), "w", encoding="utf-8") as f:
-                f.write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n")
-            with open(user_cfg, "w", encoding="utf-8") as f:
-                f.write("[voice]\nenabled = false\nspeed = 1.4\n\n[self_improve]\nenabled = true\n")
+            # Running from installed prod_dir uses prod paths and unit prefix.
+            p_prod = fogg.resolve_runtime_paths(prod_dir, prod_dir=prod_dir, env=base_env)
+            self.assertEqual(p_prod["env"], "prod")
+            self.assertFalse(p_prod["is_dev"])
+            self.assertEqual(p_prod["unit_prefix"], "fogg-")
+            self.assertTrue(p_prod["config_dir"].endswith("/fogg"))
+            self.assertTrue(p_prod["run_dir"].endswith("/fogg"))
 
-            # Existing systemd unit & legacy chromium bridge pointing to dev repo
-            u_listen = os.path.join(cfg_home, "systemd", "user", "fogg-listen.service")
-            with open(u_listen, "w", encoding="utf-8") as f:
-                f.write(f"[Service]\nExecStart={repo}/fogg listen\n")
-            m_bridge = os.path.join(cfg_home, "chromium", "NativeMessagingHosts", "com.fogg.media_bridge.json")
-            with open(m_bridge, "w", encoding="utf-8") as f:
-                json.dump({"name": "com.fogg.media_bridge", "path": os.path.join(repo, "browser", "fogg-browser-bridge")}, f)
-            c_flags = os.path.join(cfg_home, "chromium-flags.conf")
-            with open(c_flags, "w", encoding="utf-8") as f:
-                f.write(f"--load-extension={os.path.join(repo, 'browser', 'chromium-extension')}\n")
+            # Running from dev_dir while prod_dir is installed auto-sandboxes into fogg-dev.
+            p_dev = fogg.resolve_runtime_paths(dev_dir, prod_dir=prod_dir, env=base_env)
+            self.assertEqual(p_dev["env"], "dev")
+            self.assertTrue(p_dev["is_dev"])
+            self.assertEqual(p_dev["unit_prefix"], "fogg-dev-")
+            self.assertTrue(p_dev["config_dir"].endswith("/fogg-dev"))
+            self.assertTrue(p_dev["state_dir"].endswith("/fogg-dev"))
+            self.assertTrue(p_dev["run_dir"].endswith("/fogg-dev"))
 
-            git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@t",
-                       "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@t"}
-            subprocess.run(["git", "-C", repo, "init", "-b", "master"], check=True, capture_output=True, env=git_env)
-            subprocess.run(["git", "-C", repo, "add", "-A"], check=True, capture_output=True, env=git_env)
-            subprocess.run(["git", "-C", repo, "commit", "-m", "initial"], check=True, capture_output=True, env=git_env)
-            init_head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            # Explicit FOGG_ENV overrides auto-detection in either direction.
+            p_force_prod = fogg.resolve_runtime_paths(dev_dir, prod_dir=prod_dir, env={**base_env, "FOGG_ENV": "prod"})
+            self.assertFalse(p_force_prod["is_dev"])
+            self.assertEqual(p_force_prod["unit_prefix"], "fogg-")
 
-            # Add an uncommitted edit in dev repo (verify deploy_init snapshots it without mutating master)
-            with open(os.path.join(repo, "fogg"), "w", encoding="utf-8") as f:
-                f.write("#!/usr/bin/env python3\nVERSION = 'v1-dirty'\n")
+            missing_prod = os.path.join(td, "not-installed")
+            p_no_pkg = fogg.resolve_runtime_paths(dev_dir, prod_dir=missing_prod, env=base_env)
+            self.assertFalse(p_no_pkg["is_dev"])
+            p_force_dev = fogg.resolve_runtime_paths(dev_dir, prod_dir=missing_prod, env={**base_env, "FOGG_ENV": "dev"})
+            self.assertTrue(p_force_dev["is_dev"])
 
-            cfg = {"self_improve": {"enabled": True, "repo": repo, "live_dir": live_dir, "live_branch": "live", "auto_promote": True}}
-            res_init = fogg.deploy_init(
-                cfg, source=repo, live_dir=live_dir, live_branch="live",
-                restart_services=False, bin_dir=bin_dir, config_home=cfg_home, data_home=dat_home, config_file=user_cfg,
+            # Explicit FOGG_*_DIR overrides still work on top of dev sandbox.
+            custom_cfg = os.path.join(td, "custom-cfg")
+            p_custom = fogg.resolve_runtime_paths(
+                dev_dir, prod_dir=prod_dir, env={**base_env, "FOGG_CONFIG_DIR": custom_cfg},
             )
-            self.assertTrue(res_init["ok"])
-            self.assertTrue(res_init["dirty"])
-            # Master HEAD must remain completely untouched
-            after_head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            self.assertEqual(after_head, init_head)
-            # Live worktree got the snapshot content & runtime pointers migrated
-            with open(os.path.join(live_dir, "fogg"), encoding="utf-8") as f:
-                self.assertIn("v1-dirty", f.read())
-            self.assertEqual(os.path.realpath(os.path.join(bin_dir, "fogg")), os.path.realpath(os.path.join(live_dir, "fogg")))
-            with open(u_listen, encoding="utf-8") as f:
-                self.assertIn(os.path.realpath(live_dir), f.read())
-            # Legacy audio-ducking browser bridge manifest & flag are cleaned up automatically.
-            self.assertFalse(os.path.exists(m_bridge))
-            with open(c_flags, encoding="utf-8") as f:
-                self.assertNotIn("chromium-extension", f.read())
+            self.assertTrue(p_custom["is_dev"])
+            self.assertEqual(p_custom["config_dir"], custom_cfg)
 
-            st1 = fogg.deploy_status(cfg, check_changes=True, bin_dir=bin_dir)
-            self.assertTrue(st1["isolated"])
-            self.assertFalse(st1["has_unpromoted_changes"])
+            # Real subprocess check: ./fogg config path auto-sandboxes to fogg-dev when prod_dir exists.
+            sub_env = {
+                **os.environ,
+                **base_env,
+                "FOGG_PROD_DIR": prod_dir,
+            }
+            for k in ("FOGG_ENV", "FOGG_CONFIG", "FOGG_CONFIG_DIR", "FOGG_STATE_DIR", "FOGG_RUNTIME_DIR"):
+                sub_env.pop(k, None)
+            r = subprocess.run(
+                [os.path.join(HERE, "fogg"), "config", "path"],
+                capture_output=True, text=True, env=sub_env, timeout=15,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), os.path.join(td, "cfg", "fogg-dev", "config.toml"))
 
-            # Introduce a failing unit test in dev -> promote MUST abort and keep live untouched!
-            with open(os.path.join(repo, "fogg"), "w", encoding="utf-8") as f:
-                f.write("#!/usr/bin/env python3\nVERSION = 'v2-broken'\n")
-            with open(os.path.join(repo, "tests", "test_smoke.py"), "w", encoding="utf-8") as f:
-                f.write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.fail('boom')\n")
-            with self.assertRaises(fogg.Problem) as ctx:
-                fogg.deploy_promote(cfg, source=repo, restart_services=False, notify_overlay=False, config_file=user_cfg)
-            self.assertIn("tests", str(ctx.exception))
-            with open(os.path.join(live_dir, "fogg"), encoding="utf-8") as f:
-                self.assertIn("v1-dirty", f.read())
-
-            # Fix test, update voice/server.py, and add a new default key to config.toml -> promote succeeds!
-            with open(os.path.join(repo, "fogg"), "w", encoding="utf-8") as f:
-                f.write("#!/usr/bin/env python3\nVERSION = 'v2-good'\n")
-            with open(os.path.join(repo, "voice", "server.py"), "w", encoding="utf-8") as f:
-                f.write("VOICE_VER = 2\n")
-            with open(os.path.join(repo, "config.toml"), "w", encoding="utf-8") as f:
-                f.write("[voice]\nenabled = true\nspeed = 1.0\nnew_opt = 42\n\n[self_improve]\nenabled = false\nauto_promote = true\n")
-            with open(os.path.join(repo, "tests", "test_smoke.py"), "w", encoding="utf-8") as f:
-                f.write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2, 2)\n")
-
-            with mock.patch.object(fogg, "_svc_active", side_effect=lambda u: u == fogg.VOICE_UNIT), \
-                 mock.patch.object(fogg, "_systemctl", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_sc:
-                res_prom = fogg.deploy_promote(
-                    cfg, source=repo, message="v2 upgrade",
-                    restart_services=True, notify_overlay=False, config_home=cfg_home, config_file=user_cfg,
-                )
-            self.assertTrue(res_prom["ok"])
-            self.assertTrue(res_prom["changed"])
-            self.assertIn(fogg.VOICE_UNIT, res_prom["restarted"])
-            self.assertIn("voice.new_opt", res_prom["added_defaults"])
-            # User personal overrides preserved while new default added
-            with open(user_cfg, "rb") as f:
-                u_parsed = tomllib.load(f)
-            self.assertEqual(u_parsed["voice"]["speed"], 1.4)
-            self.assertEqual(u_parsed["voice"]["enabled"], False)
-            self.assertEqual(u_parsed["voice"]["new_opt"], 42)
-            with open(os.path.join(live_dir, "fogg"), encoding="utf-8") as f:
-                self.assertIn("v2-good", f.read())
-
-            # Second promote with no new changes is a clean no-op
-            res_noop = fogg.deploy_promote(cfg, source=repo, restart_services=False, notify_overlay=False, config_file=user_cfg)
-            self.assertTrue(res_noop["ok"])
-            self.assertFalse(res_noop["changed"])
-            self.assertTrue(res_noop["up_to_date"])
-
-            # Rollback reverts live worktree back to v1-dirty
-            res_rb = fogg.deploy_rollback(cfg, restart_services=False, notify_overlay=False)
-            self.assertTrue(res_rb["ok"])
-            self.assertTrue(res_rb["changed"])
-            self.assertEqual(res_rb["sha"], res_init["sha"])
-            with open(os.path.join(live_dir, "fogg"), encoding="utf-8") as f:
-                self.assertIn("v1-dirty", f.read())
-
-    def test_deploy_voice_route_prompt_and_settings_formatter(self):
+    def test_config_sync_worktree_dispatch_packaging_and_settings_env_formatter(self):
+        import tomllib
         from ui import settings as ui_settings
 
-        # deploy route appears only when self_improve is enabled
-        cfg_off = {"self_improve": {"enabled": False}, "route": []}
-        cfg_on = {"self_improve": {"enabled": True, "auto_promote": True}, "route": []}
-        with mock.patch.object(fogg, "self_improve_enabled", return_value=False):
-            self.assertNotIn("deploy", fogg.routes_of(cfg_off))
+        # Legacy deploy route is removed; evolve & learn remain when self_improve is enabled.
+        cfg_on = {"self_improve": {"enabled": True}, "route": []}
         with mock.patch.object(fogg, "self_improve_enabled", return_value=True):
-            self.assertIn("deploy", fogg.routes_of(cfg_on))
+            routes = fogg.routes_of(cfg_on)
+            self.assertNotIn("deploy", routes)
+            self.assertIn("evolve", routes)
+            self.assertIn("learn", routes)
 
-        # Evolve prompt reflects isolated auto-promote vs manual promote
-        with mock.patch.object(fogg, "deploy_status", return_value={"isolated": True, "auto_promote": True}):
-            p_auto = fogg.build_evolve_prompt(cfg_on, "add feature")
-        self.assertIn("fogg deploy --source .", p_auto)
-        self.assertIn("never edit the live worktree directly", p_auto)
+        # Evolve prompt directs agents to dev worktree + explicit bin/install promotion.
+        prompt = fogg.build_evolve_prompt(cfg_on, "add feature")
+        self.assertIn("bin/install", prompt)
+        self.assertIn("fogg announce", prompt)
+        self.assertNotIn("fogg deploy", prompt)
 
-        with mock.patch.object(fogg, "deploy_status", return_value={"isolated": True, "auto_promote": False}):
-            p_manual = fogg.build_evolve_prompt(cfg_on, "add feature")
-        self.assertIn("do NOT run `fogg deploy`", p_manual)
+        # evolve_send_to_t3 passes --worktree <branch> when targeting a git repo with worktree=True.
+        with tempfile.TemporaryDirectory(prefix="fogg-wt-dispatch-") as td:
+            os.makedirs(os.path.join(td, ".git"))
+            with open(os.path.join(td, ".git", "HEAD"), "w", encoding="utf-8") as fh:
+                fh.write("ref: refs/heads/master\n")
+            self.assertEqual(fogg._git_default_branch(td), "master")
+            started_argvs = []
 
-        # Voice deploy_run dry & status paths
-        with mock.patch.object(fogg, "deploy_status", return_value={
-            "isolated": True, "worktree_exists": True, "live_short": "abc1234",
-            "live_dir": "/tmp/live", "has_unpromoted_changes": True, "auto_promote": True,
-            "can_rollback": True, "prev_short": "999aaaa",
-        }):
-            r_st = fogg.deploy_run(cfg_on, op="status")
-            self.assertIn("abc1234", r_st["answer"])
-            self.assertIn("unpromoted", r_st["answer"])
-            r_pr = fogg.deploy_run(cfg_on, op="promote", dry=True)
-            self.assertIn("Would verify tests", r_pr["answer"])
-            r_rb = fogg.deploy_run(cfg_on, op="rollback", dry=True)
-            self.assertIn("999aaaa", r_rb["answer"])
+            def fake_run(argv, **kw):
+                started_argvs.append(argv)
+                if "start" in argv:
+                    return mock.MagicMock(returncode=0, stdout=json.dumps({"threadId": "thr-wt-1"}), stderr="")
+                return mock.MagicMock(returncode=1, stdout="", stderr="")
 
-        # Settings UI pure formatter
-        fmt_iso = ui_settings.format_deploy_status_summary({
-            "isolated": True, "worktree_exists": True, "live_short": "abc1234",
-            "has_unpromoted_changes": True, "can_rollback": True, "auto_promote": True,
+            cfg_wt = {
+                "self_improve": {
+                    "enabled": True, "repo": td, "worktree": True,
+                    "t3_command": ["/usr/bin/t3"], "thread_mode": "per_request",
+                }
+            }
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                res = fogg.evolve_send_to_t3(cfg_wt, {"request": "Test feature", "heard": "Test feature"})
+            self.assertTrue(res["ok"])
+            start_cmd = next(a for a in started_argvs if "start" in a)
+            self.assertIn("--worktree", start_cmd)
+            self.assertEqual(start_cmd[start_cmd.index("--worktree") + 1], "master")
+
+        # sync_config_defaults strips obsolete self_improve live/auto_promote keys and adds worktree default.
+        with tempfile.TemporaryDirectory(prefix="fogg-cfg-sync-") as td:
+            user_cfg = os.path.join(td, "config.toml")
+            with open(user_cfg, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '[voice]\nspeed = 1.4\n\n'
+                    '[self_improve]\nenabled = true\nrepo = "/tmp/my-repo"\n'
+                    'live_dir = "/tmp/live"\nlive_branch = "live"\nauto_promote = true\n'
+                )
+            changes = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), user_cfg)
+            self.assertIn("-self_improve.live_dir", changes)
+            self.assertIn("-self_improve.live_branch", changes)
+            self.assertIn("-self_improve.auto_promote", changes)
+            self.assertIn("self_improve.worktree", changes)
+            with open(user_cfg, "rb") as fh:
+                parsed = tomllib.load(fh)
+            self.assertEqual(parsed["voice"]["speed"], 1.4)
+            self.assertEqual(parsed["self_improve"]["repo"], "/tmp/my-repo")
+            self.assertTrue(parsed["self_improve"]["worktree"])
+            self.assertNotIn("live_dir", parsed["self_improve"])
+            self.assertNotIn("auto_promote", parsed["self_improve"])
+
+        # Settings UI runtime environment formatter
+        fmt_prod = ui_settings.format_runtime_env_summary({
+            "is_dev_sandbox": False, "install_dir": "/usr/lib/fogg", "config_dir": "/home/u/.config/fogg",
         })
-        self.assertEqual(fmt_iso["badge"], "Isolated")
-        self.assertEqual(fmt_iso["deploy_label"], "Deploy Now")
-        self.assertEqual(fmt_iso["rollback_visible"], "1")
+        self.assertEqual(fmt_prod["badge"], "Prod")
+        self.assertIn("/usr/lib/fogg", fmt_prod["subtitle"])
 
-        fmt_dir = ui_settings.format_deploy_status_summary({"isolated": False, "worktree_exists": False})
-        self.assertEqual(fmt_dir["badge"], "Direct")
-        self.assertEqual(fmt_dir["deploy_label"], "Isolate Live")
+        fmt_dev = ui_settings.format_runtime_env_summary({
+            "is_dev_sandbox": True, "install_dir": "/home/u/Work/fogg", "config_dir": "/home/u/.config/fogg-dev",
+        })
+        self.assertEqual(fmt_dev["badge"], "Dev Sandbox")
+        self.assertIn("fogg-dev", fmt_dev["subtitle"])
+
+        # Arch PKGBUILD & bin/install release script exist and target /usr/lib/fogg + /usr/bin/fogg.
+        pkgbuild_path = os.path.join(HERE, "pkgbuild", "PKGBUILD")
+        install_bin = os.path.join(HERE, "bin", "install")
+        self.assertTrue(os.path.isfile(pkgbuild_path))
+        self.assertTrue(os.path.isfile(install_bin))
+        self.assertTrue(os.access(install_bin, os.X_OK))
+        with open(pkgbuild_path, encoding="utf-8") as fh:
+            pb = fh.read()
+        self.assertIn("pkgname=fogg", pb)
+        self.assertIn("/usr/lib/fogg", pb)
+        self.assertIn("/usr/bin/fogg", pb)
 
 
 class TestHarnessMissingTaskRegression(unittest.TestCase):
@@ -9703,7 +9671,8 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         self.assertNotIn("set_title_lines(3)", src)
         self.assertNotIn("set_title_lines(4)", src)
         self.assertNotIn('title="Dev Repo & Live Worktree"', src)
-        self.assertIn("Dev Repo &amp; Live Worktree", src)
+        self.assertIn('"Runtime Environment"', src)
+        self.assertIn('"Dev Repository"', src)
 
         # Theme CSS uses relative em font sizing so badges/pills scale cleanly with DPI/text scale.
         css = ui_pkg.build_theme_css(ui_pkg.DEFAULT_THEME)

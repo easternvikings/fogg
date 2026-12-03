@@ -64,22 +64,28 @@ HYPR_BINDINGS_PATH = os.path.expanduser("~/.config/hypr/bindings.conf")
 HYPR_BINDINGS_LUA_PATH = os.path.expanduser("~/.config/hypr/bindings.lua")
 
 
+def _default_fogg_exec() -> str:
+    return "/usr/bin/fogg" if os.path.isfile("/usr/bin/fogg") else "~/.local/bin/fogg"
+
+
 def hyprland_binding_snippet() -> str:
     """Recommended Hyprland keybindings for push-to-talk / tap-to-latch (either Alt key)."""
+    fogg_exec = _default_fogg_exec()
     return (
         "# Fogg voice layer (hold = push-to-talk, tap = latch; either Alt key)\n"
-        "bindi  = ALT, Alt_R, exec, ~/.local/bin/fogg down\n"
-        "bindri = ALT, Alt_R, exec, ~/.local/bin/fogg up\n"
-        "bindi  = ALT, Alt_L, exec, ~/.local/bin/fogg down\n"
-        "bindri = ALT, Alt_L, exec, ~/.local/bin/fogg up\n"
+        f"bindi  = ALT, Alt_R, exec, {fogg_exec} down\n"
+        f"bindri = ALT, Alt_R, exec, {fogg_exec} up\n"
+        f"bindi  = ALT, Alt_L, exec, {fogg_exec} down\n"
+        f"bindri = ALT, Alt_L, exec, {fogg_exec} up\n"
     )
 
 
 def hyprland_lua_binding_snippet() -> str:
     """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua (either Alt key)."""
+    lua_bin = '"/usr/bin/fogg"' if os.path.isfile("/usr/bin/fogg") else 'os.getenv("HOME") .. "/.local/bin/fogg"'
     return (
         "-- Fogg voice layer (hold = push-to-talk, tap = latch; either Alt key)\n"
-        "local fogg_bin = os.getenv(\"HOME\") .. \"/.local/bin/fogg\"\n"
+        f"local fogg_bin = {lua_bin}\n"
         "hl.unbind(\"ALT + Alt_R\")\n"
         "o.bind_hold(\"ALT + Alt_R\", \"Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)\",\n"
         "            fogg_bin .. \" down\", \"Fogg: Right Alt released\", fogg_bin .. \" up\", { ignore_mods = true })\n"

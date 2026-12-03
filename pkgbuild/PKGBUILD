@@ -1,0 +1,164 @@
+# Maintainer: Teo <sunsakis@users.noreply.github.com>
+pkgname=fogg
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Voice layer and Omarchy shell plugin for Linux desktops"
+arch=('any')
+url="https://github.com/sunsakis/fogg"
+license=('MIT')
+depends=(
+  'python'
+  'python-gobject'
+  'gtk4'
+  'libadwaita'
+  'wtype'
+  'wl-clipboard'
+)
+optdepends=(
+  'voxtype-bin: speech recognition backend'
+  'quickshell: standalone spark overlay'
+  'grim: Hyprland screen capture for vision route'
+  'pipewire: echo-cancelled microphone and media control'
+  'playerctl: MPRIS media pause/resume while speaking'
+)
+
+_src_dir() {
+  if [[ -n "${FOGG_SRC_DIR:-}" ]]; then
+    readlink -f "$FOGG_SRC_DIR"
+  else
+    readlink -f "$startdir/.."
+  fi
+}
+
+pkgver() {
+  local src
+  src="$(_src_dir)"
+  if git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local rev sha
+    rev="$(git -C "$src" rev-list --count HEAD 2>/dev/null || echo 0)"
+    sha="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo 0)"
+    printf '0.1.0.r%s.g%s\n' "$rev" "$sha"
+  else
+    printf '0.1.0\n'
+  fi
+}
+
+package() {
+  local src dest
+  src="$(_src_dir)"
+  dest="$pkgdir/usr/lib/fogg"
+
+  install -dm755 "$dest" "$pkgdir/usr/bin" \
+    "$pkgdir/usr/share/applications" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps" \
+    "$pkgdir/usr/share/licenses/$pkgname" \
+    "$pkgdir/usr/lib/systemd/user"
+
+  # Core executable & top-level runtime files
+  install -Dm755 "$src/fogg" "$dest/fogg"
+  install -Dm644 "$src/providers.py" "$dest/providers.py"
+  install -Dm644 "$src/config.toml" "$dest/config.toml"
+  install -Dm644 "$src/manifest.json" "$dest/manifest.json"
+  install -Dm644 "$src/BarWidget.qml" "$dest/BarWidget.qml"
+  install -Dm644 "$src/Service.qml" "$dest/Service.qml"
+  printf '%s\n' "$pkgver" > "$dest/VERSION"
+  chmod 644 "$dest/VERSION"
+
+  # Python packages & QML/audio/asset trees (no symlinks inside /usr/lib/fogg for omarchy plugin validate)
+  for dir in fogg_core ui overlay voice pipewire assets; do
+    [[ -d "$src/$dir" ]] || continue
+    while IFS= read -r -d '' f; do
+      local rel="${f#"$src/"}"
+      local mode=644
+      [[ -x "$f" ]] && mode=755
+      install -Dm"$mode" "$f" "$dest/$rel"
+    done < <(find "$src/$dir" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '*.pyo' -print0)
+  done
+
+  # Precompile bytecode for read-only /usr/lib/fogg
+  python3 -m compileall -q -f -d /usr/lib/fogg "$dest/fogg_core" "$dest/ui" "$dest/voice" "$dest/providers.py"
+
+  # CLI symlink on PATH
+  ln -s /usr/lib/fogg/fogg "$pkgdir/usr/bin/fogg"
+
+  # Desktop entries
+  cat > "$pkgdir/usr/share/applications/fogg-settings.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Fogg Settings
+GenericName=Voice Layer Settings
+Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety
+Exec=/usr/bin/fogg settings
+Icon=fogg-symbolic
+StartupWMClass=dev.fogg.Settings
+Categories=Settings;AudioVideo;
+Terminal=false
+EOF
+
+  cat > "$pkgdir/usr/share/applications/fogg-setup.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Fogg Setup Wizard
+GenericName=Voice Layer Onboarding
+Comment=First-run setup wizard for Fogg
+Exec=/usr/bin/fogg setup
+Icon=fogg-symbolic
+StartupWMClass=dev.fogg.Setup
+Categories=Settings;AudioVideo;
+Terminal=false
+EOF
+
+  # Icons
+  for icon in "$src"/assets/icons/fogg*-symbolic.svg; do
+    [[ -f "$icon" ]] && install -Dm644 "$icon" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$(basename "$icon")"
+  done
+
+  # License
+  [[ -f "$src/LICENSE" ]] && install -Dm644 "$src/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  # Default systemd user units
+  cat > "$pkgdir/usr/lib/systemd/user/fogg-overlay.service" <<'EOF'
+[Unit]
+Description=Fogg overlay: the spark shown while Fogg listens
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/fogg overlay
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
+  cat > "$pkgdir/usr/lib/systemd/user/fogg-tray.service" <<'EOF'
+[Unit]
+Description=Fogg tray: persistent top-bar icon and menu
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/fogg tray run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
+  cat > "$pkgdir/usr/lib/systemd/user/fogg-listen.service" <<'EOF'
+[Unit]
+Description=Fogg wake word: listens for "Fogg"
+PartOf=graphical-session.target
+After=graphical-session.target fogg-stt.service
+
+[Service]
+ExecStart=/usr/bin/fogg listen
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+}

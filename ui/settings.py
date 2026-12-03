@@ -206,40 +206,17 @@ def format_services_summary(
     return " · ".join(running) + " running"
 
 
-def format_deploy_status_summary(ds: dict) -> dict[str, str]:
-    """Format live worktree & deploy status for the Settings UI."""
-    ds = ds if isinstance(ds, dict) else {}
-    isolated = bool(ds.get("isolated"))
-    wt_exists = bool(ds.get("worktree_exists"))
-    short = str(ds.get("live_short") or "")
-    has_pending = bool(ds.get("has_unpromoted_changes"))
-    can_rb = bool(ds.get("can_rollback"))
-    ap = bool(ds.get("auto_promote", True))
-    if isolated:
-        pending_txt = "unpromoted dev changes" if has_pending else "matches dev"
-        ap_txt = "auto-promote on" if ap else "auto-promote off"
-        return {
-            "badge": "Isolated",
-            "subtitle": f"live@{short or '?'} · {pending_txt} · {ap_txt}",
-            "deploy_label": "Deploy Now" if has_pending else "Up to Date",
-            "deploy_sensitive": "1" if has_pending else "",
-            "rollback_visible": "1" if can_rb else "",
-        }
-    if wt_exists:
-        return {
-            "badge": "Inactive",
-            "subtitle": f"Worktree exists ({short or '?'}) but ~/.local/bin/fogg points elsewhere",
-            "deploy_label": "Activate Live",
-            "deploy_sensitive": "1",
-            "rollback_visible": "",
-        }
-    return {
-        "badge": "Direct",
-        "subtitle": "Running directly from dev repo · initialize worktree to isolate live usage",
-        "deploy_label": "Isolate Live",
-        "deploy_sensitive": "1",
-        "rollback_visible": "",
-    }
+def format_runtime_env_summary(env_info: dict) -> dict[str, str]:
+    """Format runtime environment (prod package vs auto-sandboxed dev checkout) for Settings UI."""
+    info = env_info if isinstance(env_info, dict) else {}
+    is_dev = bool(info.get("is_dev_sandbox") or info.get("is_dev"))
+    install_dir = str(info.get("install_dir") or HERE)
+    config_dir = str(info.get("config_dir") or "")
+    if is_dev:
+        sub = f"{install_dir} · sandboxed config {config_dir}" if config_dir else f"{install_dir} · sandboxed dev runtime"
+        return {"badge": "Dev Sandbox", "subtitle": sub}
+    sub = f"{install_dir} · config {config_dir}" if config_dir else install_dir
+    return {"badge": "Prod", "subtitle": sub}
 
 
 def _parse_page_arg(argv: list[str]) -> str:
@@ -303,9 +280,10 @@ def run_app(argv: list[str]) -> int:
             if self._floated_once:
                 return
             self._floated_once = True
+            app_id = self.get_application().get_application_id() if self.get_application() else "dev.fogg.Settings"
             threading.Thread(
                 target=float_center_on_hyprland,
-                args=(self.fogg, "dev.fogg.Settings", *SETTINGS_DEFAULT_SIZE),
+                args=(self.fogg, app_id, *SETTINGS_DEFAULT_SIZE),
                 daemon=True,
             ).start()
 
@@ -2248,37 +2226,32 @@ def run_app(argv: list[str]) -> int:
             )
             self._bind_shortcut("Alt+T", self._t3_action_btn)
 
-            self._deploy_status = self.fogg.deploy_status(self.cfg, check_changes=False)
-            self._deploy_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
-            self._deploy_badge.add_css_class("fogg-value-pill")
-            self._deploy_btn = Gtk.Button(label="Deploy Now", valign=Gtk.Align.CENTER, tooltip_text="Promote dev changes to live (Alt+D)")
-            self._deploy_btn.connect("clicked", self._on_deploy_action)
-            self._rollback_btn = Gtk.Button(label="Roll Back", valign=Gtk.Align.CENTER, tooltip_text="Roll back live worktree (Alt+Shift+R)")
-            self._rollback_btn.add_css_class("flat")
-            self._rollback_btn.connect("clicked", self._on_rollback_action)
-            self._deploy_status_row = self._status_action_row(
-                "Live Environment", "Checking…", self._deploy_badge, [self._deploy_btn, self._rollback_btn],
-                shortcut=("Alt+D", "Alt+Shift+R"),
+            self._env_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+            self._env_badge.add_css_class("fogg-value-pill")
+            env_fmt = format_runtime_env_summary({
+                "is_dev_sandbox": getattr(self.fogg, "IS_DEV_SANDBOX", False),
+                "install_dir": getattr(self.fogg, "HERE", HERE),
+                "config_dir": getattr(self.fogg, "CONFIG_DIR", ""),
+            })
+            self._env_badge.set_text(env_fmt["badge"])
+            self._env_status_row = self._status_action_row(
+                "Runtime Environment", env_fmt["subtitle"], self._env_badge, [],
             )
-            self._bind_shortcut("Alt+D", self._deploy_btn)
-            self._bind_shortcut("Alt+Shift+R", self._rollback_btn)
 
-            exp_evolve = self._expander_row("Self-Upgrade Options", "Auto-promote, fallback terminal, thread mode, and overrides", shortcut="Alt+O")
-            self._auto_promote_switch = self._switch_row(
-                "Auto-Promote After Tests",
-                "Automatically promote verified dev changes to the live worktree",
-                "self_improve", "auto_promote", True,
-                extra_cb=lambda _on: self._refresh_server_statuses_async(),
-                initial=bool(si.get("auto_promote", True)),
+            exp_evolve = self._expander_row("Self-Upgrade Options", "Worktree isolation, fallback terminal, thread mode, and overrides", shortcut="Alt+O")
+            exp_evolve.add_row(self._switch_row(
+                "Isolated Git Worktrees",
+                "Launch each T3 Code upgrade thread in its own git worktree",
+                "self_improve", "worktree", True,
+                initial=bool(si.get("worktree", True)),
                 shortcut="Alt+5", expander=exp_evolve,
+            ))
+            self._dev_repo_row = Adw.ActionRow(
+                title=format_title_with_shortcut("Dev Repository", "Alt+6"),
+                subtitle=GLib.markup_escape_text(f"{si['repo']}  ·  promote via bin/install"),
             )
-            exp_evolve.add_row(self._auto_promote_switch)
-            self._deploy_paths_row = Adw.ActionRow(
-                title=format_title_with_shortcut("Dev Repo &amp; Live Worktree", "Alt+6", already_escaped=True),
-                subtitle=GLib.markup_escape_text(f"Dev: {si['repo']}  ·  Live: {si['live_dir']}"),
-            )
-            self._bind_shortcut("Alt+6", self._deploy_paths_row, expander=exp_evolve)
-            exp_evolve.add_row(self._deploy_paths_row)
+            self._bind_shortcut("Alt+6", self._dev_repo_row, expander=exp_evolve)
+            exp_evolve.add_row(self._dev_repo_row)
             self._add_rows(exp_evolve, [
                 ("combo", "When T3 Code Is Unavailable", "", "self_improve", "fallback", [
                     ("Open in Terminal", "terminal"), ("Disabled (Error only)", "none"),
@@ -2306,13 +2279,12 @@ def run_app(argv: list[str]) -> int:
                 initial=evolve_on,
                 shortcut="Alt+E",
             ))
-            g_dev.add(self._deploy_status_row)
+            g_dev.add(self._env_status_row)
             g_dev.add(self._t3_status_row)
             g_dev.add(exp_evolve)
             exp_evolve.set_visible(evolve_on)
             page.add(g_dev)
 
-            self._apply_deploy_status(self._deploy_status)
             self._apply_t3_status(self._t3_status)
             return page
 
@@ -2397,49 +2369,6 @@ def run_app(argv: list[str]) -> int:
             else:
                 open_url(self._t3_status.get("url") or "https://t3.codes")
 
-        def _apply_deploy_status(self, ds: dict) -> None:
-            self._deploy_status = ds or {}
-            fmt = format_deploy_status_summary(self._deploy_status)
-            if hasattr(self, "_deploy_status_row"):
-                self._deploy_status_row._sub_lbl.set_text(fmt["subtitle"])
-                self._deploy_badge.set_text(fmt["badge"])
-                self._deploy_btn.set_label(fmt["deploy_label"])
-                self._deploy_btn.set_sensitive(bool(fmt["deploy_sensitive"]))
-                self._rollback_btn.set_visible(bool(fmt["rollback_visible"]))
-                self._rollback_btn.set_sensitive(bool(fmt["rollback_visible"]))
-            if hasattr(self, "_deploy_paths_row") and ds:
-                self._deploy_paths_row.set_subtitle(
-                    GLib.markup_escape_text(f"Dev: {ds.get('repo', '')}  ·  Live: {ds.get('live_dir', '')}")
-                )
-
-        def _on_deploy_action(self, _btn) -> None:
-            isolated = bool(self._deploy_status.get("isolated"))
-            subcmd = "promote" if isolated else "init"
-            self._deploy_btn.set_sensitive(False)
-            self._toast("Running tests and promoting to live…" if isolated else "Initializing live git worktree…", timeout=4)
-
-            def _worker():
-                r = subprocess.run([FOGG_BIN, "deploy", subcmd], capture_output=True, text=True, timeout=240)
-                out = (r.stdout or r.stderr or "").strip()
-                msg = out.splitlines()[0][:120] if out else ("Deploy complete" if r.returncode == 0 else "Deploy failed")
-                GLib.idle_add(self._toast, msg, 4)
-                GLib.idle_add(self._refresh_server_statuses_async)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-        def _on_rollback_action(self, _btn) -> None:
-            self._rollback_btn.set_sensitive(False)
-            self._toast("Rolling back live worktree…", timeout=3)
-
-            def _worker():
-                r = subprocess.run([FOGG_BIN, "deploy", "rollback"], capture_output=True, text=True, timeout=60)
-                out = (r.stdout or r.stderr or "").strip()
-                msg = out.splitlines()[0][:120] if out else ("Rolled back live" if r.returncode == 0 else "Rollback failed")
-                GLib.idle_add(self._toast, msg, 4)
-                GLib.idle_add(self._refresh_server_statuses_async)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
         # ---------------------------------------- background status ops --
 
         def _restart_service(self, unit: str, label: str) -> None:
@@ -2462,7 +2391,6 @@ def run_app(argv: list[str]) -> int:
                     service_active(self.fogg.WAKE_UNIT),
                     service_active(self.fogg.UNIT),
                     self.fogg.t3_code_status(self.cfg, check_running=True),
-                    self.fogg.deploy_status(self.cfg, check_changes=True),
                     self.fogg.system_audio_muted() if hasattr(self.fogg, "system_audio_muted") else False,
                     self.fogg.mic_is_muted() if hasattr(self.fogg, "mic_is_muted") else False,
                 )
@@ -2472,7 +2400,7 @@ def run_app(argv: list[str]) -> int:
 
         def _apply_server_statuses(
             self, voice_info, stt_ep, wake_active: bool, overlay_active: bool,
-            t3_status=None, deploy_st=None, sys_audio_muted: bool = False, mic_muted: bool = False,
+            t3_status=None, sys_audio_muted: bool = False, mic_muted: bool = False,
         ) -> bool:
             voice_ready = bool(voice_info and voice_info.get("ready"))
             stt_ready = bool(stt_ep)
@@ -2521,18 +2449,22 @@ def run_app(argv: list[str]) -> int:
                 self._loading = prev
             if t3_status is not None:
                 self._apply_t3_status(t3_status)
-            if deploy_st is not None:
-                self._apply_deploy_status(deploy_st)
             return False
+
+    fogg_probe = load_fogg()
+    is_dev_app = bool(getattr(fogg_probe, "IS_DEV_SANDBOX", False))
+    settings_app_id = "dev.fogg.SettingsDev" if is_dev_app else "dev.fogg.Settings"
 
     class FoggSettingsApp(Adw.Application):
         def __init__(self) -> None:
-            super().__init__(application_id="dev.fogg.Settings", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+            super().__init__(application_id=settings_app_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
             self._win: FoggSettingsWindow | None = None
 
         def _present(self, page: str, force_select: bool = False) -> None:
             if self._win is None:
                 self._win = FoggSettingsWindow(self, page=page)
+                if is_dev_app:
+                    self._win.set_title("Fogg Settings (Dev)")
                 self._win.connect("destroy", lambda _w: setattr(self, "_win", None))
             else:
                 self._win._reload_external_config()

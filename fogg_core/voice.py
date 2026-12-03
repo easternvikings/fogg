@@ -6,7 +6,7 @@
 # (e.g. Piper), playing through the same spark & barge-in path as `fogg speak`.
 # If TTS fails or is unavailable, replies degrade gracefully to text-only subtitles.
 
-VOICE_UNIT = "fogg-voice.service"
+VOICE_UNIT = f"{_UNIT_PREFIX}voice.service"
 DEFAULT_VOICE_BACKEND = "kokoro"
 DEFAULT_VOICE_MODEL = "hexgrad/Kokoro-82M"
 DEFAULT_VOICE_SPEAKER = "af_heart"

@@ -27,10 +27,6 @@ edit configs, diagnose or fix an app/game/service), use `logs` or `harness` — 
 (saving a preference, listing what is in memory, removing a rule, or clearing/resetting memory like \
 "clear your memory", "clear learned preferences", or "start with a fresh memory"), pick the `learn` \
 route so it takes effect immediately with no code change.
-- For promoting dev changes to the isolated live Fogg worktree, rolling back a live upgrade, \
-checking deploy status, or toggling auto-promote ("deploy Fogg", "promote dev to live", \
-"roll back Fogg", "rollback last upgrade", "deploy status", "turn auto promote on/off"), \
-pick the `deploy` route.
 - Ordinary questions, commands, and conversations continue to use their normal routes."""
 
 
@@ -81,31 +77,6 @@ def self_improve_routes():
                 },
                 "rule": {"description": "the concise rule to add or keyword to remove", "optional": True},
                 "reply": {"description": "brief spoken confirmation (omit for list)", "optional": True},
-            },
-        },
-        {
-            "name": "deploy",
-            "description": (
-                "Manage Fogg's isolated live git worktree: promote tested dev changes to live, "
-                "roll back the live worktree to the previous version, check deploy status, "
-                "or toggle auto-promote ('deploy Fogg', 'promote dev to live', 'roll back Fogg', "
-                "'rollback last upgrade', 'what is the deploy status', 'turn auto promote on', 'turn auto promote off')."
-            ),
-            "action": "deploy",
-            "args": {
-                "op": {
-                    "description": "promote to deploy dev to live, rollback to revert live to previous commit, status to inspect live/dev state, auto_on or auto_off to toggle auto-promote",
-                    "map": {
-                        "promote": "promote",
-                        "deploy": "promote",
-                        "rollback": "rollback",
-                        "revert": "rollback",
-                        "status": "status",
-                        "auto_on": "auto_on",
-                        "auto_off": "auto_off",
-                    },
-                },
-                "message": {"description": "optional short deploy summary", "optional": True},
             },
         },
     ]
@@ -187,12 +158,38 @@ def _default_t3_command():
     return [fallback if os.path.exists(fallback) else "t3"]
 
 
-DEFAULT_LIVE_DIR = os.path.expanduser("~/.local/share/fogg/live")
-DEFAULT_LIVE_BRANCH = "live"
+def _git_default_branch(repo_dir):
+    """Read the checked-out local branch name from `repo_dir/.git/HEAD` without spawning git."""
+    if not repo_dir:
+        return ""
+    dot_git = os.path.join(repo_dir, ".git")
+    head_path = ""
+    if os.path.isdir(dot_git):
+        head_path = os.path.join(dot_git, "HEAD")
+    elif os.path.isfile(dot_git):
+        try:
+            with open(dot_git, encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw.startswith("gitdir:"):
+                gd = raw.split(":", 1)[1].strip()
+                gd = gd if os.path.isabs(gd) else os.path.abspath(os.path.join(repo_dir, gd))
+                head_path = os.path.join(gd, "HEAD")
+        except OSError:
+            return ""
+    if not head_path or not os.path.isfile(head_path):
+        return ""
+    try:
+        with open(head_path, encoding="utf-8") as f:
+            line = f.read().strip()
+        if line.startswith("ref: refs/heads/"):
+            return line[len("ref: refs/heads/"):].strip()
+    except OSError:
+        pass
+    return ""
 
 
 def _resolve_dev_repo(configured=""):
-    """Resolve the main dev git repository, even when invoked from a linked live worktree."""
+    """Resolve the dev git repository path, even when invoked from the system install (/usr/lib/fogg)."""
     import subprocess
     raw = str(configured or "").strip()
     if raw:
@@ -212,6 +209,9 @@ def _resolve_dev_repo(configured=""):
                         return parent
     except (OSError, subprocess.TimeoutExpired):
         pass
+    default_work = os.path.expanduser("~/Work/fogg")
+    if os.path.isdir(os.path.join(default_work, ".git")):
+        return default_work
     return HERE
 
 
@@ -231,15 +231,11 @@ def self_improve_settings(cfg):
     else:
         s_fb = str(raw_fb if raw_fb is not None else "terminal").strip().lower()
         fb = "none" if s_fb in ("none", "off", "false", "0", "disabled") else "terminal"
-    live_dir = os.path.expanduser(str(si.get("live_dir") or DEFAULT_LIVE_DIR).strip() or DEFAULT_LIVE_DIR)
-    live_branch = str(si.get("live_branch") or DEFAULT_LIVE_BRANCH).strip() or DEFAULT_LIVE_BRANCH
-    raw_ap = si.get("auto_promote", True)
-    auto_promote = raw_ap if isinstance(raw_ap, bool) else str(raw_ap).strip().lower() not in ("false", "0", "no", "off")
+    raw_wt = si.get("worktree", True)
+    worktree = raw_wt if isinstance(raw_wt, bool) else str(raw_wt).strip().lower() not in ("false", "0", "no", "off")
     return {
         "repo": _resolve_dev_repo(si.get("repo")),
-        "live_dir": live_dir,
-        "live_branch": live_branch,
-        "auto_promote": auto_promote,
+        "worktree": worktree,
         "t3_command": t3_cmd,
         "thread_mode": mode,
         "thread_title": str(si.get("thread_title") or "Fogg · Self-Evolution"),
@@ -732,25 +728,11 @@ def build_evolve_prompt(cfg, request, heard="", window=None, *, is_followup=Fals
     if history:
         sections.append("## Recent Fogg log\n" + history)
     if not is_followup:
-        try:
-            ds = deploy_status(cfg, check_changes=False)
-        except Exception:
-            ds = {"isolated": False, "auto_promote": True}
-        if ds.get("isolated"):
-            if ds.get("auto_promote", True):
-                sections.append(
-                    'Live Fogg runs from an isolated git worktree — edit and test in this dev repo only '
-                    '(never edit the live worktree directly). Once verified, promote with `fogg deploy --source .` '
-                    'and then notify the user via `fogg announce "<short 1-2 sentence spoken summary>"`.'
-                )
-            else:
-                sections.append(
-                    'Live Fogg runs from an isolated git worktree with auto-promote off — edit and verify '
-                    'tests in this dev repo only (do NOT run `fogg deploy`). When verified, notify the user via '
-                    '`fogg announce "<short 1-2 sentence spoken summary; say it is ready to deploy>"`.'
-                )
-        else:
-            sections.append('When verified and live, notify the user via `fogg announce "<short 1-2 sentence spoken summary>"`.')
+        sections.append(
+            'Develop and verify tests in this dev worktree only — production Fogg is installed separately '
+            'and promoted explicitly via `bin/install` (never modify live user configs or services). '
+            'When verified, notify the user via `fogg announce "<short 1-2 sentence spoken summary; say it is ready to install>"`.'
+        )
     return "\n\n".join(sections)
 
 
@@ -971,6 +953,10 @@ def evolve_send_to_t3(cfg, payload):
                 ip, im = _infer_t3_model(t3, si["repo"], prev_tid=prev_tid, saved=saved)
                 provider, model = provider or ip, im
             argv = [*t3, "thread", "start", "--title", thread_title, "--json"]
+            if si.get("worktree", True):
+                base_branch = _git_default_branch(si["repo"])
+                if base_branch:
+                    argv += ["--worktree", base_branch]
             if model:
                 argv += (["--provider", provider] if provider else []) + ["--model", model]
             ok, ntid, nlink, err, cli_missing = _run_t3([*argv, si["repo"], "-"], _prompt(is_followup=False))
@@ -1179,274 +1165,7 @@ def cmd_announce(cfg, argv):
     return 0
 
 
-# ------------------------------------------------ live worktree & deploy --
-#
-# Separates the stable live runtime (~/.local/share/fogg/live, a git worktree
-# on the `live` branch) from the development repository where coding agents
-# edit files. Changes are verified (syntax + full unit tests) before being
-# promoted to the live worktree, with targeted service restarts and 1-command
-# rollback.
-
-DEPLOY_ROLLBACK_REF = "refs/fogg/prev"
-
-
-def deploy_history_path():
-    return os.path.join(STATE_DIR, "deploy_history.json")
-
-
-def _deploy_load_history():
-    data = _read_json(deploy_history_path(), default=[])
-    return data if isinstance(data, list) else []
-
-
-def _deploy_save_history(entries):
-    _write_json_atomic(deploy_history_path(), list(entries)[-50:], indent=2)
-
-
-def _git(repo, *args, env=None, timeout=30):
-    import subprocess
-    run_env = os.environ.copy()
-    if env:
-        run_env.update(env)
-    try:
-        r = subprocess.run(
-            ["git", "-C", repo, *args],
-            capture_output=True, text=True, timeout=timeout, env=run_env,
-        )
-        return r.returncode == 0, (r.stdout or "").strip(), (r.stderr or "").strip()
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, "", str(e)
-
-
-def _git_author_env(repo):
-    """Ensure git commit-tree has author/committer identity even in minimal environments."""
-    env = {}
-    ok_n, name, _ = _git(repo, "config", "user.name", timeout=5)
-    ok_e, email, _ = _git(repo, "config", "user.email", timeout=5)
-    if not ok_n or not name:
-        env["GIT_AUTHOR_NAME"] = "fogg-deploy"
-        env["GIT_COMMITTER_NAME"] = "fogg-deploy"
-    if not ok_e or not email:
-        env["GIT_AUTHOR_EMAIL"] = "fogg-deploy@local"
-        env["GIT_COMMITTER_EMAIL"] = "fogg-deploy@local"
-    return env
-
-
-def _git_working_tree_state(source_dir):
-    """Return (tree_sha, head_sha, branch, dirty) for `source_dir` without mutating .git/index."""
-    import tempfile
-    ok_h, head_sha, err_h = _git(source_dir, "rev-parse", "HEAD")
-    if not ok_h or not head_sha:
-        raise Problem(f"Source directory is not a git repository with a commit: {source_dir} ({err_h})")
-    ok_b, branch, _ = _git(source_dir, "rev-parse", "--abbrev-ref", "HEAD")
-    branch = branch if ok_b and branch else "HEAD"
-    ok_st, porcelain, _ = _git(source_dir, "status", "--porcelain")
-    dirty = bool(ok_st and porcelain)
-    if not dirty:
-        ok_t, tree_sha, err_t = _git(source_dir, "rev-parse", "HEAD^{tree}")
-        if not ok_t or not tree_sha:
-            raise Problem(f"Could not read git tree for {source_dir}: {err_t}")
-        return tree_sha, head_sha, branch, False
-    with tempfile.TemporaryDirectory(prefix="fogg-git-idx-") as td:
-        tmp_idx = os.path.join(td, "index")
-        idx_env = {"GIT_INDEX_FILE": tmp_idx}
-        ok_a, _, err_a = _git(source_dir, "add", "-A", env=idx_env, timeout=60)
-        if not ok_a:
-            raise Problem(f"Could not snapshot dev working tree: {err_a}")
-        ok_w, tree_sha, err_w = _git(source_dir, "write-tree", env=idx_env, timeout=30)
-        if not ok_w or not tree_sha:
-            raise Problem(f"Could not write git tree snapshot: {err_w}")
-        return tree_sha, head_sha, branch, True
-
-
-def _git_create_target_commit(source_dir, repo_dir, live_branch, tree_sha, head_sha, branch, dirty, message=""):
-    """Return commit SHA to check out on `live_branch` (HEAD if clean, snapshot commit if dirty)."""
-    if not dirty:
-        return head_sha
-    ok_old, old_live, _ = _git(repo_dir, "rev-parse", "--verify", f"refs/heads/{live_branch}")
-    parent = old_live if (ok_old and old_live) else head_sha
-    clean_msg = " ".join(str(message or "").split())
-    commit_msg = (
-        f"deploy: {clean_msg}"
-        if clean_msg
-        else f"deploy: snapshot from {branch}@{head_sha[:7]} (working tree)"
-    )
-    ok_c, new_sha, err_c = _git(
-        repo_dir, "commit-tree", tree_sha, "-p", parent, "-m", commit_msg,
-        env=_git_author_env(repo_dir),
-    )
-    if not ok_c or not new_sha:
-        raise Problem(f"Could not create live snapshot commit: {err_c}")
-    return new_sha
-
-
-def deploy_settings(cfg):
-    si = self_improve_settings(cfg)
-    return {
-        "repo": si["repo"],
-        "live_dir": si["live_dir"],
-        "live_branch": si["live_branch"],
-        "auto_promote": si["auto_promote"],
-    }
-
-
-def _bin_fogg_target(bin_dir=None):
-    bdir = os.path.expanduser(bin_dir or "~/.local/bin")
-    fpath = os.path.join(bdir, "fogg")
-    if os.path.lexists(fpath):
-        return os.path.realpath(fpath)
-    return ""
-
-
-def _dir_contains(parent, child):
-    if not parent or not child:
-        return False
-    p = os.path.realpath(parent)
-    c = os.path.realpath(child)
-    return c == p or c.startswith(p + os.sep)
-
-
-def deploy_status(cfg, *, check_changes=True, bin_dir=None):
-    """Inspect live worktree vs dev repo separation, commit SHAs, and rollback state."""
-    ds = deploy_settings(cfg)
-    repo = ds["repo"]
-    live_dir = ds["live_dir"]
-    live_branch = ds["live_branch"]
-
-    worktree_exists = False
-    live_sha = ""
-    live_tree = ""
-    live_subject = ""
-    live_cur_branch = ""
-    if os.path.isdir(live_dir) and os.path.exists(os.path.join(live_dir, ".git")):
-        ok_s, sha, _ = _git(live_dir, "rev-parse", "HEAD", timeout=5)
-        if ok_s and sha:
-            worktree_exists = True
-            live_sha = sha
-            ok_t, ltree, _ = _git(live_dir, "rev-parse", "HEAD^{tree}", timeout=5)
-            live_tree = ltree if ok_t else ""
-            ok_sub, subj, _ = _git(live_dir, "log", "-1", "--format=%s", timeout=5)
-            live_subject = subj if ok_sub else ""
-            ok_br, br, _ = _git(live_dir, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
-            live_cur_branch = br if ok_br else ""
-
-    bin_target = _bin_fogg_target(bin_dir=bin_dir)
-    same_path = bool(repo and live_dir and os.path.realpath(repo) == os.path.realpath(live_dir))
-    isolated = bool(worktree_exists and not same_path and _dir_contains(live_dir, bin_target))
-
-    dev_head = ""
-    dev_branch = ""
-    dev_dirty = False
-    has_unpromoted = False
-    if os.path.isdir(repo):
-        ok_dh, dh, _ = _git(repo, "rev-parse", "HEAD", timeout=5)
-        dev_head = dh if ok_dh else ""
-        ok_db, db, _ = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
-        dev_branch = db if ok_db else ""
-        if check_changes and worktree_exists and dev_head:
-            try:
-                dev_tree, _, _, dev_dirty = _git_working_tree_state(repo)
-                has_unpromoted = bool(live_tree and dev_tree != live_tree)
-            except Problem:
-                pass
-        elif dev_head:
-            ok_st, porc, _ = _git(repo, "status", "--porcelain", timeout=5)
-            dev_dirty = bool(ok_st and porc)
-
-    history = _deploy_load_history()
-    last_deploy = history[-1] if history else {}
-    prev_sha = ""
-    if worktree_exists:
-        ok_prev, psha, _ = _git(repo, "rev-parse", "--verify", DEPLOY_ROLLBACK_REF, timeout=5)
-        if ok_prev and psha and psha != live_sha:
-            prev_sha = psha
-        else:
-            for item in reversed(history):
-                cand = str(item.get("prev_sha") or item.get("sha") or "")
-                if cand and cand != live_sha:
-                    prev_sha = cand
-                    break
-
-    return {
-        "repo": repo,
-        "live_dir": live_dir,
-        "live_branch": live_branch,
-        "live_current_branch": live_cur_branch,
-        "auto_promote": bool(ds["auto_promote"]),
-        "worktree_exists": worktree_exists,
-        "isolated": isolated,
-        "bin_target": bin_target,
-        "running_from": HERE,
-        "live_sha": live_sha,
-        "live_short": live_sha[:7] if live_sha else "",
-        "live_subject": live_subject,
-        "dev_head": dev_head,
-        "dev_short": dev_head[:7] if dev_head else "",
-        "dev_branch": dev_branch,
-        "dev_dirty": dev_dirty,
-        "has_unpromoted_changes": has_unpromoted,
-        "can_rollback": bool(prev_sha),
-        "prev_sha": prev_sha,
-        "prev_short": prev_sha[:7] if prev_sha else "",
-        "last_deploy": last_deploy,
-        "history_count": len(history),
-    }
-
-
-def deploy_verify(source_dir, *, timeout_s=180):
-    """Verify Python syntax and full offline unit test suite in `source_dir` before promoting."""
-    import glob
-    import py_compile
-    import subprocess
-    import tempfile
-
-    py_files = []
-    for rel in ("fogg", "providers.py"):
-        p = os.path.join(source_dir, rel)
-        if os.path.isfile(p):
-            py_files.append(p)
-    for pattern in ("fogg_core/*.py", "ui/*.py", "voice/*.py"):
-        py_files.extend(sorted(glob.glob(os.path.join(source_dir, pattern))))
-
-    for fp in py_files:
-        try:
-            py_compile.compile(fp, doraise=True)
-        except py_compile.PyCompileError as e:
-            return {"ok": False, "stage": "syntax", "error": f"Syntax error in {os.path.relpath(fp, source_dir)}: {e}"}
-
-    tests_dir = os.path.join(source_dir, "tests")
-    if not os.path.isdir(tests_dir):
-        return {"ok": True, "stage": "syntax", "tests_ran": False, "summary": "Syntax OK (no tests directory)"}
-
-    with tempfile.TemporaryDirectory(prefix="fogg-verify-") as td:
-        env = os.environ.copy()
-        env["FOGG_CONFIG_DIR"] = os.path.join(td, "config")
-        env["FOGG_STATE_DIR"] = os.path.join(td, "state")
-        env["FOGG_RUNTIME_DIR"] = os.path.join(td, "run")
-        env.pop("FOGG_CONFIG", None)
-        try:
-            r = subprocess.run(
-                [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-                cwd=source_dir, capture_output=True, text=True, timeout=timeout_s, env=env,
-            )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "stage": "tests", "error": f"Unit tests timed out after {timeout_s}s"}
-        except OSError as e:
-            return {"ok": False, "stage": "tests", "error": f"Could not run unit tests: {e}"}
-
-    out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
-    tail = "\n".join(out.splitlines()[-15:]) if out else ""
-    if r.returncode != 0:
-        return {"ok": False, "stage": "tests", "error": tail or f"Unit tests failed (exit {r.returncode})"}
-    summary = ""
-    for line in reversed(out.splitlines()):
-        s = line.strip()
-        if s.startswith("Ran ") or s == "OK":
-            summary = f"{s} · {summary}".strip(" ·") if summary else s
-            if s.startswith("Ran "):
-                break
-    return {"ok": True, "stage": "tests", "tests_ran": True, "summary": summary or "Tests OK"}
-
+# ---------------------------------------------------- config default sync --
 
 def _extract_route_blocks(toml_text):
     """Extract ordered (name, raw_toml_block) pairs for each [[route]] entry in a TOML file."""
@@ -1549,6 +1268,9 @@ _DEPRECATED_KEYS = frozenset({
     ("audio", "duck_fade_ms"),
     ("audio", "restore_fade_ms"),
     ("audio", "followup_duck"),
+    ("self_improve", "live_dir"),
+    ("self_improve", "live_branch"),
+    ("self_improve", "auto_promote"),
 })
 
 
@@ -1692,8 +1414,6 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
     skip_keys = {
         ("self_improve", "enabled"),
         ("self_improve", "repo"),
-        ("self_improve", "live_dir"),
-        ("self_improve", "live_branch"),
     }
 
     missing = {}
@@ -1804,722 +1524,6 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
             added.extend(f"route.{name}" for name, _ in missing_routes)
 
     return added
-
-
-def _affected_services(changed_files):
-    """Map changed repo paths to the systemd user units and runtime hooks that need refreshing."""
-    units = []
-    config_changed = False
-    omarchy_plugin_changed = False
-
-    def _add(u):
-        if u not in units:
-            units.append(u)
-
-    for rel in changed_files or ():
-        p = str(rel).replace("\\", "/").lstrip("./")
-        if p == "config.toml":
-            config_changed = True
-        if p.startswith("voice/"):
-            _add(VOICE_UNIT)
-        if p in ("ui/tray.py", "ui/__init__.py") or p.startswith("assets/"):
-            _add(TRAY_UNIT)
-        if p in ("fogg", "providers.py") or p.startswith(("fogg_core/", "audio/")):
-            _add(WAKE_UNIT)
-        if p in ("overlay/spark.frag.qsb", "fogg_core/harness_cli.py") or p.startswith("overlay/"):
-            _add(UNIT)
-        if p in ("BarWidget.qml", "Service.qml", "manifest.json") or p.startswith(("overlay/", "assets/")):
-            omarchy_plugin_changed = True
-
-    return {
-        "units": units,
-        "config_changed": config_changed,
-        "omarchy_plugin": omarchy_plugin_changed,
-    }
-
-
-def _rewrite_unit_exec_paths(unit_file, target_dir, old_dirs=()):
-    """Rewrite ExecStart paths inside an existing systemd unit file to point at `target_dir`."""
-    import re
-    if not os.path.isfile(unit_file):
-        return False
-    with open(unit_file, encoding="utf-8") as f:
-        text = f.read()
-    new_text = text
-    target_norm = os.path.realpath(target_dir)
-    for old in old_dirs:
-        if not old:
-            continue
-        for cand in {os.path.abspath(os.path.expanduser(old)), os.path.realpath(os.path.expanduser(old))}:
-            if cand and cand != target_norm and cand in new_text:
-                new_text = new_text.replace(cand, target_norm)
-    # Also catch any remaining ExecStart pointing to .../fogg or .../voice/server.py
-    new_text = re.sub(
-        r"(ExecStart=)(?:[^\s]+)(/fogg(?:\s|$))",
-        lambda m: f"{m.group(1)}{target_norm}{m.group(2)}",
-        new_text,
-    )
-    new_text = re.sub(
-        r"(ExecStart=[^\n]*?\s)(?:[^\s]+)(/voice/server\.py(?:\s|$))",
-        lambda m: f"{m.group(1)}{target_norm}{m.group(2)}",
-        new_text,
-    )
-    if new_text == text:
-        return False
-    with open(unit_file, "w", encoding="utf-8") as f:
-        f.write(new_text)
-    return True
-
-
-def _write_desktop_entries(target_dir, data_home=None):
-    """Write/update user .desktop launcher entries for Fogg Settings and Fogg Setup Wizard."""
-    dat_home = os.path.expanduser(data_home or os.environ.get("XDG_DATA_HOME") or "~/.local/share")
-    app_dir = os.path.join(dat_home, "applications")
-    os.makedirs(app_dir, exist_ok=True)
-    desktop_entries = {
-        "fogg-settings.desktop": (
-            "[Desktop Entry]\nType=Application\nName=Fogg Settings\nGenericName=Voice Layer Settings\n"
-            "Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety\n"
-            f"Exec={target_dir}/fogg settings\nIcon=audio-input-microphone\n"
-            "Categories=Settings;AudioVideo;\nTerminal=false\n"
-        ),
-        "fogg-setup.desktop": (
-            "[Desktop Entry]\nType=Application\nName=Fogg Setup Wizard\nGenericName=Voice Layer Onboarding\n"
-            "Comment=First-run setup wizard for Fogg\n"
-            f"Exec={target_dir}/fogg setup\nIcon=preferences-system\n"
-            "Categories=Settings;AudioVideo;\nTerminal=false\n"
-        ),
-    }
-    for fname, body in desktop_entries.items():
-        with open(os.path.join(app_dir, fname), "w", encoding="utf-8") as f:
-            f.write(body)
-
-
-def _point_runtime_to(target_dir, old_dirs=(), *, bin_dir=None, config_home=None, data_home=None, restart_services=True):
-    """Repoint CLI symlink, icons, desktop launchers, and systemd units to `target_dir`."""
-    import glob
-    import json
-    import shutil
-
-    target_dir = os.path.realpath(os.path.expanduser(target_dir))
-    bdir = os.path.expanduser(bin_dir or "~/.local/bin")
-    cfg_home = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
-    dat_home = os.path.expanduser(data_home or os.environ.get("XDG_DATA_HOME") or "~/.local/share")
-
-    os.makedirs(bdir, exist_ok=True)
-    fogg_link = os.path.join(bdir, "fogg")
-    tmp_link = f"{fogg_link}.tmp.{os.getpid()}"
-    try:
-        if os.path.lexists(tmp_link):
-            os.unlink(tmp_link)
-        os.symlink(os.path.join(target_dir, "fogg"), tmp_link)
-        os.replace(tmp_link, fogg_link)
-    finally:
-        if os.path.lexists(tmp_link):
-            try:
-                os.unlink(tmp_link)
-            except OSError:
-                pass
-
-    icon_dir = os.path.join(dat_home, "icons", "hicolor", "scalable", "apps")
-    os.makedirs(icon_dir, exist_ok=True)
-    live_icons = {
-        os.path.basename(icon): icon
-        for icon in glob.glob(os.path.join(target_dir, "assets", "icons", "fogg*-symbolic.svg"))
-    }
-    for existing in glob.glob(os.path.join(icon_dir, "fogg*-symbolic.svg")):
-        if os.path.basename(existing) not in live_icons:
-            try:
-                os.unlink(existing)
-            except OSError:
-                pass
-    for name, icon in live_icons.items():
-        dst = os.path.join(icon_dir, name)
-        tmp_i = f"{dst}.tmp.{os.getpid()}"
-        os.symlink(icon, tmp_i)
-        os.replace(tmp_i, dst)
-
-    _write_desktop_entries(target_dir, data_home=dat_home)
-
-    systemd_dir = os.path.join(cfg_home, "systemd", "user")
-    rewritten_units = []
-    for unit in (UNIT, TRAY_UNIT, WAKE_UNIT, VOICE_UNIT):
-        ufile = os.path.join(systemd_dir, unit)
-        if _rewrite_unit_exec_paths(ufile, target_dir, old_dirs=old_dirs):
-            rewritten_units.append(unit)
-
-    restarted = []
-    if restart_services and rewritten_units:
-        _systemctl("daemon-reload")
-        for unit in rewritten_units:
-            if _svc_active(unit):
-                r = _systemctl("restart", unit)
-                if r.returncode == 0:
-                    restarted.append(unit)
-
-    # Remove any legacy Fogg browser audio-ducking bridge manifests & flags if still present.
-    _cleanup_legacy_browser_bridge(config_home=cfg_home)
-
-    return {
-        "bin": fogg_link,
-        "rewritten_units": rewritten_units,
-        "restarted_units": restarted,
-    }
-
-
-def _restart_affected_services(changed_files, live_dir, *, config_home=None, restart_services=True):
-    """Restart only active systemd user units affected by `changed_files`."""
-    plan = _affected_services(changed_files)
-    restarted = []
-    if restart_services:
-        for unit in plan["units"]:
-            if _svc_active(unit):
-                r = _systemctl("restart", unit)
-                if r.returncode == 0:
-                    restarted.append(unit)
-        if plan.get("omarchy_plugin"):
-            import shutil
-            import subprocess
-            cfg_home = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
-            plugin_dir = os.path.join(cfg_home, "omarchy", "plugins", "suns.fogg")
-            if os.path.exists(plugin_dir) and shutil.which("omarchy-shell"):
-                try:
-                    r = subprocess.run(
-                        ["omarchy-shell", "shell", "rescanPlugins"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=4,
-                    )
-                    if r.returncode == 0:
-                        restarted.append("omarchy-shell:suns.fogg")
-                except (OSError, subprocess.SubprocessError):
-                    pass
-    return restarted, plan
-
-
-def deploy_init(cfg, *, source=None, live_dir=None, live_branch=None, skip_tests=False, dry=False,
-                restart_services=True, bin_dir=None, config_home=None, data_home=None, config_file=None):
-    """Initialize the isolated live git worktree and repoint CLI/services/launchers to it."""
-    ds = deploy_settings(cfg)
-    repo = os.path.realpath(os.path.expanduser(source or ds["repo"]))
-    target_live = os.path.abspath(os.path.expanduser(live_dir or ds["live_dir"]))
-    branch = str(live_branch or ds["live_branch"] or DEFAULT_LIVE_BRANCH).strip()
-
-    if os.path.realpath(target_live) == repo:
-        raise Problem("Live worktree directory must be separate from the dev repository.")
-
-    if not skip_tests and not dry:
-        ver = deploy_verify(repo)
-        if not ver["ok"]:
-            raise Problem(f"Verification failed ({ver['stage']}): {ver['error']}")
-
-    tree_sha, head_sha, dev_branch, dirty = _git_working_tree_state(repo)
-    if dry:
-        return {
-            "ok": True, "dry": True, "repo": repo, "live_dir": target_live, "live_branch": branch,
-            "dev_branch": dev_branch, "dev_dirty": dirty, "head_sha": head_sha,
-        }
-
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    with locked("deploy", wait=60):
-        target_sha = _git_create_target_commit(
-            repo, repo, branch, tree_sha, head_sha, dev_branch, dirty,
-            message=f"init live worktree from {dev_branch}@{head_sha[:7]}",
-        )
-        os.makedirs(os.path.dirname(target_live), exist_ok=True)
-
-        if os.path.isdir(target_live) and os.path.exists(os.path.join(target_live, ".git")):
-            ok_chk, _, err_chk = _git(target_live, "checkout", "-B", branch, target_sha)
-            if not ok_chk:
-                raise Problem(f"Could not update existing live worktree: {err_chk}")
-        else:
-            if os.path.exists(target_live):
-                raise Problem(f"Target live directory already exists and is not a git worktree: {target_live}")
-            ok_bref, _, _ = _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}")
-            if ok_bref:
-                ok_up, _, err_up = _git(repo, "update-ref", f"refs/heads/{branch}", target_sha)
-                if not ok_up:
-                    raise Problem(f"Could not update branch {branch}: {err_up}")
-                ok_wt, _, err_wt = _git(repo, "worktree", "add", target_live, branch)
-            else:
-                ok_wt, _, err_wt = _git(repo, "worktree", "add", "-b", branch, target_live, target_sha)
-            if not ok_wt:
-                raise Problem(f"Could not create live git worktree: {err_wt}")
-
-        pointed = _point_runtime_to(
-            target_live, old_dirs=(repo, HERE),
-            bin_dir=bin_dir, config_home=config_home, data_home=data_home,
-            restart_services=restart_services,
-        )
-
-        # Record dev repo + live worktree settings in user config
-        cfg_dst = config_file or user_config_path(create=True)
-        update_config({
-            ("self_improve", "repo"): repo,
-            ("self_improve", "live_dir"): target_live,
-            ("self_improve", "live_branch"): branch,
-            ("self_improve", "auto_promote"): ds["auto_promote"],
-        }, path=cfg_dst)
-        added_defaults = sync_config_defaults(os.path.join(target_live, "config.toml"), cfg_dst)
-
-        hist = _deploy_load_history()
-        hist.append({
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "op": "init",
-            "sha": target_sha,
-            "prev_sha": "",
-            "source": repo,
-            "dev_branch": dev_branch,
-            "dirty": dirty,
-            "summary": f"Initialized live worktree ({target_sha[:7]})",
-            "restarted": pointed["restarted_units"],
-        })
-        _deploy_save_history(hist)
-
-    return {
-        "ok": True,
-        "repo": repo,
-        "live_dir": target_live,
-        "live_branch": branch,
-        "sha": target_sha,
-        "short": target_sha[:7],
-        "dirty": dirty,
-        "added_defaults": added_defaults,
-        **pointed,
-    }
-
-
-def deploy_promote(cfg, *, source=None, message="", skip_tests=False, force=False, dry=False,
-                   restart_services=True, notify_overlay=True, config_home=None, config_file=None):
-    """Verify dev source (syntax + full unit tests) and atomically promote to the live worktree."""
-    ds = deploy_settings(cfg)
-    repo = os.path.realpath(os.path.expanduser(ds["repo"]))
-    source_dir = os.path.realpath(os.path.expanduser(source or repo))
-    live_dir = os.path.abspath(os.path.expanduser(ds["live_dir"]))
-    branch = ds["live_branch"]
-
-    if not os.path.isdir(live_dir) or not os.path.exists(os.path.join(live_dir, ".git")):
-        raise Problem(f"Live worktree not initialized at {live_dir}. Run `fogg deploy init` first.")
-    if os.path.realpath(source_dir) == os.path.realpath(live_dir):
-        raise Problem("Refusing to promote from the live worktree itself; pass your dev repo path.")
-
-    tree_sha, head_sha, dev_branch, dirty = _git_working_tree_state(source_dir)
-    ok_old, old_sha, err_old = _git(live_dir, "rev-parse", "HEAD")
-    if not ok_old or not old_sha:
-        raise Problem(f"Could not read live worktree HEAD: {err_old}")
-    ok_ot, old_tree, _ = _git(live_dir, "rev-parse", "HEAD^{tree}")
-
-    same_tree = bool(ok_ot and old_tree == tree_sha)
-    if same_tree and (dirty or head_sha == old_sha) and not force:
-        return {
-            "ok": True, "changed": False, "up_to_date": True,
-            "sha": old_sha, "short": old_sha[:7], "live_dir": live_dir,
-            "summary": f"Live is already up to date ({old_sha[:7]}).",
-        }
-
-    if dry:
-        return {
-            "ok": True, "dry": True, "changed": True,
-            "source": source_dir, "live_dir": live_dir,
-            "old_sha": old_sha, "head_sha": head_sha, "dirty": dirty,
-        }
-
-    if not skip_tests:
-        ver = deploy_verify(source_dir)
-        if not ver["ok"]:
-            if notify_overlay:
-                try:
-                    overlay("error", text=f"Deploy blocked ({ver['stage']} failed)", hold=3200)
-                except Exception:
-                    pass
-            raise Problem(f"Deploy aborted — {ver['stage']} check failed:\n{ver['error']}")
-    else:
-        ver = {"ok": True, "stage": "skipped", "summary": "Tests skipped"}
-
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    with locked("deploy", wait=60):
-        # Re-read state under lock in case another deploy completed while tests ran
-        tree_sha, head_sha, dev_branch, dirty = _git_working_tree_state(source_dir)
-        ok_old, old_sha, _ = _git(live_dir, "rev-parse", "HEAD")
-        new_sha = _git_create_target_commit(
-            source_dir, repo, branch, tree_sha, head_sha, dev_branch, dirty, message=message,
-        )
-
-        # Save rollback ref before moving live branch
-        if old_sha and old_sha != new_sha:
-            _git(repo, "update-ref", DEPLOY_ROLLBACK_REF, old_sha)
-
-        ok_diff, diff_out, _ = _git(repo, "diff", "--name-only", old_sha, new_sha) if old_sha else (False, "", "")
-        changed_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()] if ok_diff else []
-
-        ok_rst, _, err_rst = _git(live_dir, "reset", "--hard", new_sha)
-        if not ok_rst:
-            raise Problem(f"Could not update live worktree to {new_sha[:7]}: {err_rst}")
-
-        # Ensure live worktree stays on `live_branch` (and ref matches new_sha)
-        ok_cb, cur_b, _ = _git(live_dir, "rev-parse", "--abbrev-ref", "HEAD")
-        if ok_cb and cur_b != branch:
-            _git(live_dir, "checkout", "-B", branch, new_sha)
-
-        cfg_dst = config_file or user_config_path(create=False)
-        added_defaults = []
-        if ("config.toml" in changed_files or force) and os.path.isfile(cfg_dst):
-            try:
-                added_defaults = sync_config_defaults(os.path.join(live_dir, "config.toml"), cfg_dst)
-            except Problem:
-                added_defaults = []
-
-        _cleanup_legacy_browser_bridge(config_home=config_home)
-
-        if restart_services and config_home is None and any(
-            p in ("install.sh", "fogg_core/evolve_logs.py") for p in changed_files
-        ):
-            try:
-                _write_desktop_entries(live_dir)
-            except OSError:
-                pass
-
-        restarted, plan = _restart_affected_services(
-            changed_files, live_dir, config_home=config_home, restart_services=restart_services,
-        )
-
-        clean_msg = " ".join(str(message or "").split())
-        entry = {
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "op": "promote",
-            "sha": new_sha,
-            "prev_sha": old_sha,
-            "source": source_dir,
-            "dev_branch": dev_branch,
-            "dirty": dirty,
-            "summary": clean_msg or f"Promoted {dev_branch}@{head_sha[:7]}" + (" (+working tree)" if dirty else ""),
-            "changed_files": changed_files[:40],
-            "restarted": restarted,
-            "added_defaults": added_defaults,
-            "verify": ver.get("summary", ""),
-        }
-        hist = _deploy_load_history()
-        hist.append(entry)
-        _deploy_save_history(hist)
-
-    if notify_overlay:
-        try:
-            overlay("done", text=f"Fogg live updated ({new_sha[:7]})", hold=2400)
-        except Exception:
-            pass
-
-    return {
-        "ok": True,
-        "changed": True,
-        "sha": new_sha,
-        "short": new_sha[:7],
-        "prev_sha": old_sha,
-        "prev_short": old_sha[:7] if old_sha else "",
-        "live_dir": live_dir,
-        "changed_files": changed_files,
-        "restarted": restarted,
-        "added_defaults": added_defaults,
-        "verify": ver.get("summary", ""),
-        "summary": entry["summary"],
-    }
-
-
-def deploy_rollback(cfg, *, to_sha="", steps=1, dry=False, restart_services=True,
-                    notify_overlay=True, config_home=None):
-    """Roll back the live worktree to the previous deployed commit (or a specific SHA)."""
-    ds = deploy_settings(cfg)
-    repo = os.path.realpath(os.path.expanduser(ds["repo"]))
-    live_dir = os.path.abspath(os.path.expanduser(ds["live_dir"]))
-    branch = ds["live_branch"]
-
-    if not os.path.isdir(live_dir) or not os.path.exists(os.path.join(live_dir, ".git")):
-        raise Problem(f"Live worktree not initialized at {live_dir}.")
-
-    ok_old, cur_sha, err_old = _git(live_dir, "rev-parse", "HEAD")
-    if not ok_old or not cur_sha:
-        raise Problem(f"Could not read live worktree HEAD: {err_old}")
-
-    target_sha = str(to_sha or "").strip()
-    if target_sha:
-        ok_res, resolved, err_res = _git(repo, "rev-parse", "--verify", target_sha)
-        if not ok_res or not resolved:
-            raise Problem(f"Unknown rollback target {target_sha!r}: {err_res}")
-        target_sha = resolved
-    else:
-        steps = max(1, int(steps or 1))
-        if steps == 1:
-            ok_prev, psha, _ = _git(repo, "rev-parse", "--verify", DEPLOY_ROLLBACK_REF)
-            if ok_prev and psha and psha != cur_sha:
-                target_sha = psha
-        if not target_sha:
-            hist = _deploy_load_history()
-            seen = []
-            for item in reversed(hist):
-                for key in ("sha", "prev_sha"):
-                    cand = str(item.get(key) or "")
-                    if cand and cand != cur_sha and cand not in seen:
-                        seen.append(cand)
-            if len(seen) >= steps:
-                target_sha = seen[steps - 1]
-            else:
-                ok_t, tsha, _ = _git(live_dir, "rev-parse", "--verify", f"HEAD~{steps}")
-                if ok_t and tsha and tsha != cur_sha:
-                    target_sha = tsha
-        if not target_sha:
-            raise Problem("No previous live deployment available to roll back to.")
-
-    if target_sha == cur_sha:
-        return {"ok": True, "changed": False, "sha": cur_sha, "short": cur_sha[:7], "summary": "Already on that version."}
-
-    if dry:
-        return {"ok": True, "dry": True, "from_sha": cur_sha, "to_sha": target_sha, "to_short": target_sha[:7]}
-
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    with locked("deploy", wait=60):
-        _git(repo, "update-ref", DEPLOY_ROLLBACK_REF, cur_sha)
-        ok_diff, diff_out, _ = _git(repo, "diff", "--name-only", cur_sha, target_sha)
-        changed_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()] if ok_diff else []
-
-        ok_rst, _, err_rst = _git(live_dir, "reset", "--hard", target_sha)
-        if not ok_rst:
-            raise Problem(f"Could not roll back live worktree to {target_sha[:7]}: {err_rst}")
-        ok_cb, cur_b, _ = _git(live_dir, "rev-parse", "--abbrev-ref", "HEAD")
-        if ok_cb and cur_b != branch:
-            _git(live_dir, "checkout", "-B", branch, target_sha)
-
-        restarted, _ = _restart_affected_services(
-            changed_files, live_dir, config_home=config_home, restart_services=restart_services,
-        )
-
-        hist = _deploy_load_history()
-        hist.append({
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "op": "rollback",
-            "sha": target_sha,
-            "prev_sha": cur_sha,
-            "source": live_dir,
-            "summary": f"Rolled back live from {cur_sha[:7]} to {target_sha[:7]}",
-            "changed_files": changed_files[:40],
-            "restarted": restarted,
-        })
-        _deploy_save_history(hist)
-
-    if notify_overlay:
-        try:
-            overlay("done", text=f"Fogg rolled back to {target_sha[:7]}", hold=2400)
-        except Exception:
-            pass
-
-    return {
-        "ok": True,
-        "changed": True,
-        "sha": target_sha,
-        "short": target_sha[:7],
-        "prev_sha": cur_sha,
-        "prev_short": cur_sha[:7],
-        "restarted": restarted,
-        "summary": f"Rolled back live to {target_sha[:7]}.",
-    }
-
-
-def deploy_run(cfg, op="status", message="", dry=False):
-    """Voice route handler for managing fogg's live git worktree and auto-promote policy."""
-    act = str(op or "status").strip().lower()
-    if act in ("deploy", "promote", "push", "release"):
-        st = deploy_status(cfg, check_changes=True)
-        if not st["worktree_exists"]:
-            return _ans("Isolated live worktree is not initialized yet. Run fogg deploy init to set it up.")
-        if not st["has_unpromoted_changes"]:
-            return _ans(f"Live Fogg is already up to date at {st['live_short']}.")
-        if dry:
-            return _ans(f"Would verify tests and promote dev changes to live ({st['live_dir']}).")
-        cmd = [os.path.join(HERE, "fogg"), "deploy", "_promote_bg"]
-        if message:
-            cmd += ["--message", str(message)]
-        spawn(cmd, "deploy.log")
-        return _ans("Running tests and promoting dev to live. I'll announce once it's live.")
-
-    if act in ("rollback", "revert", "undo"):
-        if dry:
-            st = deploy_status(cfg, check_changes=False)
-            if not st["can_rollback"]:
-                return _ans("No previous live deployment to roll back to.")
-            return _ans(f"Would roll back live Fogg to {st['prev_short']}.")
-        res = deploy_rollback(cfg)
-        return _ans(f"Rolled back live Fogg to {res['short']}.")
-
-    if act in ("auto_on", "auto_off"):
-        want = act == "auto_on"
-        if not dry:
-            apply_setting("self_improve", "auto_promote", want)
-        return _ans(f"Auto-promote {'on' if want else 'off'}.")
-
-    st = deploy_status(cfg, check_changes=True)
-    if not st["isolated"]:
-        return _ans("Live Fogg is running directly from the dev folder without an isolated worktree.")
-    pending = "with unpromoted dev changes" if st["has_unpromoted_changes"] else "and matches dev"
-    ap = "on" if st["auto_promote"] else "off"
-    return _ans(f"Live worktree is active at {st['live_short']} {pending}. Auto-promote is {ap}.")
-
-
-def cmd_deploy(cfg, argv):
-    """fogg deploy [promote|init|status|rollback|auto|log]"""
-    import json
-    what, rest = (argv[0], argv[1:]) if argv else ("promote", [])
-    if what.startswith("-"):
-        what, rest = "promote", argv
-
-    if what == "status":
-        as_json = "--json" in rest
-        st = deploy_status(cfg, check_changes=True)
-        if as_json:
-            print(json.dumps(st, indent=2))
-            return 0
-        mode = "isolated git worktree" if st["isolated"] else ("worktree present (not active)" if st["worktree_exists"] else "direct (not separated)")
-        print(f"Live environment: {mode}")
-        print(f"Dev repo:         {st['repo']}" + (f" ({st['dev_branch']}@{st['dev_short']}{', dirty' if st['dev_dirty'] else ''})" if st["dev_short"] else ""))
-        print(f"Live worktree:    {st['live_dir']}" + (f" ({st['live_current_branch'] or st['live_branch']}@{st['live_short']})" if st["live_short"] else " (not initialized)"))
-        print(f"Auto-promote:     {'on' if st['auto_promote'] else 'off'}")
-        if st["worktree_exists"]:
-            print(f"Unpromoted dev:   {'yes' if st['has_unpromoted_changes'] else 'no (up to date)'}")
-            print(f"Rollback target:  {st['prev_short'] or 'none'}")
-        return 0
-
-    if what == "auto":
-        if not rest:
-            st = deploy_status(cfg, check_changes=False)
-            print(f"Auto-promote: {'on' if st['auto_promote'] else 'off'}")
-            return 0
-        val = rest[0].strip().lower()
-        if val not in ("on", "off", "true", "false", "1", "0"):
-            print("Usage: fogg deploy auto on|off", file=sys.stderr)
-            return 1
-        on = val in ("on", "true", "1")
-        apply_setting("self_improve", "auto_promote", on)
-        print(f"Auto-promote: {'on' if on else 'off'}")
-        return 0
-
-    if what == "init":
-        source, live_dir, live_branch, skip_tests, dry, no_restart = None, None, None, False, False, False
-        it = iter(rest)
-        for a in it:
-            if a == "--source":
-                source = next(it, None)
-            elif a == "--live-dir":
-                live_dir = next(it, None)
-            elif a == "--branch":
-                live_branch = next(it, None)
-            elif a == "--skip-tests":
-                skip_tests = True
-            elif a in ("-n", "--dry-run"):
-                dry = True
-            elif a == "--no-restart":
-                no_restart = True
-            else:
-                print(f"Unknown option: {a}", file=sys.stderr)
-                return 1
-        res = deploy_init(
-            cfg, source=source, live_dir=live_dir, live_branch=live_branch,
-            skip_tests=skip_tests, dry=dry, restart_services=not no_restart,
-        )
-        if dry:
-            print(f"Would initialize live worktree at {res['live_dir']} (branch {res['live_branch']}) from {res['repo']}")
-            return 0
-        print(f"Initialized isolated live worktree at {res['live_dir']} ({res['live_branch']}@{res['short']})")
-        print(f"Dev repo: {res['repo']}")
-        if res.get("restarted_units"):
-            print(f"Restarted services: {', '.join(res['restarted_units'])}")
-        return 0
-
-    if what in ("promote", "_promote_bg"):
-        is_bg = what == "_promote_bg"
-        source, message, skip_tests, force, dry, no_restart = None, "", False, False, False, False
-        it = iter(rest)
-        for a in it:
-            if a == "--source":
-                source = next(it, None)
-            elif a in ("-m", "--message"):
-                message = next(it, "")
-            elif a == "--skip-tests":
-                skip_tests = True
-            elif a == "--force":
-                force = True
-            elif a in ("-n", "--dry-run"):
-                dry = True
-            elif a == "--no-restart":
-                no_restart = True
-            else:
-                message = (message + " " + a).strip()
-        try:
-            res = deploy_promote(
-                cfg, source=source, message=message, skip_tests=skip_tests,
-                force=force, dry=dry, restart_services=not no_restart,
-            )
-        except Problem as e:
-            if is_bg:
-                cmd_announce(cfg, [f"Deploy failed: {str(e).splitlines()[0][:140]}"])
-                return 1
-            raise
-        if dry:
-            print(f"Would promote {res['source']} -> {res['live_dir']} (current live: {res['old_sha'][:7]})")
-            return 0
-        if not res.get("changed"):
-            msg = res.get("summary") or f"Live is already up to date ({res.get('short', '')})."
-            if is_bg:
-                cmd_announce(cfg, [msg])
-            else:
-                print(msg)
-            return 0
-        extra = f" · restarted {', '.join(res['restarted'])}" if res.get("restarted") else ""
-        msg = f"Promoted to live ({res['short']}){extra}"
-        if is_bg:
-            cmd_announce(cfg, [f"Promoted dev changes to live Fogg at {res['short']}."])
-        else:
-            print(msg)
-            if res.get("verify"):
-                print(f"Verified: {res['verify']}")
-            if res.get("added_defaults"):
-                print(f"Synced new config defaults: {', '.join(res['added_defaults'])}")
-        return 0
-
-    if what == "rollback":
-        to_sha, steps, dry, no_restart = "", 1, False, False
-        it = iter(rest)
-        for a in it:
-            if a == "--steps":
-                steps = int(next(it, "1"))
-            elif a in ("-n", "--dry-run"):
-                dry = True
-            elif a == "--no-restart":
-                no_restart = True
-            elif not to_sha:
-                to_sha = a
-            else:
-                print(f"Unknown option: {a}", file=sys.stderr)
-                return 1
-        res = deploy_rollback(cfg, to_sha=to_sha, steps=steps, dry=dry, restart_services=not no_restart)
-        if dry:
-            print(f"Would roll back live from {res['from_sha'][:7]} to {res['to_short']}")
-            return 0
-        extra = f" · restarted {', '.join(res['restarted'])}" if res.get("restarted") else ""
-        print(f"Rolled back live to {res['short']}{extra}")
-        return 0
-
-    if what == "log":
-        n = int(rest[0]) if rest and rest[0].isdigit() else 15
-        hist = _deploy_load_history()[-n:]
-        if not hist:
-            print("No deployments recorded yet.")
-            return 0
-        for e in hist:
-            sha = str(e.get("sha") or "")[:7]
-            op_name = e.get("op", "promote")
-            restarted = f" [restarted: {', '.join(e['restarted'])}]" if e.get("restarted") else ""
-            print(f"{e.get('time', '-')}  {op_name:<8}  {sha}  {e.get('summary', '')}{restarted}")
-        return 0
-
-    print("Usage: fogg deploy [promote|init|status|rollback|auto|log]", file=sys.stderr)
-    return 1
 
 
 # ------------------------------------------------------------------- logs --
