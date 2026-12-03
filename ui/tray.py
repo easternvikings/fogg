@@ -122,22 +122,13 @@ def _render_monochrome_fallback(
     voice_on: bool = True,
     wake_on: bool = False,
 ) -> bytes:
-    """Pure-Python fallback matching fogg's monochrome solid-circle Fehu cutout icon."""
+    """Pure-Python fallback matching Fogg's plain-circle icon (diagonally split when muted)."""
     buf = bytearray(size * size * 4)
     r, g, b = rgb
     scale = 24.0 / max(float(size), 1.0)
     aa = max(0.55, scale * 0.75)
     clamp = lambda v: max(0, min(255, int(round(v))))
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
-    diag_norm = math.hypot(1.0, 0.90)
-
-    def seg_dist(px: float, py: float, a: tuple[float, float], b_: tuple[float, float]) -> float:
-        ax, ay = a
-        bx, by = b_
-        vx, vy = bx - ax, by - ay
-        l2 = vx * vx + vy * vy
-        t = 0.0 if l2 <= 1e-9 else max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
-        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
 
     idx = 0
     for py in range(size):
@@ -148,18 +139,12 @@ def _render_monochrome_fallback(
             dx = vx - 12.0
             dist = math.hypot(dx, dy)
             disk_a = max(0.0, min(1.0, 0.5 + (11.50 - dist) / aa))
-            cut_stem = abs(vx - 9.00) - 1.48
-            cut_u = max(10.48 - vx, abs(0.90 * (vx - 9.00) + (vy - 8.80)) / diag_norm - 1.31)
-            cut_l = max(10.48 - vx, abs(0.90 * (vx - 9.00) + (vy - 15.47)) / diag_norm - 1.31)
-            cut_a = max(0.0, min(1.0, 0.5 + min(cut_stem, cut_u, cut_l) / aa))
-            base_a = min(disk_a, cut_a)
             if voice_on:
-                alpha = base_a
+                alpha = disk_a
             else:
                 band = abs(dx - dy) * inv_sqrt2
-                knockout = max(0.0, min(1.0, 0.5 + (band - 2.75) / aa))
-                slash_a = max(0.0, min(1.0, 0.5 + (1.25 - seg_dist(vx, vy, (2.0, 2.0), (22.0, 22.0))) / aa))
-                alpha = max(base_a * knockout, slash_a)
+                split_a = max(0.0, min(1.0, 0.5 + (band - 1.25) / aa))
+                alpha = disk_a * split_a
             a_u = clamp(alpha * 255.0)
             if a_u:
                 buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = a_u, r, g, b
@@ -174,7 +159,7 @@ def render_monochrome_icon(
     wake_on: bool = False,
     icons_dir: str = ICONS_DIR,
 ) -> bytes:
-    """Render fogg's monochrome symbolic solid-circle Fehu cutout icon tinted to `color` as ARGB32."""
+    """Render Fogg's monochrome symbolic plain-circle icon (diagonally split when muted) tinted to `color` as ARGB32."""
     rgb = parse_hex_rgb(color, (202, 204, 204))
     svg_path = os.path.join(icons_dir, f"{symbolic_icon_name(voice_on, wake_on)}.svg")
     try:

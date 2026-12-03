@@ -5386,24 +5386,31 @@ class TestSettingsAndTray(unittest.TestCase):
         fb_mut_rgbs = {(fb_mut[i + 1], fb_mut[i + 2], fb_mut[i + 3]) for i in range(0, len(fb_mut), 4) if fb_mut[i] > 0}
         self.assertEqual(fb_mut_rgbs, {(0x12, 0x34, 0x56)})
 
-        # Verify solid-circle negative-cutout Fehu geometry and muted backslash slash on both SVG and fallback.
+        # Verify plain-circle active geometry and diagonally-split muted geometry on both SVG and fallback.
         svg_act48 = ui_tray.render_monochrome_icon(48, color=dark_fg, voice_on=True)
         svg_mut48 = ui_tray.render_monochrome_icon(48, color=dark_fg, voice_on=False)
         alpha_at = lambda buf, vx, vy: buf[(int(vy / 24.0 * 48) * 48 + int(vx / 24.0 * 48)) * 4]
         for act_buf, mut_buf in ((svg_act48, svg_mut48), (fb, fb_mut)):
-            # Active: solid circle interior filled, negative-space Fehu stem & diagonal branches transparent.
+            # Active: plain solid circle filled everywhere inside r=11.5 and transparent outside.
+            self.assertGreater(alpha_at(act_buf, 12.0, 12.0), 200)
             self.assertGreater(alpha_at(act_buf, 4.0, 12.0), 200)
-            self.assertGreater(alpha_at(act_buf, 16.5, 14.0), 200)
-            self.assertEqual(alpha_at(act_buf, 9.0, 12.0), 0)
-            self.assertEqual(alpha_at(act_buf, 14.0, 4.3), 0)
-            self.assertEqual(alpha_at(act_buf, 16.0, 9.2), 0)
-            self.assertEqual(alpha_at(act_buf, 2.2, 2.2), 0)
-            # Muted: same circle cutout with a `\` diagonal slash + knockout gap through it.
+            self.assertGreater(alpha_at(act_buf, 16.0, 8.0), 200)
+            self.assertGreater(alpha_at(act_buf, 8.0, 16.0), 200)
+            self.assertGreater(alpha_at(act_buf, 6.0, 6.0), 200)
+            self.assertGreater(alpha_at(act_buf, 18.0, 18.0), 200)
+            self.assertEqual(alpha_at(act_buf, 2.0, 2.0), 0)
+            self.assertEqual(alpha_at(act_buf, 22.0, 22.0), 0)
+            # Muted: two circle halves separated by a 2.50-unit diagonal gap along top-left -> bottom-right.
+            self.assertGreater(alpha_at(mut_buf, 16.0, 8.0), 200)
+            self.assertGreater(alpha_at(mut_buf, 8.0, 16.0), 200)
             self.assertGreater(alpha_at(mut_buf, 4.0, 12.0), 200)
-            self.assertGreater(alpha_at(mut_buf, 2.2, 2.2), 200)
-            self.assertGreater(alpha_at(mut_buf, 12.0, 12.0), 200)
-            self.assertGreater(alpha_at(mut_buf, 21.8, 21.8), 200)
-            self.assertEqual(alpha_at(mut_buf, 16.5, 14.0), 0)
+            self.assertGreater(alpha_at(mut_buf, 20.0, 12.0), 200)
+            self.assertEqual(alpha_at(mut_buf, 12.0, 12.0), 0)
+            self.assertEqual(alpha_at(mut_buf, 6.0, 6.0), 0)
+            self.assertEqual(alpha_at(mut_buf, 18.0, 18.0), 0)
+            self.assertEqual(alpha_at(mut_buf, 12.5, 11.5), 0)
+            self.assertEqual(alpha_at(mut_buf, 2.0, 2.0), 0)
+            self.assertEqual(alpha_at(mut_buf, 22.0, 22.0), 0)
 
         # Bar foreground helper prefers shell.toml [bar].text, falling back to colors.toml foreground.
         shell_toml = os.path.join(self.tmp.name, "shell.toml")

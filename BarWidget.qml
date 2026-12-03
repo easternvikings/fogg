@@ -336,6 +336,7 @@ BarWidget {
           id: logoSource
           anchors.fill: parent
           fillMode: Image.PreserveAspectFit
+          cache: false
           smooth: true
           mipmap: true
           sourceSize.width: iconRoot.supersampleSize
@@ -459,6 +460,7 @@ BarWidget {
                 id: heroLogoSrc
                 anchors.fill: parent
                 fillMode: Image.PreserveAspectFit
+                cache: false
                 sourceSize.width: Math.round(width * Screen.devicePixelRatio)
                 sourceSize.height: Math.round(height * Screen.devicePixelRatio)
                 source: Qt.resolvedUrl("assets/icons/" + root.iconFile)
