@@ -1815,14 +1815,33 @@ def cmd_keys(cfg, argv):
 
 def status_snapshot(cfg):
     """Fast local status snapshot for the Omarchy bar widget and CLI."""
-    lr = last_reply(1)
-    reply_text = str(lr.get("text") or "").strip() if isinstance(lr, dict) else ""
+    raw_replies = recent_replies(limit=3)
+    reply_list = []
+    for item in raw_replies:
+        txt = str(item.get("text") or "").strip() if isinstance(item, dict) else str(item or "").strip()
+        if txt:
+            reply_list.append(" ".join(txt.split())[:160])
+    reply_text = reply_list[0] if reply_list else ""
+    if not reply_text:
+        lr = last_reply(1)
+        reply_text = str(lr.get("text") or "").strip() if isinstance(lr, dict) else ""
+        if reply_text:
+            reply_list = [" ".join(reply_text.split())[:160]]
     audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
+    wake_cfg = cfg.get("wake", {}) if isinstance(cfg.get("wake"), dict) else {}
+    vs = voice_settings(cfg)
     ks = keys_settings(cfg)
+    open_bug = latest_bug_report(only_open=True)
+    open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
+    raw_wake = str(wake_cfg.get("word") or (wake_cfg.get("words") or ["Fogg"])[0] or "Fogg").strip() or "Fogg"
+    wake_word_display = "Fogg" if raw_wake.lower() == "fogg" else raw_wake
     return {
         "wake_active": _svc_active(WAKE_UNIT),
+        "wake_word": wake_word_display,
         "voice_enabled": voice_enabled(cfg),
         "voice_active": _svc_active(VOICE_UNIT),
+        "voice_speed": float(vs.get("speed", 1.25)),
+        "voice_name": str(vs.get("speaker") or "").strip(),
         "subtitles_enabled": subtitles_enabled(cfg),
         "subtitles_active": _svc_active(STT_UNIT),
         "duck_enabled": bool(audio_cfg.get("duck", True)),
@@ -1831,6 +1850,9 @@ def status_snapshot(cfg):
         "model_label": model_client(cfg).describe(),
         "last_reply": reply_text[:160],
         "has_last_reply": bool(reply_text),
+        "recent_replies": reply_list,
+        "has_open_bug": bool(open_bug_id),
+        "open_bug_id": open_bug_id,
         "active_press": ks["active_press"],
         "double_tap_action": ks["double_tap_action"],
     }

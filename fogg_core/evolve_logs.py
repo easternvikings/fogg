@@ -1584,6 +1584,7 @@ def _affected_services(changed_files):
     units = []
     browser_changed = False
     config_changed = False
+    omarchy_plugin_changed = False
 
     def _add(u):
         if u not in units:
@@ -1599,12 +1600,19 @@ def _affected_services(changed_files):
             _add(TRAY_UNIT)
         if p in ("fogg", "providers.py") or p.startswith(("fogg_core/", "audio/")):
             _add(WAKE_UNIT)
-        if p in ("overlay/spark.frag.qsb", "fogg_core/harness_cli.py"):
+        if p in ("overlay/spark.frag.qsb", "fogg_core/harness_cli.py") or p.startswith("overlay/"):
             _add(UNIT)
+        if p in ("BarWidget.qml", "Service.qml", "manifest.json") or p.startswith(("overlay/", "assets/")):
+            omarchy_plugin_changed = True
         if p.startswith("browser/"):
             browser_changed = True
 
-    return {"units": units, "browser_bridge": browser_changed, "config_changed": config_changed}
+    return {
+        "units": units,
+        "browser_bridge": browser_changed,
+        "config_changed": config_changed,
+        "omarchy_plugin": omarchy_plugin_changed,
+    }
 
 
 def _rewrite_unit_exec_paths(unit_file, target_dir, old_dirs=()):
@@ -1777,6 +1785,21 @@ def _restart_affected_services(changed_files, live_dir, *, config_home=None, res
                 r = _systemctl("restart", unit)
                 if r.returncode == 0:
                     restarted.append(unit)
+        if plan.get("omarchy_plugin"):
+            cfg_home = os.path.expanduser(config_home or os.environ.get("XDG_CONFIG_HOME") or "~/.config")
+            plugin_dir = os.path.join(cfg_home, "omarchy", "plugins", "suns.fogg")
+            if os.path.exists(plugin_dir) and shutil.which("omarchy-shell"):
+                try:
+                    r = subprocess.run(
+                        ["omarchy-shell", "shell", "rescanPlugins"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4,
+                    )
+                    if r.returncode == 0:
+                        restarted.append("omarchy-shell:suns.fogg")
+                except (OSError, subprocess.SubprocessError):
+                    pass
     return restarted, plan
 
 

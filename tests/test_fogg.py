@@ -9577,7 +9577,8 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
 
     def test_status_snapshot_and_cmd_status_json(self):
         cfg = {
-            "voice": {"enabled": True},
+            "voice": {"enabled": True, "speed": 1.5, "speaker": "af_heart"},
+            "wake": {"word": "fogg"},
             "subtitles": {"enabled": False},
             "audio": {"duck": True},
             "model": {"provider": "claude", "model": "haiku"},
@@ -9585,15 +9586,22 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         with mock.patch.object(fogg, "_svc_active", side_effect=lambda u: u == fogg.WAKE_UNIT), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
              mock.patch.object(fogg, "onboarding_completed", return_value=True), \
-             mock.patch.object(fogg, "last_reply", return_value={"text": "Hello from fogg"}):
+             mock.patch.object(fogg, "recent_replies", return_value=[{"text": "Hello from fogg"}, {"text": "Second reply"}]), \
+             mock.patch.object(fogg, "latest_bug_report", return_value={"id": "bug-42"}):
             snap = fogg.status_snapshot(cfg)
             self.assertTrue(snap["wake_active"])
+            self.assertEqual(snap["wake_word"], "Fogg")
             self.assertTrue(snap["voice_enabled"])
+            self.assertEqual(snap["voice_speed"], 1.5)
+            self.assertEqual(snap["voice_name"], "af_heart")
             self.assertFalse(snap["subtitles_enabled"])
             self.assertTrue(snap["duck_enabled"])
             self.assertTrue(snap["overlay_live"])
             self.assertTrue(snap["has_last_reply"])
             self.assertEqual(snap["last_reply"], "Hello from fogg")
+            self.assertEqual(snap["recent_replies"], ["Hello from fogg", "Second reply"])
+            self.assertTrue(snap["has_open_bug"])
+            self.assertEqual(snap["open_bug_id"], "bug-42")
 
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
@@ -9601,6 +9609,52 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(rc, 0)
             parsed = json.loads(buf.getvalue())
             self.assertEqual(parsed["last_reply"], "Hello from fogg")
+            self.assertEqual(parsed["voice_speed"], 1.5)
+            self.assertEqual(parsed["recent_replies"], ["Hello from fogg", "Second reply"])
+
+    def test_bar_widget_visual_panel_and_safety(self):
+        import re
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+
+        # Uses native Omarchy visual panel + bar icon kit and panel-switch contract.
+        for token in (
+            "BarIconButton",
+            "KeyboardPanel",
+            "PanelKeyCatcher",
+            "PanelSectionHeader",
+            "PanelSeparator",
+            "PanelActionButton",
+            "CursorSurface",
+            "ControlTile",
+            "SpeedPill",
+            "ReplyRow",
+            "FooterTile",
+            "function open()",
+            "function close()",
+            "function closeForPopoutSwitch()",
+            "function switchPanel(",
+        ):
+            self.assertIn(token, bar_qml, f"Missing expected panel token in BarWidget.qml: {token}")
+
+        # Plugin UI safety: every Text block explicitly enforces PlainText format.
+        text_blocks = list(re.finditer(r"\bText\s*\{", bar_qml))
+        self.assertGreater(len(text_blocks), 8)
+        for m in text_blocks:
+            snippet = bar_qml[m.start():m.start() + 320]
+            self.assertIn("textFormat: Text.PlainText", snippet, f"Text block missing PlainText:\n{snippet}")
+
+        # Service exposes speed, recent replies, test voice, and copy helpers.
+        for token in ("voiceSpeed", "recentReplies", "setVoiceSpeed", "copyReply", "testVoice", "openBugId"):
+            self.assertIn(token, svc_qml, f"Missing expected service helper in Service.qml: {token}")
+
+        # Deploy detects Omarchy plugin asset/QML changes.
+        plan = fogg._affected_services(["BarWidget.qml"])
+        self.assertTrue(plan["omarchy_plugin"])
+        plan_py = fogg._affected_services(["fogg_core/core.py"])
+        self.assertFalse(plan_py["omarchy_plugin"])
 
     def test_t3_code_status_omits_sudo_pacman_fallback(self):
         cfg = {"self_improve": {"enabled": False, "repo": HERE}}

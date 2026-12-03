@@ -26,7 +26,7 @@ Item {
   property bool statusLoaded: false
   property bool busy: false
   property bool wakeActive: false
-  property string wakeWord: "fogg"
+  property string wakeWord: "Fogg"
   property bool voiceEnabled: true
   property bool voiceActive: false
   property real voiceSpeed: 1.25
@@ -161,7 +161,7 @@ Item {
       try {
         const data = JSON.parse(raw)
         root.wakeActive = Boolean(data.wake_active)
-        root.wakeWord = String(data.wake_word || "fogg").slice(0, 32)
+        root.wakeWord = String(data.wake_word || "Fogg").slice(0, 32)
         root.voiceEnabled = Boolean(data.voice_enabled)
         root.voiceActive = Boolean(data.voice_active)
         const parsedSpeed = Number(data.voice_speed)

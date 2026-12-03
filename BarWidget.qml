@@ -17,7 +17,7 @@ BarWidget {
   readonly property bool isListening: phase === "listening"
   readonly property bool isError: phase === "error"
   readonly property bool wakeActive: foggService ? foggService.wakeActive : false
-  readonly property string wakeWord: foggService && foggService.wakeWord ? foggService.wakeWord : "fogg"
+  readonly property string wakeWord: foggService && foggService.wakeWord ? foggService.wakeWord : "Fogg"
   readonly property bool voiceEnabled: foggService ? foggService.voiceEnabled : true
   readonly property bool voiceActive: foggService ? foggService.voiceActive : false
   readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.25
@@ -702,7 +702,7 @@ BarWidget {
 
             ControlTile {
               width: controlGrid.tileWidth
-              glyph: root.wakeActive ? "󰜮" : "󰍭"
+              glyph: root.wakeActive ? "󰗋" : "󰍭"
               title: "Wake word"
               subtitle: root.wakeActive ? ("Say \"" + root.wakeWord + "\"") : "Off"
               active: root.wakeActive
@@ -738,7 +738,7 @@ BarWidget {
 
             ControlTile {
               width: controlGrid.tileWidth
-              glyph: root.duckEnabled ? "󰎈" : "󰝟"
+              glyph: root.duckEnabled ? "󰎈" : "󰎋"
               title: "Audio ducking"
               subtitle: root.duckEnabled ? "Auto-lower" : "Off"
               active: root.duckEnabled
@@ -1018,7 +1018,9 @@ BarWidget {
       radius: height / 2
       color: pip.active
         ? Commons.Color.accent
-        : (pip.muted ? root.alpha(root.popupForeground, 0.22) : root.alpha(root.urgentColor, 0.75))
+        : (pip.muted ? "transparent" : root.alpha(root.urgentColor, 0.80))
+      border.width: (!pip.active && pip.muted) ? 1 : 0
+      border.color: root.alpha(root.popupForeground, 0.28)
 
       Behavior on color { ColorAnimation { duration: Style.duration(140) } }
     }
@@ -1036,7 +1038,7 @@ BarWidget {
     }
   }
 
-  component ControlTile: BorderSurface {
+  component ControlTile: Rectangle {
     id: ctile
     signal clicked()
     signal hovered()
@@ -1052,20 +1054,22 @@ BarWidget {
     color: {
       if (ctile.hasCursor) {
         return ctile.active
-          ? root.alpha(Commons.Color.accent, 0.22)
+          ? root.alpha(Commons.Color.accent, 0.24)
           : Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
       }
       return ctile.active
-        ? root.alpha(Commons.Color.accent, 0.12)
-        : root.alpha(root.popupForeground, 0.04)
+        ? root.alpha(Commons.Color.accent, 0.16)
+        : root.alpha(root.popupForeground, 0.03)
     }
-    borderSpec: ctile.hasCursor
-      ? Border.controlSpec("hover-cursor", root.popupForeground, Commons.Color.accent)
+    border.width: ctile.hasCursor || ctile.active ? 1 : 1
+    border.color: ctile.hasCursor
+      ? root.alpha(Commons.Color.accent, 0.65)
       : (ctile.active
-        ? Border.controlSpec("selected", root.popupForeground, Commons.Color.accent)
-        : Border.none())
+        ? root.alpha(Commons.Color.accent, 0.34)
+        : root.alpha(root.popupForeground, 0.08))
 
     Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(110) } }
 
     Rectangle {
       id: statusDot
@@ -1073,10 +1077,12 @@ BarWidget {
       anchors.topMargin: Style.space(10)
       anchors.right: parent.right
       anchors.rightMargin: Style.space(10)
-      width: Style.space(6)
-      height: Style.space(6)
+      width: Style.space(7)
+      height: Style.space(7)
       radius: height / 2
-      color: ctile.active ? Commons.Color.accent : root.alpha(root.popupForeground, 0.20)
+      color: ctile.active ? Commons.Color.accent : "transparent"
+      border.width: ctile.active ? 0 : 1
+      border.color: root.alpha(root.popupForeground, 0.28)
 
       Behavior on color { ColorAnimation { duration: Style.duration(120) } }
     }
@@ -1096,8 +1102,8 @@ BarWidget {
         radius: Style.cornerRadius
         anchors.verticalCenter: parent.verticalCenter
         color: ctile.active
-          ? root.alpha(Commons.Color.accent, 0.18)
-          : root.alpha(root.popupForeground, 0.06)
+          ? root.alpha(Commons.Color.accent, 0.22)
+          : root.alpha(root.popupForeground, 0.05)
 
         Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
@@ -1105,7 +1111,7 @@ BarWidget {
           anchors.centerIn: parent
           textFormat: Text.PlainText
           text: ctile.glyph
-          color: ctile.active ? Commons.Color.accent : root.dimForeground
+          color: ctile.active ? root.popupForeground : root.dimForeground
           font.family: root.widgetFontFamily
           font.pixelSize: Style.font.heading
         }
@@ -1120,7 +1126,7 @@ BarWidget {
           textFormat: Text.PlainText
           text: ctile.title
           width: parent.width
-          color: ctile.active || ctile.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.78)
+          color: ctile.active || ctile.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.65)
           font.family: root.widgetFontFamily
           font.pixelSize: Style.font.bodySmall
           font.bold: true
@@ -1155,7 +1161,7 @@ BarWidget {
     }
   }
 
-  component SpeedPill: BorderSurface {
+  component SpeedPill: Rectangle {
     id: spill
     signal clicked()
     signal hovered()
@@ -1166,23 +1172,25 @@ BarWidget {
     implicitHeight: Style.space(30)
     radius: Style.cornerRadius
     color: {
-      if (spill.hasCursor) return Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
-      if (spill.selected) return root.alpha(Commons.Color.accent, 0.18)
-      return root.alpha(root.popupForeground, 0.04)
+      if (spill.hasCursor) return root.alpha(Commons.Color.accent, spill.selected ? 0.30 : 0.14)
+      if (spill.selected) return root.alpha(Commons.Color.accent, 0.24)
+      return root.alpha(root.popupForeground, 0.03)
     }
-    borderSpec: spill.hasCursor
-      ? Border.controlSpec("hover-cursor", root.popupForeground, Commons.Color.accent)
-      : (spill.selected
-        ? Border.controlSpec("selected", root.popupForeground, Commons.Color.accent)
-        : Border.controlSpec("normal", root.popupForeground, Commons.Color.accent))
+    border.width: 1
+    border.color: {
+      if (spill.hasCursor) return root.alpha(Commons.Color.accent, 0.70)
+      if (spill.selected) return root.alpha(Commons.Color.accent, 0.50)
+      return root.alpha(root.popupForeground, 0.10)
+    }
 
     Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(90) } }
 
     Text {
       anchors.centerIn: parent
       textFormat: Text.PlainText
       text: root.formatSpeed(spill.preset)
-      color: spill.selected ? Commons.Color.accent : root.popupForeground
+      color: spill.selected ? root.popupForeground : root.dimForeground
       font.family: root.widgetFontFamily
       font.pixelSize: Style.font.bodySmall
       font.bold: spill.selected
