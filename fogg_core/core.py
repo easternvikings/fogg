@@ -967,19 +967,92 @@ def overlay(state, **fields):
     return overlay_send({"state": state, **{k: v for k, v in fields.items() if v is not None}})
 
 
-def overlay_start():
-    """Bring the spark up if it is not running, and wait briefly for it."""
-    import subprocess
-    known = subprocess.run(["systemctl", "--user", "cat", UNIT], capture_output=True).returncode == 0
-    if known:
-        subprocess.run(["systemctl", "--user", "start", UNIT], capture_output=True)
-    else:
-        spawn([os.path.join(HERE, "fogg"), "overlay"], "overlay.log")
-    for _ in range(40):
+OVERLAY_BOOT_S = 10.0  # how long a starting overlay may take to answer on its socket
+
+
+def _overlay_answers(tries=40):
+    for _ in range(tries):
         if overlay_send({"state": "ping"}):
             return True
         time.sleep(0.05)
     return False
+
+
+def _is_overlay_process(pid):
+    """Whether `pid` is an overlay: `fogg overlay` starting, or the Quickshell it became."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            argv = f.read().split(b"\0")
+    except (OSError, ValueError):
+        return False
+    return any(a == b"overlay" or a.endswith(b"/overlay") for a in argv)
+
+
+def overlay_claim():
+    """Whether this process may become the overlay of this runtime directory.
+
+    There is one overlay to a socket. A second one binding it takes it from
+    under the first, which then hears nothing more and stays frozen on whatever
+    it was showing; so a start gives way to an overlay that answers, or that
+    is still coming up, and replaces only one that has lost its socket."""
+    import fcntl
+    import signal
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    pidfile = os.path.join(RUN, "overlay.pid")
+    with open(os.path.join(RUN, "overlay.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if overlay_send({"state": "ping"}):
+            return False
+        try:
+            with open(pidfile) as f:
+                owner = int(f.read().strip() or 0)
+            age = time.time() - os.path.getmtime(pidfile)
+        except (OSError, ValueError):
+            owner, age = 0, 0.0
+        if owner > 1 and owner != os.getpid() and _is_overlay_process(owner):
+            if age < OVERLAY_BOOT_S:
+                return False
+            try:
+                os.kill(owner, signal.SIGTERM)
+            except OSError:
+                pass
+        tmp = f"{pidfile}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(str(os.getpid()))
+        os.replace(tmp, pidfile)
+        try:
+            os.unlink(SOCK)  # left over from a previous run
+        except OSError:
+            pass
+        return True
+
+
+def overlay_start():
+    """Bring the spark up if it is not running, and wait briefly for it."""
+    import fcntl
+    import subprocess
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    # One start at a time: two would each see no overlay and each bring one up.
+    with open(os.path.join(RUN, "overlay.start.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if overlay_send({"state": "ping"}):
+            return True
+        known = subprocess.run(["systemctl", "--user", "cat", UNIT], capture_output=True).returncode == 0
+        if known:
+            subprocess.run(["systemctl", "--user", "start", UNIT], capture_output=True)
+            if _overlay_answers():
+                return True
+            # The unit is up and nothing answers: it has lost its socket, and
+            # starting it again changes nothing. A fresh one takes the socket back.
+            subprocess.run(["systemctl", "--user", "restart", UNIT], capture_output=True)
+            return _overlay_answers()
+        child = spawn([os.path.join(HERE, "fogg"), "overlay"], "overlay.log")
+        if _overlay_answers():
+            return True
+        # Never leave behind an overlay that nobody can talk to.
+        if child is not None and child.poll() is None:
+            child.terminate()
+        return False
 
 
 def style_of(cfg):
@@ -1003,21 +1076,49 @@ def start_recording(session):
     write("recording", session)
 
 
-def after_start(cfg, session, carrying=False):
+def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=False, reply_ctx="", confirm=False):
     """Everything that can wait until the microphone is already open.
     `carrying`: this press takes up what was said a moment ago; those words
-    stay on screen, so that it is seen they are kept."""
+    stay on screen, so that it is seen they are kept.
+    `barge_hold`: pressed while speaking or waiting in deactivate mode; stay
+    visually quiet until `tap_ms` proves it is a push-to-talk reply hold rather
+    than a quick dismiss tap.
+    `reply_ctx`: Fogg's active reply text to keep visible while responding."""
     if read("recording") != session:
         return
     style = style_of(cfg)
-    kept = None
-    if carrying and cfg.get("overlay", {}).get("show_heard", True):
-        kept = read("stage_heard") or None
-    if not overlay("listening", style=style, heard=kept):
-        if overlay_start():
-            # Only if we are still listening: a quick tap may already be over.
-            if read("recording") == session:
-                overlay("listening", style=style, heard=kept)
+    if barge_hold:
+        if was_speaking and reply_ctx:
+            msg = {
+                "state": "speaking",
+                "text": reply_ctx,
+                "kind": "answer",
+                "style": style,
+                "said": len(reply_ctx),
+                "hold": 15000,
+            }
+            if confirm:
+                msg["confirm"] = True
+            if not overlay_send(msg) and overlay_start():
+                if read("recording") == session:
+                    overlay_send(msg)
+    else:
+        kept = None
+        if carrying and cfg.get("overlay", {}).get("show_heard", True):
+            kept = read("stage_heard") or None
+        fields = {"style": style}
+        if kept:
+            fields["heard"] = kept
+        elif reply_ctx:
+            fields["text"] = reply_ctx
+            fields["kind"] = "answer"
+            if confirm:
+                fields["confirm"] = True
+        if not overlay("listening", **fields):
+            if overlay_start():
+                # Only if we are still listening: a quick tap may already be over.
+                if read("recording") == session:
+                    overlay("listening", **fields)
     if read("recording") == session:
         spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
 
@@ -3404,6 +3505,84 @@ def _parse_double_tap_action(raw):
     if s in ("off", "none", "disabled", "disable", "false"):
         return "off"
     raise Problem(f"Invalid double_tap_action: {raw!r} (expected 'mute_voice', 'command', or 'off').")
+
+
+_HYPR_SPECIAL_KEYS = {
+    "space": "Space",
+    "return": "Enter",
+    "escape": "Esc",
+    "tab": "Tab",
+    "backspace": "Backspace",
+    "grave": "`",
+    "caps_lock": "Caps Lock",
+    "menu": "Menu",
+    "insert": "Ins",
+    "delete": "Del",
+    "home": "Home",
+    "end": "End",
+    "prior": "PgUp",
+    "next": "PgDn",
+    "alt_r": "Right Alt",
+    "alt_l": "Left Alt",
+    "control_r": "Right Ctrl",
+    "control_l": "Left Ctrl",
+    "shift_r": "Right Shift",
+    "shift_l": "Left Shift",
+    "super_r": "Right Super",
+    "super_l": "Left Super",
+    "xf86audiomute": "Mute Key",
+    "xf86audiomicmute": "Mic Mute Key",
+    "xf86audioraisevolume": "Vol+ Key",
+    "xf86audiolowervolume": "Vol- Key",
+}
+
+
+def _format_hypr_activation_chord(modmask, key, keycode=0):
+    """Format a Hyprland modmask + key into a compact, readable shortcut label."""
+    k = str(key or "").strip()
+    low = k.lower()
+    if k:
+        pretty_key = _HYPR_SPECIAL_KEYS.get(low, k.upper() if len(k) == 1 else k)
+    elif keycode:
+        pretty_key = f"Key {int(keycode)}"
+    else:
+        return ""
+    mods = []
+    if (modmask & 64) and low not in ("super_r", "super_l"):
+        mods.append("Super")
+    if (modmask & 4) and low not in ("control_r", "control_l"):
+        mods.append("Ctrl")
+    if (modmask & 8) and low not in ("alt_r", "alt_l"):
+        mods.append("Alt")
+    if (modmask & 1) and low not in ("shift_r", "shift_l"):
+        mods.append("Shift")
+    return "+".join(mods + [pretty_key]) if pretty_key else "+".join(mods)
+
+
+def detect_activation_keys():
+    """Return formatted Hyprland shortcut chords bound to Fogg's talk/activation key."""
+    import re
+    binds = _hypr_json("binds", [])
+    found = []
+    for b in binds:
+        if not isinstance(b, dict) or b.get("release"):
+            continue
+        arg = str(b.get("arg") or "").lower()
+        desc = str(b.get("description") or "").lower()
+        arg_has_fogg = bool(re.search(r'(?:^|[/\s"\'])fogg(?:["\']?)(?:\s|$)', arg))
+        arg_match = bool(re.search(r'(?:^|[/\s"\'])fogg(?:["\']?)\s+(?:down|toggle)\b', arg))
+        if arg_has_fogg and not arg_match:
+            continue
+        desc_talk = any(w in desc for w in ("talk", "speak", "push-to-talk", "latch", "activate", "voice layer"))
+        desc_other = any(w in desc for w in ("settings", "setup", "cancel", "mute"))
+        desc_match = "fogg" in desc and "released" not in desc and (desc_talk or not desc_other)
+        if not (arg_match or desc_match):
+            continue
+        chord = _format_hypr_activation_chord(int(b.get("modmask") or 0), b.get("key") or "", b.get("keycode") or 0)
+        if chord and chord not in found:
+            found.append(chord)
+    found.sort(key=lambda s: (len(s), s))
+    return found
 
 
 def keys_settings(cfg):

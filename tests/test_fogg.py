@@ -25,6 +25,15 @@ HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _TEST_SANDBOX = tempfile.TemporaryDirectory(prefix="fogg-test-sandbox-")
 atexit.register(_TEST_SANDBOX.cleanup)
 
+# No test may put a real Quickshell overlay on the desktop: whatever would launch
+# `qs` (in this process or in a daemon it starts) gets this do-nothing stub.
+_STUB_BIN = os.path.join(_TEST_SANDBOX.name, "bin")
+os.makedirs(_STUB_BIN)
+with open(os.path.join(_STUB_BIN, "qs"), "w", encoding="utf-8") as _stub:
+    _stub.write("#!/bin/sh\nexit 0\n")
+os.chmod(os.path.join(_STUB_BIN, "qs"), 0o755)
+os.environ["PATH"] = _STUB_BIN + os.pathsep + os.environ.get("PATH", "")
+
 
 def load_fogg_module():
     loader = importlib.machinery.SourceFileLoader("fogg_mod", os.path.join(HERE, "fogg"))
@@ -2421,7 +2430,7 @@ class TestVoiceSupport(unittest.TestCase):
         hdrs = fogg.voice_headers(repo_cfg, preempt=True)
         self.assertEqual(hdrs, {
             "Content-Type": "text/plain; charset=utf-8",
-            "X-Voice-Speaker": "af_heart",
+            "X-Voice-Speaker": "af_bella",
             "X-Voice-Language": "English",
             "X-Voice-Speed": "1.25",
             "X-Voice-Trim-Silence": "1",
@@ -2551,10 +2560,10 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
         })
         self.assertEqual(vs["backend"], "kokoro")
         self.assertEqual(vs["model"], "hexgrad/Kokoro-82M")
-        self.assertEqual(vs["speaker"], "af_heart")
+        self.assertEqual(vs["speaker"], "af_bella")
 
         hdrs = fogg.voice_headers(repo_cfg)
-        self.assertEqual(hdrs["X-Voice-Speaker"], "af_heart")
+        self.assertEqual(hdrs["X-Voice-Speaker"], "af_bella")
         self.assertEqual(set(hdrs.keys()), {
             "Content-Type", "X-Voice-Speaker", "X-Voice-Language",
             "X-Voice-Speed", "X-Voice-Trim-Silence", "X-Voice-Max-Pause-Ms",
@@ -2564,7 +2573,7 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
             argv, _ = fogg._voice_server_argv(repo_cfg)
         self.assertEqual(argv[2:], [
             "--host", "127.0.0.1", "--port", "8177",
-            "--model", "hexgrad/Kokoro-82M", "--speaker", "af_heart", "--language", "English",
+            "--model", "hexgrad/Kokoro-82M", "--speaker", "af_bella", "--language", "English",
             "--speed", "1.25", "--max-pause-ms", "35", "--trim-silence", "--device", "cuda",
         ])
 
@@ -2706,9 +2715,11 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 # Voice & language helpers safely resolve unknown speaker names to Kokoro default.
+assert mod.DEFAULT_SPEAKER == "af_bella"
 assert mod.is_kokoro_voice("af_heart")
 assert mod.is_kokoro_voice("af_heart,af_bella")
 assert not mod.is_kokoro_voice("UnknownSpeaker")
+assert mod.resolve_kokoro_voice("UnknownSpeaker") == "af_bella"
 assert mod.resolve_kokoro_voice("UnknownSpeaker", "af_heart") == "af_heart"
 assert mod.resolve_kokoro_voice("am_michael", "af_heart") == "am_michael"
 assert mod.kokoro_lang_code("bf_emma", "English") == "b"
@@ -9377,7 +9388,8 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
              mock.patch.object(fogg, "overlay_send", return_value=True), \
              mock.patch.object(fogg, "onboarding_completed", return_value=True), \
              mock.patch.object(fogg, "recent_replies", return_value=[{"text": "Hello from fogg"}, {"text": "Second reply"}]), \
-             mock.patch.object(fogg, "latest_bug_report", return_value={"id": "bug-42"}):
+             mock.patch.object(fogg, "latest_bug_report", return_value={"id": "bug-42"}), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Left Alt", "Right Alt"]):
             snap = fogg.status_snapshot(cfg)
             self.assertTrue(snap["wake_active"])
             self.assertEqual(snap["wake_word"], "Fogg")
@@ -9385,7 +9397,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(snap["voice_speed"], 1.5)
             self.assertEqual(snap["voice_name"], "af_heart")
             self.assertGreaterEqual(len(snap["voice_speakers"]), 10)
-            self.assertEqual(snap["voice_speakers"][0]["id"], "af_heart")
+            self.assertEqual(snap["voice_speakers"][0]["id"], "af_bella")
             self.assertEqual(snap["model_provider"], "claude")
             self.assertEqual(snap["model_id"], "haiku")
             self.assertGreaterEqual(len(snap["providers"]), 4)
@@ -9399,6 +9411,10 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(snap["recent_replies"], ["Hello from fogg", "Second reply"])
             self.assertTrue(snap["has_open_bug"])
             self.assertEqual(snap["open_bug_id"], "bug-42")
+            self.assertEqual(snap["activation_keys"], ["Left Alt", "Right Alt"])
+            self.assertEqual(snap["activation_key"], "Left Alt")
+            self.assertEqual(snap["tap_ms"], 250)
+            self.assertEqual(snap["double_ms"], 400)
 
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
@@ -9409,8 +9425,30 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             self.assertEqual(parsed["voice_speed"], 1.5)
             self.assertEqual(parsed["recent_replies"], ["Hello from fogg", "Second reply"])
             self.assertEqual(parsed["model_provider"], "claude")
+            self.assertEqual(parsed["activation_keys"], ["Left Alt", "Right Alt"])
+            self.assertEqual(parsed["activation_key"], "Left Alt")
             self.assertGreaterEqual(len(parsed["providers"]), 4)
             self.assertGreaterEqual(len(parsed["voice_speakers"]), 10)
+
+        # Hyprland activation key detection filters release/non-talk binds and formats chords cleanly.
+        fake_binds = [
+            {"modmask": 8, "key": "Alt_R", "release": False, "dispatcher": "__lua", "arg": "371",
+             "description": "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)"},
+            {"modmask": 8, "key": "Alt_R", "release": True, "dispatcher": "__lua", "arg": "372",
+             "description": "Fogg: Right Alt released"},
+            {"modmask": 8, "key": "Alt_L", "release": False, "dispatcher": "exec", "arg": "/usr/bin/fogg down",
+             "description": ""},
+            {"modmask": 77, "key": "SPACE", "release": False, "dispatcher": "__lua", "arg": "265",
+             "description": "fogg: speak to the computer (tap: latch, hold: push-to-talk)"},
+            {"modmask": 64, "key": "F", "release": False, "dispatcher": "exec", "arg": "/usr/bin/fogg settings",
+             "description": "Fogg: Open settings"},
+            {"modmask": 64, "key": "M", "release": False, "dispatcher": "exec", "arg": "/usr/bin/fogg voice toggle",
+             "description": "Fogg: Mute voice"},
+        ]
+        with mock.patch.object(fogg, "_hypr_json", return_value=fake_binds):
+            self.assertEqual(fogg.detect_activation_keys(), ["Left Alt", "Right Alt", "Super+Ctrl+Alt+Shift+Space"])
+        with mock.patch.object(fogg, "_hypr_json", return_value=[]):
+            self.assertEqual(fogg.detect_activation_keys(), [])
 
     def test_bar_widget_visual_panel_and_safety(self):
         import re
@@ -9435,17 +9473,34 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "SubViewHeader",
             "ProviderPill",
             "ModelPresetRow",
-            "FilterPill",
-            "SpeakerRow",
+            "KeycapPill",
+            "ChoiceRow",
+            "activationStrip",
+            "keysView",
             "function enterModelView()",
-            "function enterVoiceView()",
+            "function enterKeysView()",
             "function enterMainView()",
+            "function triggerSetActivePress(",
+            "function triggerSetDoubleTapAction(",
             "function open()",
             "function close()",
             "function closeForPopoutSwitch()",
             "function switchPanel(",
         ):
             self.assertIn(token, bar_qml, f"Missing expected panel token in BarWidget.qml: {token}")
+
+        # Voice speaker picker and Setup footer button are removed from the bar widget.
+        for removed in (
+            "speakerChip",
+            "enterVoiceView",
+            "voiceView",
+            "SpeakerRow",
+            "FilterPill",
+            "triggerOpenSetup",
+            '"Setup"',
+            'id: "setup"',
+        ):
+            self.assertNotIn(removed, bar_qml, f"Unexpected removed token left in BarWidget.qml: {removed}")
 
         # Plugin UI safety: every Text block explicitly enforces PlainText format.
         text_blocks = list(re.finditer(r"\bText\s*\{", bar_qml))
@@ -9454,16 +9509,22 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             snippet = bar_qml[m.start():m.start() + 320]
             self.assertIn("textFormat: Text.PlainText", snippet, f"Text block missing PlainText:\n{snippet}")
 
-        # Service exposes speed, speaker, model, recent replies, test voice, and copy helpers.
+        # Service exposes speed, model, activation key, recent replies, test voice, and copy helpers, defaulting to Bella.
+        self.assertIn('"af_bella"', svc_qml)
+        self.assertNotIn("openSetup", svc_qml)
         for token in (
             "voiceSpeed",
-            "voiceSpeakers",
             "setVoiceSpeed",
-            "setVoiceSpeaker",
             "providers",
             "modelProvider",
             "modelId",
             "setModel",
+            "activationKeys",
+            "activationKey",
+            "setActivePress",
+            "setDoubleTapAction",
+            "tapMs",
+            "doubleMs",
             "recentReplies",
             "copyReply",
             "testVoice",
@@ -11116,6 +11177,151 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
             if sleeper.poll() is None:
                 sleeper.kill()
                 sleeper.wait()
+
+
+class TestOverlaySingleInstance(unittest.TestCase):
+    """One overlay to a socket: a second one binding it leaves the first frozen
+    on whatever it was showing, with the rest of the turn going elsewhere."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fogg-overlay-claim-")
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        os.makedirs(self.run_dir)
+        self.sock_path = os.path.join(self.run_dir, "overlay.sock")
+        self.pidfile = os.path.join(self.run_dir, "overlay.pid")
+        self.patcher = mock.patch.multiple(fogg, RUN=self.run_dir, SOCK=self.sock_path)
+        self.patcher.start()
+        self.procs = []
+
+    def tearDown(self):
+        self.patcher.stop()
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5)
+        self.tmp.cleanup()
+
+    def _fake_overlay_process(self):
+        import subprocess
+        import sys
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "overlay"])
+        self.procs.append(p)
+        deadline = time.monotonic() + 5.0
+        while not fogg._is_overlay_process(p.pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return p
+
+    def test_overlay_binds_the_runtime_dir_of_its_own_install(self):
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as f:
+            qml = f.read()
+        with open(os.path.join(HERE, "overlay", "shell.qml"), encoding="utf-8") as f:
+            shell = f.read()
+        # A checkout's overlay takes its socket from FOGG_RUNTIME_DIR, not the live one.
+        self.assertIn('readonly property string runDir: Quickshell.env("FOGG_RUNTIME_DIR")', qml)
+        # By itself it checks the socket before binding it, and leaves if it is taken.
+        self.assertIn("prepareSocket: true", shell)
+        self.assertIn("standalone: true", shell)
+        self.assertIn("if (root.standalone)\n                    Qt.quit();", qml)
+
+    def test_cmd_overlay_passes_its_runtime_dir_and_starts_quickshell(self):
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(fogg, "load_config", return_value={}), \
+             mock.patch.object(fogg.os, "execvp") as m_exec:
+            os.environ.pop("FOGG_RUNTIME_DIR", None)
+            fogg.cmd_overlay()
+            self.assertEqual(os.environ["FOGG_RUNTIME_DIR"], self.run_dir)
+        m_exec.assert_called_once_with("qs", ["qs", "-p", os.path.join(HERE, "overlay")])
+        with open(self.pidfile) as f:
+            self.assertEqual(int(f.read()), os.getpid())
+
+    def test_cmd_overlay_gives_way_to_an_overlay_that_answers(self):
+        server = FakeOverlayServer(self.sock_path)
+        try:
+            with mock.patch.object(fogg.os, "execvp") as m_exec:
+                self.assertEqual(fogg.cmd_overlay(), 0)
+            m_exec.assert_not_called()
+            # The live overlay keeps its socket, and still hears what is sent.
+            self.assertTrue(fogg.overlay("done", text="Still here"))
+            self.assertEqual(server.messages[-1]["text"], "Still here")
+        finally:
+            server.close()
+
+    def test_claim_clears_a_dead_socket_and_a_dead_owner(self):
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(self.sock_path)
+        dead.close()
+        with open(self.pidfile, "w") as f:
+            f.write("999999999")
+        self.assertTrue(fogg.overlay_claim())
+        self.assertFalse(os.path.exists(self.sock_path))
+        with open(self.pidfile) as f:
+            self.assertEqual(int(f.read()), os.getpid())
+
+    def test_claim_gives_way_to_an_overlay_still_coming_up(self):
+        p = self._fake_overlay_process()
+        with open(self.pidfile, "w") as f:
+            f.write(str(p.pid))
+        self.assertFalse(fogg.overlay_claim())
+        self.assertIsNone(p.poll())
+        with open(self.pidfile) as f:
+            self.assertEqual(int(f.read()), p.pid)
+
+    def test_claim_replaces_an_overlay_that_lost_its_socket(self):
+        p = self._fake_overlay_process()
+        with open(self.pidfile, "w") as f:
+            f.write(str(p.pid))
+        long_ago = time.time() - fogg.OVERLAY_BOOT_S - 5
+        os.utime(self.pidfile, (long_ago, long_ago))
+        self.assertTrue(fogg.overlay_claim())
+        self.assertIsNotNone(p.wait(timeout=5))
+        with open(self.pidfile) as f:
+            self.assertEqual(int(f.read()), os.getpid())
+
+    def test_claim_leaves_alone_a_process_that_is_not_an_overlay(self):
+        import subprocess
+        import sys
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.procs.append(p)
+        with open(self.pidfile, "w") as f:
+            f.write(str(p.pid))
+        long_ago = time.time() - fogg.OVERLAY_BOOT_S - 5
+        os.utime(self.pidfile, (long_ago, long_ago))
+        self.assertTrue(fogg.overlay_claim())
+        self.assertIsNone(p.poll())
+
+    def test_start_does_not_leave_an_unreachable_overlay_behind(self):
+        child = mock.Mock()
+        child.poll.return_value = None
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)), \
+             mock.patch.object(fogg, "spawn", return_value=child) as m_spawn, \
+             mock.patch.object(fogg, "_overlay_answers", return_value=False):
+            self.assertFalse(fogg.overlay_start())
+        m_spawn.assert_called_once()
+        child.terminate.assert_called_once()
+
+    def test_start_restarts_a_unit_that_is_up_but_unreachable(self):
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(argv[2])
+            return mock.Mock(returncode=0)
+
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(fogg, "spawn") as m_spawn, \
+             mock.patch.object(fogg, "_overlay_answers", side_effect=[False, True]):
+            self.assertTrue(fogg.overlay_start())
+        self.assertEqual(calls, ["cat", "start", "restart"])
+        m_spawn.assert_not_called()
+
+    def test_start_is_a_no_op_when_an_overlay_answers(self):
+        server = FakeOverlayServer(self.sock_path)
+        try:
+            with mock.patch("subprocess.run") as m_run, mock.patch.object(fogg, "spawn") as m_spawn:
+                self.assertTrue(fogg.overlay_start())
+            m_run.assert_not_called()
+            m_spawn.assert_not_called()
+        finally:
+            server.close()
 
 
 if __name__ == "__main__":

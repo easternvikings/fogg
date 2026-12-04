@@ -51,9 +51,13 @@ Item {
     // Executable path injected by Service.qml when hosted inside omarchy-shell.
     property string foggBin: "fogg"
     signal tasksChanged(int count)
-    // When hosted as an Omarchy shell plugin, ensure runDir exists and clear stale sockets first.
+    // Ensure runDir exists and clear a stale socket first, and never bind one that a
+    // live overlay still answers on: Quickshell's SocketServer deletes whatever is at
+    // its path, which would leave that overlay frozen on what it was showing.
     property bool prepareSocket: false
     property bool socketReady: !prepareSocket
+    // Running by itself (shell.qml), with nothing else to do when the socket is taken.
+    property bool standalone: false
 
     property string phase: "idle"   // idle | listening | speaking | thinking | done | error
     property string caption: ""
@@ -119,7 +123,11 @@ Item {
     property var palette: ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
     property real sensitivity: 1.0
 
-    readonly property string runDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/fogg"
+    // The runtime directory of the install that launched this overlay. `fogg overlay`
+    // passes it in FOGG_RUNTIME_DIR, so one run from a checkout binds the dev sandbox's
+    // socket and can never take the live one from under the installed overlay.
+    readonly property string runDir: Quickshell.env("FOGG_RUNTIME_DIR")
+                                     || ((Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/fogg")
 
     // Room noise differs from desk to desk and hour to hour, so measure
     // against what this microphone has been giving: the floor drops fast to
@@ -468,10 +476,13 @@ Item {
             root.runDir
         ]
         onExited: function(exitCode) {
-            if (exitCode === 0)
+            if (exitCode === 0) {
                 root.socketReady = true;
-            else
+            } else {
                 console.warn("fogg SparkOverlay: another overlay already owns " + root.runDir + "/overlay.sock");
+                if (root.standalone)
+                    Qt.quit();
+            }
         }
     }
 

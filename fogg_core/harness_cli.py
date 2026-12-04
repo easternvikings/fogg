@@ -2432,8 +2432,8 @@ def cmd_keys(cfg, argv):
 
 
 VOICE_SPEAKER_CATALOG = (
-    {"id": "af_heart", "name": "Heart", "region": "US", "gender": "Female", "flagship": True},
-    {"id": "af_bella", "name": "Bella", "region": "US", "gender": "Female", "flagship": False},
+    {"id": "af_bella", "name": "Bella", "region": "US", "gender": "Female", "flagship": True},
+    {"id": "af_heart", "name": "Heart", "region": "US", "gender": "Female", "flagship": False},
     {"id": "af_nicole", "name": "Nicole", "region": "US", "gender": "Female", "flagship": False},
     {"id": "af_sarah", "name": "Sarah", "region": "US", "gender": "Female", "flagship": False},
     {"id": "af_sky", "name": "Sky", "region": "US", "gender": "Female", "flagship": False},
@@ -2504,6 +2504,7 @@ def status_snapshot(cfg):
     wake_cfg = cfg.get("wake", {}) if isinstance(cfg.get("wake"), dict) else {}
     vs = voice_settings(cfg)
     ks = keys_settings(cfg)
+    act_keys = detect_activation_keys()
     hs = harness_settings(cfg)
     rtasks = tasks_snapshot()
     client = model_client(cfg)
@@ -2533,8 +2534,12 @@ def status_snapshot(cfg):
         "recent_replies": reply_list,
         "has_open_bug": bool(open_bug_id),
         "open_bug_id": open_bug_id,
+        "activation_keys": act_keys,
+        "activation_key": act_keys[0] if act_keys else "",
         "active_press": ks["active_press"],
         "double_tap_action": ks["double_tap_action"],
+        "tap_ms": ks["tap_ms"],
+        "double_ms": ks["double_ms"],
         "running_tasks": rtasks,
         "running_task_count": len(rtasks),
         "harness_on_interrupt": hs["on_interrupt"],
@@ -2560,16 +2565,18 @@ def cmd_status(cfg, argv):
     print(f"subtitles:   {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
     print(f"model:       {snap['model_label']}")
+    act_keys = snap.get("activation_keys") or []
+    print(f"activation:  {', '.join(act_keys) if act_keys else 'not bound'}")
     print(f"tasks:       {snap['running_task_count']} running (on interrupt: {snap['harness_on_interrupt']})")
     return 0
 
 
 def cmd_overlay():
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    try:
-        os.unlink(SOCK)  # left over from a previous run
-    except OSError:
-        pass
+    if not overlay_claim():
+        return 0  # this runtime directory already has its overlay
+    # The overlay binds the socket this install talks to: the dev sandbox's when
+    # run from a checkout, and never the installed overlay's.
+    os.environ["FOGG_RUNTIME_DIR"] = RUN
     try:
         software = load_config().get("overlay", {}).get("software", False)
     except Problem:

@@ -21,10 +21,6 @@ BarWidget {
   readonly property bool voiceEnabled: foggService ? foggService.voiceEnabled : true
   readonly property bool voiceActive: foggService ? foggService.voiceActive : false
   readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.25
-  readonly property string voiceName: foggService && foggService.voiceName ? foggService.voiceName : "af_heart"
-  readonly property var voiceSpeakers: foggService && foggService.voiceSpeakers && foggService.voiceSpeakers.length > 0
-    ? foggService.voiceSpeakers
-    : defaultVoiceSpeakers
   readonly property bool subtitlesEnabled: foggService ? foggService.subtitlesEnabled : true
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
   readonly property bool pauseOther: foggService ? foggService.pauseOther : true
@@ -45,30 +41,27 @@ BarWidget {
     if (foggService && foggService.openBugId) return foggService.openBugId
     return ""
   }
+  readonly property var activationKeys: foggService && foggService.activationKeys ? foggService.activationKeys : []
+  readonly property string activationKey: foggService && foggService.activationKey
+    ? foggService.activationKey
+    : (activationKeys.length > 0 ? String(activationKeys[0]) : "")
   readonly property string activePress: foggService ? foggService.activePress : "deactivate"
+  readonly property string doubleTapAction: foggService ? foggService.doubleTapAction : "mute_voice"
+  readonly property int tapMs: foggService ? foggService.tapMs : 250
+  readonly property int doubleMs: foggService ? foggService.doubleMs : 400
   readonly property var runningTasks: foggService && foggService.runningTasks ? foggService.runningTasks : []
   readonly property int runningTaskCount: foggService ? foggService.runningTaskCount : 0
   readonly property string harnessOnInterrupt: foggService ? foggService.harnessOnInterrupt : "background"
 
   readonly property var speedPresets: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-  readonly property var defaultVoiceSpeakers: [
-    { id: "af_heart", name: "Heart", region: "US", gender: "Female", flagship: true },
-    { id: "af_bella", name: "Bella", region: "US", gender: "Female", flagship: false },
-    { id: "af_nicole", name: "Nicole", region: "US", gender: "Female", flagship: false },
-    { id: "af_sarah", name: "Sarah", region: "US", gender: "Female", flagship: false },
-    { id: "af_sky", name: "Sky", region: "US", gender: "Female", flagship: false },
-    { id: "am_michael", name: "Michael", region: "US", gender: "Male", flagship: false },
-    { id: "am_fenrir", name: "Fenrir", region: "US", gender: "Male", flagship: false },
-    { id: "am_echo", name: "Echo", region: "US", gender: "Male", flagship: false },
-    { id: "am_eric", name: "Eric", region: "US", gender: "Male", flagship: false },
-    { id: "am_liam", name: "Liam", region: "US", gender: "Male", flagship: false },
-    { id: "am_onyx", name: "Onyx", region: "US", gender: "Male", flagship: false },
-    { id: "am_puck", name: "Puck", region: "US", gender: "Male", flagship: false },
-    { id: "bf_emma", name: "Emma", region: "UK", gender: "Female", flagship: false },
-    { id: "bf_isabella", name: "Isabella", region: "UK", gender: "Female", flagship: false },
-    { id: "bm_george", name: "George", region: "UK", gender: "Male", flagship: false },
-    { id: "bm_lewis", name: "Lewis", region: "UK", gender: "Male", flagship: false },
-    { id: "bm_fable", name: "Fable", region: "UK", gender: "Male", flagship: false }
+  readonly property var activePressOptions: [
+    { id: "deactivate", label: "Deactivate Fogg", detail: "Toggle off" },
+    { id: "interrupt", label: "Interrupt & listen", detail: "Barge in" }
+  ]
+  readonly property var doubleTapOptions: [
+    { id: "mute_voice", label: "Mute / unmute voice", detail: "2× tap" },
+    { id: "command", label: "Custom command", detail: "Settings" },
+    { id: "off", label: "Disabled", detail: "Off" }
   ]
 
   // Panel open/close lifecycle matching Omarchy's native Panel contract so
@@ -77,10 +70,9 @@ BarWidget {
   property bool opened: false
   property bool popoutSwitchClosing: false
 
-  // Inline sub-view navigation ("main" | "model" | "voice").
+  // Inline sub-view navigation ("main" | "model" | "keys").
   property string viewMode: "main"
   property string browsedProviderId: ""
-  property string speakerRegionFilter: "ALL" // "ALL" | "US" | "UK"
 
   // Single cursor model shared across keyboard navigation and mouse hover.
   property bool cursorActive: false
@@ -129,24 +121,6 @@ BarWidget {
     return tip
   }
 
-  readonly property var currentSpeakerObj: {
-    var list = voiceSpeakers || []
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].id === voiceName) return list[i]
-    }
-    return { id: voiceName, name: speakerDisplayName(voiceName), region: "", gender: "", flagship: false }
-  }
-
-  readonly property var filteredSpeakers: {
-    var list = voiceSpeakers || []
-    if (speakerRegionFilter === "ALL") return list
-    var out = []
-    for (var i = 0; i < list.length; i++) {
-      if (String(list[i].region || "").toUpperCase() === speakerRegionFilter) out.push(list[i])
-    }
-    return out
-  }
-
   readonly property var browsedProvider: {
     var list = providers || []
     var target = browsedProviderId !== "" ? browsedProviderId : modelProvider
@@ -157,6 +131,35 @@ BarWidget {
   }
 
   readonly property var browsedPresets: browsedProvider && browsedProvider.presets ? browsedProvider.presets : []
+
+  readonly property var stripActivationKeys: {
+    var list = activationKeys || []
+    if (list.length === 0) return []
+    if (list.length === 1) return [String(list[0])]
+    var first = String(list[0])
+    var second = String(list[1])
+    if (first.length + second.length <= 22) return [first, second]
+    return [first]
+  }
+
+  readonly property int extraActivationKeyCount: Math.max(0, (activationKeys ? activationKeys.length : 0) - stripActivationKeys.length)
+
+  readonly property string activationSummaryLabel: {
+    var list = activationKeys || []
+    if (list.length === 0) return "Not bound"
+    if (list.length === 1) return String(list[0])
+    if (list.length === 2) return String(list[0]) + " · " + String(list[1])
+    return String(list[0]) + " · " + String(list[1]) + " +" + (list.length - 2)
+  }
+
+  readonly property string activationTooltipText: {
+    var keysStr = activationKeys && activationKeys.length > 0 ? activationKeys.join(" · ") : "Not bound in Hyprland"
+    var apStr = activePress === "interrupt" ? "Interrupt & listen" : "Deactivate Fogg"
+    var dtStr = doubleTapAction === "mute_voice"
+      ? "Mute / unmute voice"
+      : (doubleTapAction === "command" ? "Custom command" : "Disabled")
+    return "Activation key: " + keysStr + " · Active press: " + apStr + " · Double-tap: " + dtStr + " · Click to configure (K)"
+  }
 
   function alpha(c, a) {
     return Qt.rgba(c.r, c.g, c.b, a)
@@ -171,14 +174,6 @@ BarWidget {
 
   function speedMatches(preset) {
     return Math.abs(root.voiceSpeed - preset) < 0.04
-  }
-
-  function speakerDisplayName(id) {
-    var s = String(id || "").trim()
-    if (!s) return "Heart"
-    var parts = s.split("_")
-    var tail = parts.length > 1 ? parts[1] : s
-    return tail.charAt(0).toUpperCase() + tail.slice(1)
   }
 
   function runFallback(args) {
@@ -201,9 +196,8 @@ BarWidget {
     if (foggService) foggService.refreshStatus()
   }
 
-  function enterVoiceView() {
-    speakerRegionFilter = "ALL"
-    viewMode = "voice"
+  function enterKeysView() {
+    viewMode = "keys"
     cursorActive = false
     keyRow = 0
     keyCol = 0
@@ -213,7 +207,6 @@ BarWidget {
   function open() {
     viewMode = "main"
     browsedProviderId = modelProvider || "claude"
-    speakerRegionFilter = "ALL"
     opened = true
     cursorActive = false
     keyRow = 0
@@ -284,11 +277,6 @@ BarWidget {
     else root.runFallback(modId ? ["model", "use", provId, modId] : ["model", "use", provId])
   }
 
-  function triggerSetSpeaker(speakerId) {
-    if (root.foggService) root.foggService.setVoiceSpeaker(speakerId)
-    else root.runFallback(["config", "set", "voice.speaker", String(speakerId)])
-  }
-
   function triggerTestVoice() {
     if (root.foggService) root.foggService.testVoice()
     else root.runFallback(["voice", "test"])
@@ -301,17 +289,21 @@ BarWidget {
     else root.runFallback(["copy", String(index + 1), "--quiet"])
   }
 
+  function triggerSetActivePress(mode) {
+    if (root.foggService) root.foggService.setActivePress(mode)
+    else root.runFallback(["keys", "active-press", String(mode)])
+  }
+
+  function triggerSetDoubleTapAction(action) {
+    if (root.foggService) root.foggService.setDoubleTapAction(action)
+    else root.runFallback(["keys", "double-tap", String(action)])
+  }
+
   function triggerOpenSettings(page) {
     root.close()
     if (root.foggService) root.foggService.openSettings(page || "")
     else if (page) root.runFallback(["settings", "--page", page])
     else root.runFallback(["settings"])
-  }
-
-  function triggerOpenSetup() {
-    root.close()
-    if (root.foggService) root.foggService.openSetup()
-    else root.runFallback(["setup"])
   }
 
   function triggerOpenBugReport() {
@@ -340,40 +332,31 @@ BarWidget {
       }
       return rows
     }
-    if (viewMode === "voice") {
-      rows.push([{ kind: "sub", id: "back" }, { kind: "sub", id: "testVoice" }])
-      rows.push([
-        { kind: "region", id: "ALL" },
-        { kind: "region", id: "US" },
-        { kind: "region", id: "UK" }
-      ])
-      var slist = filteredSpeakers || []
-      for (var s = 0; s < slist.length; s++) {
-        rows.push([{ kind: "speaker", id: slist[s].id, index: s }])
-      }
-      rows.push([{ kind: "sub", id: "voiceSettings" }])
+
+    if (viewMode === "keys") {
+      rows.push([{ kind: "sub", id: "back" }, { kind: "sub", id: "keysSettings" }])
+      for (var ap = 0; ap < activePressOptions.length; ap++)
+        rows.push([{ kind: "activePress", id: activePressOptions[ap].id }])
+      for (var dt = 0; dt < doubleTapOptions.length; dt++)
+        rows.push([{ kind: "doubleTap", id: doubleTapOptions[dt].id }])
       return rows
     }
 
     // Main view
     rows.push([{ kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
     if (modelLabel !== "") rows.push([{ kind: "model", id: "model" }])
+    rows.push([{ kind: "keys", id: "keys" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
     rows.push([{ kind: "tile", id: "subtitles" }, { kind: "tile", id: "pauseMedia" }])
-    var speedHeaderRow = [{ kind: "voicePicker", id: "speaker" }, { kind: "testVoice", id: "test" }]
-    rows.push(speedHeaderRow)
     var speedRow = []
     for (var sp = 0; sp < speedPresets.length; sp++)
       speedRow.push({ kind: "speed", id: String(sp), preset: speedPresets[sp] })
+    speedRow.push({ kind: "testVoice", id: "test" })
     rows.push(speedRow)
     if (bugId !== "") rows.push([{ kind: "bug", id: "bug" }])
     for (var r = 0; r < recentReplies.length; r++)
       rows.push([{ kind: "reply", id: String(r), index: r }])
-    rows.push([
-      { kind: "footer", id: "voice" },
-      { kind: "footer", id: "settings" },
-      { kind: "footer", id: "setup" }
-    ])
+    rows.push([{ kind: "footer", id: "settings" }])
     return rows
   }
 
@@ -383,9 +366,6 @@ BarWidget {
     if (!row || row.length === 0) return null
     return row[Math.min(keyCol, row.length - 1)]
   }
-
-  readonly property int focusedSpeakerIndex:
-    (viewMode === "voice" && keyTarget && keyTarget.kind === "speaker") ? keyTarget.index : -1
 
   function hasKey(kind, id) {
     return !!keyTarget && keyTarget.kind === kind && keyTarget.id === String(id)
@@ -428,23 +408,23 @@ BarWidget {
     if (t.kind === "sub") {
       if (t.id === "back") enterMainView()
       else if (t.id === "modelSettings" || t.id === "apiKey") triggerOpenSettings("model")
-      else if (t.id === "voiceSettings") triggerOpenSettings("voice")
+      else if (t.id === "keysSettings") triggerOpenSettings("activation")
       else if (t.id === "testVoice") triggerTestVoice()
     } else if (t.kind === "provider") {
       triggerSelectProvider(t.id)
     } else if (t.kind === "modelPreset") {
       triggerUseModel(t.providerId, t.id)
-    } else if (t.kind === "region") {
-      speakerRegionFilter = t.id
-    } else if (t.kind === "speaker") {
-      triggerSetSpeaker(t.id)
+    } else if (t.kind === "activePress") {
+      triggerSetActivePress(t.id)
+    } else if (t.kind === "doubleTap") {
+      triggerSetDoubleTapAction(t.id)
     } else if (t.kind === "hero") {
       if (t.id === "speak") triggerSpeak()
       else if (t.id === "mute") triggerToggleVoice()
     } else if (t.kind === "model") {
       enterModelView()
-    } else if (t.kind === "voicePicker") {
-      enterVoiceView()
+    } else if (t.kind === "keys") {
+      enterKeysView()
     } else if (t.kind === "tile") {
       if (t.id === "wake") triggerToggleWake()
       else if (t.id === "voice") triggerToggleVoice()
@@ -459,9 +439,7 @@ BarWidget {
     } else if (t.kind === "reply") {
       triggerCopyReply(t.index)
     } else if (t.kind === "footer") {
-      if (t.id === "voice") enterVoiceView()
-      else if (t.id === "settings") triggerOpenSettings("")
-      else if (t.id === "setup") triggerOpenSetup()
+      if (t.id === "settings") triggerOpenSettings("")
     }
   }
 
@@ -596,7 +574,7 @@ BarWidget {
       anchors.fill: parent
       implicitHeight: root.viewMode === "model"
         ? modelView.implicitHeight
-        : (root.viewMode === "voice" ? voiceView.implicitHeight : mainView.implicitHeight)
+        : (root.viewMode === "keys" ? keysView.implicitHeight : mainView.implicitHeight)
 
       onMoveRequested: function(dx, dy) { root.moveKey(dx, dy) }
       onActivateRequested: if (root.cursorActive) root.activateKey()
@@ -615,6 +593,7 @@ BarWidget {
         if (t === "s" || t === "S") root.triggerSpeak()
         else if (t === "m" || t === "M") root.triggerToggleVoice()
         else if (t === "w" || t === "W") root.triggerToggleWake()
+        else if (t === "k" || t === "K") root.enterKeysView()
         else if (t === "c" || t === "C") {
           if (root.recentReplies.length > 0) root.triggerCopyReply(0)
         } else if (t === "r" || t === "R") {
@@ -704,9 +683,13 @@ BarWidget {
 
             HeroActionButton {
               glyph: root.isActivePhase ? "󰓛" : "󰍬"
-              tooltip: root.isActivePhase
-                ? (root.activePress === "deactivate" ? "Deactivate Fogg (S)" : "Stop listening (S)")
-                : "Speak now (S)"
+              tooltip: {
+                var keySuffix = root.activationKey !== "" ? (" · " + root.activationKey) : ""
+                if (root.isActivePhase) {
+                  return (root.activePress === "deactivate" ? "Deactivate Fogg" : "Stop listening") + " (S" + keySuffix + ")"
+                }
+                return "Speak now (S" + keySuffix + ")"
+              }
               emphasized: true
               active: root.isActivePhase
               hasCursor: root.hasKey("hero", "speak")
@@ -716,7 +699,12 @@ BarWidget {
 
             HeroActionButton {
               glyph: root.voiceEnabled ? "󰕾" : "󰖁"
-              tooltip: root.voiceEnabled ? "Mute voice replies (M)" : "Unmute voice replies (M)"
+              tooltip: {
+                var dtSuffix = (root.doubleTapAction === "mute_voice" && root.activationKey !== "")
+                  ? (" · 2× " + root.activationKey)
+                  : ""
+                return (root.voiceEnabled ? "Mute voice replies" : "Unmute voice replies") + " (M" + dtSuffix + ")"
+              }
               emphasized: false
               active: !root.voiceEnabled
               urgentTint: !root.voiceEnabled
@@ -776,99 +764,209 @@ BarWidget {
           }
         }
 
-        // ---------- Model switcher & live pipeline health strip ----------
-        CursorSurface {
-          id: modelStrip
-          visible: root.modelLabel !== ""
+        // ---------- Model switcher & activation key strips ----------
+        Column {
           width: parent.width
-          implicitHeight: Style.space(36)
-          hasCursor: root.hasKey("model", "model")
-          foreground: root.popupForeground
-          accent: Commons.Color.accent
-          color: hasCursor
-            ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
-            : root.alpha(root.popupForeground, 0.04)
+          spacing: Style.space(6)
 
-          MouseArea {
-            id: modelStripMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onEntered: root.pointAt("model", "model")
-            onClicked: root.enterModelView()
+          CursorSurface {
+            id: modelStrip
+            visible: root.modelLabel !== ""
+            width: parent.width
+            implicitHeight: Style.space(36)
+            hasCursor: root.hasKey("model", "model")
+            foreground: root.popupForeground
+            accent: Commons.Color.accent
+            color: hasCursor
+              ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+              : root.alpha(root.popupForeground, 0.04)
+
+            MouseArea {
+              id: modelStripMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onEntered: root.pointAt("model", "model")
+              onClicked: root.enterModelView()
+            }
+
+            PanelToolTip {
+              visible: modelStripMouse.containsMouse
+              text: "Active model · Click to switch inline"
+              fontFamily: root.widgetFontFamily
+            }
+
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.right: healthDots.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(7)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "󰚩"
+                color: modelStrip.hasCursor ? Commons.Color.accent : root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.icon
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.modelLabel
+                color: root.popupForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(40)))
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: "󰅂"
+                color: modelStrip.hasCursor ? Commons.Color.accent : root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            Row {
+              id: healthDots
+              z: 1
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              HealthPip {
+                label: "Overlay"
+                active: root.overlayLive
+              }
+              HealthPip {
+                label: "Voice TTS"
+                active: root.voiceEnabled && root.voiceActive
+                muted: !root.voiceEnabled
+              }
+              HealthPip {
+                label: "Subtitles STT"
+                active: root.subtitlesEnabled && root.subtitlesActive
+                muted: !root.subtitlesEnabled
+              }
+              HealthPip {
+                label: "Wake listener"
+                active: root.wakeActive
+                muted: !root.wakeActive
+              }
+            }
           }
 
-          PanelToolTip {
-            visible: modelStripMouse.containsMouse
-            text: "Active model · Click to switch inline"
-            fontFamily: root.widgetFontFamily
-          }
+          CursorSurface {
+            id: activationStrip
+            width: parent.width
+            implicitHeight: Style.space(36)
+            hasCursor: root.hasKey("keys", "keys")
+            foreground: root.popupForeground
+            accent: Commons.Color.accent
+            color: hasCursor
+              ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+              : root.alpha(root.popupForeground, 0.04)
 
-          Row {
-            anchors.left: parent.left
-            anchors.leftMargin: Style.space(10)
-            anchors.right: healthDots.left
-            anchors.rightMargin: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(7)
+            MouseArea {
+              id: activationStripMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onEntered: root.pointAt("keys", "keys")
+              onClicked: root.enterKeysView()
+            }
 
-            Text {
-              textFormat: Text.PlainText
-              text: "󰚩"
-              color: modelStrip.hasCursor ? Commons.Color.accent : root.dimForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Style.font.icon
+            PanelToolTip {
+              visible: activationStripMouse.containsMouse
+              text: root.activationTooltipText
+              fontFamily: root.widgetFontFamily
+            }
+
+            Row {
+              id: activationLeft
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
               anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(7)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "󰌌"
+                color: activationStrip.hasCursor
+                  ? Commons.Color.accent
+                  : (root.activationKeys.length === 0 ? root.urgentColor : root.dimForeground)
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.icon
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: "Activation key"
+                color: root.popupForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+              }
             }
 
-            Text {
-              textFormat: Text.PlainText
-              text: root.modelLabel
-              color: root.popupForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: true
-              elide: Text.ElideRight
-              width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(40)))
+            Row {
+              id: activationRight
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(10)
               anchors.verticalCenter: parent.verticalCenter
-            }
+              spacing: Style.space(5)
 
-            Text {
-              textFormat: Text.PlainText
-              text: "󰅂"
-              color: modelStrip.hasCursor ? Commons.Color.accent : root.dimForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Style.font.body
-              anchors.verticalCenter: parent.verticalCenter
-            }
-          }
+              Repeater {
+                model: root.stripActivationKeys
 
-          Row {
-            id: healthDots
-            z: 1
-            anchors.right: parent.right
-            anchors.rightMargin: Style.space(10)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(6)
+                KeycapPill {
+                  required property string modelData
+                  text: modelData
+                  maxTextWidth: root.stripActivationKeys.length > 1
+                    ? Style.space(96)
+                    : Math.max(
+                        Style.space(70),
+                        activationStrip.width - activationLeft.implicitWidth
+                          - Style.space(root.extraActivationKeyCount > 0 ? 110 : 76)
+                      )
+                  highlighted: activationStrip.hasCursor
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
 
-            HealthPip {
-              label: "Overlay"
-              active: root.overlayLive
-            }
-            HealthPip {
-              label: "Voice TTS"
-              active: root.voiceEnabled && root.voiceActive
-              muted: !root.voiceEnabled
-            }
-            HealthPip {
-              label: "Subtitles STT"
-              active: root.subtitlesEnabled && root.subtitlesActive
-              muted: !root.subtitlesEnabled
-            }
-            HealthPip {
-              label: "Wake listener"
-              active: root.wakeActive
-              muted: !root.wakeActive
+              KeycapPill {
+                visible: root.extraActivationKeyCount > 0
+                text: "+" + root.extraActivationKeyCount
+                muted: true
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              KeycapPill {
+                visible: root.activationKeys.length === 0
+                text: "Not bound"
+                urgent: true
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: "󰅂"
+                color: activationStrip.hasCursor ? Commons.Color.accent : root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+              }
             }
           }
         }
@@ -931,7 +1029,7 @@ BarWidget {
               width: controlGrid.tileWidth
               glyph: root.voiceEnabled ? "󰕾" : "󰖁"
               title: "Voice replies"
-              subtitle: root.voiceEnabled ? (root.currentSpeakerObj.name + " · " + root.formatSpeed(root.voiceSpeed)) : "Muted"
+              subtitle: root.voiceEnabled ? ("On · " + root.formatSpeed(root.voiceSpeed)) : "Muted"
               active: root.voiceEnabled
               hasCursor: root.hasKey("tile", "voice")
               tooltipText: root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)"
@@ -965,7 +1063,7 @@ BarWidget {
           }
         }
 
-        // ---------- Voice speaker + speed segmented pills ----------
+        // ---------- Voice speed segmented pills ----------
         PanelSeparator {
           foreground: root.popupForeground
         }
@@ -980,7 +1078,7 @@ BarWidget {
 
             PanelSectionHeader {
               id: speedHeader
-              text: "Voice"
+              text: "Voice speed"
               foreground: root.popupForeground
               fontFamily: root.widgetFontFamily
               anchors.left: parent.left
@@ -993,59 +1091,14 @@ BarWidget {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
 
-              // Clickable inline speaker chip -> opens Voice speaker sub-view
-              Rectangle {
-                id: speakerChip
-                readonly property bool hasCursor: root.hasKey("voicePicker", "speaker")
-                implicitWidth: speakerChipRow.implicitWidth + Style.space(14)
-                implicitHeight: Style.space(22)
+              Text {
+                textFormat: Text.PlainText
+                text: root.voiceEnabled ? root.formatSpeed(root.voiceSpeed) : (root.formatSpeed(root.voiceSpeed) + " · muted")
+                color: root.voiceEnabled ? Commons.Color.accent : root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
                 anchors.verticalCenter: parent.verticalCenter
-                radius: Style.cornerRadius
-                color: hasCursor ? root.alpha(Commons.Color.accent, 0.22) : root.alpha(root.popupForeground, 0.06)
-                border.width: 1
-                border.color: hasCursor ? root.alpha(Commons.Color.accent, 0.65) : root.alpha(root.popupForeground, 0.14)
-
-                Behavior on color { ColorAnimation { duration: Style.duration(90) } }
-
-                Row {
-                  id: speakerChipRow
-                  anchors.centerIn: parent
-                  spacing: Style.space(4)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.currentSpeakerObj.name
-                    color: root.voiceEnabled ? root.popupForeground : root.dimForeground
-                    font.family: root.widgetFontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "󰅂"
-                    color: speakerChip.hasCursor ? Commons.Color.accent : root.dimForeground
-                    font.family: root.widgetFontFamily
-                    font.pixelSize: Style.font.caption
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-                }
-
-                MouseArea {
-                  id: speakerChipMouse
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onEntered: root.pointAt("voicePicker", "speaker")
-                  onClicked: root.enterVoiceView()
-                }
-
-                PanelToolTip {
-                  visible: speakerChipMouse.containsMouse
-                  text: "Change Kokoro voice speaker"
-                  fontFamily: root.widgetFontFamily
-                }
               }
 
               PanelActionButton {
@@ -1307,47 +1360,19 @@ BarWidget {
           }
         }
 
-        // ---------- Footer quick-action tiles ----------
+        // ---------- Footer quick-action tile ----------
         PanelSeparator {
           foreground: root.popupForeground
         }
 
-        Row {
-          id: footerRow
+        FooterTile {
           width: parent.width
-          spacing: Style.space(8)
-
-          readonly property real tileWidth: (width - spacing * 2) / 3
-
-          FooterTile {
-            width: footerRow.tileWidth
-            glyph: "󰕾"
-            title: "Voice"
-            tooltip: "Pick Kokoro speaker inline"
-            hasCursor: root.hasKey("footer", "voice")
-            onHovered: root.pointAt("footer", "voice")
-            onClicked: root.enterVoiceView()
-          }
-
-          FooterTile {
-            width: footerRow.tileWidth
-            glyph: "󰒓"
-            title: "Settings"
-            tooltip: "Open full Fogg Settings"
-            hasCursor: root.hasKey("footer", "settings")
-            onHovered: root.pointAt("footer", "settings")
-            onClicked: root.triggerOpenSettings("")
-          }
-
-          FooterTile {
-            width: footerRow.tileWidth
-            glyph: "󱓞"
-            title: "Setup"
-            tooltip: "Open guided setup wizard"
-            hasCursor: root.hasKey("footer", "setup")
-            onHovered: root.pointAt("footer", "setup")
-            onClicked: root.triggerOpenSetup()
-          }
+          glyph: "󰒓"
+          title: "Settings"
+          tooltip: "Open full Fogg Settings"
+          hasCursor: root.hasKey("footer", "settings")
+          onHovered: root.pointAt("footer", "settings")
+          onClicked: root.triggerOpenSettings("")
         }
       }
 
@@ -1510,11 +1535,11 @@ BarWidget {
       }
 
       // ================================================================
-      // INLINE SUB-VIEW: VOICE SPEAKER PICKER
+      // INLINE SUB-VIEW: ACTIVATION KEY
       // ================================================================
       Column {
-        id: voiceView
-        visible: root.viewMode === "voice"
+        id: keysView
+        visible: root.viewMode === "keys"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
@@ -1522,89 +1547,100 @@ BarWidget {
 
         SubViewHeader {
           width: parent.width
-          title: "Voice speaker"
-          subtitle: root.currentSpeakerObj.name + " · " + root.formatSpeed(root.voiceSpeed)
-          trailingGlyph: "󰐊"
-          trailingTooltip: "Play voice sample"
-          trailingEmphasized: true
+          title: "Activation key"
+          subtitle: root.activationSummaryLabel
+          trailingGlyph: "󰒓"
+          trailingTooltip: "Timing & custom command in Settings"
           backHasCursor: root.hasKey("sub", "back")
-          trailingHasCursor: root.hasKey("sub", "testVoice")
+          trailingHasCursor: root.hasKey("sub", "keysSettings")
           onBackHovered: root.pointAt("sub", "back")
           onBackClicked: root.enterMainView()
-          onTrailingHovered: root.pointAt("sub", "testVoice")
-          onTrailingClicked: root.triggerTestVoice()
+          onTrailingHovered: root.pointAt("sub", "keysSettings")
+          onTrailingClicked: root.triggerOpenSettings("activation")
         }
 
         PanelSeparator {
           foreground: root.popupForeground
         }
 
-        Row {
-          id: regionRow
+        Column {
           width: parent.width
-          spacing: Style.space(6)
+          spacing: Style.space(8)
 
-          readonly property real cellWidth: (width - spacing * 2) / 3
+          Item {
+            width: parent.width
+            implicitHeight: boundKeysHeader.implicitHeight
 
-          FilterPill {
-            width: regionRow.cellWidth
-            label: "All (" + root.voiceSpeakers.length + ")"
-            selected: root.speakerRegionFilter === "ALL"
-            hasCursor: root.hasKey("region", "ALL")
-            onHovered: root.pointAt("region", "ALL")
-            onClicked: root.speakerRegionFilter = "ALL"
+            PanelSectionHeader {
+              id: boundKeysHeader
+              text: root.activationKeys.length > 1 ? "Bound keys" : "Bound key"
+              foreground: root.popupForeground
+              fontFamily: root.widgetFontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.activationKeys.length > 0 ? "Hyprland" : "Not bound"
+              color: root.activationKeys.length > 0 ? root.dimForeground : root.urgentColor
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: root.activationKeys.length === 0
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+            }
           }
 
-          FilterPill {
-            width: regionRow.cellWidth
-            label: "US English"
-            selected: root.speakerRegionFilter === "US"
-            hasCursor: root.hasKey("region", "US")
-            onHovered: root.pointAt("region", "US")
-            onClicked: root.speakerRegionFilter = "US"
-          }
+          Rectangle {
+            width: parent.width
+            implicitHeight: boundKeysBody.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius
+            color: root.activationKeys.length > 0
+              ? root.alpha(root.popupForeground, 0.04)
+              : root.alpha(root.urgentColor, 0.08)
+            border.width: 1
+            border.color: root.activationKeys.length > 0
+              ? root.alpha(root.popupForeground, 0.09)
+              : root.alpha(root.urgentColor, 0.35)
 
-          FilterPill {
-            width: regionRow.cellWidth
-            label: "UK English"
-            selected: root.speakerRegionFilter === "UK"
-            hasCursor: root.hasKey("region", "UK")
-            onHovered: root.pointAt("region", "UK")
-            onClicked: root.speakerRegionFilter = "UK"
-          }
-        }
+            Column {
+              id: boundKeysBody
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              spacing: Style.space(7)
 
-        ListView {
-          id: speakerListView
-          width: parent.width
-          height: Math.min(contentHeight, Style.space(272))
-          spacing: Style.space(4)
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
-          interactive: contentHeight > height
+              Flow {
+                visible: root.activationKeys.length > 0
+                width: parent.width
+                spacing: Style.space(6)
 
-          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                Repeater {
+                  model: root.activationKeys
 
-          model: root.filteredSpeakers
-          currentIndex: root.focusedSpeakerIndex
-          onCurrentIndexChanged: if (currentIndex >= 0) Qt.callLater(keepCurrentVisible)
-          function keepCurrentVisible() {
-            if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
-          }
+                  KeycapPill {
+                    required property string modelData
+                    text: modelData
+                    maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - Style.space(16))
+                  }
+                }
+              }
 
-          delegate: SpeakerRow {
-            required property var modelData
-            required property int index
-            width: ListView.view.width
-            speakerId: String(modelData.id || "")
-            speakerName: String(modelData.name || modelData.id || "")
-            region: String(modelData.region || "")
-            gender: String(modelData.gender || "")
-            flagship: Boolean(modelData.flagship)
-            isCurrent: speakerId === root.voiceName
-            hasCursor: root.hasKey("speaker", speakerId)
-            onHovered: root.pointAt("speaker", speakerId)
-            onClicked: root.triggerSetSpeaker(speakerId)
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: root.activationKeys.length > 0
+                  ? ("Hold (" + root.tapMs + "ms+): push-to-talk · Tap: latch")
+                  : "Bind \"fogg down\" and \"fogg up\" in ~/.config/hypr/bindings.lua to talk with a key."
+                color: root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
           }
         }
 
@@ -1612,20 +1648,207 @@ BarWidget {
           foreground: root.popupForeground
         }
 
-        FooterTile {
+        Column {
           width: parent.width
-          glyph: "󰒓"
-          title: "More voice & audio settings"
-          tooltip: "Open Voice & Audio in Fogg Settings"
-          hasCursor: root.hasKey("sub", "voiceSettings")
-          onHovered: root.pointAt("sub", "voiceSettings")
-          onClicked: root.triggerOpenSettings("voice")
+          spacing: Style.space(8)
+
+          PanelSectionHeader {
+            text: "Press while active"
+            foreground: root.popupForeground
+            fontFamily: root.widgetFontFamily
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: root.activePressOptions
+
+              ChoiceRow {
+                required property var modelData
+                width: parent.width
+                label: String(modelData.label)
+                detail: String(modelData.detail)
+                isCurrent: root.activePress === String(modelData.id)
+                hasCursor: root.hasKey("activePress", modelData.id)
+                onHovered: root.pointAt("activePress", modelData.id)
+                onClicked: root.triggerSetActivePress(modelData.id)
+              }
+            }
+          }
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Item {
+            width: parent.width
+            implicitHeight: doubleTapHeader.implicitHeight
+
+            PanelSectionHeader {
+              id: doubleTapHeader
+              text: "Double-tap"
+              foreground: root.popupForeground
+              fontFamily: root.widgetFontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "Within " + root.doubleMs + "ms"
+              color: root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: root.doubleTapOptions
+
+              ChoiceRow {
+                required property var modelData
+                width: parent.width
+                label: String(modelData.label)
+                detail: String(modelData.detail)
+                isCurrent: root.doubleTapAction === String(modelData.id)
+                hasCursor: root.hasKey("doubleTap", modelData.id)
+                onHovered: root.pointAt("doubleTap", modelData.id)
+                onClicked: root.triggerSetDoubleTapAction(modelData.id)
+              }
+            }
+          }
         }
       }
     }
   }
 
   // ---- Reusable visual subcomponents (matching Omarchy shell kit) ----
+
+  component KeycapPill: Rectangle {
+    id: kpill
+    property string text: ""
+    property real maxTextWidth: Style.space(180)
+    property bool highlighted: false
+    property bool muted: false
+    property bool urgent: false
+
+    implicitWidth: Math.min(kpillText.implicitWidth, maxTextWidth) + Style.space(12)
+    implicitHeight: Style.space(22)
+    radius: Style.cornerRadius > 0 ? Math.min(Style.space(5), Style.cornerRadius) : 0
+    color: {
+      if (kpill.urgent) return root.alpha(root.urgentColor, 0.14)
+      if (kpill.highlighted) return root.alpha(Commons.Color.accent, 0.18)
+      if (kpill.muted) return root.alpha(root.popupForeground, 0.05)
+      return root.alpha(root.popupForeground, 0.09)
+    }
+    border.width: 1
+    border.color: {
+      if (kpill.urgent) return root.alpha(root.urgentColor, 0.50)
+      if (kpill.highlighted) return root.alpha(Commons.Color.accent, 0.45)
+      return root.alpha(root.popupForeground, kpill.muted ? 0.14 : 0.22)
+    }
+
+    Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(90) } }
+
+    Text {
+      id: kpillText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: kpill.text
+      width: Math.min(implicitWidth, kpill.maxTextWidth)
+      horizontalAlignment: Text.AlignHCenter
+      elide: Text.ElideRight
+      color: kpill.urgent
+        ? root.urgentColor
+        : (kpill.highlighted ? Commons.Color.accent : (kpill.muted ? root.dimForeground : root.popupForeground))
+      font.family: root.widgetFontFamily
+      font.pixelSize: Style.font.caption
+      font.bold: !kpill.muted
+    }
+  }
+
+  component ChoiceRow: CursorSurface {
+    id: crow
+    signal clicked()
+    signal hovered()
+    property string label: ""
+    property string detail: ""
+    property bool isCurrent: false
+    foreground: root.popupForeground
+    accent: Commons.Color.accent
+    current: isCurrent
+    implicitHeight: Style.space(36)
+    color: hasCursor
+      ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+      : (isCurrent ? root.alpha(Commons.Color.accent, 0.16) : root.alpha(root.popupForeground, 0.03))
+
+    Row {
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(10)
+      anchors.right: crowDetail.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText
+        text: crow.isCurrent ? "󰄬" : "·"
+        color: crow.isCurrent || crow.hasCursor ? Commons.Color.accent : root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        width: Style.space(14)
+        horizontalAlignment: Text.AlignHCenter
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: crow.label
+        color: crow.isCurrent || crow.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.85)
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: crow.isCurrent
+        elide: Text.ElideRight
+        width: Math.max(0, parent.width - Style.space(22))
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    Text {
+      id: crowDetail
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: crow.detail
+      color: crow.isCurrent ? Commons.Color.accent : root.dimForeground
+      font.family: root.widgetFontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: crow.hovered()
+      onClicked: crow.clicked()
+    }
+  }
 
   component SubViewHeader: Item {
     id: svh
@@ -1850,138 +2073,6 @@ BarWidget {
       cursorShape: Qt.PointingHandCursor
       onEntered: mrow.hovered()
       onClicked: mrow.clicked()
-    }
-  }
-
-  component FilterPill: Rectangle {
-    id: fpill
-    signal clicked()
-    signal hovered()
-    property string label: ""
-    property bool selected: false
-    property bool hasCursor: false
-
-    implicitHeight: Style.space(28)
-    radius: Style.cornerRadius
-    color: {
-      if (fpill.hasCursor) return root.alpha(Commons.Color.accent, fpill.selected ? 0.30 : 0.14)
-      if (fpill.selected) return root.alpha(Commons.Color.accent, 0.22)
-      return root.alpha(root.popupForeground, 0.03)
-    }
-    border.width: 1
-    border.color: {
-      if (fpill.hasCursor) return root.alpha(Commons.Color.accent, 0.70)
-      if (fpill.selected) return root.alpha(Commons.Color.accent, 0.48)
-      return root.alpha(root.popupForeground, 0.10)
-    }
-
-    Behavior on color { ColorAnimation { duration: Style.duration(90) } }
-
-    Text {
-      anchors.centerIn: parent
-      textFormat: Text.PlainText
-      text: fpill.label
-      color: fpill.selected || fpill.hasCursor ? root.popupForeground : root.dimForeground
-      font.family: root.widgetFontFamily
-      font.pixelSize: Style.font.caption
-      font.bold: fpill.selected
-    }
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: fpill.hovered()
-      onClicked: fpill.clicked()
-    }
-  }
-
-  component SpeakerRow: CursorSurface {
-    id: srow
-    signal clicked()
-    signal hovered()
-    property string speakerId: ""
-    property string speakerName: ""
-    property string region: ""
-    property string gender: ""
-    property bool flagship: false
-    property bool isCurrent: false
-    foreground: root.popupForeground
-    accent: Commons.Color.accent
-    current: isCurrent
-    implicitHeight: Style.space(36)
-    color: hasCursor
-      ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
-      : (isCurrent ? root.alpha(Commons.Color.accent, 0.16) : root.alpha(root.popupForeground, 0.03))
-
-    Row {
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(10)
-      anchors.right: metaTag.left
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(8)
-
-      Text {
-        textFormat: Text.PlainText
-        text: srow.isCurrent ? "󰄬" : "󰕾"
-        color: srow.isCurrent || srow.hasCursor ? Commons.Color.accent : root.dimForeground
-        font.family: root.widgetFontFamily
-        font.pixelSize: Style.font.body
-        width: Style.space(16)
-        horizontalAlignment: Text.AlignHCenter
-        anchors.verticalCenter: parent.verticalCenter
-      }
-
-      Text {
-        textFormat: Text.PlainText
-        text: srow.speakerName
-        color: srow.isCurrent || srow.hasCursor ? root.popupForeground : root.alpha(root.popupForeground, 0.85)
-        font.family: root.widgetFontFamily
-        font.pixelSize: Style.font.bodySmall
-        font.bold: srow.isCurrent
-        anchors.verticalCenter: parent.verticalCenter
-      }
-
-      Rectangle {
-        visible: srow.flagship
-        implicitWidth: flagText.implicitWidth + Style.space(10)
-        implicitHeight: flagText.implicitHeight + Style.space(4)
-        radius: Style.cornerRadius
-        anchors.verticalCenter: parent.verticalCenter
-        color: root.alpha(Commons.Color.accent, 0.16)
-
-        Text {
-          id: flagText
-          anchors.centerIn: parent
-          textFormat: Text.PlainText
-          text: "Default"
-          color: Commons.Color.accent
-          font.family: root.widgetFontFamily
-          font.pixelSize: Style.font.caption
-          font.bold: true
-        }
-      }
-    }
-
-    Text {
-      id: metaTag
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(10)
-      anchors.verticalCenter: parent.verticalCenter
-      textFormat: Text.PlainText
-      text: (srow.region !== "" && srow.gender !== "") ? (srow.region + " · " + srow.gender) : srow.speakerId
-      color: srow.isCurrent ? Commons.Color.accent : root.dimForeground
-      font.family: root.widgetFontFamily
-      font.pixelSize: Style.font.caption
-    }
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: srow.hovered()
-      onClicked: srow.clicked()
     }
   }
 

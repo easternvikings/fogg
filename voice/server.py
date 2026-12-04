@@ -28,7 +28,7 @@ log = logging.getLogger("fogg.voice")
 
 DEFAULT_BACKEND = "kokoro"
 DEFAULT_MODEL = "hexgrad/Kokoro-82M"
-DEFAULT_SPEAKER = "af_heart"
+DEFAULT_SPEAKER = "af_bella"
 DEFAULT_LANGUAGE = "English"
 DEFAULT_SPEED = 1.25
 DEFAULT_TRIM_SILENCE = True

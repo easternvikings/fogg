@@ -30,8 +30,7 @@ Item {
   property bool voiceEnabled: true
   property bool voiceActive: false
   property real voiceSpeed: 1.25
-  property string voiceName: "af_heart"
-  property var voiceSpeakers: []
+  property string voiceName: "af_bella"
   property bool subtitlesEnabled: true
   property bool subtitlesActive: false
   property bool pauseOther: true
@@ -45,8 +44,12 @@ Item {
   property string modelProvider: "claude"
   property string modelId: ""
   property var providers: []
+  property var activationKeys: []
+  property string activationKey: ""
   property string activePress: "deactivate"
   property string doubleTapAction: "mute_voice"
+  property int tapMs: 250
+  property int doubleMs: 400
   property var runningTasks: []
   property int runningTaskCount: 0
   property string harnessOnInterrupt: "background"
@@ -117,13 +120,6 @@ Item {
     runAction(["config", "set", "voice.speed", String(num)])
   }
 
-  function setVoiceSpeaker(speakerId) {
-    var id = String(speakerId || "").trim().slice(0, 64)
-    if (!id) return
-    root.voiceName = id
-    runAction(["config", "set", "voice.speaker", id])
-  }
-
   function setModel(providerId, modelId) {
     var prov = String(providerId || "").trim().slice(0, 32)
     var mod = String(modelId || "").trim().slice(0, 96)
@@ -140,6 +136,20 @@ Item {
     var args = ["model", "use", prov]
     if (mod) args.push(mod)
     runAction(args)
+  }
+
+  function setActivePress(mode) {
+    var val = String(mode || "").trim().slice(0, 24)
+    if (val !== "deactivate" && val !== "interrupt") return
+    root.activePress = val
+    runAction(["keys", "active-press", val])
+  }
+
+  function setDoubleTapAction(action) {
+    var val = String(action || "").trim().slice(0, 24)
+    if (val !== "mute_voice" && val !== "command" && val !== "off") return
+    root.doubleTapAction = val
+    runAction(["keys", "double-tap", val])
   }
 
   function testVoice() {
@@ -160,10 +170,6 @@ Item {
       Quickshell.execDetached([root.foggBin, "settings", "--page", String(page)])
     else
       Quickshell.execDetached([root.foggBin, "settings"])
-  }
-
-  function openSetup() {
-    Quickshell.execDetached([root.foggBin, "setup"])
   }
 
   function openBugReport() {
@@ -213,21 +219,7 @@ Item {
         const parsedSpeed = Number(data.voice_speed)
         if (isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.5)
           root.voiceSpeed = parsedSpeed
-        root.voiceName = String(data.voice_name || "af_heart").slice(0, 64)
-        const rawSpeakers = Array.isArray(data.voice_speakers) ? data.voice_speakers : []
-        const boundedSpeakers = []
-        for (var sp = 0; sp < rawSpeakers.length && boundedSpeakers.length < 32; sp++) {
-          const item = rawSpeakers[sp]
-          if (!item || !item.id) continue
-          boundedSpeakers.push({
-            id: String(item.id).slice(0, 64),
-            name: String(item.name || item.id).slice(0, 48),
-            region: String(item.region || "").slice(0, 16),
-            gender: String(item.gender || "").slice(0, 16),
-            flagship: Boolean(item.flagship)
-          })
-        }
-        if (boundedSpeakers.length > 0) root.voiceSpeakers = boundedSpeakers
+        root.voiceName = String(data.voice_name || "af_bella").slice(0, 64)
         root.subtitlesEnabled = Boolean(data.subtitles_enabled)
         root.subtitlesActive = Boolean(data.subtitles_active)
         root.pauseOther = data.pause_other !== undefined ? Boolean(data.pause_other) : true
@@ -276,8 +268,22 @@ Item {
           })
         }
         if (boundedProviders.length > 0) root.providers = boundedProviders
+        const rawKeys = Array.isArray(data.activation_keys) ? data.activation_keys : []
+        const boundedKeys = []
+        for (var ki = 0; ki < rawKeys.length && boundedKeys.length < 6; ki++) {
+          const kitem = String(rawKeys[ki] || "").trim().slice(0, 48)
+          if (kitem.length > 0) boundedKeys.push(kitem)
+        }
+        root.activationKeys = boundedKeys
+        root.activationKey = boundedKeys.length > 0 ? boundedKeys[0] : String(data.activation_key || "").slice(0, 48)
         root.activePress = String(data.active_press || "deactivate")
         root.doubleTapAction = String(data.double_tap_action || "mute_voice")
+        const parsedTapMs = parseInt(String(data.tap_ms), 10)
+        if (isFinite(parsedTapMs) && parsedTapMs >= 50 && parsedTapMs <= 2000)
+          root.tapMs = parsedTapMs
+        const parsedDoubleMs = parseInt(String(data.double_ms), 10)
+        if (isFinite(parsedDoubleMs) && parsedDoubleMs >= 100 && parsedDoubleMs <= 3000)
+          root.doubleMs = parsedDoubleMs
         const rawTasks = Array.isArray(data.running_tasks) ? data.running_tasks : []
         const boundedTasks = []
         for (var ti = 0; ti < rawTasks.length && boundedTasks.length < 5; ti++) {

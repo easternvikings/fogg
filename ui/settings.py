@@ -33,8 +33,8 @@ from ui import (  # noqa: E402
 )
 
 VOICE_SPEAKERS = [
-    ("af_heart · Kokoro US Female (Flagship)", "af_heart"),
-    ("af_bella · Kokoro US Female", "af_bella"),
+    ("af_bella · Kokoro US Female (Default)", "af_bella"),
+    ("af_heart · Kokoro US Female", "af_heart"),
     ("af_nicole · Kokoro US Female", "af_nicole"),
     ("af_sarah · Kokoro US Female", "af_sarah"),
     ("af_sky · Kokoro US Female", "af_sky"),
@@ -1283,7 +1283,7 @@ def run_app(argv: list[str]) -> int:
                 pill_class="fogg-speed-pill",
                 shortcut="Alt+S",
             )
-            speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_heart", shortcut="Alt+K")
+            speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_bella", shortcut="Alt+K")
             lang_row = self._combo_row("Language", "", "voice", "language", [(l, l) for l in VOICE_LANGUAGES], "English", shortcut="Alt+L")
 
             def _sync_voice_deps(on: bool):

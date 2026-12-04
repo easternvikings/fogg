@@ -5,6 +5,8 @@ import Quickshell
 
 ShellRoot {
     SparkOverlay {
-        prepareSocket: false
+        // Check the socket before binding it, and leave if a live overlay has it.
+        prepareSocket: true
+        standalone: true
     }
 }
