@@ -247,6 +247,7 @@ model = "hexgrad/Kokoro-82M"
 speaker = "af_bella"
 language = "English"
 speed = 1.25
+volume = 1.0               # Fogg's voice level, of the system volume, 0 to 1
 trim_silence = true
 max_pause_ms = 35
 timeout_s = 20

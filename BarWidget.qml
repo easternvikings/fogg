@@ -21,6 +21,7 @@ BarWidget {
   readonly property bool voiceEnabled: foggService ? foggService.voiceEnabled : true
   readonly property bool voiceActive: foggService ? foggService.voiceActive : false
   readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.25
+  readonly property real voiceVolume: foggService ? foggService.voiceVolume : 1.0
   readonly property bool subtitlesEnabled: foggService ? foggService.subtitlesEnabled : true
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
   readonly property bool pauseOther: foggService ? foggService.pauseOther : true
@@ -263,6 +264,12 @@ BarWidget {
     else root.runFallback(["config", "set", "audio.pause_other", root.pauseOther ? "false" : "true"])
   }
 
+  function triggerSetVolume(volume) {
+    var next = Math.max(0, Math.min(1, Math.round(Number(volume) * 20) / 20))
+    if (root.foggService) root.foggService.setVoiceVolume(next)
+    else root.runFallback(["config", "set", "voice.volume", String(next)])
+  }
+
   function triggerSetSpeed(preset) {
     if (root.foggService) root.foggService.setVoiceSpeed(preset)
     else root.runFallback(["config", "set", "voice.speed", String(preset)])
@@ -353,6 +360,7 @@ BarWidget {
       speedRow.push({ kind: "speed", id: String(sp), preset: speedPresets[sp] })
     speedRow.push({ kind: "testVoice", id: "test" })
     rows.push(speedRow)
+    rows.push([{ kind: "volume", id: "voice" }])
     if (bugId !== "") rows.push([{ kind: "bug", id: "bug" }])
     for (var r = 0; r < recentReplies.length; r++)
       rows.push([{ kind: "reply", id: String(r), index: r }])
@@ -396,6 +404,8 @@ BarWidget {
     if (dy !== 0) {
       keyRow = Math.max(0, Math.min(keyRows.length - 1, keyRow + dy))
       keyCol = Math.min(keyCol, keyRows[keyRow].length - 1)
+    } else if (dx !== 0 && keyTarget && keyTarget.kind === "volume") {
+      triggerSetVolume(voiceVolume + dx * 0.05)
     } else if (dx !== 0) {
       var row = keyRows[keyRow]
       keyCol = Math.max(0, Math.min(row.length - 1, Math.min(keyCol, row.length - 1) + dx))
@@ -1139,6 +1149,70 @@ BarWidget {
                 onClicked: root.triggerSetSpeed(preset)
               }
             }
+          }
+        }
+
+        // ---------- Fogg's voice volume ----------
+        CursorSurface {
+          id: volumeRow
+          width: parent.width
+          implicitHeight: Style.space(36)
+          opacity: root.voiceEnabled ? 1.0 : 0.6
+          hasCursor: root.hasKey("volume", "voice")
+          foreground: root.popupForeground
+          accent: Commons.Color.accent
+          color: hasCursor
+            ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+            : root.alpha(root.popupForeground, 0.04)
+
+          HoverHandler {
+            id: volumeHover
+            onHoveredChanged: if (hovered) root.pointAt("volume", "voice")
+          }
+
+          Text {
+            id: volumeGlyph
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: volumeSlider.liveValue <= 0 ? "󰖁" : (volumeSlider.liveValue < 0.5 ? "󰖀" : "󰕾")
+            color: volumeRow.hasCursor ? Commons.Color.accent : root.dimForeground
+            font.family: root.widgetFontFamily
+            font.pixelSize: Style.font.icon
+          }
+
+          PanelSlider {
+            id: volumeSlider
+            anchors.left: volumeGlyph.right
+            anchors.leftMargin: Style.space(10)
+            anchors.right: volumePercent.left
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            bar: root.bar
+            value: root.voiceVolume
+            onReleased: function(v) { root.triggerSetVolume(v) }
+          }
+
+          Text {
+            id: volumePercent
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(34)
+            horizontalAlignment: Text.AlignRight
+            textFormat: Text.PlainText
+            text: Math.round(volumeSlider.liveValue * 100) + "%"
+            color: root.popupForeground
+            font.family: root.widgetFontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          PanelToolTip {
+            visible: volumeHover.hovered && !volumeSlider.dragging
+            text: "Fogg's voice volume, relative to system volume"
+            fontFamily: root.widgetFontFamily
           }
         }
 

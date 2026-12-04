@@ -2518,6 +2518,7 @@ def status_snapshot(cfg):
         "voice_enabled": voice_enabled(cfg),
         "voice_active": _svc_active(VOICE_UNIT),
         "voice_speed": float(vs.get("speed", 1.25)),
+        "voice_volume": float(vs.get("volume", 1.0)),
         "voice_name": str(vs.get("speaker") or "").strip(),
         "voice_speakers": [dict(s) for s in VOICE_SPEAKER_CATALOG],
         "subtitles_enabled": subtitles_enabled(cfg),

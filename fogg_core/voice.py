@@ -45,6 +45,7 @@ def voice_settings(cfg):
         "speaker": str(v.get("speaker") or DEFAULT_VOICE_SPEAKER).strip() or DEFAULT_VOICE_SPEAKER,
         "language": str(v.get("language") or DEFAULT_VOICE_LANGUAGE),
         "speed": max(0.5, min(2.5, float(v.get("speed", DEFAULT_VOICE_SPEED)))),
+        "volume": max(0.0, min(1.0, float(v.get("volume", 1.0)))),
         "trim_silence": bool(v.get("trim_silence", DEFAULT_VOICE_TRIM_SILENCE)),
         "max_pause_ms": max(0.0, float(v.get("max_pause_ms", DEFAULT_VOICE_MAX_PAUSE_MS))),
         "device": str(v.get("device") or "cuda"),
@@ -185,11 +186,17 @@ def _find_audio_player():
     return next((p for p in ("pw-play", "paplay") if shutil.which(p)), None)
 
 
-def _player_argv(player, *, raw=False, rate=24000, channels=1, source="-"):
+def _player_argv(player, *, raw=False, rate=24000, channels=1, source="-", volume=1.0):
+    """`volume` is Fogg's own voice level (`voice.volume`), a fraction of the system volume."""
+    quieter = volume < 0.995
     if player == "pw-play":
         extra = ["--raw", "--rate", str(rate), "--channels", str(channels), "--format", "s16", "--latency", "30ms"] if raw else []
+        if quieter:
+            extra += ["--volume", f"{max(0.0, volume):.2f}"]
         return ["pw-play", *extra, "-P", FOGG_PW_PROPS, source]
     extra = ["--raw", f"--rate={rate}", f"--channels={channels}", "--format=s16le"] if raw else []
+    if quieter:
+        extra.append(f"--volume={int(round(65536 * max(0.0, volume)))}")
     return ["paplay", *extra, "--property=application.id=fogg", "--property=application.name=Fogg", source]
 
 
@@ -453,7 +460,8 @@ class VoiceStream:
             if self.dry or (proc is not None and proc_fmt == (rate, channels) and proc.poll() is None):
                 return proc
             kill_player()
-            proc = subprocess.Popen(_player_argv(player_bin, raw=True, rate=rate, channels=channels),
+            proc = subprocess.Popen(_player_argv(player_bin, raw=True, rate=rate, channels=channels,
+                                                 volume=voice_settings(self.cfg)["volume"]),
                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             proc_fmt = (rate, channels)
             return proc
@@ -1043,7 +1051,7 @@ def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, to
                 out.setframerate(rate)
                 out.writeframes(pcm[int(from_s * rate) * channels * 2:])
             source = rest
-        player_run = subprocess.Popen(_player_argv(player, source=source),
+        player_run = subprocess.Popen(_player_argv(player, source=source, volume=voice_settings(cfg)["volume"]),
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def quiet():

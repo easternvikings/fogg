@@ -30,6 +30,7 @@ Item {
   property bool voiceEnabled: true
   property bool voiceActive: false
   property real voiceSpeed: 1.25
+  property real voiceVolume: 1.0
   property string voiceName: "af_bella"
   property bool subtitlesEnabled: true
   property bool subtitlesActive: false
@@ -118,6 +119,14 @@ Item {
     if (!isFinite(num) || num < 0.5 || num > 2.5) return
     root.voiceSpeed = num
     runAction(["config", "set", "voice.speed", String(num)])
+  }
+
+  // Fogg's own voice level (voice.volume), applied from the next spoken reply.
+  function setVoiceVolume(volume) {
+    var num = Math.round(Number(volume) * 100) / 100
+    if (!isFinite(num) || num < 0 || num > 1) return
+    root.voiceVolume = num
+    runAction(["config", "set", "voice.volume", String(num)])
   }
 
   function setModel(providerId, modelId) {
@@ -219,6 +228,9 @@ Item {
         const parsedSpeed = Number(data.voice_speed)
         if (isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.5)
           root.voiceSpeed = parsedSpeed
+        const parsedVolume = Number(data.voice_volume)
+        if (isFinite(parsedVolume) && parsedVolume >= 0 && parsedVolume <= 1)
+          root.voiceVolume = parsedVolume
         root.voiceName = String(data.voice_name || "af_bella").slice(0, 64)
         root.subtitlesEnabled = Boolean(data.subtitles_enabled)
         root.subtitlesActive = Boolean(data.subtitles_active)

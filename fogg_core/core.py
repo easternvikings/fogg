@@ -136,6 +136,7 @@ SETTING_RULES = {
     ("wake", "barge_in"): ("barge_in", None, None, None),
     ("wake", "barge_x"): ("float", 1.0, 10.0, 2),
     ("voice", "speed"): ("float", 0.5, 2.5, 2),
+    ("voice", "volume"): ("float", 0.0, 1.0, 2),
     ("voice", "max_pause_ms"): ("int", 0, 1000, None),
     ("voice", "timeout_s"): ("int", 1, 300, None),
     ("subtitles", "interval_ms"): ("int", 50, 2000, None),

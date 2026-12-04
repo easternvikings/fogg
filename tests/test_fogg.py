@@ -2564,7 +2564,7 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
         vs = fogg.voice_settings(repo_cfg)
         self.assertEqual(set(vs.keys()), {
             "url", "command", "host", "port", "backend", "model", "speaker",
-            "language", "speed", "trim_silence", "max_pause_ms", "device",
+            "language", "speed", "volume", "trim_silence", "max_pause_ms", "device",
             "timeout_s", "python",
         })
         self.assertEqual(vs["backend"], "kokoro")
@@ -11705,6 +11705,54 @@ class TestOverlaySingleInstance(unittest.TestCase):
             m_spawn.assert_not_called()
         finally:
             server.close()
+
+
+class VoiceVolumeSliderTests(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = os.path.join(self.tmp.name, "config.toml")
+        shutil.copy2(os.path.join(HERE, "config.toml"), self.cfg_path)
+        self._env = mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def test_voice_volume_reaches_player_status_and_widget(self):
+        self.assertNotIn("--volume", fogg._player_argv("pw-play", raw=True))
+        argv = fogg._player_argv("pw-play", raw=True, volume=0.4)
+        self.assertEqual(argv[argv.index("--volume") + 1], "0.40")
+        self.assertEqual(argv[-1], "-")
+        self.assertIn("--volume=32768", fogg._player_argv("paplay", volume=0.5))
+        self.assertFalse(any(a.startswith("--volume") for a in fogg._player_argv("paplay")))
+
+        cfg = fogg.load_config()
+        self.assertEqual(fogg.voice_settings(cfg)["volume"], 1.0)
+        self.assertEqual(fogg.voice_settings({"voice": {"volume": 7}})["volume"], 1.0)
+        self.assertEqual(fogg.voice_settings({"voice": {"volume": -1}})["volume"], 0.0)
+
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(fogg.cmd_config(cfg, ["set", "voice.volume", "0.35"]), 0)
+        cfg = fogg.load_config()
+        self.assertEqual(fogg.voice_settings(cfg)["volume"], 0.35)
+        with mock.patch.object(fogg, "_svc_active", return_value=False):
+            self.assertEqual(fogg.status_snapshot(cfg)["voice_volume"], 0.35)
+
+        with open(os.path.join(HERE, "fogg_core", "voice.py"), encoding="utf-8") as fh:
+            voice_src = fh.read()
+        self.assertEqual(voice_src.count("volume=voice_settings("), 2, "both playback paths must pass voice.volume")
+
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        self.assertEqual(bar_qml.count("PanelSlider {"), 1)
+        self.assertIn("onReleased: function(v) { root.triggerSetVolume(v) }", bar_qml)
+        self.assertIn('{ kind: "volume", id: "voice" }', bar_qml)
+        self.assertIn('runAction(["config", "set", "voice.volume", String(num)])', svc_qml)
+        self.assertIn("data.voice_volume", svc_qml)
 
 
 if __name__ == "__main__":
