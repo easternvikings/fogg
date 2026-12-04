@@ -137,7 +137,7 @@ Rules:
 no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and no "As an AI".
 - Keep answers maximally efficient, short, concise, neutral, and to the point (usually 1 short sentence, at most 2 \
 when strictly necessary). State only what was asked — no extra description of obvious UI chrome, no filler, no \
-parenthetical asides, and no unsolicited follow-up offers. Answer in the language the user spoke.
+parenthetical asides, and no unsolicited follow-up offers.
 - If text or details in the screenshot are too small or cut off to read reliably, say so briefly instead of guessing."""
 
 VISION_DRAFT_PROMPT = """You are Fogg, drafting or extracting text from the user's screen capture \
@@ -146,7 +146,7 @@ so it can be copied to their clipboard or typed directly into the focused window
 Rules:
 - Output ONLY the final ready-to-paste/type text — no preamble, no explanation, no surrounding quotes, \
 and no markdown code fences unless the user explicitly asked for markdown.
-- Match the tone, context, and language of what is shown on screen and what the user asked for.
+- Match the tone and context of what is shown on screen and what the user asked for.
 - Ignore Fogg's own small spark/caption overlay near the bottom edge."""
 
 
@@ -434,7 +434,7 @@ Rules:
 - Your reply will be spoken aloud and shown above a compact on-screen spark. Use plain, neutral spoken words: \
 no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and no "As an AI".
 - Keep answers maximally efficient, short, concise, neutral, and to the point (usually 1 short sentence, at most 2 \
-when strictly necessary). State only what was asked; answer in the language the user spoke."""
+when strictly necessary). State only what was asked."""
 
 CLIPBOARD_TRANSFORM_PROMPT = """You are Fogg, transforming or drafting text for the user's clipboard or cursor. \
 Output ONLY the final ready-to-paste/type text — no preamble, no explanation, no surrounding quotes, and no \
@@ -567,8 +567,8 @@ def record_last_reply(text, heard="", source=""):
         pass
 
 
-def recent_replies(limit=10):
-    """Return fogg's recent replies newest-first as [{'text', 'heard', 'time'}]."""
+def _recent_log_entries(limit, from_event, from_last_reply):
+    """Tail recent JSONL log entries newest-first, deduplicated, with last_reply.json fallback."""
     import json
     n = max(1, int(limit or 1))
     entries = []
@@ -582,24 +582,20 @@ def recent_replies(limit=10):
             ev = json.loads(raw)
         except ValueError:
             continue
-        reply = extract_event_reply(ev)
-        if not reply:
+        item = from_event(ev)
+        if not item:
             continue
-        if entries and entries[-1]["text"] == reply:
+        if entries and entries[-1]["text"] == item["text"]:
             continue
-        entries.append({
-            "text": reply,
-            "heard": str(ev.get("heard") or "").strip(),
-            "time": str(ev.get("time") or ""),
-        })
+        entries.append(item)
         if len(entries) >= n:
             break
 
     lr_path = last_reply_path()
     lr = _read_json(lr_path, default={})
     if isinstance(lr, dict):
-        lr_text = str(lr.get("text") or "").strip()
-        if lr_text:
+        lr_item = from_last_reply(lr)
+        if lr_item:
             try:
                 lr_mtime = os.path.getmtime(lr_path)
             except OSError:
@@ -608,14 +604,35 @@ def recent_replies(limit=10):
                 log_mtime = os.path.getmtime(LOG)
             except OSError:
                 log_mtime = -1.0
-            if not entries or (lr_text != entries[0]["text"] and lr_mtime > log_mtime):
-                entries.insert(0, {
-                    "text": lr_text,
-                    "heard": str(lr.get("heard") or "").strip(),
-                    "time": str(lr.get("time") or ""),
-                })
+            if not entries or (lr_item["text"] != entries[0]["text"] and lr_mtime > log_mtime):
+                entries.insert(0, lr_item)
                 entries = entries[:n]
     return entries
+
+
+def recent_replies(limit=10):
+    """Return fogg's recent replies newest-first as [{'text', 'heard', 'time'}]."""
+    def _from_ev(ev):
+        reply = extract_event_reply(ev)
+        if not reply:
+            return None
+        return {
+            "text": reply,
+            "heard": str(ev.get("heard") or "").strip(),
+            "time": str(ev.get("time") or ""),
+        }
+
+    def _from_lr(lr):
+        txt = str(lr.get("text") or "").strip()
+        if not txt:
+            return None
+        return {
+            "text": txt,
+            "heard": str(lr.get("heard") or "").strip(),
+            "time": str(lr.get("time") or ""),
+        }
+
+    return _recent_log_entries(limit, _from_ev, _from_lr)
 
 
 def last_reply(index=1):
@@ -629,45 +646,13 @@ def last_reply(index=1):
 
 def recent_heard(limit=10):
     """Return the user's recent spoken transcriptions newest-first as [{'text', 'time'}]."""
-    import json
-    n = max(1, int(limit or 1))
-    entries = []
-    try:
-        with open(LOG, encoding="utf-8") as f:
-            raw_lines = f.readlines()[-400:]
-    except OSError:
-        raw_lines = []
-    for raw in reversed(raw_lines):
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
-        heard = str(ev.get("heard") or "").strip()
+    def _from_dict(obj):
+        heard = str(obj.get("heard") or "").strip() if isinstance(obj, dict) else ""
         if not heard or (heard.startswith("(") and heard.endswith(")")):
-            continue
-        if entries and entries[-1]["text"] == heard:
-            continue
-        entries.append({"text": heard, "time": str(ev.get("time") or "")})
-        if len(entries) >= n:
-            break
+            return None
+        return {"text": heard, "time": str(obj.get("time") or "")}
 
-    lr_path = last_reply_path()
-    lr = _read_json(lr_path, default={})
-    if isinstance(lr, dict):
-        lr_heard = str(lr.get("heard") or "").strip()
-        if lr_heard and not (lr_heard.startswith("(") and lr_heard.endswith(")")):
-            try:
-                lr_mtime = os.path.getmtime(lr_path)
-            except OSError:
-                lr_mtime = 0.0
-            try:
-                log_mtime = os.path.getmtime(LOG)
-            except OSError:
-                log_mtime = -1.0
-            if not entries or (lr_heard != entries[0]["text"] and lr_mtime > log_mtime):
-                entries.insert(0, {"text": lr_heard, "time": str(lr.get("time") or "")})
-                entries = entries[:n]
-    return entries
+    return _recent_log_entries(limit, _from_dict, _from_dict)
 
 
 def last_heard(index=1):
@@ -981,7 +966,7 @@ Rules:
 - Your reply will be spoken aloud and shown above a compact on-screen spark. Use plain, neutral spoken words: \
 no markdown, no bold/italics, no bullet lists, no URLs, no "Sources:" section, and no "As an AI".
 - Keep answers maximally efficient, short, concise, neutral, and to the point (1 short sentence, at most 2 when \
-strictly necessary). Give only the direct answer; answer in the language the user spoke.
+strictly necessary). Give only the direct answer.
 - If live data could not be verified, say so in a few words instead of guessing."""
 
 
@@ -1164,7 +1149,8 @@ def _web_lookup_claude(cfg, ws, sys_prompt, user_prompt, stop=None, on_delta=Non
         return None
 
     res = _run_claude_stream(argv, cwd=RUN, log_name="web.stderr.log", timeout_s=ws["timeout_s"],
-                             stop=stop, timeout_label="Web lookup", on_event=_on_ev)
+                             stop=stop, timeout_label="Web lookup", on_event=_on_ev,
+                             env=_claude_cli_env(single_turn=True))
     return res if res is not None else (_clean_web_spoken(state["last"]), {"source": "claude_web"})
 
 
@@ -1772,6 +1758,7 @@ _SETTINGS_PAGE_ALIASES = {
 
 def mic_is_muted():
     """Return True if PipeWire's default microphone source is muted."""
+    import subprocess
     try:
         out = subprocess.run(
             ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
@@ -1784,6 +1771,8 @@ def mic_is_muted():
 
 def set_mic_mute(muted):
     """Mute or unmute the default microphone via PipeWire + keyboard LED + Omarchy OSD."""
+    import shutil
+    import subprocess
     muting = bool(muted)
     try:
         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if muting else "0"], timeout=2, check=False)
@@ -1801,6 +1790,7 @@ def set_mic_mute(muted):
 
 def system_audio_muted():
     """Return True if PipeWire's default audio output sink is muted."""
+    import subprocess
     try:
         out = subprocess.run(
             ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
@@ -1813,6 +1803,7 @@ def system_audio_muted():
 
 def set_system_audio_mute(muted):
     """Mute or unmute the default system audio output via PipeWire + Omarchy OSD."""
+    import subprocess
     muting = bool(muted)
     try:
         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muting else "0"], timeout=2, check=False)
@@ -1882,29 +1873,20 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
         return _act("Audio output switched")
 
     if ctrl in ("mic", "microphone", "input"):
-        mic_muted = lambda: "MUTED" in (subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
-                                                       capture_output=True, text=True, timeout=2).stdout or "")
         if act == "status":
-            return _ans("Microphone is muted." if mic_muted() else "Microphone is on.")
+            return _ans("Microphone is muted." if mic_is_muted() else "Microphone is on.")
         if act in ("mute", "off", "unmute", "on"):
             muting = act in ("mute", "off")
             if dry:
                 return _act("Would mute microphone" if muting else "Would unmute microphone")
-            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if muting else "0"], timeout=2, check=False)
-            if shutil.which("omarchy-brightness-keyboard-mute"):
-                subprocess.run(["omarchy-brightness-keyboard-mute", "on" if muting else "off"], timeout=2, check=False)
-            _notify_system_ui(
-                icon="microphone-muted" if muting else "microphone",
-                message="Mic muted" if muting else "Mic on",
-                refresh_indicators=True,
-            )
+            set_mic_mute(muting)
             return _act("Mic muted" if muting else "Mic on")
         if dry:
             return _act("Would toggle microphone mute")
         cmd = ["omarchy-audio-input-mute"] if shutil.which("omarchy-audio-input-mute") else ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]
         subprocess.run(cmd, timeout=3, check=False)
         _notify_system_ui(refresh_indicators=True)
-        return _act("Mic muted" if mic_muted() else "Mic on")
+        return _act("Mic muted" if mic_is_muted() else "Mic on")
 
     if ctrl == "brightness":
         if not shutil.which("omarchy-brightness-display"):

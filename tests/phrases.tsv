@@ -49,8 +49,6 @@ reminder	-	set a reminder for half an hour call Sam
 nightlight	-	turn on the night light
 lock	-	lock the computer
 lock	-	lock the screen
-dictation_language	-	switch dictation to Spanish
-dictation_language	-	switch to English dictation
 agent	-	ask claude to fix the failing test in the myproject repo
 agent	-	tell the agent to update my hyprland config so the gaps are smaller
 agent	chromium | New Tab	Fogg, have claude write a script that backs up my notes folder

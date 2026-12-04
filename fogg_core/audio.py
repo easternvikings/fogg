@@ -681,7 +681,9 @@ def _audio_prune(state):
         if pid > 0 and not _pid_alive(pid):
             dead.append(name)
         elif name == "fogg-key":
-            if (not read("recording") and age > 3.0) or (voxtype_state() in ("", "idle") and age > 10.0) or age > 600.0:
+            rec = read("recording")
+            uses_vt = recording_uses_voxtype()
+            if (not rec and age > 3.0) or (uses_vt and voxtype_state() in ("", "idle") and age > 10.0) or (not uses_vt and rec and not worker_alive(rec) and age > 10.0) or age > 600.0:
                 dead.append(name)
         elif name == "dictation":
             if (voxtype_state() in ("", "idle") and age > 3.0) or age > 600.0:
@@ -1558,8 +1560,8 @@ def cmd_speak(cfg, argv):
 # Live-streamed subtitles while the user speaks. During push-to-talk / latched
 # recording, `LiveSubtitles` taps the microphone in parallel via PipeWire
 # (`parec`) and streams incremental transcripts from a warm local
-# `whisper-server` (`fogg-stt.service`, or an optional secondary STT server
-# when configured, or the wake listener's own server) straight to the spark overlay.
+# `whisper-server` (`fogg-stt.service`, or the wake listener's own server)
+# straight to the spark overlay.
 # Wake-word listening (`cmd_listen`) uses the same `"partial"` overlay state.
 
 STT_UNIT = f"{_UNIT_PREFIX}stt.service"
@@ -1577,27 +1579,181 @@ def set_subtitles(on):
     _write_toggle(subtitles_state_path(), on)
 
 
+_GPU_VRAM_CACHE = {"mb": None}
+
+_STT_MODEL_TIERS = {
+    "high_gpu": (
+        "ggml-large-v3-turbo.bin",
+        "ggml-large-v3-turbo-q8_0.bin",
+        "ggml-large-v3-turbo-q5_0.bin",
+        "ggml-medium.en.bin",
+        "ggml-small.en.bin",
+        "ggml-base.en.bin",
+        "ggml-tiny.en.bin",
+    ),
+    "mid_gpu": (
+        "ggml-large-v3-turbo-q5_0.bin",
+        "ggml-small.en.bin",
+        "ggml-base.en.bin",
+        "ggml-large-v3-turbo.bin",
+        "ggml-tiny.en.bin",
+    ),
+    "cpu": (
+        "ggml-base.en.bin",
+        "ggml-tiny.en.bin",
+        "ggml-small.en.bin",
+        "ggml-large-v3-turbo-q5_0.bin",
+        "ggml-large-v3-turbo.bin",
+    ),
+}
+
+
+def detect_gpu_vram_mb():
+    """Return total discrete GPU VRAM in MiB (NVIDIA or AMD sysfs), or 0 for CPU/iGPU."""
+    if _GPU_VRAM_CACHE["mb"] is not None:
+        return _GPU_VRAM_CACHE["mb"]
+    import glob
+    import shutil
+    import subprocess
+    best_mb = 0
+    # 1. AMD / DRM discrete GPU sysfs (instant, zero subprocesses)
+    for p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                val = int(fh.read().strip()) // (1024 * 1024)
+            if val > best_mb:
+                best_mb = val
+        except (OSError, ValueError):
+            pass
+    # 2. NVIDIA discrete GPU via nvidia-smi
+    ok_probe = True
+    if shutil.which("nvidia-smi"):
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=1.5,
+            )
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    tok = line.strip().split()[0] if line.strip() else ""
+                    if tok.isdigit():
+                        best_mb = max(best_mb, int(tok))
+        except (OSError, subprocess.SubprocessError, TypeError, AttributeError, ValueError):
+            ok_probe = False
+    if ok_probe:
+        _GPU_VRAM_CACHE["mb"] = best_mb
+    return best_mb
+
+
+def _stt_model_dirs():
+    return (
+        os.path.expanduser("~/.local/share/fogg/models"),
+        os.path.expanduser("~/.local/share/voxtype/models"),
+        "/usr/share/whisper.cpp",
+        "/usr/share/voxtype/models",
+    )
+
+
+def _stt_hardware_tier(gpu=True, vram_mb=None):
+    if not gpu:
+        return "cpu"
+    mb = detect_gpu_vram_mb() if vram_mb is None else int(vram_mb)
+    if mb >= 6000:
+        return "high_gpu"
+    if mb >= 2000:
+        return "mid_gpu"
+    return "cpu"
+
+
+def resolve_stt_model(raw_model, *, gpu=True, vram_mb=None, dirs=None):
+    """Resolve `subtitles.model`: explicit path verbatim, or 'auto' picks the best
+    installed Whisper model that fits this machine's GPU VRAM / CPU tier."""
+    spec = str(raw_model or "").strip()
+    if spec and spec.lower() != "auto":
+        return os.path.expanduser(spec)
+    search_dirs = tuple(dirs) if dirs is not None else _stt_model_dirs()
+    tier = _stt_hardware_tier(gpu=gpu, vram_mb=vram_mb)
+    for fname in _STT_MODEL_TIERS[tier]:
+        for d in search_dirs:
+            cand = os.path.join(d, fname)
+            if os.path.isfile(cand):
+                return cand
+    # Fall back to any installed Whisper ggml model (excluding VAD models).
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fname in sorted(os.listdir(d)):
+                low = fname.lower()
+                if low.startswith("ggml-") and low.endswith(".bin") and "vad" not in low:
+                    cand = os.path.join(d, fname)
+                    if os.path.isfile(cand):
+                        return cand
+        except OSError:
+            pass
+    return os.path.expanduser("~/.local/share/fogg/models/ggml-base.en.bin")
+
+
+def resolve_vad_model(raw_vad, *, dirs=None):
+    spec = str(raw_vad or "").strip()
+    if spec and spec.lower() != "auto":
+        return os.path.expanduser(spec)
+    search_dirs = tuple(dirs) if dirs is not None else _stt_model_dirs()
+    for d in search_dirs:
+        cand = os.path.join(d, "ggml-silero-vad.bin")
+        if os.path.isfile(cand):
+            return cand
+    return os.path.expanduser("~/.local/share/fogg/models/ggml-silero-vad.bin")
+
+
+_STT_MODEL_SPECS = {
+    "high_gpu": ("ggml-large-v3-turbo.bin", 1550),
+    "mid_gpu": ("ggml-large-v3-turbo-q5_0.bin", 550),
+    "cpu": ("ggml-base.en.bin", 141),
+}
+
+
+def recommended_stt_model(*, gpu=True, vram_mb=None):
+    """Return (filename, approx_mb) for the best Whisper GGML model for this hardware."""
+    tier = _stt_hardware_tier(gpu=gpu, vram_mb=vram_mb)
+    return _STT_MODEL_SPECS[tier]
+
+
+def _effective_stt_interval_ms(ss, vram_mb=None):
+    """Pace live partial polling to match model size and GPU/CPU hardware when at the fast default."""
+    base = max(50, int(ss.get("interval_ms", 75)))
+    if base > 100:
+        return base
+    tier = _stt_hardware_tier(gpu=bool(ss.get("gpu", True)), vram_mb=vram_mb)
+    if tier == "cpu":
+        return max(base, 350)
+    mname = os.path.basename(str(ss.get("model") or "")).lower()
+    if "large" in mname or "medium" in mname:
+        return max(base, 180)
+    return base
+
+
 def subtitles_settings(cfg):
     import urllib.parse
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
-    models = os.path.expanduser("~/.local/share/voxtype/models/")
     url = str(s.get("url") or "http://127.0.0.1:8179/inference").strip()
     parsed = urllib.parse.urlsplit(url) if url else None
     host = (parsed.hostname if parsed and parsed.hostname else None) or str(s.get("host") or "127.0.0.1")
     port = (parsed.port if parsed and parsed.port else None) or int(s.get("port", 8179))
     gpu = bool(s.get("gpu", True))
-    default_threads = 0 if gpu else 8
+    cpu_threads = min(8, max(2, (os.cpu_count() or 4) // 2))
+    default_threads = 0 if gpu else cpu_threads
     device = str(s.get("device") or "auto").strip()
+    raw_model = str(s.get("model") or "auto").strip()
     return {
         "enabled": bool(s.get("enabled", True)),
         "url": url,
         "host": host,
         "port": port,
-        "lt_url": str(s.get("lt_url") or "http://127.0.0.1:8178/v1/audio/transcriptions").strip(),
-        "model": os.path.expanduser(str(s.get("model") or os.path.join(models, "ggml-base.en.bin"))),
-        "vad_model": os.path.expanduser(str(s.get("vad_model") or os.path.join(models, "ggml-silero-vad.bin"))),
+        "model": resolve_stt_model(raw_model, gpu=gpu),
+        "model_spec": raw_model,
+        "vad_model": resolve_vad_model(s.get("vad_model") or ""),
         "vad_threshold": float(s.get("vad_threshold", 0.35)),
-        "language": str(s.get("language") or "en"),
         "hint": str(s.get("hint") if "hint" in s else "Fogg."),
         "gpu": gpu,
         "threads": int(s.get("threads", default_threads)),
@@ -1607,22 +1763,6 @@ def subtitles_settings(cfg):
         "max_chars": max(60, int(s.get("max_chars", 280))),
         "timeout_s": float(s.get("timeout_s", 4.0)),
     }
-
-
-def voxtype_language():
-    """Active dictation language from voxtype's config ('en', 'lt', ...)."""
-    import tomllib
-    cfg_path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
-                            "voxtype", "config.toml")
-    try:
-        with open(cfg_path, "rb") as f:
-            vc = tomllib.load(f)
-        lang = vc.get("whisper", {}).get("language", "en")
-        if isinstance(lang, list):
-            lang = lang[0] if lang else "en"
-        return str(lang or "en").strip().lower()
-    except (OSError, tomllib.TOMLDecodeError):
-        return "en"
 
 
 def _tcp_open(host, port, timeout=0.08):
@@ -1635,22 +1775,20 @@ def _tcp_open(host, port, timeout=0.08):
 
 
 def subtitles_endpoint(cfg):
-    """Return (url, is_lt) for the warmest reachable local STT server, or None."""
+    """Return the URL for the warmest reachable local STT server, or None."""
     import urllib.parse
     ss = subtitles_settings(cfg)
     candidates = []
-    if voxtype_language() == "lt" and ss["lt_url"]:
-        candidates.append((ss["lt_url"], True))
     if ss["url"]:
-        candidates.append((ss["url"], False))
+        candidates.append(ss["url"])
     wake_port = read("whisper_port")
     if wake_port.isdigit():
-        candidates.append((f"http://127.0.0.1:{wake_port}/inference", False))
-    for url, is_lt in candidates:
+        candidates.append(f"http://127.0.0.1:{wake_port}/inference")
+    for url in candidates:
         p = urllib.parse.urlsplit(url)
         if p.scheme in ("http", "https") and p.hostname and p.port:
             if _tcp_open(p.hostname, p.port):
-                return url, is_lt
+                return url
     return None
 
 
@@ -1691,14 +1829,32 @@ def subtitles_display_text(text, max_chars=280):
     return "… " + tail.lstrip()
 
 
+def _pcm_rms(chunk):
+    """Normalized 0..1 RMS level of 16-bit signed mono PCM bytes."""
+    import array
+    import math
+    n = len(chunk) // 2
+    if n <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(chunk[:n * 2])
+    acc = sum(x * x for x in samples)
+    return math.sqrt(acc / n) / 32768.0
+
+
 class LiveSubtitles:
     """Streams live partial transcripts while push-to-talk is active and optionally
     finalizes the transcript directly on the warm local STT server on key release."""
 
-    def __init__(self, cfg, session, emit_partials=True, defer_emit=False):
+    def __init__(self, cfg, session, emit_partials=True, defer_emit=False, *,
+                 mode="fogg", emit_levels=False, hint_override=None, max_seconds=58):
         import threading
         self.cfg, self.session, self.ss = cfg, session, subtitles_settings(cfg)
         self.emit_partials = bool(emit_partials)
+        self.mode = str(mode or "fogg")
+        self.emit_levels = bool(emit_levels)
+        self.hint_override = hint_override
+        self.max_seconds = max(30, int(max_seconds or 58))
         self.last_text = ""
         self.final_ok = False
         self._stop, self._lock = threading.Event(), threading.Lock()
@@ -1714,6 +1870,11 @@ class LiveSubtitles:
     def enable_partials(self):
         """Allow partial subtitle updates to be sent to the overlay."""
         self._emit_gate.set()
+
+    def alive(self):
+        """True while the underlying parec capture process is still running."""
+        proc = self._proc
+        return bool(proc is not None and proc.poll() is None)
 
     def start(self):
         import shutil
@@ -1740,27 +1901,45 @@ class LiveSubtitles:
         self._worker.start()
         return True
 
-    def _effective_hint(self, is_lt):
-        return "" if is_lt else build_stt_hint(self.cfg, self.ss["hint"])
+    def _effective_hint(self):
+        if self.hint_override is not None:
+            return str(self.hint_override)
+        return build_stt_hint(self.cfg, self.ss["hint"])
 
     def _read_loop(self):
-        size, max_bytes, keep_bytes = 320 * 2, 58 * RATE * 2, 56 * RATE * 2
+        size = 320 * 2
+        max_bytes = self.max_seconds * RATE * 2
+        keep_bytes = max(RATE * 2 * 10, max_bytes - 2 * RATE * 2)
         stdout = self._proc.stdout if self._proc else None
-        while stdout is not None and not self._stop.is_set():
-            data = stdout.read(size)
-            if not data:
-                break
-            with self._lock:
-                self._pcm.extend(data)
-                self._total_bytes += len(data)
-                if len(self._pcm) > max_bytes:
-                    del self._pcm[:len(self._pcm) - keep_bytes]
+        level_spark = Spark() if self.emit_levels else None
+        level_buf = bytearray()
+        level_chunk = 640 * 2  # ~40 ms at 16 kHz (~25 Hz level updates)
+        try:
+            while stdout is not None and not self._stop.is_set():
+                data = stdout.read(size)
+                if not data:
+                    break
+                with self._lock:
+                    self._pcm.extend(data)
+                    self._total_bytes += len(data)
+                    if len(self._pcm) > max_bytes:
+                        del self._pcm[:len(self._pcm) - keep_bytes]
+                if level_spark is not None and self._emit_gate.is_set():
+                    level_buf.extend(data)
+                    if len(level_buf) >= level_chunk:
+                        rms = _pcm_rms(level_buf)
+                        level_buf.clear()
+                        level_spark.send({"state": "level", "rms": round(rms, 5)})
+        finally:
+            if level_spark is not None:
+                level_spark.close()
 
     def _infer_loop(self):
-        url, is_lt = self._endpoint
-        interval_s = self.ss["interval_ms"] / 1000.0
+        url = self._endpoint
+        interval_s = _effective_stt_interval_ms(self.ss) / 1000.0
         min_bytes = int(RATE * 2 * (self.ss["min_audio_ms"] / 1000.0))
-        max_chars, hint, timeout_s = self.ss["max_chars"], self._effective_hint(is_lt), self.ss["timeout_s"]
+        preview_cap = 30 * RATE * 2  # keep live preview snappy on long dictations; finalize() uses full audio
+        max_chars, hint, timeout_s = self.ss["max_chars"], self._effective_hint(), self.ss["timeout_s"]
         spark = Spark() if self.emit_partials else None
         last_sent, last_total = "", 0
         try:
@@ -1768,7 +1947,8 @@ class LiveSubtitles:
                 t0, snap, snap_total = time.monotonic(), None, 0
                 with self._lock:
                     if len(self._pcm) >= min_bytes and self._total_bytes > last_total:
-                        snap, snap_total = bytes(self._pcm), self._total_bytes
+                        raw = self._pcm[-preview_cap:] if len(self._pcm) > preview_cap else self._pcm
+                        snap, snap_total = bytes(raw), self._total_bytes
                         last_total = snap_total
                 if snap is not None:
                     infer_ok = False
@@ -1788,7 +1968,10 @@ class LiveSubtitles:
                     shown = subtitles_display_text(self.last_text, max_chars)
                     if shown != last_sent:
                         last_sent = shown
-                        spark.send({"state": "partial", "text": shown})
+                        msg = {"state": "partial", "text": shown}
+                        if self.mode == "dictate":
+                            msg["mode"] = "dictate"
+                        spark.send(msg)
                 wait_s = 0.02 if (self.last_text and not self._emit_gate.is_set()) else max(0.02, interval_s - (time.monotonic() - t0))
                 self._stop.wait(wait_s)
         finally:
@@ -1821,21 +2004,26 @@ class LiveSubtitles:
         self.stop()
         if not self._endpoint:
             return ""
-        url, is_lt = self._endpoint
+        url = self._endpoint
         min_bytes = int(RATE * 2 * (self.ss["min_audio_ms"] / 1000.0))
+        preview_cap = 30 * RATE * 2
         with self._lock:
             snap, total = bytes(self._pcm), self._total_bytes
         if len(snap) < min_bytes:
             return self.last_text
-        if self.last_text and (total - self._last_inferred_total) <= int(RATE * 2 * 0.08):
+        # Reuse the freshest live partial only when it already covered the entire buffer.
+        if (len(snap) <= preview_cap and self.last_text
+                and (total - self._last_inferred_total) <= int(RATE * 2 * 0.08)):
             self.final_ok = True
             return apply_vocabulary(self.cfg, self.last_text)
-        if not self.last_text and self._last_ok_total > 0 and (total - self._last_ok_total) <= int(RATE * 2 * 0.08):
+        if (len(snap) <= preview_cap and not self.last_text
+                and self._last_ok_total > 0 and (total - self._last_ok_total) <= int(RATE * 2 * 0.08)):
             self.final_ok = True
             return ""
+        final_timeout = max(float(self.ss["timeout_s"]), min(45.0, 4.0 + len(snap) / (RATE * 2) * 0.6))
         try:
             pcm_in = normalize_pcm(snap) if self._use_norm else snap
-            text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=self._effective_hint(is_lt), timeout=self.ss["timeout_s"]))
+            text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=self._effective_hint(), timeout=final_timeout))
             self.final_ok = True
             if text:
                 self.last_text, self._last_inferred_total = text, total
@@ -1858,44 +2046,112 @@ def _stt_server_argv(cfg):
         raise Problem("whisper-server is not installed")
     if not os.path.exists(ss["model"]):
         raise Problem(f"No speech model at {ss['model']}")
+    is_auto_model = ss.get("model_spec", "").lower() in ("", "auto")
+    use_gpu = ss["gpu"]
+    threads = ss["threads"]
+    if use_gpu and is_auto_model and detect_gpu_vram_mb() == 0:
+        use_gpu = False
+        if threads <= 0:
+            threads = min(8, max(2, (os.cpu_count() or 4) // 2))
     argv = _whisper_server_argv(
-        bin_path, ss["host"], ss["port"], ss["model"], ss["language"],
-        ss["gpu"], ss["threads"], ss["vad_model"], ss["vad_threshold"],
+        bin_path, ss["host"], ss["port"], ss["model"],
+        use_gpu, threads, ss["vad_model"], ss["vad_threshold"],
     )
     return argv, shlex.join(argv)
 
 
+def _stt_hw_summary(ss):
+    vram = detect_gpu_vram_mb()
+    is_auto = ss.get("model_spec", "").lower() in ("", "auto")
+    use_gpu = ss["gpu"] and not (is_auto and vram == 0)
+    if use_gpu:
+        hw = f"GPU {round(vram / 1024)} GB" if vram >= 1024 else "GPU"
+    else:
+        threads = ss["threads"] or min(8, max(2, (os.cpu_count() or 4) // 2))
+        hw = f"CPU ({threads} threads)"
+    tag = "auto · " if is_auto else ""
+    return f"{os.path.basename(ss['model'])}, {tag}{hw}"
+
+
+def install_stt(cfg, *, model_name="", start=True):
+    """Install whisper-cpp (if missing), download a hardware-matched Whisper model, and start fogg-stt."""
+    import shutil
+    ss = subtitles_settings(cfg)
+    if not shutil.which("whisper-server"):
+        print("Installing whisper-cpp…", flush=True)
+        _install_arch_package("whisper-cpp", title="Install whisper-cpp")
+        if not shutil.which("whisper-server"):
+            raise Problem("whisper-server is still not found after installing whisper-cpp")
+
+    models_dir = os.path.expanduser("~/.local/share/fogg/models")
+    os.makedirs(models_dir, exist_ok=True)
+    need_model = bool(model_name) or (not os.path.exists(ss["model"]))
+    if need_model:
+        fname = str(model_name or "").strip()
+        if not fname:
+            fname, _ = recommended_stt_model(gpu=ss["gpu"])
+        dest = os.path.join(models_dir, fname) if os.sep not in fname else os.path.expanduser(fname)
+        if not os.path.isfile(dest):
+            url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{os.path.basename(dest)}"
+            _download_file(url, dest, label=os.path.basename(dest))
+
+    # Best-effort Silero VAD download (~880 KiB) for cleaner silence filtering.
+    vad_path = resolve_vad_model(cfg.get("subtitles", {}).get("vad_model") or "")
+    if not os.path.isfile(vad_path):
+        vad_dest = os.path.join(models_dir, "ggml-silero-vad.bin")
+        try:
+            _download_file(
+                "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-vad.bin",
+                vad_dest,
+                label="ggml-silero-vad.bin",
+            )
+        except Problem:
+            pass
+
+    if start:
+        return cmd_subtitles(cfg, ["start"])
+    return 0
+
+
 def cmd_subtitles(cfg, argv):
-    """fogg subtitles on | off | start | stop | restart | status"""
+    """fogg subtitles on | off | install | start | stop | restart | status"""
     what = argv[0] if argv else "status"
     if what in ("on", "off"):
         set_subtitles(what == "on")
         print(f"Live subtitles: {what}")
+    elif what == "install":
+        model_arg = argv[1].strip() if len(argv) > 1 and not argv[1].startswith("-") else ""
+        return install_stt(cfg, model_name=model_arg, start="--no-start" not in argv)
     elif what in ("start", "restart"):
         _, exec_cmd = _stt_server_argv(cfg)
         _install_and_start_unit(
             STT_UNIT, _stt_unit_path(), "Fogg subtitles: local streaming whisper-server",
             exec_cmd, restart=(what == "restart"), err_label="subtitles server",
         )
+        print("Starting subtitles server…", flush=True)
         ss = subtitles_settings(cfg)
-        deadline = time.monotonic() + 20
+        started_t = time.monotonic()
+        deadline = started_t + 20
         while time.monotonic() < deadline:
             if _tcp_open(ss["host"], ss["port"]):
-                mode = "GPU" if ss["gpu"] else f"CPU ({ss['threads']} threads)"
-                print(f"Live subtitles server ready: {ss['url']} ({os.path.basename(ss['model'])}, {mode})")
+                print(f"Live subtitles server ready: {ss['url']} ({_stt_hw_summary(ss)})")
                 return 0
-            time.sleep(0.1)
+            st = _svc_state(STT_UNIT)
+            if st == "failed" or (st == "inactive" and (time.monotonic() - started_t) > 1.5):
+                err = _unit_last_error(STT_UNIT)
+                raise Problem(f"Subtitles server failed: {err}" if err else f"Subtitles server failed (check: journalctl --user -u {STT_UNIT})")
+            time.sleep(0.15)
         raise Problem(f"Subtitles server did not come up (check: journalctl --user -u {STT_UNIT})")
     elif what == "stop":
         _systemctl("disable", "--now", STT_UNIT)
         print("Live subtitles server stopped.")
     elif what == "status":
         ss, ep = subtitles_settings(cfg), subtitles_endpoint(cfg)
-        active = _systemctl("is-active", STT_UNIT).stdout.strip()
-        extra = f" · ready ({ep[0]})" if ep else f" · server {active or 'stopped'}"
-        print(f'Live subtitles: {"on" if subtitles_enabled(cfg) else "off"} ({ss["url"]}){extra}')
+        active = _svc_state(STT_UNIT)
+        extra = f" · ready ({ep})" if ep else f" · server {active or 'stopped'}"
+        print(f'Live subtitles: {"on" if subtitles_enabled(cfg) else "off"} ({_stt_hw_summary(ss)}){extra}')
     else:
-        print("Usage: fogg subtitles on|off|start|stop|restart|status", file=sys.stderr)
+        print("Usage: fogg subtitles on|off|install|start|stop|restart|status", file=sys.stderr)
         return 1
     return 0
 

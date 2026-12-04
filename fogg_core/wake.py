@@ -86,10 +86,6 @@ def wake_whisper_url(cfg, w):
     ss = subtitles_settings(cfg)
     if not ss["url"]:
         return None
-    if ss["language"] != w["language"]:
-        return None
-    if os.path.realpath(ss["model"]) != os.path.realpath(w["model"]):
-        return None
     p = urllib.parse.urlsplit(ss["url"])
     if p.scheme in ("http", "https") and p.hostname and p.port and _tcp_open(p.hostname, p.port):
         return ss["url"]
@@ -170,14 +166,19 @@ def _barge_in_active(cfg, device, *, headphones=None):
 
 def wake_settings(cfg):
     w = cfg.get("wake", {})
-    models = os.path.expanduser("~/.local/share/voxtype/models/")
-    base_model = os.path.join(models, "ggml-base.en.bin")
-    turbo_model = os.path.join(models, "ggml-large-v3-turbo.bin")
+    base_model = next(
+        (os.path.join(d, "ggml-base.en.bin") for d in _stt_model_dirs() if os.path.exists(os.path.join(d, "ggml-base.en.bin"))),
+        "",
+    )
+    turbo_model = next(
+        (os.path.join(d, "ggml-large-v3-turbo.bin") for d in _stt_model_dirs() if os.path.exists(os.path.join(d, "ggml-large-v3-turbo.bin"))),
+        os.path.expanduser("~/.local/share/fogg/models/ggml-large-v3-turbo.bin"),
+    )
     if "model" in w:
         model = os.path.expanduser(w["model"])
         default_gpu = True
         default_threads = 0
-    elif os.path.exists(base_model):
+    elif base_model:
         # Lightweight English model: reuses warm GPU subtitles server when running,
         # otherwise falls back to CPU (0 MB extra VRAM).
         model = base_model
@@ -204,12 +205,11 @@ def wake_settings(cfg):
     is_hp = output_is_headphones()
     return {
         "words": words,
-        "language": w.get("language", "en"),
         "hint": hint,
         "url": str(w.get("url") or "").strip(),
         "reuse_stt": bool(w.get("reuse_stt", True)),
         "model": model,
-        "vad_model": os.path.expanduser(w.get("vad_model", os.path.join(models, "ggml-silero-vad.bin"))),
+        "vad_model": resolve_vad_model(w.get("vad_model") or ""),
         "vad_threshold": float(w.get("vad_threshold", 0.35)),
         "gpu": bool(w.get("gpu", default_gpu)),
         "threads": int(w.get("threads", default_threads)),
@@ -310,14 +310,10 @@ def frame_levels(frame, last):
 # Words that need another after them. A pause on one of these is a breath,
 # not the end; the list is short on purpose (English ends sentences on "it",
 # "to" and "for" all the time).
-UNFINISHED = {
-    "en": "a an the and or but because my your our their um uh er",
-    "lt": "ir bet arba kad nes jei jeigu į iš su be ant po prie per apie už iki nuo dėl pas "
-          "kažkoks kažkokia kažkokį pavyzdžiui",
-}
+UNFINISHED = frozenset("a an the and or but because my your our their um uh er".split())
 
 
-def unfinished(text, language="en"):
+def unfinished(text):
     """Whether what was heard breaks off where no sentence ends: on a comma
     or on dots, or on a word that needs another after it ("search for the")."""
     import re
@@ -325,8 +321,7 @@ def unfinished(text, language="en"):
     if text.endswith((",", "...", "…", "-", "–", "—")):
         return True
     words = re.findall(r"[^\W\d_]+", text.lower())
-    known = UNFINISHED.get(language) or " ".join(UNFINISHED.values())
-    return bool(words) and words[-1] in known.split()
+    return bool(words) and words[-1] in UNFINISHED
 
 
 def echo_of(heard, said):
@@ -379,9 +374,9 @@ def speaking_kind():
     return _speaking_info()[1]
 
 
-def _whisper_server_argv(bin_path, host, port, model, language, gpu, threads, vad_model, vad_threshold):
+def _whisper_server_argv(bin_path, host, port, model, gpu, threads, vad_model, vad_threshold):
     argv = [bin_path, "--host", host, "--port", str(port), "-m", model,
-            "-l", language, "-nt", "-nf", "-sns", "-bs", "1", "-bo", "1"]
+            "-l", "en", "-nt", "-nf", "-sns", "-bs", "1", "-bo", "1"]
     if not gpu:
         argv.append("--no-gpu")
     if threads > 0:
@@ -467,7 +462,7 @@ def start_whisper(w):
             probe.bind(("127.0.0.1", 0))
             w["port"] = probe.getsockname()[1]
     argv = _whisper_server_argv(
-        "whisper-server", "127.0.0.1", w["port"], w["model"], w["language"],
+        "whisper-server", "127.0.0.1", w["port"], w["model"],
         w.get("gpu", True), w.get("threads", 0), w["vad_model"], w.get("vad_threshold", 0.35),
     )
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -1486,7 +1481,7 @@ def cmd_listen(cfg, argv):
                 who = sp_pid if (sp_alive and read("hush") != "stop") else ""
                 if who != voice:
                     if voice and not who:
-                        if hushed and loud_after_pause >= 3 and (voice_kind in ("answer", "guide") or turn is not None or staying()):
+                        if hushed and loud_after_pause >= 3 and (voice_kind == "answer" or turn is not None or staying()):
                             # Fogg finished speaking right as the user began talking over it:
                             # keep the captured audio and transition seamlessly to listening.
                             remove("hush")
@@ -1507,6 +1502,7 @@ def cmd_listen(cfg, argv):
                             hold_s, looked = w["pause_s"], None
                             if not dry:
                                 audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                                audio_held_wake = True
                             spark.send({"state": "listening", "style": style_of(state["cfg"])})
                             get_ready()
                         else:
@@ -1540,6 +1536,7 @@ def cmd_listen(cfg, argv):
                     if rec_ms and (now_ms() - rec_ms) > 5000 and not worker_alive(rec_sess):
                         # Self-heal a stale `recording` marker left by a hard-killed worker.
                         remove("recording")
+                        remove("rec_backend")
                         if read("release") == rec_sess:
                             remove("release")
                         if read("claimed") == rec_sess:
@@ -1700,7 +1697,7 @@ def cmd_listen(cfg, argv):
                     # Over fogg's own answer (whether started by wake word,
                     # talk key, or announcement) any words are a reply; over
                     # an external `fogg speak` recording it takes fogg's name.
-                    is_own_answer = (voice_kind in ("answer", "guide")) or (speaking_kind() in ("answer", "guide")) or (turn is not None)
+                    is_own_answer = (voice_kind == "answer") or (speaking_kind() == "answer") or (turn is not None)
                     is_echo = (not is_hp) and (not user_spoke_in_silence) and echo_of(text, speaking_words())
                     is_conf_word = pending_conf and classify_confirmation_reply(text, w["words"]) in ("yes", "no")
                     for_fogg = bool(text) and not is_echo \
@@ -1926,6 +1923,7 @@ def cmd_listen(cfg, argv):
                                 hold_s, looked = w["pause_s"], (text_act if quiet else None)
                                 if not dry:
                                     audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
+                                    audio_held_wake = True
                                 spark.send({"state": "listening", "style": style_of(state["cfg"])})
                                 if rest_act and subtitles_enabled(state["cfg"]) \
                                         and state["cfg"].get("overlay", {}).get("show_heard", True):
@@ -2150,7 +2148,7 @@ def cmd_listen(cfg, argv):
                     note(f"ignored hallucinated tail after wake word: {rest[:70]!r}")
                     rest = ""
                 if rest and hold_s < w["unfinished_s"] and seconds < w["max_s"] \
-                        and unfinished(rest, w["language"]):
+                        and unfinished(rest):
                     # It breaks off where no sentence ends: a longer pause is
                     # allowed before it is taken as said.
                     hold_s = w["unfinished_s"]
@@ -2352,8 +2350,17 @@ def cmd_check(cfg):
         print("routes.d: " + ", ".join(os.path.basename(p) for p in cfg["_routes_d"]))
     routes = routes_of(cfg)
     line(bool(routes), f"{len(routes)} routes")
-    line(voxtype_state() != "", f"voxtype daemon ({voxtype_state() or 'not running'})",
-         "systemctl --user start voxtype")
+    vox_st = voxtype_state()
+    stt_ep = subtitles_endpoint(cfg)
+    ss_chk = subtitles_settings(cfg)
+    stt_ready_to_start = bool(shutil.which("whisper-server")) and os.path.exists(ss_chk["model"])
+    stt_fix_hint = "fogg subtitles start" if stt_ready_to_start else "fogg subtitles install"
+    if stt_ep:
+        line(True, f"native STT active ({stt_ep})")
+    elif vox_st:
+        line(True, f"voxtype daemon ({vox_st})")
+    else:
+        line(False, "speech backend (fogg-stt is not running)", stt_fix_hint)
     line(bool(shutil.which("wtype")), "wtype (types text)", "omarchy pkg add wtype")
     client = model_client(cfg)
     if client.provider == "claude":
@@ -2386,7 +2393,8 @@ def cmd_check(cfg):
                 line(False, f"voice server ({info.get('status', 'starting')})",
                      info.get("error") or f"Wait a moment or check: journalctl --user -u {VOICE_UNIT}")
             else:
-                line(False, f"voice server ({vs['url']})", "fogg voice start")
+                line(False, f"voice server ({vs['url']})",
+                     "fogg voice start" if voice_runtime_installed(cfg) else "fogg voice install")
         elif vs["command"]:
             cmd = os.path.expanduser(vs["command"][0] if isinstance(vs["command"], list) else vs["command"])
             line(bool(shutil.which(cmd)), f"voice command ({cmd})", "command not found")
@@ -2397,9 +2405,9 @@ def cmd_check(cfg):
         ep = subtitles_endpoint(cfg)
         if ep:
             stream_note = " + fast streaming STT" if speech_settings(cfg)["stream"] else ""
-            line(True, f"live subtitles ({ep[0]}{stream_note})")
+            line(True, f"live subtitles ({ep}{stream_note})")
         else:
-            line(False, f"live subtitles server ({ss['url']})", "fogg subtitles start")
+            line(False, f"live subtitles server ({ss['url']})", stt_fix_hint)
     aec_st = aec_status()
     if aec_st["aec_active"]:
         ref_lbl = "stereo FL+FR" if aec_st["stereo_ref"] else "mono-only (run `fogg audio aec repair`)"
@@ -2474,6 +2482,12 @@ def cmd_log(argv):
         try:
             e = json.loads(raw)
         except ValueError:
+            continue
+        if e.get("mode") == "dictate":
+            w = int(e.get("words") or 0)
+            out_tag = str(e.get("output") or "type")
+            ms = e.get("heard_ms", "-")
+            print(f"{e.get('time')}  [dictate]  {w} {'word' if w == 1 else 'words'} -> {out_tag}   [{ms} ms]")
             continue
         if "heard" not in e:
             print(f"{e.get('time')}  ERROR {e.get('error')}")

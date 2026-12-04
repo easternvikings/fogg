@@ -10,7 +10,6 @@ VOICE_UNIT = f"{_UNIT_PREFIX}voice.service"
 DEFAULT_VOICE_BACKEND = "kokoro"
 DEFAULT_VOICE_MODEL = "hexgrad/Kokoro-82M"
 DEFAULT_VOICE_SPEAKER = "af_bella"
-DEFAULT_VOICE_LANGUAGE = "English"
 DEFAULT_VOICE_SPEED = 1.25
 DEFAULT_VOICE_TRIM_SILENCE = True
 DEFAULT_VOICE_MAX_PAUSE_MS = 35.0
@@ -43,7 +42,6 @@ def voice_settings(cfg):
         "backend": DEFAULT_VOICE_BACKEND,
         "model": str(v.get("model") or DEFAULT_VOICE_MODEL).strip() or DEFAULT_VOICE_MODEL,
         "speaker": str(v.get("speaker") or DEFAULT_VOICE_SPEAKER).strip() or DEFAULT_VOICE_SPEAKER,
-        "language": str(v.get("language") or DEFAULT_VOICE_LANGUAGE),
         "speed": max(0.5, min(2.5, float(v.get("speed", DEFAULT_VOICE_SPEED)))),
         "volume": max(0.0, min(1.0, float(v.get("volume", 1.0)))),
         "trim_silence": bool(v.get("trim_silence", DEFAULT_VOICE_TRIM_SILENCE)),
@@ -61,12 +59,11 @@ def voice_is_streaming(cfg):
 def voice_headers(cfg, preempt=False):
     v = cfg.get("voice", {})
     headers = {"Content-Type": "text/plain; charset=utf-8"}
-    for key, hdr in (("speaker", "X-Voice-Speaker"), ("language", "X-Voice-Language")):
-        val = v.get(key)
-        if val is not None and str(val).strip():
-            clean = str(val).strip().encode("ascii", "ignore").decode("ascii")
-            if clean:
-                headers[hdr] = clean
+    val = v.get("speaker")
+    if val is not None and str(val).strip():
+        clean = str(val).strip().encode("ascii", "ignore").decode("ascii")
+        if clean:
+            headers["X-Voice-Speaker"] = clean
     if "speed" in v and v["speed"] is not None:
         headers["X-Voice-Speed"] = f"{max(0.5, min(2.5, float(v['speed']))):.3g}"
     if "trim_silence" in v:
@@ -738,6 +735,101 @@ def _voice_unit_path():
     return _unit_path(VOICE_UNIT)
 
 
+def voice_runtime_installed(cfg):
+    vs = voice_settings(cfg)
+    server_script = os.path.join(HERE, "voice", "server.py")
+    return os.path.isfile(server_script) and os.path.isfile(vs["python"])
+
+
+def _find_uv_bin():
+    import shutil
+    found = shutil.which("uv")
+    if found:
+        return found
+    for cand in (
+        "~/.local/share/mise/shims/uv",
+        "~/.local/bin/uv",
+        "~/.cargo/bin/uv",
+        "/usr/bin/uv",
+    ):
+        p = os.path.expanduser(cand)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _has_nvidia_gpu():
+    import shutil
+    import subprocess
+    if not shutil.which("nvidia-smi"):
+        return False
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=2)
+        return r.returncode == 0 and bool(r.stdout.strip())
+    except Exception:
+        return False
+
+
+def _run_install_step(argv, err_prefix):
+    import subprocess
+    r = subprocess.run(argv, capture_output=True, text=True)
+    if r.returncode != 0:
+        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+        detail = lines[-1][:180] if lines else f"exit {r.returncode}"
+        raise Problem(f"{err_prefix}: {detail}")
+
+
+def install_voice(cfg, *, start=True):
+    """Create the local Kokoro-82M Python venv (CPU-only when no NVIDIA GPU) and start fogg-voice."""
+    import shutil
+    vs = voice_settings(cfg)
+    py_path = os.path.abspath(vs["python"])
+    venv_dir = os.path.dirname(os.path.dirname(py_path)) if os.path.basename(os.path.dirname(py_path)) == "bin" else os.path.expanduser("~/.local/share/fogg/voice-venv")
+    uv_bin = _find_uv_bin()
+    has_cuda = _has_nvidia_gpu()
+
+    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+    if not os.path.isfile(py_path):
+        if uv_bin:
+            print("Creating Python 3.12 voice runtime…", flush=True)
+            _run_install_step([uv_bin, "venv", "--python", "3.12", venv_dir], "Could not create voice venv")
+        else:
+            py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
+            print(f"Creating voice runtime with {os.path.basename(py_exe)}…", flush=True)
+            _run_install_step([py_exe, "-m", "venv", venv_dir], "Could not create voice venv")
+
+    py_path = os.path.join(venv_dir, "bin", "python")
+    if not os.path.isfile(py_path):
+        raise Problem(f"Voice runtime python missing after venv creation: {py_path}")
+
+    def _pip_install(args, label):
+        print(f"Installing {label}…", flush=True)
+        if uv_bin:
+            cmd = [uv_bin, "pip", "install", "--python", py_path, *args]
+        else:
+            cmd = [py_path, "-m", "pip", "install", *args]
+        _run_install_step(cmd, f"Could not install {label}")
+
+    if has_cuda:
+        _pip_install(["torch"], "PyTorch (CUDA)")
+    else:
+        _pip_install(["--index-url", "https://download.pytorch.org/whl/cpu", "torch"], "PyTorch (CPU)")
+    _pip_install(
+        [
+            "kokoro>=0.9.4",
+            "espeakng-loader",
+            "phonemizer-fork",
+            "numpy",
+            "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+        ],
+        "Kokoro-82M TTS",
+    )
+
+    if start:
+        return cmd_voice(cfg, ["start"])
+    return 0
+
+
 def _voice_server_argv(cfg):
     import shlex
     vs = voice_settings(cfg)
@@ -745,11 +837,11 @@ def _voice_server_argv(cfg):
     if not os.path.exists(server_script):
         raise Problem(f"Voice server script not found: {server_script}")
     if not os.path.exists(vs["python"]):
-        raise Problem(f"Voice runtime not installed: {vs['python']}")
+        raise Problem(f"Voice runtime not installed ({vs['python']}) — run: fogg voice install")
     argv = [
         vs["python"], server_script,
         "--host", vs["host"], "--port", str(vs["port"]),
-        "--model", vs["model"], "--speaker", vs["speaker"], "--language", vs["language"],
+        "--model", vs["model"], "--speaker", vs["speaker"],
         "--speed", f"{vs['speed']:.3g}", "--max-pause-ms", f"{vs['max_pause_ms']:.3g}",
         "--trim-silence" if vs["trim_silence"] else "--no-trim-silence",
         "--device", vs["device"],
@@ -789,7 +881,7 @@ def cmd_mute(cfg, argv):
 
 
 def cmd_voice(cfg, argv):
-    """fogg voice on | off | mute | unmute | toggle | start | stop | restart | status | test [-n] [TEXT...]"""
+    """fogg voice on | off | mute | unmute | toggle | install | start | stop | restart | status | test [-n] [TEXT...]"""
     show_osd = "--osd" in argv
     args = [a for a in argv if a != "--osd"]
     what = args[0] if args else "status"
@@ -801,6 +893,8 @@ def cmd_voice(cfg, argv):
         print(f"Voice: {what}")
     elif what in ("mute", "unmute", "toggle"):
         return cmd_mute(cfg, ["on" if what == "mute" else ("off" if what == "unmute" else "toggle")])
+    elif what == "install":
+        return install_voice(cfg, start="--no-start" not in args)
     elif what in ("start", "restart"):
         vs = voice_settings(cfg)
         _, exec_cmd = _voice_server_argv(cfg)
@@ -808,8 +902,9 @@ def cmd_voice(cfg, argv):
             VOICE_UNIT, _voice_unit_path(), "Fogg voice: local streaming TTS server (Kokoro-82M)",
             exec_cmd, restart_sec=3, restart=(what == "restart"), err_label="voice server",
         )
-        print("Starting Kokoro voice server...", flush=True)
-        deadline = time.monotonic() + 120
+        print("Starting Kokoro voice server…", flush=True)
+        started_t = time.monotonic()
+        deadline = started_t + 120
         while time.monotonic() < deadline:
             info = voice_health(cfg, timeout=1.0)
             if info and info.get("ready"):
@@ -818,6 +913,11 @@ def cmd_voice(cfg, argv):
                 return 0
             if info and info.get("status") == "error":
                 raise Problem(f"Voice server failed to start: {info.get('error')}")
+            if info is None:
+                st = _svc_state(VOICE_UNIT)
+                if st == "failed" or (st == "inactive" and (time.monotonic() - started_t) > 2.0):
+                    err = _unit_last_error(VOICE_UNIT)
+                    raise Problem(f"Voice server failed: {err}" if err else f"Voice server failed (check: journalctl --user -u {VOICE_UNIT})")
             time.sleep(0.5)
         raise Problem(f"Voice server did not become ready in time (check: journalctl --user -u {VOICE_UNIT})")
     elif what == "stop":
@@ -870,7 +970,7 @@ def cmd_voice(cfg, argv):
             except OSError:
                 pass
     else:
-        print("Usage: fogg voice on|off|start|stop|restart|status|test [-n] [TEXT...]", file=sys.stderr)
+        print("Usage: fogg voice on|off|install|start|stop|restart|status|test [-n] [TEXT...]", file=sys.stderr)
         return 1
     return 0
 
@@ -1132,14 +1232,7 @@ CUES = {
     "awake": ((660, 0.07), (880, 0.09)),                            # it heard its name
     "done": ((784, 0.08),),                                         # done, or an answer is on screen
     "error": ((330, 0.10), (262, 0.14)),                            # it could not
-    "step": ((587, 0.05), (784, 0.07)),                             # D5 G5, mission/step advance
-    "mission_complete": ((784, 0.07), (988, 0.07), (1319, 0.14)),   # G5 B5 E6
-    "bonus": ((1319, 0.05), (1760, 0.09)),                          # E6 A6, flair earned
-    "hint": ((523, 0.09),),                                         # C5
-    "fanfare": ((523, 0.09), (659, 0.09), (784, 0.09), (1047, 0.16),
-                (0, 0.05), (784, 0.08), (1047, 0.30)),              # C E G C, rest, G C
 }
-_BELL_CUES = frozenset({"step", "mission_complete", "bonus", "hint", "fanfare"})
 
 
 def cue(cfg, name):
@@ -1155,22 +1248,12 @@ def cue(cfg, name):
         file, rate = path(f"cue-{name}.wav"), 48000
         if not os.path.exists(file):
             out = array.array("h")
-            bell = name in _BELL_CUES
             for hz, seconds in CUES[name]:
                 count = int(rate * seconds)
                 for i in range(count):
-                    if hz <= 0:
-                        out.append(0)
-                        continue
                     # Eased in and out, so that there is no click.
                     edge = min(1.0, i / (rate * 0.012), (count - i) / (rate * 0.03))
-                    if bell:
-                        decay = math.exp(-3.2 * i / max(1, count))
-                        phase = 2 * math.pi * hz * i / rate
-                        sample = (math.sin(phase) + 0.3 * math.sin(2 * phase)) / 1.3
-                        out.append(int(32767 * 0.22 * edge * decay * sample))
-                    else:
-                        out.append(int(32767 * 0.22 * edge * math.sin(2 * math.pi * hz * i / rate)))
+                    out.append(int(32767 * 0.22 * edge * math.sin(2 * math.pi * hz * i / rate)))
             with wave.open(file + ".part", "wb") as w:
                 w.setnchannels(1)
                 w.setsampwidth(2)

@@ -46,13 +46,14 @@ BarWidget {
   readonly property string activationKey: foggService && foggService.activationKey
     ? foggService.activationKey
     : (activationKeys.length > 0 ? String(activationKeys[0]) : "")
+  readonly property var dictationKeys: foggService && foggService.dictationKeys ? foggService.dictationKeys : []
+  readonly property string dictationOutput: foggService && foggService.dictationOutput ? String(foggService.dictationOutput) : "type"
   readonly property string activePress: foggService ? foggService.activePress : "deactivate"
   readonly property string doubleTapAction: foggService ? foggService.doubleTapAction : "mute_voice"
   readonly property int tapMs: foggService ? foggService.tapMs : 250
   readonly property int doubleMs: foggService ? foggService.doubleMs : 400
   readonly property var runningTasks: foggService && foggService.runningTasks ? foggService.runningTasks : []
   readonly property int runningTaskCount: foggService ? foggService.runningTaskCount : 0
-  readonly property string harnessOnInterrupt: foggService ? foggService.harnessOnInterrupt : "background"
 
   readonly property var speedPresets: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
   readonly property var activePressOptions: [
@@ -155,11 +156,14 @@ BarWidget {
 
   readonly property string activationTooltipText: {
     var keysStr = activationKeys && activationKeys.length > 0 ? activationKeys.join(" · ") : "Not bound in Hyprland"
+    var dictStr = dictationKeys && dictationKeys.length > 0
+      ? (" · Dictate: " + dictationKeys.join(" · "))
+      : ""
     var apStr = activePress === "interrupt" ? "Interrupt & listen" : "Deactivate Fogg"
     var dtStr = doubleTapAction === "mute_voice"
       ? "Mute / unmute voice"
       : (doubleTapAction === "command" ? "Custom command" : "Disabled")
-    return "Activation key: " + keysStr + " · Active press: " + apStr + " · Double-tap: " + dtStr + " · Click to configure (K)"
+    return "Fogg key: " + keysStr + dictStr + " · Active press: " + apStr + " · Double-tap: " + dtStr + " · Click to configure (K)"
   }
 
   function alpha(c, a) {
@@ -419,7 +423,6 @@ BarWidget {
       if (t.id === "back") enterMainView()
       else if (t.id === "modelSettings" || t.id === "apiKey") triggerOpenSettings("model")
       else if (t.id === "keysSettings") triggerOpenSettings("activation")
-      else if (t.id === "testVoice") triggerTestVoice()
     } else if (t.kind === "provider") {
       triggerSelectProvider(t.id)
     } else if (t.kind === "modelPreset") {
@@ -1702,6 +1705,32 @@ BarWidget {
                     required property string modelData
                     text: modelData
                     maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - Style.space(16))
+                  }
+                }
+              }
+
+              Row {
+                visible: root.dictationKeys.length > 0
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "Dictate"
+                  color: root.dimForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Repeater {
+                  model: root.dictationKeys
+
+                  KeycapPill {
+                    required property string modelData
+                    text: modelData
+                    maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - Style.space(110))
                   }
                 }
               }

@@ -126,6 +126,7 @@ SETTING_RULES = {
         ("wake", "gpu"),
         ("harness", "enabled"), ("harness", "confirm_destructive"),
         ("vision", "enabled"), ("vision", "include_cursor"),
+        ("dictation", "enabled"),
     )},
     **{k: ("list_str", None, None, None) for k in (
         ("audio", "ignore"), ("vocabulary", "words"), ("keys", "double_tap"),
@@ -202,6 +203,9 @@ SETTING_RULES = {
     ("watch", "max_hours"): ("float", 0.1, 72.0, 1),
     ("self_improve", "context_turns"): ("int", 0, 20, None),
     ("self_improve", "worktree"): ("bool", None, None, None),
+    ("dictation", "output"): ("dictation_output", None, None, None),
+    ("dictation", "trailing"): ("dictation_trailing", None, None, None),
+    ("dictation", "max_seconds"): ("int", 10, 3600, None),
 }
 
 
@@ -269,6 +273,10 @@ def normalize_setting(section, key, value):
         return _parse_double_tap_action(value)
     if kind == "harness_on_interrupt":
         return _parse_harness_on_interrupt(value)
+    if kind == "dictation_output":
+        return _parse_dictation_output(value)
+    if kind == "dictation_trailing":
+        return _parse_dictation_trailing(value)
     return value
 
 
@@ -813,11 +821,169 @@ def _unit_path(unit):
                         "systemd", "user", unit)
 
 
-def _svc_active(unit):
+def _svc_state(unit):
     try:
-        return _systemctl("is-active", unit, timeout=1.5).stdout.strip() == "active"
+        return _systemctl("is-active", unit, timeout=1.5).stdout.strip()
     except Exception:
-        return False
+        return ""
+
+
+def _svc_active(unit):
+    return _svc_state(unit) == "active"
+
+
+def _unit_last_error(unit):
+    import subprocess
+    try:
+        r = subprocess.run(
+            ["journalctl", "--user", "-u", unit, "-n", "6", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=2,
+        )
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        if lines:
+            return lines[-1][:180]
+    except Exception:
+        pass
+    return ""
+
+
+def _terminal_argv(title, shell_cmd):
+    """Build an argv to launch an interactive floating terminal running `shell_cmd`."""
+    import shutil
+    if shutil.which("xdg-terminal-exec"):
+        return ["xdg-terminal-exec", "--app-id=org.omarchy.terminal", f"--title={title}", "-e", "bash", "-c", shell_cmd]
+    for term, flag in (("foot", "-e"), ("ghostty", "-e"), ("kitty", "--"), ("alacritty", "-e")):
+        if shutil.which(term):
+            if term == "foot":
+                return [term, "--app-id=org.omarchy.terminal", f"--title={title}", flag, "bash", "-c", shell_cmd]
+            return [term, flag, "bash", "-c", shell_cmd]
+    return None
+
+
+def _run_in_terminal(cmd_str, *, title="Fogg Setup", timeout_s=600):
+    """Run `cmd_str` inside an interactive terminal window and return its exit code."""
+    import shlex
+    import subprocess
+    import tempfile
+    fd, status_path = tempfile.mkstemp(prefix="fogg-term-", suffix=".rc")
+    os.close(fd)
+    try:
+        os.unlink(status_path)
+    except OSError:
+        pass
+    q_status = shlex.quote(status_path)
+    wrapped = (
+        f"_rc=130; trap 'printf \"%d\\n\" \"$_rc\" > {q_status}' EXIT; "
+        f"{cmd_str}; _rc=$?; "
+        'if [ "$_rc" -ne 0 ]; then echo ""; echo "Command failed (exit $_rc). Press Enter to close…"; read -r _; fi; '
+        'exit "$_rc"'
+    )
+    argv = _terminal_argv(title, wrapped)
+    if not argv:
+        raise Problem("No terminal emulator found to complete interactive setup")
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + max(10.0, float(timeout_s))
+    proc_exited_at = None
+    try:
+        while time.monotonic() < deadline:
+            if os.path.exists(status_path):
+                try:
+                    raw = open(status_path, encoding="utf-8").read().strip()
+                    if raw:
+                        return int(raw)
+                except (OSError, ValueError):
+                    pass
+            if proc.poll() is not None:
+                if proc_exited_at is None:
+                    proc_exited_at = time.monotonic()
+                # If launcher forked/daemonized (e.g. uwsm/xdg-terminal-exec), keep waiting for the status file;
+                # if it failed immediately before launching, bail out promptly.
+                if proc.returncode != 0 and (time.monotonic() - proc_exited_at) > 1.0:
+                    return proc.returncode
+            time.sleep(0.2)
+        raise Problem(f"{title} timed out")
+    finally:
+        try:
+            os.unlink(status_path)
+        except OSError:
+            pass
+
+
+def _install_arch_package(pkg, *, title=""):
+    """Install an Arch package using passwordless sudo, current TTY, or a floating terminal."""
+    import shlex
+    import shutil
+    import subprocess
+    if shutil.which("pacman"):
+        if subprocess.run(["pacman", "-Q", "--", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    if os.geteuid() == 0:
+        r = subprocess.run(["pacman", "-S", "--noconfirm", "--needed", "--", pkg], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Problem((r.stderr or r.stdout or f"Failed to install {pkg}").strip().splitlines()[-1][:180])
+        return
+    if shutil.which("sudo") and subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        r = subprocess.run(["sudo", "-n", "pacman", "-S", "--noconfirm", "--needed", "--", pkg], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Problem((r.stderr or r.stdout or f"Failed to install {pkg}").strip().splitlines()[-1][:180])
+        return
+    pkg_cmd = (f"omarchy-pkg-add {shlex.quote(pkg)}" if shutil.which("omarchy-pkg-add")
+               else f"sudo pacman -S --noconfirm --needed -- {shlex.quote(pkg)}")
+    if sys.stdin and sys.stdin.isatty():
+        r = subprocess.run(["bash", "-c", pkg_cmd])
+        if r.returncode != 0:
+            raise Problem(f"Failed to install {pkg} (exit {r.returncode})")
+        return
+    rc = _run_in_terminal(pkg_cmd, title=title or f"Install {pkg}")
+    if rc != 0:
+        raise Problem(f"Installing {pkg} was cancelled or failed (exit {rc})")
+
+
+def _download_file(url, dest, *, label="", timeout=30):
+    """Stream-download `url` to `dest` atomically, printing flushed progress lines."""
+    import urllib.request
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    part = dest + ".part"
+    name = label or os.path.basename(dest)
+    req = urllib.request.Request(url, headers={"User-Agent": "fogg-setup/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            last_pct = -1
+            last_t = 0.0
+            print(f"Downloading {name}…", flush=True)
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                if total > 0:
+                    pct = int(done * 100 / total)
+                    if pct >= last_pct + 5 or (now - last_t) >= 0.6 or done == total:
+                        last_pct = pct
+                        last_t = now
+                        print(f"Downloading {name}… {pct}% ({done // (1024 * 1024)}/{max(1, total // (1024 * 1024))} MB)", flush=True)
+                elif (now - last_t) >= 0.8:
+                    last_t = now
+                    print(f"Downloading {name}… {done // (1024 * 1024)} MB", flush=True)
+        if not os.path.exists(part) or os.path.getsize(part) == 0:
+            raise Problem(f"Downloaded empty file for {name}")
+        os.replace(part, dest)
+    except Problem:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise
+    except Exception as e:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise Problem(f"Could not download {name}: {e}") from None
 
 
 def _install_and_start_unit(unit, unit_file, desc, exec_start, restart_mode="on-failure",
@@ -1066,15 +1232,116 @@ def style_of(cfg):
 
 # -------------------------------------------------------------- recording --
 
-def start_recording(session):
+import contextlib as _rec_contextlib
+import contextvars as _rec_contextvars
+
+_RECORDING_CFG = _rec_contextvars.ContextVar("fogg_recording_cfg", default=None)
+_VOXTYPE_OSD_SETTLE_S = 0.025
+
+
+@_rec_contextlib.contextmanager
+def _with_recording_cfg(cfg):
+    tok = _RECORDING_CFG.set(cfg)
+    try:
+        yield
+    finally:
+        _RECORDING_CFG.reset(tok)
+
+
+def _voxtype_osd_suppressed_path():
+    return os.path.join(os.path.dirname(VOXTYPE_STATE), "osd_suppressed")
+
+
+def _pre_suppress_voxtype_osd():
+    """Pre-create VoxType's `osd_suppressed` marker before `voxtype record start --no-osd`.
+
+    VoxType's Quickshell OSD watches `state` and `osd_suppressed` via separate async
+    FileViews. Creating `osd_suppressed` first ensures `osdSuppressed` is already true
+    before `state` transitions from `idle` to `recording`, preventing a brief OSD flash.
+    Returns True if this call created the marker file.
+    """
+    marker = _voxtype_osd_suppressed_path()
+    parent = os.path.dirname(marker)
+    if not parent or not os.path.isdir(parent) or os.path.exists(marker):
+        return False
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, b"1")
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    if _VOXTYPE_OSD_SETTLE_S > 0:
+        time.sleep(_VOXTYPE_OSD_SETTLE_S)
+    return True
+
+
+def _clear_pre_suppressed_voxtype_osd(created):
+    if not created:
+        return
+    try:
+        os.unlink(_voxtype_osd_suppressed_path())
+    except OSError:
+        pass
+
+
+def can_stream_record(cfg):
+    """True when Fogg can record and transcribe natively via warm local STT without invoking voxtype."""
+    import shutil
+    return bool(
+        isinstance(cfg, dict)
+        and speech_settings(cfg)["stream"]
+        and shutil.which("parec")
+        and subtitles_endpoint(cfg) is not None
+    )
+
+
+def recording_uses_voxtype():
+    """True unless the active recording session is using Fogg's native streaming capture."""
+    return read("rec_backend") != "native"
+
+
+def _start_voxtype_recording(err_fallback=None):
+    created_marker = _pre_suppress_voxtype_osd()
+    try:
+        r = voxtype("record", "start", f"--file={HEARD}", "--no-osd", timeout=5)
+    except BaseException:
+        _clear_pre_suppressed_voxtype_osd(created_marker)
+        raise
+    if r.returncode != 0:
+        _clear_pre_suppressed_voxtype_osd(created_marker)
+        if not voxtype_state() and err_fallback:
+            raise Problem(err_fallback)
+        raise Problem("voxtype is not running" if not voxtype_state()
+                      else (r.stderr.strip().splitlines() or ["Could not start recording"])[-1])
+    write("rec_backend", "voxtype")
+
+
+def start_recording(session, cfg=None):
+    import shutil
     remove("heard.txt")
     remove("release")
     remove("claimed")
     remove("latched")
-    r = voxtype("record", "start", f"--file={HEARD}", "--no-osd", timeout=5)
-    if r.returncode != 0:
-        raise Problem("voxtype is not running" if not voxtype_state()
-                      else (r.stderr.strip().splitlines() or ["Could not start recording"])[-1])
+    remove("rec_kind")
+    remove("rec_backend")
+    eff_cfg = cfg if cfg is not None else _RECORDING_CFG.get()
+    if eff_cfg is None:
+        try:
+            eff_cfg = load_config()
+        except Problem:
+            eff_cfg = {}
+    if can_stream_record(eff_cfg):
+        write("rec_backend", "native")
+    elif voxtype_state():
+        _start_voxtype_recording()
+    elif shutil.which("voxtype"):
+        _start_voxtype_recording(err_fallback="Speech backend not running — run: fogg subtitles start")
+    else:
+        ss_cur = subtitles_settings(eff_cfg)
+        hint = "fogg subtitles start" if (shutil.which("whisper-server") and os.path.exists(ss_cur["model"])) else "fogg subtitles install"
+        raise Problem(f"Speech recognition not running — run: {hint}")
     write("recording", session)
 
 
@@ -1109,6 +1376,8 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
         if carrying and cfg.get("overlay", {}).get("show_heard", True):
             kept = read("stage_heard") or None
         fields = {"style": style}
+        if not recording_uses_voxtype():
+            fields["native_levels"] = True
         if kept:
             fields["heard"] = kept
         elif reply_ctx:
@@ -1196,25 +1465,41 @@ def heard_text(cfg, stop=None):
 
 
 def key_released():
-    """Wait until the talk key is up, so typed text is not mixed with its chord."""
+    """Wait until the talk or dictation key is up, so typed text is not mixed with its chord."""
     deadline = time.monotonic() + 1.5
-    while read_ms("down_at") > read_ms("up_at") and time.monotonic() < deadline:
+    while (read_ms("down_at") > read_ms("up_at")
+           or read_ms("dictate_down_at") > read_ms("dictate_up_at")) and time.monotonic() < deadline:
         time.sleep(0.02)
     # Give the keyboard a moment to report the modifiers as released.
-    since = now_ms() - max(read_ms("down_at"), read_ms("up_at"))
+    last_ev = max(read_ms("down_at"), read_ms("up_at"), read_ms("dictate_down_at"), read_ms("dictate_up_at"))
+    since = now_ms() - last_ev
     if since < 120:
         time.sleep((120 - since) / 1000)
 
 
 # ------------------------------------------------------------------ model --
 
+_DESKTOP_APPS_CACHE = {"key": None, "apps": None}
+
+
 def desktop_apps():
     """Launchable applications: [{id, name, extra}] from the desktop entries."""
     data_dirs = [os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")]
     data_dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    folders = tuple(os.path.join(d, "applications") for d in data_dirs)
+    mtimes = []
+    for folder in folders:
+        try:
+            st = os.stat(folder)
+            mtimes.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            mtimes.append(None)
+    cache_key = (folders, tuple(mtimes))
+    if _DESKTOP_APPS_CACHE["key"] == cache_key and _DESKTOP_APPS_CACHE["apps"] is not None:
+        return list(_DESKTOP_APPS_CACHE["apps"])
+
     apps, seen = [], set()
-    for d in data_dirs:
-        folder = os.path.join(d, "applications")
+    for folder in folders:
         try:
             names = sorted(os.listdir(folder))
         except OSError:
@@ -1244,6 +1529,8 @@ def desktop_apps():
                          "generic": entry.get("GenericName", ""),
                          "extra": " ".join(filter(None, (entry.get("GenericName"),
                                                          entry.get("Keywords"), fn[:-8])))})
+    _DESKTOP_APPS_CACHE["key"] = cache_key
+    _DESKTOP_APPS_CACHE["apps"] = tuple(apps)
     return apps
 
 
@@ -1644,6 +1931,40 @@ def claude_command(cfg):
     return expand([command] if isinstance(command, str) else list(command))
 
 
+_CLAUDE_COMMON_LEAN_ENV = (
+    ("DISABLE_NON_ESSENTIAL_MODEL_CALLS", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+)
+
+_CLAUDE_SINGLE_TURN_LEAN_ENV = (
+    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+)
+
+
+def _claude_cli_env(*, single_turn=True, base_env=None):
+    """Build a lean subprocess environment for Claude Code CLI calls.
+
+    Suppresses hidden Haiku sidecalls, auto-updater/telemetry traffic, and
+    auto-memory prompt injection (which otherwise creates ~260 uncached tokens
+    per turn and slows cold startups). Single-turn calls (router, vision,
+    clipboard, logs, web) also skip CLAUDE.md and background-task setup while
+    multi-step harness sessions retain repo CLAUDE.md loading.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for k, v in _CLAUDE_COMMON_LEAN_ENV:
+        env.setdefault(k, v)
+    if single_turn:
+        for k, v in _CLAUDE_SINGLE_TURN_LEAN_ENV:
+            env.setdefault(k, v)
+    return env
+
+
 def _encode_images_b64(images):
     return _providers().encode_images_b64(images)
 
@@ -1671,7 +1992,8 @@ class Claude:
         ]
         try:
             self.proc = subprocess.Popen(argv, cwd=RUN, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=self.log, start_new_session=True)
+                                         stderr=self.log, start_new_session=True,
+                                         env=_claude_cli_env(single_turn=True))
         except OSError:
             self.log.close()
             raise
@@ -1742,34 +2064,6 @@ def ready_brain(cfg, routes, settle=0.0):
 def openai_settings(cfg):
     m = cfg.get("model", {})
     return m.get("openai") or m
-
-
-def _openai_chat(cfg, messages, *, model=None, max_tokens=None, extra=None,
-                 drop_response_format=False, timeout_s=None, on_delta=None, stop=None, provider="openai"):
-    """Backwards-compatible OpenAI-compatible chat helper routed through ModelClient."""
-    client = model_client(cfg, provider=provider, model=model, timeout_s=timeout_s)
-    return client.chat(
-        messages,
-        json_mode=not drop_response_format,
-        max_tokens=max_tokens,
-        timeout_s=timeout_s,
-        extra=extra,
-        stop=stop,
-        on_delta=on_delta,
-    )
-
-
-def ask_openai(cfg, routes, heard, window, max_tokens=None, extra=None, history="", on_delta=None, stop=None):
-    """Backwards-compatible OpenAI routing helper routed through ModelClient."""
-    client = model_client(cfg, provider="openai")
-    return client.route(
-        instructions(cfg, routes),
-        question(heard, window, history),
-        max_tokens=max_tokens,
-        extra=extra,
-        stop=stop,
-        on_delta=on_delta,
-    )
 
 
 def _extract_ready_speech_pieces(text, emit_at, done=False, stream_clauses=True, clause_min_chars=36):
@@ -2336,19 +2630,16 @@ DELETION_TASK_PATTERNS = (
     r"\b(?:wipe|erase|format)\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:disk|drive|partition|ssd|hdd|usb|filesystem)\b",
 )
 
-DESTRUCTIVE_TASK_PATTERNS = DELETION_TASK_PATTERNS
-
 CONFIRM_YES_PHRASES = frozenset({
     "yes", "yeah", "yep", "yup", "ya", "aye", "sure", "confirm", "confirmed",
     "go ahead", "do it", "proceed", "ok", "okay", "affirmative", "yes please",
     "yes do it", "yes go ahead", "yes confirm", "yes proceed", "please do",
     "go for it", "yes i am sure", "yes im sure", "yes i'm sure", "yes sure",
-    "taip", "gerai", "patvirtinu",
 })
 
 CONFIRM_YES_LEADS = frozenset({
     "yes", "yeah", "yep", "yup", "ya", "aye", "sure", "ok", "okay",
-    "confirm", "confirmed", "affirmative", "taip", "gerai", "patvirtinu",
+    "confirm", "confirmed", "affirmative",
 })
 
 CONFIRM_YES_LEAD_PHRASES = (
@@ -2359,12 +2650,11 @@ CONFIRM_NO_PHRASES = frozenset({
     "no", "nope", "nah", "cancel", "cancelled", "canceled", "stop", "abort",
     "never mind", "nevermind", "dont", "don't", "dont do it", "don't do it",
     "no thanks", "no cancel", "no stop", "negative", "forget it", "skip",
-    "ne", "atsauk", "atšauk",
 })
 
 CONFIRM_NO_LEADS = frozenset({
     "no", "nope", "nah", "cancel", "cancelled", "canceled", "stop", "abort",
-    "nevermind", "negative", "ne", "atsauk", "atšauk",
+    "nevermind", "negative",
 })
 
 CONFIRM_NO_LEAD_PHRASES = (
@@ -2830,6 +3120,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
                                 speaker=val("speaker"), dry=dry))
     elif action == "activation_key":
         result.update(activation_key_run(cfg, op=val("op"), value=val("value"), dry=dry))
+    elif action == "dictation":
+        result.update(dictation_run(cfg, op=val("op"), value=val("value"), dry=dry))
     elif action == "followup_window":
         result.update(followup_window_run(cfg, op=val("op"), seconds=val("seconds"), dry=dry))
     elif action == "caption_bubble":
@@ -3346,13 +3638,14 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             # Clean up our recording so voxtype never stays orphaned and the
             # overlay never freezes showing only the user's live transcription.
             if not session or read("recording") == session:
-                if voxtype_state() == "recording":
+                if recording_uses_voxtype() and voxtype_state() == "recording":
                     try:
                         voxtype("record", "cancel", timeout=5)
                     except Exception:
                         pass
                 if session and read("recording") == session:
                     remove("recording")
+                    remove("rec_backend")
                 if not session or read("latched") == session:
                     remove("latched")
                 audio_release(cfg, "fogg-key")
@@ -3362,7 +3655,10 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             return
         if session and read("recording") != session:
             return   # the other of worker and key got here first, or it was cancelled
+        backend = read("rec_backend")
         remove("recording")
+        remove("rec_kind")
+        remove("rec_backend")
         if not session or read("latched") == session:
             remove("latched")
         stage_tag = session or f"pid-{os.getpid()}"
@@ -3375,8 +3671,8 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             audio_release(cfg, "fogg-key")
             before = carried(session)
             silent_latch_cancel = bool(from_latch and keys_settings(cfg)["active_press"] == "deactivate")
-            if silent_latch_cancel and not preheard and stream_confirmed_empty and not before:
-                if voxtype_state() == "recording":
+            if silent_latch_cancel and not preheard and (stream_confirmed_empty or backend == "native") and not before:
+                if backend != "native" and voxtype_state() == "recording":
                     try:
                         voxtype("record", "cancel", timeout=5)
                     except Exception:
@@ -3395,11 +3691,14 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             if preheard:
                 heard = preheard.strip()
                 used_stream_stt = True
-                if voxtype_state() == "recording":
+                if backend != "native" and voxtype_state() == "recording":
                     try:
                         voxtype("record", "cancel", timeout=5)
                     except Exception:
                         pass
+            elif backend == "native":
+                heard = ""
+                used_stream_stt = True
             else:
                 try:
                     heard = heard_text(cfg, stop=(lambda: _is_interrupted(session)) if session else None)
@@ -3508,6 +3807,14 @@ def release(cfg, latched=False):
     has the model ready, so it finishes the job; without one, do it here."""
     session = read("recording")
     is_latched = bool(latched or (session and read("latched") == session))
+    if session and not worker_alive(session) and not recording_uses_voxtype():
+        sess_ms = _session_ms(session)
+        if sess_ms and 0 <= (now_ms() - sess_ms) < 1500:
+            deadline = time.monotonic() + 0.30
+            while time.monotonic() < deadline:
+                if read("recording") != session or worker_alive(session):
+                    break
+                time.sleep(0.01)
     if session and worker_alive(session):
         write("release", f"{session} latch" if is_latched else session)
         for _ in range(50):
@@ -3571,8 +3878,8 @@ _HYPR_SPECIAL_KEYS = {
 }
 
 
-def _format_hypr_activation_chord(modmask, key, keycode=0):
-    """Format a Hyprland modmask + key into a compact, readable shortcut label."""
+def decode_hypr_chord(modmask, key, keycode=0):
+    """Decode a Hyprland modmask + key into ordered chord tokens (e.g. ['Super', 'Space'] or ['Right Alt'])."""
     k = str(key or "").strip()
     low = k.lower()
     if k:
@@ -3580,7 +3887,7 @@ def _format_hypr_activation_chord(modmask, key, keycode=0):
     elif keycode:
         pretty_key = f"Key {int(keycode)}"
     else:
-        return ""
+        return []
     mods = []
     if (modmask & 64) and low not in ("super_r", "super_l"):
         mods.append("Super")
@@ -3590,7 +3897,12 @@ def _format_hypr_activation_chord(modmask, key, keycode=0):
         mods.append("Alt")
     if (modmask & 1) and low not in ("shift_r", "shift_l"):
         mods.append("Shift")
-    return "+".join(mods + [pretty_key]) if pretty_key else "+".join(mods)
+    return mods + [pretty_key]
+
+
+def _format_hypr_activation_chord(modmask, key, keycode=0):
+    """Format a Hyprland modmask + key into a compact, readable shortcut label."""
+    return "+".join(decode_hypr_chord(modmask, key, keycode))
 
 
 def detect_activation_keys():
@@ -3604,12 +3916,13 @@ def detect_activation_keys():
         arg = str(b.get("arg") or "").lower()
         desc = str(b.get("description") or "").lower()
         arg_has_fogg = bool(re.search(r'(?:^|[/\s"\'])fogg(?:["\']?)(?:\s|$)', arg))
+        arg_is_dictate = bool(re.search(r'(?:^|[/\s"\'])fogg(?:["\']?)\s+dictate\b', arg))
         arg_match = bool(re.search(r'(?:^|[/\s"\'])fogg(?:["\']?)\s+(?:down|toggle)\b', arg))
-        if arg_has_fogg and not arg_match:
+        if arg_is_dictate or (arg_has_fogg and not arg_match):
             continue
         desc_talk = any(w in desc for w in ("talk", "speak", "push-to-talk", "latch", "activate", "voice layer"))
-        desc_other = any(w in desc for w in ("settings", "setup", "cancel", "mute"))
-        desc_match = "fogg" in desc and "released" not in desc and (desc_talk or not desc_other)
+        desc_other = any(w in desc for w in ("settings", "setup", "cancel", "mute", "dictat"))
+        desc_match = "fogg" in desc and "released" not in desc and not desc_other and (desc_talk or True)
         if not (arg_match or desc_match):
             continue
         chord = _format_hypr_activation_chord(int(b.get("modmask") or 0), b.get("key") or "", b.get("keycode") or 0)
@@ -4006,6 +4319,8 @@ def _promote_barge_hold_ui(cfg, session, reply_ctx="", confirm=False):
     if read("recording") != session:
         return
     fields = {"style": style_of(cfg)}
+    if not recording_uses_voxtype():
+        fields["native_levels"] = True
     if reply_ctx:
         fields["text"] = reply_ctx
         fields["kind"] = "answer"
@@ -4064,7 +4379,9 @@ def _fogg_is_active_locked(state, ours, free, cfg=None):
 
 def _is_latched_recording_locked(state, cur_rec):
     """True when `cur_rec` is an active latched Fogg recording ready to finish on a 2nd press."""
-    if not cur_rec or state != "recording":
+    if not cur_rec or read("rec_kind") == "dictate":
+        return False
+    if state != "recording" and read("rec_backend") != "native":
         return False
     if read("claimed") == cur_rec or _release_matches(read("release"), cur_rec):
         return False
@@ -4076,12 +4393,17 @@ def _is_latched_recording_locked(state, cur_rec):
 def _deactivate_locked(now, ours, free, abort=False):
     """Cancel all active fogg work while holding `lock`."""
     cur_rec = read("recording") if ours else ""
+    backend = read("rec_backend")
     if ours:
         remove("recording")
+        remove("rec_kind")
+        remove("rec_backend")
+        remove("dictate_target")
         remove("latched")
         if cur_rec and (read("claimed") == cur_rec or _release_matches(read("release"), cur_rec)):
             _request_interrupt(cur_rec, cutoff_ms=now + 1, abort=abort)
-        voxtype("record", "cancel", timeout=5)
+        if backend != "native":
+            voxtype("record", "cancel", timeout=5)
     else:
         remove("latched")
     stage_raw = read("stage")
@@ -4194,6 +4516,11 @@ def cmd_down(cfg):
         remove("last_tap")
         state = voxtype_state()
         cur_rec = read("recording")
+        if cur_rec and read("rec_kind") == "dictate":
+            _cancel_dictation_locked(now)
+            remove("dictate_mode")
+            cur_rec = ""
+            state = voxtype_state()
         ours = bool(cur_rec)
         with locked("busy", wait=False) as busy:
             free = busy.held
@@ -4233,7 +4560,8 @@ def cmd_down(cfg):
             try:
                 if hold_audio_now:
                     audio_hold(cfg, "fogg-key")
-                start_recording(session)
+                with _with_recording_cfg(cfg):
+                    start_recording(session)
             except Problem as e:
                 if hold_audio_now:
                     audio_release(cfg, "fogg-key")
@@ -4286,7 +4614,8 @@ def cmd_down(cfg):
             try:
                 if hold_audio_now:
                     audio_hold(cfg, "fogg-key")
-                start_recording(session)
+                with _with_recording_cfg(cfg):
+                    start_recording(session)
             except Problem as e:
                 if hold_audio_now:
                     audio_release(cfg, "fogg-key")
@@ -4339,6 +4668,8 @@ def cmd_up(cfg):
     with locked("lock"):
         now = now_ms()
         write("up_at", now)
+        if read("rec_kind") == "dictate":
+            return 0
         mode = read("mode")
         remove("mode")
         remove("barge_reply")
@@ -4383,6 +4714,11 @@ def cmd_toggle(cfg):
         last_tap = read_ms("last_tap")
         remove("last_tap")
         state, cur_rec = voxtype_state(), read("recording")
+        if cur_rec and read("rec_kind") == "dictate":
+            _cancel_dictation_locked(now)
+            remove("dictate_mode")
+            cur_rec = ""
+            state = voxtype_state()
         ours = bool(cur_rec)
         with locked("busy", wait=False) as busy:
             free = busy.held
@@ -4420,7 +4756,8 @@ def cmd_toggle(cfg):
             try:
                 if hold_audio_now:
                     audio_hold(cfg, "fogg-key")
-                start_recording(session)
+                with _with_recording_cfg(cfg):
+                    start_recording(session)
             except Problem as e:
                 if hold_audio_now:
                     audio_release(cfg, "fogg-key")
@@ -4457,6 +4794,7 @@ def cmd_cancel(cfg):
         ours = bool(read("recording"))
         remove("mode")
         remove("last_tap")
+        remove("dictate_mode")
         with locked("busy", wait=False) as busy:
             free = busy.held
         _deactivate_locked(now, ours, free, abort=True)
@@ -4481,15 +4819,20 @@ def cmd_worker(cfg, session):
         if read("recording") != session:
             return 0
         ks = keys_settings(cfg)
+        is_native = read("rec_backend") == "native"
         barge_pending = read("mode") == "barge_hold"
         barge_reply, barge_confirm = _read_barge_reply(session) if barge_pending else ("", False)
         audio_defer_thread = _start_deferred_key_audio_hold(cfg, session, stop_audio_defer)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
-        want_stream_stt = speech_settings(cfg)["stream"]
+        want_stream_stt = speech_settings(cfg)["stream"] or is_native
         if want_partials or want_stream_stt:
-            live = LiveSubtitles(cfg, session, emit_partials=want_partials, defer_emit=barge_pending)
+            live = LiveSubtitles(cfg, session, emit_partials=want_partials, defer_emit=barge_pending,
+                                 emit_levels=is_native)
             if not live.start():
                 live = None
+        if is_native and live is None:
+            _start_voxtype_recording()
+            is_native = False
         routes = routes_of(cfg)
         try:
             brain = ready_brain(cfg, routes)
@@ -4512,10 +4855,14 @@ def cmd_worker(cfg, session):
                 if dt_ready or (live is not None and live.last_text):
                     latched_ui_sent = True
                     overlay_send({"state": "latched", "latched": True})
-            state = voxtype_state()
-            if state == "recording":
-                seen_recording = True
-            stopped_itself = state != "recording" and (seen_recording or time.monotonic() - started > 3)
+            if is_native:
+                alive_fn = getattr(live, "alive", None)
+                stopped_itself = (live is not None and callable(alive_fn) and not alive_fn()) or (time.monotonic() - started) >= 300
+            else:
+                state = voxtype_state()
+                if state == "recording":
+                    seen_recording = True
+                stopped_itself = state != "recording" and (seen_recording or time.monotonic() - started > 3)
             rel_val = read("release")
             if _release_matches(rel_val, session) or stopped_itself:
                 from_latch = (rel_val == f"{session} latch") or (read("latched") == session)
@@ -4566,12 +4913,13 @@ def cmd_worker(cfg, session):
         if read("latched") == session:
             remove("latched")
         if read("recording") == session:
-            if voxtype_state() == "recording":
+            if recording_uses_voxtype() and voxtype_state() == "recording":
                 try:
                     voxtype("record", "cancel", timeout=5)
                 except Exception:
                     pass
             remove("recording")
+            remove("rec_backend")
             audio_release(cfg, "fogg-key")
         elif not read("recording"):
             audio_release(cfg, "fogg-key")

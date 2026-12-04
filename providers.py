@@ -871,6 +871,25 @@ def _iter_resp_lines_interruptible(resp, *, stop=None, talked_on_cls=RuntimeErro
         cancelled.set()
 
 
+def _iter_sse_events(resp, stop=None, *, talked_on_cls=RuntimeError):
+    """Yield parsed JSON dict events from a `text/event-stream` HTTP response."""
+    for raw_line in _iter_resp_lines_interruptible(resp, stop=stop, talked_on_cls=talked_on_cls):
+        if stop and stop():
+            raise talked_on_cls()
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            ev = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            yield ev
+
+
 def _json_load_interruptible(resp, *, stop=None, talked_on_cls=RuntimeError):
     if stop is None:
         return json.load(resp)
@@ -1059,19 +1078,7 @@ class AnthropicAdapter(BaseAdapter):
                 if streaming and "text/event-stream" in ctype:
                     parts: list[str] = []
                     in_tok = out_tok = None
-                    for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
-                        if stop and stop():
-                            raise self.client.talked_on_cls()
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        payload = line[5:].strip()
-                        if not payload or payload == "[DONE]":
-                            continue
-                        try:
-                            ev = json.loads(payload)
-                        except ValueError:
-                            continue
+                    for ev in _iter_sse_events(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                         etype = ev.get("type")
                         if etype == "message_start":
                             u = (ev.get("message") or {}).get("usage") or {}
@@ -1155,16 +1162,8 @@ class AnthropicAdapter(BaseAdapter):
         url = self.settings["endpoint"].rstrip("/") + "/models"
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=5) as r:
-                data = json.load(r)
-            ids = [x.get("id") for x in (data.get("data") or []) if isinstance(x, dict)]
-            model = self._effective_model()
-            if ids and model not in ids:
-                return (
-                    True,
-                    f"Anthropic API ({model}, key via {ks['source']})",
-                    "",
-                )
-            return (True, f"Anthropic API ({model}, key via {ks['source']})", "")
+                json.load(r)
+            return (True, f"Anthropic API ({self._effective_model()}, key via {ks['source']})", "")
         except urllib.error.HTTPError as e:
             return (False, f"Anthropic API ({self._effective_model()})", _format_http_error(e))
         except Exception as e:
@@ -1256,19 +1255,7 @@ class GeminiAdapter(BaseAdapter):
             if streaming and "text/event-stream" in ctype:
                 chunks: list[str] = []
                 usage: dict = {}
-                for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
-                    if stop and stop():
-                        raise self.client.talked_on_cls()
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        continue
-                    try:
-                        ev = json.loads(data_str)
-                    except ValueError:
-                        continue
+                for ev in _iter_sse_events(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                     if ev.get("usageMetadata"):
                         usage = ev["usageMetadata"]
                     piece = self._extract_parts_text(ev)
@@ -1399,19 +1386,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if streaming and "text/event-stream" in ctype:
                 parts: list[str] = []
                 usage: dict = {}
-                for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
-                    if stop and stop():
-                        raise self.client.talked_on_cls()
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    if not payload or payload == "[DONE]":
-                        continue
-                    try:
-                        ev = json.loads(payload)
-                    except ValueError:
-                        continue
+                for ev in _iter_sse_events(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                     if ev.get("usage"):
                         usage = ev["usage"]
                     delta = (((ev.get("choices") or [{}])[0]).get("delta") or {}).get("content") or ""
@@ -1499,19 +1474,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 parts: list[str] = []
                 usage: dict = {}
                 completed_text = ""
-                for raw_line in _iter_resp_lines_interruptible(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
-                    if stop and stop():
-                        raise self.client.talked_on_cls()
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    if not payload or payload == "[DONE]":
-                        continue
-                    try:
-                        ev = json.loads(payload)
-                    except ValueError:
-                        continue
+                for ev in _iter_sse_events(r, stop=stop, talked_on_cls=self.client.talked_on_cls):
                     etype = ev.get("type")
                     if etype == "response.output_text.delta":
                         delta = str(ev.get("delta") or "")

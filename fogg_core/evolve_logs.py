@@ -1477,24 +1477,12 @@ def evolve_enqueue(cfg, request, heard, window=None, new_thread=False, title="",
 
 def _t3_thread_model(t3_cmd, tid):
     """Inspect a single T3 Code thread (even if archived) for its (providerInstanceId, model)."""
-    import json
-    import subprocess
-    if not tid:
-        return "", ""
-    try:
-        r = subprocess.run([*t3_cmd, "thread", "show", "--json", tid],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode != 0:
-            return "", ""
-        obj = json.loads(r.stdout or "{}")
-        if isinstance(obj, dict):
-            th = obj.get("thread") if isinstance(obj.get("thread"), dict) else obj
-            prov = str(th.get("providerInstanceId") or "").strip()
-            mod = str(th.get("model") or "").strip()
-            if mod:
-                return prov, mod
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
+    th = _t3_show_thread(t3_cmd, tid, timeout=10)
+    if th:
+        prov = str(th.get("providerInstanceId") or "").strip()
+        mod = str(th.get("model") or "").strip()
+        if mod:
+            return prov, mod
     return "", ""
 
 
@@ -1507,23 +1495,11 @@ def _infer_t3_model(t3_cmd, repo, prev_tid="", saved=None):
       2. The previous saved thread via `t3 thread show --json <prev_tid>` (works even when archived)
       3. Cached `provider`/`model` stored in `evolve_thread.json`
     """
-    import json
-    import subprocess
-    try:
-        r = subprocess.run([*t3_cmd, "thread", "list", "--project", repo, "--json"],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode == 0:
-            threads = json.loads(r.stdout or "[]")
-            if isinstance(threads, list):
-                for th in threads:
-                    if not isinstance(th, dict):
-                        continue
-                    prov = str(th.get("providerInstanceId") or "").strip()
-                    mod = str(th.get("model") or "").strip()
-                    if prov and mod:
-                        return prov, mod
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
+    for th in _t3_list_project_threads(t3_cmd, repo, timeout=10):
+        prov = str(th.get("providerInstanceId") or "").strip()
+        mod = str(th.get("model") or "").strip()
+        if prov and mod:
+            return prov, mod
     if prev_tid:
         prov, mod = _t3_thread_model(t3_cmd, prev_tid)
         if mod:
@@ -1865,25 +1841,22 @@ def cmd_announce(cfg, argv):
 
 # ---------------------------------------------------- config default sync --
 
-def _extract_route_blocks(toml_text):
-    """Extract ordered (name, raw_toml_block) pairs for each [[route]] entry in a TOML file."""
+def _scan_route_blocks(lines):
+    """Yield (name, start, block_end, section_cut, raw_toml) for each valid [[route]] block."""
     import tomllib
-    lines = toml_text.splitlines(keepends=True)
     starts = [i for i, ln in enumerate(lines) if ln.strip() == "[[route]]"]
-    blocks = []
     for idx, start in enumerate(starts):
         end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
-        # Stop before any non-route top-level table header or trailing comment block for the next route.
         cut = end
         for j in range(start + 1, end):
             s = lines[j].strip()
             if s.startswith("[") and not s.startswith("[route.") and not s.startswith("[[route."):
                 cut = j
                 break
-        chunk = lines[start:cut]
-        while chunk and (not chunk[-1].strip() or chunk[-1].lstrip().startswith("#")):
-            chunk.pop()
-        raw = "".join(chunk).rstrip() + "\n"
+        block_end = cut
+        while block_end > start and (not lines[block_end - 1].strip() or lines[block_end - 1].lstrip().startswith("#")):
+            block_end -= 1
+        raw = "".join(lines[start:block_end]).rstrip() + "\n"
         try:
             parsed = tomllib.loads(raw)
         except tomllib.TOMLDecodeError:
@@ -1892,8 +1865,12 @@ def _extract_route_blocks(toml_text):
         if isinstance(rlist, list) and rlist and isinstance(rlist[0], dict):
             name = str(rlist[0].get("name") or "").strip()
             if name:
-                blocks.append((name, raw))
-    return blocks
+                yield name, start, block_end, cut, raw
+
+
+def _extract_route_blocks(toml_text):
+    """Extract ordered (name, raw_toml_block) pairs for each [[route]] entry in a TOML file."""
+    return [(name, raw) for name, _start, _end, _cut, raw in _scan_route_blocks(toml_text.splitlines(keepends=True))]
 
 
 def _capitalize_fogg_prose(text):
@@ -1969,13 +1946,18 @@ _DEPRECATED_KEYS = frozenset({
     ("self_improve", "live_dir"),
     ("self_improve", "live_branch"),
     ("self_improve", "auto_promote"),
+    ("dictation", "language"),
+    ("dictation", "languages"),
+    ("subtitles", "lt_url"),
+    ("subtitles", "language"),
+    ("wake", "language"),
+    ("voice", "language"),
 })
 
 
 def _strip_deprecated_config(toml_text, *, remove_routes=(), remove_keys=()):
     """Remove deprecated [[route]] blocks and [section] keys while preserving comments and formatting."""
     import re
-    import tomllib
 
     rem_routes = set(remove_routes or ())
     rem_keys = set(remove_keys or ())
@@ -1987,33 +1969,14 @@ def _strip_deprecated_config(toml_text, *, remove_routes=(), remove_keys=()):
 
     # 1. Remove deprecated [[route]] blocks (including their nested [route.*] tables).
     if rem_routes:
-        starts = [i for i, ln in enumerate(lines) if ln.strip() == "[[route]]"]
         drop_ranges = []
-        for idx, start in enumerate(starts):
-            end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
-            cut = end
-            for j in range(start + 1, end):
-                s = lines[j].strip()
-                if s.startswith("[") and not s.startswith("[route.") and not s.startswith("[[route."):
-                    cut = j
-                    break
-            block_end = cut
-            while block_end > start and (not lines[block_end - 1].strip() or lines[block_end - 1].lstrip().startswith("#")):
-                block_end -= 1
-            raw = "".join(lines[start:block_end]).rstrip() + "\n"
-            try:
-                parsed = tomllib.loads(raw)
-            except tomllib.TOMLDecodeError:
-                continue
-            rlist = parsed.get("route")
-            if isinstance(rlist, list) and rlist and isinstance(rlist[0], dict):
-                name = str(rlist[0].get("name") or "").strip()
-                if name in rem_routes:
-                    # Also eat trailing blank lines immediately following the removed block.
-                    while block_end < cut and not lines[block_end].strip():
-                        block_end += 1
-                    drop_ranges.append((start, block_end))
-                    removed.append(f"-route.{name}")
+        for name, start, block_end, cut, _raw in _scan_route_blocks(lines):
+            if name in rem_routes:
+                # Also eat trailing blank lines immediately following the removed block.
+                while block_end < cut and not lines[block_end].strip():
+                    block_end += 1
+                drop_ranges.append((start, block_end))
+                removed.append(f"-route.{name}")
         for start, end in reversed(drop_ranges):
             del lines[start:end]
 
@@ -2112,41 +2075,25 @@ def _needs_builtin_route_refresh(name, dst_route, src_route):
         cmd_map = cmd_arg.get("map") if isinstance(cmd_arg.get("map"), dict) else {}
         if "goto" in cmd_map or "next" in cmd_map:
             return True
+    elif name == "dictation" and dst_route.get("action") == "dictation":
+        op_arg = args.get("op") if isinstance(args.get("op"), dict) else {}
+        op_map = op_arg.get("map") if isinstance(op_arg.get("map"), dict) else {}
+        if "language" in op_map or "lithuanian" in desc.lower():
+            return True
     return False
 
 
 def _replace_route_blocks(toml_text, replacements):
     """Replace named [[route]] blocks in `toml_text` in-place while preserving surrounding content."""
-    import tomllib
-
     if not replacements:
         return toml_text, []
     lines = toml_text.splitlines(keepends=True)
-    starts = [i for i, ln in enumerate(lines) if ln.strip() == "[[route]]"]
     edits = []
     updated = []
-    for idx, start in enumerate(starts):
-        end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
-        cut = end
-        for j in range(start + 1, end):
-            s = lines[j].strip()
-            if s.startswith("[") and not s.startswith("[route.") and not s.startswith("[[route."):
-                cut = j
-                break
-        block_end = cut
-        while block_end > start and (not lines[block_end - 1].strip() or lines[block_end - 1].lstrip().startswith("#")):
-            block_end -= 1
-        raw = "".join(lines[start:block_end]).rstrip() + "\n"
-        try:
-            parsed = tomllib.loads(raw)
-        except tomllib.TOMLDecodeError:
-            continue
-        rlist = parsed.get("route")
-        if isinstance(rlist, list) and rlist and isinstance(rlist[0], dict):
-            name = str(rlist[0].get("name") or "").strip()
-            if name in replacements:
-                edits.append((start, block_end, replacements[name].strip() + "\n"))
-                updated.append(f"~route.{name}")
+    for name, start, block_end, _cut, _raw in _scan_route_blocks(lines):
+        if name in replacements:
+            edits.append((start, block_end, replacements[name].strip() + "\n"))
+            updated.append(f"~route.{name}")
     for start, block_end, new_blk in reversed(edits):
         lines[start:block_end] = [new_blk]
     return "".join(lines), updated
@@ -2310,8 +2257,7 @@ to hear.
 - Lead with the concrete finding or root cause from the logs in plain spoken words: \
 no markdown, no code blocks, no backticks, no bullet lists, and no "As an AI".
 - Only report what is actually in the logs below. If no matching error or entry was \
-found, state briefly what you checked.
-- Answer in the language the user spoke."""
+found, state briefly what you checked."""
 
 _SECRET_PATTERNS = (
     (r"(?i)(authorization\s*:\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]"),

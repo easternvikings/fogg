@@ -98,14 +98,6 @@ def _extra_css(theme: dict[str, str]) -> str:
     border-top: 1px solid alpha({muted}, 0.40);
     padding: 12px 18px;
 }}
-.fogg-bug-pill {{
-    background-color: alpha({accent}, 0.18);
-    color: {accent};
-    border-radius: 999px;
-    padding: 2px 10px;
-    font-size: 11px;
-    font-weight: 700;
-}}
 """
 
 

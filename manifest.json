@@ -3,7 +3,7 @@
   "id": "suns.fogg",
   "name": "Fogg",
   "version": "1.0.0",
-  "author": "Teodoras Grigaliūnas",
+  "author": "Eastern Vikings",
   "license": "MIT",
   "homepage": "https://github.com/sunsakis/fogg",
   "description": "Voice layer for Omarchy and Hyprland with a reactive Quickshell spark overlay, live captions, local STT/TTS, wake word, and desktop controls.",

@@ -49,7 +49,7 @@ In answers, be maximally efficient: as short, concise, neutral, and to the point
 possible — usually one short sentence, or a few words when that answers it. Give only \
 what was asked; never add extra background, commentary, filler, parenthetical asides, \
 or unsolicited follow-up offers so replies take as little time as possible to hear. Use \
-plain words, no lists, no markdown, and no "As an AI". Answer in the language the user spoke.
+plain words, no lists, no markdown, and no "As an AI".
 
 Speech recognition mishears: "fire fox" is Firefox, "chrome him" is Chromium. Read charitably. \
 Fill arguments only from what was said; never make up a value the user did not give.
@@ -121,11 +121,17 @@ stream = true               # stream STT via warm local whisper-server (fallback
 stream_replies = true       # stream replies live above the spark
 stream_clauses = true       # flush long opening clauses to TTS early
 
+[dictation]
+enabled = true
+output = "type"             # "type" (at cursor, clipboard fallback if window gone) or "clipboard"
+trailing = ""               # optional text appended after each dictation (e.g. " " or "\n")
+max_seconds = 300           # safety cap for latched hands-free dictation
+
 [vocabulary]
 enabled = true
 include_apps = true         # include installed desktop app names in Whisper hints
-words = ["Omarchy", "Hyprland", "Wayland", "PipeWire", "T3 Code"]
-replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "hyperland" = "Hyprland", "pipe wire" = "PipeWire", "t three code" = "T3 Code" }
+words = ["Fogg", "Omarchy", "Hyprland", "Wayland", "PipeWire", "T3 Code", "VoxType"]
+replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "hyperland" = "Hyprland", "pipe wire" = "PipeWire", "t three code" = "T3 Code", "vox type" = "VoxType" }
 
 [safety]
 confirm_destructive = true  # require spoken "yes" before risky/destructive commands
@@ -137,10 +143,8 @@ extra_patterns = []
 [subtitles]
 enabled = true
 url = "http://127.0.0.1:8179/inference"
-# lt_url = ""               # optional secondary STT server URL
-model = "~/.local/share/voxtype/models/ggml-base.en.bin"
-gpu = true                  # false = CPU only (0 MB VRAM)
-language = "en"
+model = "auto"              # auto picks best installed model for your GPU/CPU (or set a .bin path)
+gpu = true                  # false = force CPU-only (0 MB VRAM)
 hint = "Fogg."
 device = "auto"             # uses PipeWire AEC mic when loaded, else @DEFAULT_SOURCE@
 interval_ms = 75
@@ -222,7 +226,6 @@ max_concurrent = 3            # max concurrent background harness tasks (1-5)
 [wake]
 # Hands-free wake word (`fogg wake on|off|status`). Restart fogg-listen after edits.
 words = ["fogg", "fog"]
-language = "en"
 hint = "Assistant name: Fogg. Commands start with Fogg or Hey Fogg."
 loudness = 2.0
 pause_s = 0.6
@@ -245,7 +248,6 @@ enabled = true
 url = "http://127.0.0.1:8177/stream"
 model = "hexgrad/Kokoro-82M"
 speaker = "af_bella"
-language = "English"
 speed = 1.25
 volume = 1.0               # Fogg's voice level, of the system volume, 0 to 1
 trim_silence = true
@@ -363,35 +365,32 @@ map = { play_pause = "playPause", next = "next", previous = "previous" }
 
 [[route]]
 name = "music_player"
-description = "Check, list, or change Fogg's default music player / service used when asked to play music ('what is my default music player?', 'which music player do you use?', 'list music players', 'use YouTube for music', 'set default music player to YouTube', 'switch music player to cliamp', 'play music on Spotify by default', 'use YouTube Music as my default music player', 'set music player to auto')."
+description = "Check, list, or change Fogg's default music player/service ('what is my default music player?', 'list music players', 'use YouTube/Spotify/cliamp/auto for music')."
 action = "music_player"
 [route.args.op]
-description = "status to check the current default music player, list to list options, or set to change it"
+description = "check current, list options, or change"
 map = { status = "status", list = "list", set = "set" }
 optional = true
 [route.args.player]
-description = "target music player or service when setting (e.g. youtube, youtube_music, cliamp, spotify, mpv, apple_music, soundcloud, tidal, vlc, auto, or any custom app/service name)"
+description = "target player/service (e.g. youtube, youtube_music, cliamp, spotify, mpv, apple_music, soundcloud, tidal, vlc, auto, or custom name)"
 optional = true
 
 [[route]]
 name = "media_check"
-description = "Check or toggle automatic playback and audio verification after media play commands (auto-fixes wrong player, muted streams, or muted speakers): 'turn off media audio check', 'disable playback auto-check', 'enable playback verification', 'toggle media check', 'is playback check on?'."
+description = "Check or toggle automatic playback/audio verification after media play commands ('turn off media audio check', 'enable playback verification', 'is playback check on?')."
 action = "media_check"
 [route.args.state]
-description = "on to enable, off to disable, toggle to flip, or status to check"
 map = { on = "on", off = "off", toggle = "toggle", status = "status" }
 optional = true
 
 [[route]]
 name = "audio_enhance"
-description = "Check, install, or repair PipeWire stereo echo cancellation (AEC) so Fogg hears the wake word and barge-in over speakers: 'check echo cancellation', 'is echo cancellation on?', 'fix echo cancellation', 'repair echo cancellation', 'install echo cancellation'."
+description = "Check, install, or repair PipeWire stereo echo cancellation (AEC) so Fogg hears wake word and barge-in over speakers."
 action = "audio_enhance"
 [route.args.target]
-description = "component (aec or status)"
 map = { status = "status", aec = "aec" }
 optional = true
 [route.args.op]
-description = "operation: status, install, or repair"
 map = { status = "status", install = "install", repair = "repair", on = "install" }
 optional = true
 
@@ -448,16 +447,6 @@ description = "Lock the computer."
 run = ["omarchy-system-lock"]
 label = "Locked"
 
-# Optional example route: switch dictation languages (requires a switcher script
-# such as voxtype-lang). Uncomment and customize for your languages:
-# [[route]]
-# name = "dictation_language"
-# description = "Switch the language speech recognition listens for."
-# run = ["~/.local/bin/voxtype-lang", "{language}"]
-# label = "Dictation · {language}"
-# [route.args.language]
-# map = { english = "en", spanish = "es" }
-
 [[route]]
 name = "stay"
 description = "Stay in the conversation: keep listening without the wake word (on: 'stay with me', 'keep listening', 'let's talk'), or end that (off: 'that's all', 'you can go', 'goodbye', 'thanks, bye')."
@@ -467,46 +456,43 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "followup_window"
-description = "Check or adjust Fogg's follow-up listening window (how long Fogg keeps listening without the wake word after replying): 'what's the follow-up timeout?', 'how long do you keep listening?', 'set follow-up window to 10 seconds', 'reduce follow-up window by 5 seconds', 'increase follow-up timeout', 'turn off follow-up listening'."
+description = "Check or adjust Fogg's follow-up listening window after replying ('what's the follow-up timeout?', 'set follow-up window to 10s', 'increase/decrease follow-up window', 'turn off follow-up listening')."
 action = "followup_window"
 [route.args.op]
-description = "status to report the current timeout, set to set an exact duration, increase or decrease to adjust it, off to disable (0 seconds)"
 map = { status = "status", set = "set", increase = "increase", decrease = "decrease", off = "off" }
 optional = true
 [route.args.seconds]
-description = "number of seconds (e.g. 10, 15, 0) or duration (e.g. '30s', '1m') for set, or delta in seconds (default 5) for increase/decrease"
+description = "seconds or duration (e.g. 10, '30s', '1m') for set, or delta in seconds (default 5) for increase/decrease"
 optional = true
 
 [[route]]
 name = "caption_bubble"
-description = "Check or control whether Fogg's subtitle/transcription bubble stays visible for as long as Fogg is on screen (persist: 'keep subtitles while you appear', 'keep the text bubble on', 'don't fade captions') or auto-fades early (fade: 'auto-fade subtitles', 'fade the text bubble early', 'turn off persistent captions'), toggle it, or check status."
+description = "Check or control whether Fogg's subtitle bubble persists until Fogg hides (persist: 'keep subtitles/captions on', 'don't fade captions') or auto-fades early (fade)."
 action = "caption_bubble"
 [route.args.mode]
-description = "persist to keep the bubble visible until Fogg disappears, fade to auto-fade it early while Fogg stays active, toggle to flip it, status to check"
 map = { persist = "persist", fade = "fade", toggle = "toggle", status = "status" }
 optional = true
 
 [[route]]
 name = "tray_icon"
-description = "Check or switch Fogg's top-bar / Waybar tray icon style between theme-adaptive monochrome logo and full-color spark orb ('use monochrome tray icon', 'switch bar icon to monochrome', 'use color tray icon', 'toggle tray icon style', 'what tray icon style are you using?')."
+description = "Check or switch Fogg's top-bar tray icon between theme-adaptive monochrome logo and full-color spark orb."
 action = "tray_icon"
 [route.args.style]
-description = "monochrome for theme-adaptive logo, color for full-color spark orb, toggle to flip, or status to check"
 map = { monochrome = "monochrome", color = "color", toggle = "toggle", status = "status" }
 optional = true
 
 [[route]]
 name = "barge_in"
-description = "Check or control voice interruption / barge-in (speaking over Fogg's voice to stop it and answer right away without waiting or saying the wake word): 'turn on interruption', 'turn off barge-in', 'don't let me interrupt you', 'let me interrupt you', 'toggle interruption', 'set barge-in to auto', 'is interruption on?'."
+description = "Check or control voice interruption / barge-in (speaking over Fogg's voice to stop it right away: 'turn on/off interruption', 'don't let me interrupt you', 'set barge-in to auto')."
 action = "barge_in"
 [route.args.state]
-description = "on to always enable, off to disable, auto for echo-cancelled mic only, toggle to flip, or status to check"
+description = "auto = echo-cancelled mic only"
 map = { on = "on", off = "off", auto = "auto", toggle = "toggle", status = "status" }
 optional = true
 
 [[route]]
 name = "wake_word"
-description = "Switch the hands-free wake word 'Fogg' on or off: 'turn on the wake word', 'turn on hands-free', 'listen for your name' (on), or 'turn off the wake word', 'stop listening for your name', 'go to sleep' (off)."
+description = "Switch hands-free wake word 'Fogg' on ('turn on the wake word', 'hands-free') or off ('turn off the wake word', 'go to sleep')."
 run = ["fogg", "wake", "{state}"]
 label = "Wake word {state}"
 [route.args.state]
@@ -514,29 +500,38 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Check or configure Fogg's own spoken voice — mute/unmute ('speak aloud', 'talk to me', 'unmute Fogg', 'mute Fogg', 'stop talking', 'toggle voice mute'), speed ('speak faster', 'talk slower', 'set voice speed to 1.5', 'normal speed'), speaker ('use Michael's voice', 'switch voice to Emma', 'use Bella', 'list voices'), or status ('is your voice muted?', 'what voice are you using?')."
+description = "Check or configure Fogg's own spoken voice: mute/unmute ('speak aloud', 'mute Fogg', 'stop talking' — note 'Fogg, mute' means speaker volume, not voice), speed ('speak faster/slower', 'speed 1.5'), speaker ('use Michael/Emma/Bella', 'list voices'), or status."
 action = "voice"
 [route.args.state]
-description = "on/unmute, off/mute, toggle, status, or list (list available voices)"
 map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status", list = "list" }
 optional = true
 [route.args.speed]
-description = "speaking speed: faster, slower, normal, default, or a number from 0.5 to 2.5 (e.g. 1.25, 1.5)"
+description = "faster, slower, normal, default, or 0.5–2.5"
 optional = true
 [route.args.speaker]
-description = "voice name or ID (e.g. Bella, Michael, Emma, Heart, Sky, George, af_bella)"
+description = "voice name or ID (e.g. Bella, Michael, Emma, Heart, Sky, George)"
 optional = true
 
 [[route]]
 name = "activation_key"
-description = "Check or configure Fogg's activation key/button behavior: pressing while active (deactivate/toggle off vs interrupt/submit), double-tap action (mute/unmute spoken voice, custom command, or off), or tap/double-tap timing ('what does the activation button do?', 'make pressing while active deactivate Fogg', 'set active press to interrupt', 'make double tap mute your voice', 'disable double tap mute', 'set double tap to custom command', 'set double tap window to 500 milliseconds', 'set tap threshold to 300 milliseconds')."
+description = "Check or configure Fogg's activation key: active_press (deactivate vs interrupt), double_tap (mute_voice, command, or off), double_ms, or tap_ms timing."
 action = "activation_key"
 [route.args.op]
-description = "status to check, active_press to change what pressing while active does, double_tap to change double-tap action, double_ms to set double-tap window in milliseconds, tap_ms to set tap-to-latch threshold in milliseconds"
 map = { status = "status", active_press = "active_press", double_tap = "double_tap", double_ms = "double_ms", tap_ms = "tap_ms" }
 optional = true
 [route.args.value]
-description = "deactivate, interrupt, or toggle (for active_press); mute_voice, command, off, or toggle (for double_tap); milliseconds like 400 or '500ms' (for double_ms or tap_ms)"
+description = "deactivate/interrupt/toggle (active_press); mute_voice/command/off/toggle (double_tap); ms like 400 (double_ms/tap_ms)"
+optional = true
+
+[[route]]
+name = "dictation"
+description = "Check or configure Fogg's plain speech-to-text dictation mode: change output ('send dictation to clipboard', 'type dictation at cursor'), or toggle on/off."
+action = "dictation"
+[route.args.op]
+map = { status = "status", output = "output", on = "on", off = "off" }
+optional = true
+[route.args.value]
+description = "type/clipboard (output)"
 optional = true
 
 [[route]]
@@ -575,162 +570,153 @@ optional = true
 
 [[route]]
 name = "clipboard"
-description = "Read, transform, or write Wayland clipboard or highlighted selection text, or copy Fogg's displayed transcription/reply or what the user said (e.g. 'translate what I copied', 'summarize what I highlighted', 'fix the grammar of this selection and copy it', 'rewrite my clipboard and type it', 'copy the transcription', 'copy transcription', 'copy the subtitle', 'copy that', 'copy what you just said', 'copy what I just said', 'copy your last answer', 'copy just the command you gave me', 'read my clipboard')."
+description = "Read, transform, or write clipboard/highlighted selection, or copy Fogg's last reply/transcription or what the user said ('translate what I highlighted', 'fix grammar of clipboard and copy it', 'copy the transcription', 'copy what you just said', 'copy just the command', 'read my clipboard')."
 action = "clipboard"
 [route.args.mode]
-description = "ask to answer aloud about the text (default), copy to write or transform onto clipboard, type to transform and type at cursor, read to read it aloud"
+description = "default ask; copy/type transform or write; read speaks verbatim"
 map = { ask = "ask", copy = "copy", type = "type", read = "read" }
 optional = true
 [route.args.source]
-description = "auto (default), clipboard, selection for highlighted text, last_reply for Fogg's displayed transcription/reply, or last_heard for what the user just said"
+description = "default auto; selection=highlighted; last_reply=Fogg's reply/subtitle; last_heard=user's words"
 map = { auto = "auto", clipboard = "clipboard", selection = "selection", last_reply = "last_reply", last_heard = "last_heard" }
 optional = true
 [route.args.task]
-description = "what to explain, translate, rewrite, or extract from the text (omit when copying the transcription/reply verbatim)"
+description = "how to explain/translate/rewrite/extract (omit for verbatim copy)"
 optional = true
 [route.args.text]
-description = "literal text to copy when mode is copy and no clipboard, last_reply, or last_heard transformation is needed"
+description = "literal text to copy when no source transform is needed"
 optional = true
 
 [[route]]
 name = "web_answer"
-description = "Fast live web or weather lookup that answers directly aloud without opening a browser (e.g. 'what is the weather?', 'weather in Tokyo', 'what is Bitcoin at?', 'who won the game last night?', 'when does X release?'). Use `web_search` only when the user asks to open/google in a browser."
+description = "Fast live web or weather lookup answered aloud without opening a browser (weather, live prices, news, scores, releases). Use `web_search` only when asked to search/google in a browser."
 action = "web_answer"
 [route.args.query]
-description = "the live factual or weather question to look up"
+description = "live factual or weather question"
 [route.args.kind]
-description = "weather for weather queries, otherwise auto"
 map = { auto = "auto", weather = "weather", web = "web" }
 optional = true
 [route.args.location]
-description = "city or place name if asking for weather somewhere specific"
+description = "city/place if specified for weather"
 optional = true
 
 [[route]]
 name = "windows"
-description = "Navigate, list, move, or close open windows across Hyprland workspaces (e.g. 'switch to T3 Code', 'focus the YouTube window', 'where is Steam?', 'what windows are open?', 'move this to workspace 3', 'close Chromium')."
+description = "Focus, list, locate, move, or close open Hyprland windows ('switch to T3 Code', 'where is Steam?', 'what windows are open?', 'move this to workspace 3', 'close Chromium')."
 action = "windows"
 [route.args.op]
-description = "focus to switch to an open window, list to report open windows/locations, move to move to a workspace, close to close a named window"
 map = { focus = "focus", list = "list", move = "move", close = "close" }
 [route.args.query]
-description = "app name or window title to match (optional for list or moving focused window)"
+description = "app name or window title (optional for list/focused move)"
 optional = true
 [route.args.workspace]
-description = "target workspace number 1 to 10 (for move)"
+description = "target workspace 1–10 (for move)"
 type = "integer"
 optional = true
 [route.args.silent]
-description = "yes to move without switching to that workspace"
+description = "yes to move without switching workspace"
 map = { yes = "yes", no = "no" }
 optional = true
 
 [[route]]
 name = "watch"
-description = "Watch a running process, TCP port, or file in the background and speak an announcement when it finishes or changes (e.g. 'tell me when cargo finishes', 'let me know when port 3000 is up', 'watch this download', 'what are you watching?', 'cancel my watchers')."
+description = "Watch a process, TCP port, or file in the background and announce when it finishes/changes ('tell me when cargo finishes', 'let me know when port 3000 is up', 'what are you watching?', 'cancel watchers')."
 action = "watch"
 [route.args.op]
-description = "start (default), list, or cancel"
 map = { start = "start", list = "list", cancel = "cancel" }
 optional = true
 [route.args.kind]
-description = "process (default), port, or file"
 map = { process = "process", port = "port", file = "file" }
 optional = true
 [route.args.target]
-description = "process name/PID, port number, file path, or watcher name/all to cancel"
+description = "process name/PID, port, file path, or watcher name/all to cancel"
 optional = true
 [route.args.when]
-description = "exit/start for process, up/down for port, exists/stable/gone for file"
+description = "process: exit/start; port: up/down; file: exists/stable/gone"
 map = { exit = "exit", start = "start", up = "up", down = "down", exists = "exists", stable = "stable", gone = "gone" }
 optional = true
 [route.args.label]
-description = "short friendly name for the spoken announcement"
+description = "short name for announcement"
 optional = true
 
 [[route]]
 name = "device"
-description = "Quick hardware, focus, and live desktop UI panel controls: switch audio output ('switch to headphones', 'switch audio to HDMI', 'list audio outputs'), mute/unmute mic ('mute my mic'), adjust display brightness ('dim the screen', 'brightness 50 percent'), toggle Do Not Disturb or dismiss notifications ('silence notifications', 'dismiss notifications'), control Bluetooth ('connect headphones', 'turn off bluetooth'), or open live desktop/Fogg settings UI panels ('open audio panel', 'show bluetooth panel', 'open wifi panel', 'open power panel', 'open Fogg settings', 'open audio settings', 'open learned preferences')."
+description = "Hardware, focus, and live desktop/Fogg UI panels: audio output ('switch to headphones/HDMI'), mic mute, brightness ('dim screen', 'brightness 50%'), DND/notifications, Bluetooth, or open UI panels ('open audio/bluetooth/wifi/power panel', 'open Fogg/audio/preferences settings')."
 action = "device"
 [route.args.control]
-description = "which hardware/focus control or UI panel to act on"
 map = { audio_output = "audio_output", mic = "mic", brightness = "brightness", dnd = "dnd", bluetooth = "bluetooth", network = "network", power = "power", settings = "settings" }
 [route.args.action]
-description = "toggle, on, off, up, down, set, switch, connect, disconnect, status, list, dismiss, or panel (open the live UI panel)"
+description = "panel opens the live UI panel"
 map = { toggle = "toggle", on = "on", off = "off", up = "up", down = "down", set = "set", switch = "switch", connect = "connect", disconnect = "disconnect", status = "status", list = "list", dismiss = "dismiss", panel = "panel" }
 optional = true
 [route.args.target]
-description = "device name (e.g. headphones, hdmi, speakers), brightness percentage (e.g. 50), or Fogg Settings page (e.g. audio, voice, model, wake, overlay, evolve/preferences)"
+description = "device name, brightness %, or Fogg Settings page (audio, voice, model, wake, overlay, evolve/preferences)"
 optional = true
 
 [[route]]
 name = "notes"
-description = "Save, recall, search, or delete personal quick notes and remembered facts (e.g. 'note down buy coffee', 'remember my staging IP is 10.0.0.42', 'what did I note about staging?', 'read my notes', 'delete my last note'). Not for Fogg behavioral preferences or Fogg memory."
+description = "Save, recall, search, or delete personal quick notes ('note down...', 'remember my staging IP is...', 'what did I note about...?'). Not for Fogg behavioral preferences."
 action = "notes"
 [route.args.op]
-description = "add (default), list, search, delete, or clear"
 map = { add = "add", list = "list", search = "search", delete = "delete", clear = "clear" }
 [route.args.text]
-description = "the note content to save"
+description = "note text to save"
 optional = true
 [route.args.query]
-description = "search keyword or note to recall/delete"
+description = "keyword or note to recall/delete"
 optional = true
 [route.args.tag]
-description = "optional short category tag"
+description = "short category tag"
 optional = true
 
 [[route]]
 name = "timer"
-description = "Set, check, or cancel spoken countdown timers (supports seconds, minutes, hours; announces aloud when done — e.g. 'set a 5 minute timer for pasta', 'timer 30 seconds', 'how much time is left?', 'cancel the pasta timer')."
+description = "Set, check, or cancel spoken countdown timers ('set a 5 minute timer for pasta', 'how much time is left?', 'cancel the pasta timer')."
 action = "timer"
 [route.args.op]
-description = "start (default), status, or cancel"
 map = { start = "start", status = "status", cancel = "cancel" }
 optional = true
 [route.args.duration]
-description = "countdown length like '30s', '5m', '1h 15m' (for start)"
+description = "length like '30s', '5m', '1h 15m'"
 optional = true
 [route.args.label]
-description = "optional timer name like 'pasta' or 'tea'"
+description = "timer name"
 optional = true
 
 [[route]]
 name = "model"
-description = "Check, list, or switch Fogg's active LLM provider or model live by voice (e.g. 'what model are you using?', 'which provider is active?', 'list available providers', 'switch to Gemini', 'use Sonnet', 'use Opus 5.5', 'switch to OpenAI GPT-4.1', 'use OpenRouter', 'switch to local model', 'switch to Neon')."
+description = "Check, list, or switch Fogg's active LLM provider/model by voice ('what model are you using?', 'list providers', 'use Sonnet/Opus/Gemini/GPT-4.1/local')."
 action = "model"
 [route.args.op]
-description = "status (active provider/model), list (available providers), or switch (change active provider/model)"
 map = { status = "status", list = "list", switch = "switch" }
 optional = true
 [route.args.provider]
-description = "provider name when switching (e.g. claude, anthropic, gemini, openai, openrouter, local)"
+description = "claude, anthropic, gemini, openai, openrouter, or local"
 optional = true
 [route.args.model]
-description = "model name or alias when switching (e.g. opus, sonnet, haiku, gemini-2.5-pro, gpt-4.1, neon, llama3.2)"
+description = "model name or alias (e.g. opus, sonnet, haiku, gemini-2.5-pro, gpt-4.1, neon, llama3.2)"
 optional = true
 
 [[route]]
 name = "harness"
-description = "General voice agent with full access to this computer (run shell commands, read/edit/write files, inspect system state/processes/logs, fix broken apps/games/configs, control windows/services, multi-step tasks). Use for any computer task not handled by a simpler shortcut route, or to follow up/confirm a prior harness step."
+description = "General computer agent with full shell/file/system/window/app tools for any task not handled by a simpler route, or to follow up/confirm a prior harness step."
 action = "harness"
 [route.args.task]
-description = "complete description of what to inspect, run, edit, fix, or do on this computer (never instruct it to reply 'Done' for visible tasks like opening a window, app, note, or file; it will stay silent unless there is an error, caveat, or important detail to report)"
+description = "complete task description (never ask it to say 'Done' for visible actions; it stays silent unless reporting an error, caveat, or non-obvious detail)"
 [route.args.new_session]
-description = "yes only if starting a totally unrelated fresh session"
+description = "yes only for an unrelated fresh session"
 map = { yes = "yes", no = "no" }
 optional = true
 
 [[route]]
 name = "task"
-description = "Inspect or control running background Fogg tasks, or change what happens when you interrupt a running task ('what are you working on?', 'any tasks running?', 'how is that going?', 'stop', 'cancel that', 'stop the build', 'cancel all tasks', 'keep tasks running in background', 'abort tasks when I interrupt', 'what happens when I interrupt a task?'). When amending/steering a running task, emit task(op='cancel') followed by harness(task=...) in the same reply."
+description = "Inspect or control running background Fogg tasks or interrupt mode ('what are you working on?', 'how is that going?', 'stop/cancel the build', 'keep tasks in background', 'abort on interrupt'). To amend a running task, emit task(op='cancel') then harness(task=...)."
 action = "task"
 [route.args.op]
-description = "list (check running tasks and progress), cancel (stop a running task or all tasks), or mode (check or set interrupt behavior: background vs abort)"
 map = { list = "list", status = "list", cancel = "cancel", stop = "cancel", abort = "cancel", mode = "mode" }
 optional = true
 [route.args.target]
-description = "for cancel: task ID, keyword from the task description, or 'all' (omit to cancel the active/latest task)"
+description = "for cancel: task ID, keyword, or 'all' (omit for latest)"
 optional = true
 [route.args.value]
 description = "for mode: background, abort, toggle, or status"
@@ -738,26 +724,24 @@ optional = true
 
 [[route]]
 name = "bug_report"
-description = "Open Fogg's Bug Report window, report a crash/timeout/bug to T3 Code or GitHub, copy the last bug report, or check/clear saved bug reports (e.g. 'report a bug', 'open bug report', 'report that bug to T3 Code', 'file a GitHub issue for that bug', 'copy the last bug report', 'what was the last bug?')."
+description = "Open Fogg's Bug Report UI, report a bug to T3 Code or GitHub, copy last bug report, or check/clear saved bugs."
 action = "bug_report"
 [route.args.op]
-description = "open (open Bug Report UI), t3 (send directly to T3 Code to fix), github (open pre-filled GitHub issue), copy (copy Markdown report), status (check last captured bug), or clear"
 map = { open = "open", t3 = "t3", github = "github", copy = "copy", status = "status", clear = "clear" }
 optional = true
 [route.args.notes]
-description = "optional description from the user of what went wrong"
+description = "what went wrong"
 optional = true
 
 [[route]]
 name = "setup_wizard"
-description = "Open or control Fogg's Setup window ('open setup wizard', 'open setup', 'run setup', 'start services', 'fix everything', 'check again', 'bind talk key', 'finish setup', 'close setup wizard')."
+description = "Open or control Fogg's Setup window ('open setup', 'fix everything', 'check again', 'bind talk key', 'close setup')."
 action = "setup_wizard"
 silent = true
 [route.args.command]
-description = "setup window command to execute"
 map = { open = "open", fix = "fix", recheck = "recheck", install_key = "install_key", finish = "close", close = "close" }
 [route.args.target]
-description = "optional target (unused)"
+description = "unused"
 optional = true
 
 [[route]]

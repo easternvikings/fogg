@@ -1,5 +1,7 @@
 # Fogg
 
+*by Eastern Vikings*
+
 A voice layer plugin for Omarchy / Hyprland (`suns.fogg`). Press your talk key or say **Fogg**, speak, and it responds with a spoken answer, launches apps, controls windows/hardware, inspects your screen or clipboard, looks up live web/weather info, runs background watchers or timers, inspects logs, or delegates multi-step tasks to a voice agent. While listening and speaking, a reactive Quickshell spark glows at the bottom of the screen with live subtitles and word-by-word captions, paired with a native Omarchy bar widget for live status and quick toggles.
 
 Fogg is its own voice layer: what you say is never typed into the focused window unless you ask it to type or draft text.
@@ -38,7 +40,20 @@ To also link `~/.local/bin/fogg`, add desktop launcher entries, and run first-ti
 fogg setup
 ```
 
-### Option 2: Standalone Checkout
+### Option 2: Immutable Arch Package (Recommended for Developers)
+
+Build and install Fogg as an immutable system package in `/usr/lib/fogg` (with `/usr/bin/fogg` on `PATH`, precompiled bytecode, desktop entries, and default user systemd units):
+
+```bash
+./bin/install
+fogg setup
+```
+
+`bin/install` runs syntax checks, `omarchy plugin validate`, and offline unit tests, builds `pkgbuild/PKGBUILD` via `makepkg`, installs it with `pacman -U`, syncs new config defaults, and restarts active `fogg-*.service` units.
+
+Running `./fogg` directly from a git checkout automatically enables a **dev sandbox** (isolated runtime, config, state, and `fogg-dev-*.service` units) so testing never touches production `/usr/lib/fogg`, `~/.config/fogg/`, or live `fogg-*.service` units.
+
+### Option 3: User / Standalone Checkout
 
 From a local checkout of this repository, run:
 
@@ -51,20 +66,20 @@ fogg setup
 
 ### Keybinding
 
-Fogg does not modify your Hyprland configuration automatically. Bind `fogg down` and `fogg up` to your preferred hold shortcut in `~/.config/hypr/bindings.lua` (or bind `fogg toggle` to a single-press key):
+Fogg does not modify your Hyprland configuration automatically. Bind **Right Alt** to Fogg (`fogg down`/`up`) and **Left Alt** to plain dictation (`fogg dictate down`/`up`) in `~/.config/hypr/bindings.lua` (using `fogg` on `PATH`, whether `/usr/bin/fogg` or `~/.local/bin/fogg`):
 
 ```lua
-local fogg = os.getenv("HOME") .. "/.local/bin/fogg"
+local fogg = "fogg"
 hl.unbind("ALT + Alt_R")
 o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key",
             fogg .. " down", "Fogg: Right Alt released", fogg .. " up", { ignore_mods = true })
-o.bind_hold("ALT + Alt_L", "Fogg: Left Alt talk key",
-            fogg .. " down", "Fogg: Left Alt released", fogg .. " up", { ignore_mods = true })
+o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
+            fogg .. " dictate down", "Fogg: Left Alt released", fogg .. " dictate up",
+            { ignore_mods = true, non_consuming = true })
 ```
 
-- **Hold, speak, release**: push-to-talk (also cuts in immediately to reply while Fogg is speaking or waiting for follow-up).
-- **Tap from idle**: hands-free latch — tap again to send (or cancel silently if nothing was said); click **Cancel** or double-tap to discard.
-- **Tap while thinking/speaking/waiting**: silence and dismiss (double-tap to mute/unmute spoken voice).
+- **Right Alt (Fogg voice router)**: hold for push-to-talk (or barge-in while speaking), tap from idle to latch, tap while active to dismiss, double-tap to mute/unmute spoken voice.
+- **Left Alt (plain STT dictation)**: hold or tap-to-latch to stream live captions on the distinct monochrome dictation spark and type the finalized transcript directly at the cursor (0 LLM calls, no raw dictated text logged).
 
 ### Recommended Companion: T3 Code
 
@@ -88,7 +103,7 @@ No root privileges are required to install, enable, or use Fogg. All background 
 
 ### Optional (Per Feature)
 
-- **`whisper-server`** (`whisper.cpp`): live streaming subtitles (`fogg-stt.service`) and hands-free wake word (`fogg-listen.service`)
+- **`whisper-server`** (`whisper.cpp`): local streaming STT for dictation (`Left Alt`), live subtitles (`fogg-stt.service`), and wake word (`fogg-listen.service`). With `subtitles.model = "auto"` (default), Fogg detects your GPU VRAM / CPU and picks the best installed model in `~/.local/share/fogg/models/` or `~/.local/share/voxtype/models/` (`ggml-large-v3-turbo.bin` on ≥6 GB GPUs, `ggml-large-v3-turbo-q5_0.bin` / `ggml-small.en.bin` on 2–6 GB GPUs, `ggml-base.en.bin` / `ggml-tiny.en.bin` on CPU-only machines) and tunes refresh cadence automatically.
 - **Kokoro-82M TTS** (`voice/server.py`, `fogg-voice.service`): local spoken replies (Fogg gracefully falls back to on-screen captions when disabled or unavailable)
 - **`grim`**: Hyprland window/screen capture for `vision`
 - **GTK4 + Libadwaita + `python-gobject`**: graphical `fogg setup` and `fogg settings` windows (`fogg setup --cli` and `fogg config` work without GTK)
@@ -138,33 +153,45 @@ User settings live in `~/.config/fogg/config.toml` and reload fresh on every pre
 ## CLI Reference
 
 ```bash
-fogg setup [--cli|--reset|--status]        # first-run setup wizard
+fogg down | up | toggle | cancel           # push-to-talk, tap-to-latch, or cancel turn
+fogg dictate down|up|toggle|cancel|output|status  # plain STT dictation at cursor
+fogg keys [status|active-press|double-tap|double-ms|tap-ms ...]
+fogg setup [--cli|--reset|--status|--first-run]  # first-run setup wizard
 fogg settings [--page NAME]                # GTK4/Adwaita settings window
 fogg check                                 # verify services, STT, TTS, and model
 fogg status [--json]                       # compact live status snapshot
 fogg wake on | off | status | heard        # hands-free wake word service
-fogg voice on | off | start | stop | restart | status | test
+fogg listen [-v] [-n]                      # run the wake-word listener directly
+fogg voice on | off | mute | unmute | toggle | start | stop | restart | status | test
+fogg mute [on|off|toggle|status] | unmute  # mute or unmute Fogg's spoken voice
 fogg subtitles on | off | start | stop | restart | status
-fogg tray start | stop | restart | status  # optional standalone StatusNotifier tray
+fogg overlay                               # run standalone Quickshell spark overlay
+fogg tray [run|start|stop|restart|status]  # optional standalone StatusNotifier tray
 fogg vocab list | add | remove | replace | unreplace | test
-fogg config path | get SECTION.KEY | set SECTION.KEY VALUE
-fogg model status | list | use PROVIDER [MODEL] | key set|clear|status | test
+fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset
+fogg model status | list | use PROVIDER [MODEL] | key status|set|clear | test
 fogg say [-n] TEXT...                      # dry-run or execute a phrase
 fogg do [-n] ROUTE [KEY=VAL ...]           # run a route directly
 fogg vision status | capture | ask ...
 fogg clipboard get | set | last | ask ...
 fogg copy [N | --list] [--print] [--quiet] # copy Fogg's last (or Nth) reply to clipboard
-fogg web [--weather [PLACE]] QUERY...
+fogg web [-n] [--weather [PLACE]] QUERY...
 fogg windows list | focus | move | close ...
 fogg device audio | mic | brightness | dnd | bluetooth ...
 fogg notes list | add | delete | clear
 fogg timer set | status | cancel
 fogg watch list | cancel | process | port | file ...
-fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--ask Q]
+fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T] [--ask Q]
 fogg harness status | reset | run | log
-fogg show [--heard|--done|--error] TEXT    # display on the spark
-fogg speak FILE.wav [TEXT]                 # play WAV through the spark
-fogg announce TEXT...                      # speak/show an async update when idle
+fogg task list | cancel [ID|NAME|all] | mode [background|abort|toggle|status]
+fogg audio music | aec | pause | resume | restore | status | verify [ARGS...]
+fogg evolve on | off | status | now | cancel | rules | forget | clear | thread | reset | log
+fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]
+fogg show [--heard|--done|--error] [--for SECONDS] TEXT...  # display on the spark
+fogg hide                                  # dismiss the spark
+fogg speak [-n] FILE.wav [TEXT...]         # play WAV through the spark
+fogg note [TEXT...] [--for SECONDS]        # set/clear short-lived conversational context
+fogg announce [--quiet] TEXT...            # speak/show an async update when idle
 fogg routes | log [N]                      # inspect routes or recent turns
 ```
 
@@ -175,18 +202,21 @@ manifest.json        Omarchy shell plugin manifest (id: suns.fogg)
 Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
 preview.png          Marketplace preview screenshot
-fogg                 Main CLI entry point (loads modular fogg_core/ slices)
-fogg_core/           Modular Python implementation (core, wake, voice, audio, skills, cli)
+fogg                 Main CLI entry point (bytecode-cached loader for fogg_core/ slices)
+fogg_core/           Modular Python implementation (core, wake, voice, audio, evolve_logs, skills, harness_cli)
 providers.py         Provider-agnostic ModelClient and per-provider LLM adapters
 config.toml          Default configuration and routes
 voice/server.py      Local streaming TTS HTTP server (Kokoro-82M)
 ui/                  GTK4/Libadwaita onboarding, settings, bug report, and standalone tray
 overlay/             Quickshell spark overlay (SparkOverlay.qml, shell.qml, spark.frag)
 pipewire/            Optional PipeWire WebRTC echo-cancellation drop-in
+bin/install          Verify, build Arch package, promote to /usr/lib/fogg, and restart units
+pkgbuild/PKGBUILD    Arch Linux package recipe installing immutable /usr/lib/fogg + /usr/bin/fogg
 install.sh           User installer for CLI symlink, desktop entries, and optional standalone services
 uninstall.sh         User uninstaller for services, CLI symlink, and desktop entries
 tests/               Offline unit tests (test_fogg.py) and model eval scripts
-LICENSE              MIT License
+LICENSE              MIT License (code and UI implementation)
+TRADEMARK.md         Brand, name, and icon usage policy
 ```
 
 ## Privacy
@@ -203,4 +233,5 @@ tests/eval [--provider P] [--model MODEL]  # live routing evaluation on tests/ph
 
 ## License
 
-[MIT](LICENSE) © Teodoras Grigaliūnas
+Code and UI implementation are licensed under the [MIT License](LICENSE) © Eastern Vikings OÜ.  
+The **Fogg** name, `suns.fogg` identifier, and brand assets (`assets/icons/`, `preview.png`, `docs/`) are reserved — see [TRADEMARK.md](TRADEMARK.md).

@@ -141,7 +141,7 @@ fi
 
 # Repoint any user systemd unit overrides away from old live worktree / dev checkout to /usr/lib/fogg
 UNITS_CHANGED=0
-for u in fogg-overlay.service fogg-tray.service fogg-listen.service fogg-voice.service; do
+for u in fogg-overlay.service fogg-tray.service fogg-listen.service fogg-voice.service fogg-stt.service; do
   ufile="$HOME/.config/systemd/user/$u"
   [[ -f "$ufile" ]] || continue
   if grep -qE "(\.local/share/fogg/live|$REPO_ROOT)" "$ufile"; then
@@ -169,7 +169,7 @@ if (( UNITS_CHANGED )); then
 fi
 
 if (( ! NO_RESTART )); then
-  for u in fogg-listen.service fogg-voice.service fogg-overlay.service fogg-tray.service; do
+  for u in fogg-stt.service fogg-listen.service fogg-voice.service fogg-overlay.service fogg-tray.service; do
     if systemctl --user is-active --quiet "$u" 2>/dev/null; then
       echo "==> Restarting $u"
       systemctl --user restart "$u"

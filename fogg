@@ -7,6 +7,9 @@
     fogg toggle         activate Fogg when idle, deactivate when active, or
                         double-tap to mute/unmute spoken voice
     fogg cancel         deactivate Fogg and drop any turn in flight
+    fogg dictate down|up|toggle|cancel|output [type|clipboard]|status
+                        plain speech-to-text dictation typed at the cursor
+                        (default: Left Alt)
     fogg keys [status|active-press|double-tap|double-ms|tap-ms ...]
                         inspect or configure activation key behavior
     fogg say WORDS...   act on text as if it had been spoken
@@ -58,12 +61,12 @@
     fogg wake heard     what it made of the last sounds, when it will not wake
     fogg listen [-v]    what `fogg wake on` runs: wait for the wake word
                         -v  print what is heard   -n  and act on nothing
-    fogg voice on|off|mute|unmute|toggle|start|stop|restart|status|test
+    fogg voice on|off|mute|unmute|toggle|install|start|stop|restart|status|test
                         speak Fogg's own answers aloud through the spark, or manage
                         the local TTS voice server (Kokoro-82M)
     fogg mute [on|off|toggle|status]
                         mute or unmute Fogg's spoken voice output
-    fogg subtitles on|off|start|stop|restart|status
+    fogg subtitles on|off|install|start|stop|restart|status
                         stream live subtitles above the spark while you speak
     fogg evolve on|off|status|now|cancel|rules|forget|clear|thread|reset|log
                         dev-only self-improvement mode backed by T3 Code & learned rules
@@ -99,7 +102,10 @@ Claude Code CLI, Anthropic API, Google Gemini, OpenAI, OpenRouter, or any local
 OpenAI-compatible server in `fogg settings --page model` or ~/.config/fogg/config.toml.
 """
 
+import importlib.util as _fogg_importlib_util
+import marshal as _fogg_marshal
 import os as _fogg_os
+import struct as _fogg_struct
 import sys as _fogg_sys
 
 _FOGG_PARTS = (
@@ -109,16 +115,65 @@ _FOGG_PARTS = (
     "audio.py",
     "evolve_logs.py",
     "skills.py",
+    "dictation.py",
     "harness_cli.py",
 )
+
+
+def _fogg_load_part(_path):
+    _st = _fogg_os.stat(_path)
+    _ts_bytes = _fogg_struct.pack("<II", int(_st.st_mtime) & 0xFFFFFFFF, _st.st_size & 0xFFFFFFFF)
+    _pyc_path = _fogg_importlib_util.cache_from_source(_path)
+    _src_bytes = None
+    try:
+        with open(_pyc_path, "rb") as _pf:
+            _raw = _pf.read()
+        if len(_raw) > 16 and _raw[:4] == _fogg_importlib_util.MAGIC_NUMBER:
+            _flags = _fogg_struct.unpack("<I", _raw[4:8])[0]
+            _valid = False
+            if _flags == 0:
+                _valid = _raw[8:16] == _ts_bytes
+            elif _flags in (1, 3):
+                if _flags == 1:
+                    _valid = True
+                else:
+                    with open(_path, "rb") as _sf:
+                        _src_bytes = _sf.read()
+                    _valid = _fogg_importlib_util.source_hash(_src_bytes) == _raw[8:16]
+            if _valid:
+                _code = _fogg_marshal.loads(_raw[16:])
+                if isinstance(_code, type(_fogg_load_part.__code__)):
+                    return _code
+    except (OSError, ValueError, EOFError, TypeError):
+        pass
+    if _src_bytes is None:
+        with open(_path, "rb") as _sf:
+            _src_bytes = _sf.read()
+    _code = compile(_src_bytes, _path, "exec")
+    if not _fogg_sys.dont_write_bytecode:
+        _tmp_path = None
+        try:
+            _fogg_os.makedirs(_fogg_os.path.dirname(_pyc_path), exist_ok=True)
+            _tmp_path = f"{_pyc_path}.{_fogg_os.getpid()}.{id(_code)}.tmp"
+            with open(_tmp_path, "wb") as _tf:
+                _tf.write(_fogg_importlib_util.MAGIC_NUMBER + b"\x00\x00\x00\x00" + _ts_bytes)
+                _tf.write(_fogg_marshal.dumps(_code))
+            _fogg_os.replace(_tmp_path, _pyc_path)
+            _tmp_path = None
+        except OSError:
+            if _tmp_path:
+                try:
+                    _fogg_os.unlink(_tmp_path)
+                except OSError:
+                    pass
+    return _code
+
 
 _FOGG_CORE_DIR = _fogg_os.path.join(_fogg_os.path.dirname(_fogg_os.path.realpath(__file__)), "fogg_core")
 for _part_name in _FOGG_PARTS:
     _part_path = _fogg_os.path.join(_FOGG_CORE_DIR, _part_name)
-    with open(_part_path, "r", encoding="utf-8") as _part_file:
-        _part_code = compile(_part_file.read(), _part_path, "exec")
-    exec(_part_code, globals())
-del _part_name, _part_path, _part_file, _part_code
+    exec(_fogg_load_part(_part_path), globals())
+del _part_name, _part_path, _fogg_load_part, _fogg_importlib_util, _fogg_marshal, _fogg_struct
 
 
 if __name__ == "__main__":

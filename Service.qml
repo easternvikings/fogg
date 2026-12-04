@@ -13,8 +13,23 @@ Item {
   property var manifest: null
   property string omarchyPath: ""
 
-  readonly property string sourceDir: manifest && manifest.__sourceDir ? String(manifest.__sourceDir) : ""
+  readonly property string resolvedDir: {
+    var u = String(Qt.resolvedUrl("fogg") || "")
+    if (u.indexOf("file://") === 0) {
+      var p = u.slice(7)
+      try { p = decodeURIComponent(p) } catch (e) {}
+      var slash = p.lastIndexOf("/")
+      if (slash > 0) return p.slice(0, slash)
+    }
+    return ""
+  }
+  readonly property string sourceDir: manifest && manifest.__sourceDir ? String(manifest.__sourceDir) : resolvedDir
   readonly property string foggBin: sourceDir !== "" ? (sourceDir + "/fogg") : "fogg"
+
+  onFoggBinChanged: {
+    if (!root.statusLoaded && root.foggBin !== "")
+      Qt.callLater(root.refreshStatus)
+  }
 
   readonly property alias phase: sparkOverlay.phase
   readonly property alias caption: sparkOverlay.caption
@@ -48,13 +63,16 @@ Item {
   property var providers: []
   property var activationKeys: []
   property string activationKey: ""
+  property var dictationKeys: []
+  property string dictationKey: ""
+  property bool dictationEnabled: true
+  property string dictationOutput: "type"
   property string activePress: "deactivate"
   property string doubleTapAction: "mute_voice"
   property int tapMs: 250
   property int doubleMs: 400
   property var runningTasks: []
   property int runningTaskCount: 0
-  property string harnessOnInterrupt: "background"
 
   function refreshStatus() {
     if (statusProcess.running) return
@@ -75,10 +93,6 @@ Item {
 
   function toggleListen() {
     Quickshell.execDetached([root.foggBin, "toggle"])
-  }
-
-  function cancelListen() {
-    Quickshell.execDetached([root.foggBin, "cancel"])
   }
 
   function cancelTask(taskId) {
@@ -164,10 +178,6 @@ Item {
 
   function testVoice() {
     Quickshell.execDetached([root.foggBin, "voice", "test"])
-  }
-
-  function copyLastReply() {
-    Quickshell.execDetached([root.foggBin, "copy"])
   }
 
   function copyReply(oneBasedIndex) {
@@ -293,6 +303,16 @@ Item {
         }
         root.activationKeys = boundedKeys
         root.activationKey = boundedKeys.length > 0 ? boundedKeys[0] : String(data.activation_key || "").slice(0, 48)
+        const rawDictKeys = Array.isArray(data.dictation_keys) ? data.dictation_keys : []
+        const boundedDictKeys = []
+        for (var di = 0; di < rawDictKeys.length && boundedDictKeys.length < 6; di++) {
+          const ditem = String(rawDictKeys[di] || "").trim().slice(0, 48)
+          if (ditem.length > 0) boundedDictKeys.push(ditem)
+        }
+        root.dictationKeys = boundedDictKeys
+        root.dictationKey = boundedDictKeys.length > 0 ? boundedDictKeys[0] : String(data.dictation_key || "").slice(0, 48)
+        root.dictationEnabled = data.dictation_enabled !== undefined ? Boolean(data.dictation_enabled) : true
+        root.dictationOutput = String(data.dictation_output || "type").slice(0, 16)
         root.activePress = String(data.active_press || "deactivate")
         root.doubleTapAction = String(data.double_tap_action || "mute_voice")
         const parsedTapMs = parseInt(String(data.tap_ms), 10)
@@ -316,7 +336,6 @@ Item {
         }
         root.runningTasks = boundedTasks
         root.runningTaskCount = boundedTasks.length
-        root.harnessOnInterrupt = String(data.harness_on_interrupt || "background")
         root.statusLoaded = true
       } catch (e) {
         console.warn("suns.fogg: failed to parse status json:", e)
@@ -346,5 +365,5 @@ Item {
     onTriggered: root.refreshStatus()
   }
 
-  Component.onCompleted: root.refreshStatus()
+  Component.onCompleted: Qt.callLater(root.refreshStatus)
 }

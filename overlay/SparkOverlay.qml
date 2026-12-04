@@ -19,7 +19,7 @@
 //       streams reply words live above the spark while thinking/before TTS starts
 //   {"state": "thinking", "text": "what was heard"}
 //   {"state": "thinking", "text": "Checking disk space", "kind": "command", "heard": "check disk"}
-//       with "kind": "command", cascades the command's characters in Matrix-green rain around the orb
+//       with "kind": "command", shows the running command in place of the transcript and cascades Matrix-green rain around the orb
 //   {"state": "done", "text": "Searching · weather", "hold": 1300}
 //   {"state": "done", "text": "42 kilometres.", "kind": "answer", "hold": 4000}
 //       with "quiet": true, without the burst of light: nothing was done
@@ -38,8 +38,18 @@
 // Any of them but "thinking" may carry "heard": what the user said, kept small
 // above the text, so that an odd answer is seen to come from a word misheard.
 //
+// Plain dictation (words typed at the cursor, no model) says so with
+// "mode": "dictate" on every message that starts or moves its turn:
+//
+//   {"state": "listening", "mode": "dictate"}
+//   {"state": "partial", "mode": "dictate", "text": "words so far"}
+//   {"state": "done", "mode": "dictate", "text": "words so far", "hold": 750}
+//
+// The spark is then fogg's own with the colour taken out of it, so the two keys
+// are told apart at a glance. A message without the mode is fogg's.
+//
 // With the talk key the voice level comes straight from voxtype's recorder
-// (voxtype-audio-bridge); after the wake word, fogg's listener sends it.
+// (voxtype-audio-bridge); after the wake word, and in dictation, fogg sends it.
 
 import QtQuick
 import Quickshell
@@ -66,9 +76,16 @@ Item {
     property string kind: ""        // heard | command | action | answer | error
     property bool quietNotice: false // true for quiet status notices (e.g. Cancelled, Heard nothing)
     property string said: ""        // what the user said, kept above the caption
+    // Whose turn it is: "fogg", or "dictate" for words typed straight at the cursor.
+    // It outlives the turn until the spark is off the screen, so a dictation never
+    // goes out in fogg's colours.
+    property string mode: "fogg"
+    readonly property bool isDictate: mode === "dictate"
+    readonly property color ice: "#d6e8ff"   // dictation's one colour, as in spark.frag
     readonly property bool isCommand: caption.length > 0 && (phase !== "idle" || fadingOut)
-                                      && phase !== "error" && !quietNotice
+                                      && phase !== "error" && !quietNotice && !isDictate
                                       && (kind === "command" || kind === "action")
+    readonly property bool runningCommand: isCommand && kind === "command"
     readonly property bool matrixActive: isCommand && (phase === "thinking" || phase === "done")
     readonly property string commandDisplayText: formatCommand(caption)
     property string matrixCommand: ""
@@ -84,6 +101,7 @@ Item {
     property bool followup: false   // follow-up listening window active (no wake word needed)
     property bool confirm: false    // awaiting spoken "yes" confirmation for a risky action
     property bool latched: false    // tap-latched hands-free recording active
+    property bool nativeLevels: false // true when fogg streams mic RMS directly (no voxtype bridge needed)
     property real followupTotalMs: 0
     property real followupRemainingMs: 0
     property double followupEndAt: 0
@@ -113,7 +131,6 @@ Item {
     }
 
     property bool copiedFeedback: false
-    property bool peekCopiedFeedback: false
     property string bugId: ""       // non-empty when a recent bug/timeout report can be opened in 1 click
     property bool voiceMuted: false // true when Fogg's spoken voice is muted
     property bool voiceStateKnown: false
@@ -191,23 +208,6 @@ Item {
         }
     }
 
-    function copyCommandPeek() {
-        const text = root.matrixCommand;
-        if (typeof text !== "string" || text.length === 0)
-            return;
-        Quickshell.execDetached([
-            "sh", "-c", 'printf "%s" "$1" | wl-copy >/dev/null 2>&1', "fogg-copy", text
-        ]);
-        peekCopiedFeedback = true;
-        peekCopiedTimer.restart();
-        peekCopyPulseAnim.restart();
-        peekCopyFlashAnim.restart();
-        if (hideTimer.running) {
-            hideTimer.interval = Math.max(hideTimer.interval, 1500);
-            hideTimer.restart();
-        }
-    }
-
     function openBugReport() {
         const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
         if (bugId.length > 0)
@@ -216,14 +216,22 @@ Item {
             Quickshell.execDetached([bin, "bug", "open"]);
     }
 
+    // The hands-free pill's two buttons go to whichever of the two is recording.
     function submitLatched() {
         const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
-        Quickshell.execDetached([bin, "toggle"]);
+        Quickshell.execDetached(isDictate ? [bin, "dictate", "toggle"] : [bin, "toggle"]);
     }
 
     function cancelLatched() {
         const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
-        Quickshell.execDetached([bin, "cancel"]);
+        Quickshell.execDetached(isDictate ? [bin, "dictate", "cancel"] : [bin, "cancel"]);
+    }
+
+    // Take the mode from a message. One that starts or moves a turn (`turn`)
+    // sets the mode; one that only adds to it (partial, latched) leaves it.
+    function adopt(m, turn) {
+        if (turn)
+            mode = m.mode === "dictate" ? "dictate" : "fogg";
     }
 
     onCaptionChanged: {
@@ -248,21 +256,14 @@ Item {
         followupEndAt = 0;
         confirm = false;
         latched = false;
+        nativeLevels = false;
         bugId = "";
         copiedFeedback = false;
-        peekCopiedFeedback = false;
         copiedTimer.stop();
-        peekCopiedTimer.stop();
-        peekHideTimer.stop();
-        win.peekLatched = false;
         copyPulseAnim.stop();
         copyFlashAnim.stop();
-        peekCopyPulseAnim.stop();
-        peekCopyFlashAnim.stop();
         bubble.scale = 1.0;
         copyFlash.opacity = 0;
-        commandPeek.scale = 1.0;
-        peekCopyFlash.opacity = 0;
         fadeOut = 0;
         fadingOut = true;
         phase = "idle";
@@ -298,17 +299,21 @@ Item {
                 quietNotice = false;
                 caption = m.text;
                 kind = m.text ? "heard" : "";
+                adopt(m, false);
             }
             return close;
         }
         if (m.state === "latched") {
-            if (phase === "listening")
+            if (phase === "listening") {
                 latched = Boolean(m.latched);
+                adopt(m, false);
+            }
             return close;
         }
         if (m.state === "streaming") {
             if (typeof m.text === "string" && m.text.length > 0 && phase !== "speaking") {
                 const wasIdleStream = phase === "idle";
+                adopt(m, true);
                 hideTimer.stop();
                 clearTimer.stop();
                 fadingOut = false;
@@ -375,6 +380,7 @@ Item {
         followup = false;
         confirm = Boolean(m.confirm);
         latched = false;
+        nativeLevels = false;
         quietNotice = Boolean(m.quiet);
         bugId = (m.state !== "idle" && typeof m.bug_id === "string") ? m.bug_id : "";
         followupPaused = false;
@@ -382,8 +388,10 @@ Item {
         followupRemainingMs = 0;
         followupEndAt = 0;
         if (m.state !== "idle") {
-            const thinkingHeard = m.state === "thinking" && (!m.kind || m.kind === "heard");
-            said = !thinkingHeard && typeof m.heard === "string" && m.heard !== (m.text || "") ? m.heard : "";
+            // Before the phase changes, so a spark that is only now appearing
+            // comes up in its own look. Going idle keeps the mode for the fade.
+            adopt(m, true);
+            said = m.state !== "thinking" && typeof m.heard === "string" && m.heard !== (m.text || "") ? m.heard : "";
         }
         spoken = m.state === "speaking" && typeof m.said === "number" ? m.said : -1;
         switch (m.state) {
@@ -392,6 +400,7 @@ Item {
             caption = m.text || "";
             kind = m.text ? (m.kind || "answer") : "";
             latched = Boolean(m.latched);
+            nativeLevels = Boolean(m.native_levels || m.followup);
             if (m.followup && m.followup_ms > 0) {
                 followup = true;
                 followupPaused = false;
@@ -463,17 +472,11 @@ Item {
         }
         if (phase === "idle" || caption !== prevCaption) {
             copiedFeedback = false;
-            peekCopiedFeedback = false;
             copiedTimer.stop();
-            peekCopiedTimer.stop();
             copyPulseAnim.stop();
             copyFlashAnim.stop();
-            peekCopyPulseAnim.stop();
-            peekCopyFlashAnim.stop();
             bubble.scale = 1.0;
             copyFlash.opacity = 0;
-            commandPeek.scale = 1.0;
-            peekCopyFlash.opacity = 0;
         }
         return close;
     }
@@ -571,21 +574,10 @@ Item {
         onTriggered: root.copiedFeedback = false
     }
 
-    Timer {
-        id: peekCopiedTimer
-        interval: 650
-        onTriggered: root.peekCopiedFeedback = false
-    }
-
-    Timer {
-        id: peekHideTimer
-        interval: 120
-        onTriggered: win.peekLatched = false
-    }
-
     Process {
         command: ["voxtype-audio-bridge"]
-        running: root.phase === "listening"
+        // Native streaming / dictation records with fogg's own recorder, which sends its level here.
+        running: root.phase === "listening" && !root.isDictate && !root.nativeLevels
         stdout: SplitParser {
             onRead: line => {
                 try {
@@ -600,19 +592,7 @@ Item {
 
         readonly property real textWidth: 620
         readonly property real orbCenterY: height - root.bottomGap - root.orbSize * 0.5
-        property bool peekLatched: false
-        readonly property bool rawPeekHover: orbHit.hovered || commandPeek.hovered
-        readonly property bool orbPeeking: orbHit.interactive && (rawPeekHover || peekLatched)
-        readonly property bool holdingOpen: bubble.holdOpen || orbPeeking
-
-        onRawPeekHoverChanged: {
-            if (rawPeekHover) {
-                peekHideTimer.stop();
-                peekLatched = true;
-            } else if (peekLatched) {
-                peekHideTimer.restart();
-            }
-        }
+        readonly property bool holdingOpen: bubble.holdOpen
 
         onHoldingOpenChanged: {
             if (!holdingOpen) {
@@ -635,10 +615,9 @@ Item {
             spark.dusk = 0;
             spark.countdownFade = 0;
             matrixRain.mix = 0;
-            peekHideTimer.stop();
-            peekLatched = false;
             root.fadingOut = false;
             root.fadeOut = 0;
+            root.mode = "fogg";
         }
         screen: {
             const m = Hyprland.focusedMonitor;
@@ -656,12 +635,9 @@ Item {
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "fogg"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        // The transcription bubble accepts pointer input; the orb only captures hover/click
-        // while a command is active (ambient by default, hover-to-peek).
+        // The transcription/command bubble and hands-free pill accept pointer input; the orb stays click-through.
         mask: Region {
             item: bubble.interactive ? bubble : null
-            Region { item: orbHit.interactive ? orbHit : null }
-            Region { item: commandPeek.interactive ? commandPeek : null }
             Region { item: latchBar.interactive ? latchBar : null }
         }
 
@@ -863,6 +839,7 @@ Item {
             property real wane: 0    // driven each frame above
             property real dusk: 0
             property real ask: root.confirm ? 1 : 0
+            property real dictate: root.isDictate ? 1 : 0
             property color c1: root.palette[0]
             property color c2: root.palette[1]
             property color c3: root.palette[2]
@@ -880,6 +857,12 @@ Item {
             Behavior on ask {
                 NumberAnimation { duration: 320; easing.type: Easing.InOutQuad }
             }
+            // A spark that is just appearing is in its mode from the first frame;
+            // one already on screen turns into the other, briefly.
+            Behavior on dictate {
+                enabled: root.presence > 0.5
+                NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+            }
             NumberAnimation {
                 id: flashAnim
                 target: spark
@@ -893,159 +876,15 @@ Item {
             fragmentShader: Qt.resolvedUrl("spark.frag.qsb")
         }
 
-        // Hover-to-peek hitbox over the orb, active only while a command is running.
-        Item {
-            id: orbHit
-
-            readonly property bool interactive: root.matrixActive && root.matrixCommand.length > 0 && win.visible
-            readonly property bool hovered: interactive && (orbHover.hovered || orbMouse.containsMouse)
-
-            onInteractiveChanged: {
-                if (!interactive) {
-                    peekHideTimer.stop();
-                    win.peekLatched = false;
-                }
-            }
-
-            width: root.orbSize
-            height: root.orbSize
-            x: Math.round((parent.width - width) / 2)
-            y: Math.round(win.orbCenterY - height / 2)
-            visible: interactive
-
-            HoverHandler {
-                id: orbHover
-                enabled: orbHit.interactive
-                cursorShape: Qt.PointingHandCursor
-            }
-
-            MouseArea {
-                id: orbMouse
-
-                anchors.fill: parent
-                enabled: orbHit.interactive
-                hoverEnabled: true
-                acceptedButtons: Qt.LeftButton
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.copyCommandPeek()
-            }
-        }
-
-        // Hover-only readout of the active command, revealed beneath the orb on hover.
-        Rectangle {
-            id: commandPeek
-
-            readonly property bool wanted: win.orbPeeking && root.matrixCommand.length > 0
-            readonly property bool hovered: interactive && (peekHover.hovered || peekMouse.containsMouse)
-            readonly property bool interactive: wanted && visible
-
-            x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
-            width: peekRow.width + 22
-            height: peekRow.height + 10
-            radius: 7
-            color: commandPeek.hovered
-                   ? Qt.rgba(0.022, 0.056, 0.038, 0.94)
-                   : Qt.rgba(0.015, 0.042, 0.030, 0.90)
-            border.width: 1
-            border.color: root.peekCopiedFeedback ? Qt.rgba(0.32, 1.0, 0.58, 0.85)
-                        : commandPeek.hovered ? Qt.rgba(0.26, 0.92, 0.50, 0.46)
-                        : Qt.rgba(0.24, 0.90, 0.48, 0.28)
-            opacity: wanted ? (root.presence * root.fadeAlpha) : 0
-            visible: opacity > 0.004
-            z: 6
-
-            Behavior on opacity {
-                enabled: !root.fadingOut
-                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
-            }
-            Behavior on color {
-                ColorAnimation { duration: 120 }
-            }
-            Behavior on border.color {
-                ColorAnimation { duration: 150 }
-            }
-
-            SequentialAnimation {
-                id: peekCopyPulseAnim
-                NumberAnimation { target: commandPeek; property: "scale"; to: 0.97; duration: 65; easing.type: Easing.OutQuad }
-                NumberAnimation { target: commandPeek; property: "scale"; to: 1.018; duration: 110; easing.type: Easing.OutBack }
-                NumberAnimation { target: commandPeek; property: "scale"; to: 1.0; duration: 150; easing.type: Easing.OutCubic }
-            }
-
-            HoverHandler {
-                id: peekHover
-                enabled: commandPeek.interactive
-                cursorShape: Qt.PointingHandCursor
-            }
-
-            MouseArea {
-                id: peekMouse
-
-                anchors.fill: parent
-                enabled: commandPeek.interactive
-                hoverEnabled: true
-                acceptedButtons: Qt.LeftButton
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.copyCommandPeek()
-            }
-
-            Row {
-                id: peekRow
-
-                anchors.centerIn: parent
-                spacing: 7
-
-                Text {
-                    text: "›"
-                    color: Qt.rgba(0.27, 0.91, 0.51, 0.72)
-                    font.family: "monospace"
-                    font.pixelSize: 13
-                    height: Math.round(peekText.font.pixelSize * peekText.lineHeight)
-                    verticalAlignment: Text.AlignVCenter
-                }
-
-                Text {
-                    id: peekText
-
-                    width: Math.min(Math.ceil(implicitWidth), win.textWidth - 48)
-                    text: root.matrixCommand
-                    color: "#c8ffd8"
-                    font.family: "monospace"
-                    font.pixelSize: 12
-                    font.letterSpacing: 0.15
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 2
-                    elide: Text.ElideRight
-                    lineHeight: 1.3
-                }
-            }
-
-            Rectangle {
-                id: peekCopyFlash
-
-                anchors.fill: parent
-                radius: commandPeek.radius
-                color: "#44ff88"
-                opacity: 0
-                z: 10
-
-                SequentialAnimation {
-                    id: peekCopyFlashAnim
-                    NumberAnimation { target: peekCopyFlash; property: "opacity"; from: 0; to: 0.24; duration: 75; easing.type: Easing.OutQuad }
-                    NumberAnimation { target: peekCopyFlash; property: "opacity"; to: 0; duration: 360; easing.type: Easing.OutCubic }
-                }
-            }
-        }
-
         // Compact hands-free pill beneath the orb when tap-latched: click to send or cancel.
         Rectangle {
             id: latchBar
 
             readonly property bool hasSpoken: root.kind === "heard" && root.caption.length > 0
             readonly property bool wanted: root.phase === "listening" && root.latched && !root.followup
-                                           && !win.orbPeeking && win.visible
+                                           && win.visible
             readonly property bool interactive: wanted && visible
+            readonly property color accent: root.isDictate ? root.ice : spark.c1
 
             x: Math.round((parent.width - width) / 2)
             y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
@@ -1056,7 +895,7 @@ Item {
             border.width: 1
             border.color: cancelLatchMouse.containsMouse ? Qt.rgba(1, 0.55, 0.45, 0.48)
                         : (latchBar.hasSpoken || sendLatchMouse.containsMouse)
-                          ? Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.48)
+                          ? Qt.rgba(accent.r, accent.g, accent.b, 0.48)
                         : Qt.rgba(1, 1, 1, 0.20)
             opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
             visible: opacity > 0.004
@@ -1084,7 +923,9 @@ Item {
                     Text {
                         id: sendLatchLbl
                         anchors.centerIn: parent
-                        text: latchBar.hasSpoken ? "Tap to send" : "Listening · Tap to send"
+                        text: root.isDictate
+                              ? (latchBar.hasSpoken ? "Tap to type" : "Dictating · Tap to type")
+                              : (latchBar.hasSpoken ? "Tap to send" : "Listening · Tap to send")
                         color: sendLatchMouse.containsMouse ? "#ffffff"
                              : latchBar.hasSpoken ? "#e6f6ff"
                              : Qt.rgba(1, 1, 1, 0.78)
@@ -1156,7 +997,8 @@ Item {
                                               && (root.caption === "Voice muted"
                                                   || root.caption === "Fogg muted"
                                                   || root.caption === "Voice off")
-            readonly property bool wanted: root.voiceMuted && !muteToast && !win.orbPeeking
+            // Dictation never speaks, so there is no voice to call muted.
+            readonly property bool wanted: root.voiceMuted && !muteToast && !root.isDictate
                                            && !latchBar.wanted && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
@@ -1200,23 +1042,86 @@ Item {
             }
         }
 
+        // Dictation's mark beneath the orb: a blinking caret and label. It stays
+        // through the fade, as the mode does, and gives its place to the hands-free pill.
+        Rectangle {
+            id: dictatePill
+
+            readonly property bool wanted: root.isDictate && !latchBar.wanted && win.visible
+
+            x: Math.round((parent.width - width) / 2)
+            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
+            width: dictateRow.width + 20
+            height: dictateRow.height + 8
+            radius: Math.min(height / 2, 12)
+            color: Qt.rgba(0.045, 0.050, 0.066, 0.86)
+            border.width: 1
+            border.color: Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.30)
+            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
+            visible: opacity > 0.004
+            z: 6
+
+            Behavior on opacity {
+                enabled: !root.fadingOut
+                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+            }
+
+            Row {
+                id: dictateRow
+
+                anchors.centerIn: parent
+                spacing: 7
+
+                // A caret, blinking while it waits for words.
+                Rectangle {
+                    width: 2
+                    height: 11
+                    radius: 1
+                    color: "#ffffff"
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    SequentialAnimation on opacity {
+                        running: dictatePill.visible && root.phase === "listening"
+                        loops: Animation.Infinite
+                        alwaysRunToEnd: true
+                        NumberAnimation { to: 0.25; duration: 520; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1; duration: 520; easing.type: Easing.InOutSine }
+                    }
+                }
+
+                Text {
+                    text: "Dictate"
+                    color: root.ice
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    font.bold: true
+                    font.letterSpacing: 0.6
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+        }
+
         Rectangle {
             id: bubble
 
+            // Dictated words on their way to the cursor: upright and bright, with a
+            // caret after them, where fogg's own hearing is dim and slanted.
+            readonly property bool writing: root.isDictate && root.kind === "heard"
+            readonly property string displayCaption: root.isCommand ? root.commandDisplayText : root.caption
             readonly property bool hasSpeech: root.isCommand
-                                              ? root.said.length > 0
+                                              ? root.commandDisplayText.length > 0
                                               : (root.caption.length > 0 || root.said.length > 0)
             readonly property bool wanted: hasSpeech && root.phase !== "idle"
             readonly property bool fadeShowing: root.fadingOut
                                                 && hasSpeech
                                                 && root.fadeAlpha > 0.004
-            // The reply on screen (answer, heard words, error) is what a click copies;
+            // The reply, command, heard words, or error on screen is what a click copies;
             // otherwise fall back to the user's words shown above it.
-            readonly property bool captionCopyable: root.caption.length > 0
-                && (root.kind === "answer" || root.kind === "heard" || root.phase === "error")
-            readonly property string copyTarget: captionCopyable ? root.caption : root.said
+            readonly property bool captionCopyable: displayCaption.length > 0
+                && (root.kind === "answer" || root.kind === "heard" || root.isCommand || root.phase === "error")
+            readonly property string copyTarget: captionCopyable ? displayCaption : root.said
             readonly property bool canCopy: root.phase !== "idle" && copyTarget.length > 0
-            readonly property bool canCopySaid: root.said.length > 0 && root.phase !== "idle"
+            readonly property bool canCopySaid: root.said.length > 0 && !root.isCommand && root.phase !== "idle"
             readonly property bool canReportBug: root.bugId.length > 0 && root.phase !== "idle"
             readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug) && visible
             readonly property bool holdOpen: interactive
@@ -1230,20 +1135,24 @@ Item {
                             saidLine.visible ? saidLine.width : 0) + 36
             height: lines.height + 20
             radius: Math.min(height / 2, 20)
-            color: bubble.canCopy && bubble.holdOpen
-                   ? Qt.rgba(0.052, 0.058, 0.095, 0.90)
-                   : Qt.rgba(0.035, 0.038, 0.065, 0.86)
+            color: root.runningCommand
+                   ? (bubble.holdOpen ? Qt.rgba(0.022, 0.056, 0.038, 0.94) : Qt.rgba(0.015, 0.042, 0.030, 0.90))
+                   : (bubble.canCopy && bubble.holdOpen
+                      ? Qt.rgba(0.052, 0.058, 0.095, 0.90)
+                      : Qt.rgba(0.035, 0.038, 0.065, 0.86))
             border.width: 1
-            border.color: root.copiedFeedback ? Qt.rgba(0.18, 0.84, 1.0, 0.78)
+            border.color: root.copiedFeedback ? (root.runningCommand ? Qt.rgba(0.32, 1.0, 0.58, 0.85) : Qt.rgba(0.18, 0.84, 1.0, 0.78))
                         : root.phase === "error" ? Qt.rgba(1, 0.45, 0.4, 0.45)
                         : root.confirm ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.55)
+                        : root.runningCommand ? (bubble.holdOpen ? Qt.rgba(0.26, 0.92, 0.50, 0.50) : Qt.rgba(0.24, 0.90, 0.48, 0.34))
+                        : root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
                         : bubble.holdOpen ? Qt.rgba(1, 1, 1, 0.24)
                         : root.followupEnding ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.30)
                         : Qt.rgba(1, 1, 1, 0.12)
             opacity: wanted ? 1 : (fadeShowing ? root.fadeAlpha : 0)
             visible: opacity > 0.004
             Behavior on opacity {
-                enabled: !root.fadingOut && (!root.isCommand || bubble.hasSpeech)
+                enabled: !root.fadingOut
                 NumberAnimation { duration: 100 }
             }
             Behavior on color {
@@ -1288,25 +1197,23 @@ Item {
                 anchors.centerIn: parent
                 spacing: 7
 
-                // What the user said, kept above what came of it.
+                // What the user said, kept above what came of it (replaced by commands while running).
                 Text {
                     id: saidLine
 
                     anchors.horizontalCenter: parent.horizontalCenter
-                    visible: root.said.length > 0
+                    visible: root.said.length > 0 && !root.isCommand
                     width: Math.min(implicitWidth, win.textWidth)
                     text: root.said
-                    color: root.isCommand
-                           ? (saidMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.82) : Qt.rgba(1, 1, 1, 0.6))
-                           : (saidMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.78) : Qt.rgba(1, 1, 1, 0.5))
+                    color: saidMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.78) : Qt.rgba(1, 1, 1, 0.5)
                     font.family: "monospace"
-                    font.pixelSize: root.isCommand ? 14 : 12
+                    font.pixelSize: 12
                     font.italic: true
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
-                    maximumLineCount: root.isCommand ? 3 : 2
+                    maximumLineCount: 2
                     elide: Text.ElideRight
-                    lineHeight: root.isCommand ? 1.25 : 1.2
+                    lineHeight: 1.2
 
                     Behavior on color {
                         ColorAnimation { duration: 120 }
@@ -1328,13 +1235,26 @@ Item {
                     id: captionRow
 
                     anchors.horizontalCenter: parent.horizontalCenter
-                    spacing: 12
-                    visible: root.caption.length > 0 && !root.isCommand
+                    spacing: root.runningCommand ? 8 : 12
+                    visible: bubble.displayCaption.length > 0
+
+                    Text {
+                        id: commandPrefix
+
+                        visible: root.runningCommand
+                        text: "›"
+                        color: Qt.rgba(0.27, 0.91, 0.51, 0.78)
+                        font.family: "monospace"
+                        font.pixelSize: 15
+                        height: Math.round(label.font.pixelSize * label.lineHeight)
+                        verticalAlignment: Text.AlignVCenter
+                    }
 
                     Item {
                         id: captionBox
 
-                        width: Math.min(Math.ceil(label.implicitWidth) + (label.useEdit ? 6 : 0), win.textWidth)
+                        readonly property real maxWidth: win.textWidth - (commandPrefix.visible ? Math.ceil(commandPrefix.implicitWidth) + captionRow.spacing : 0)
+                        width: Math.min(Math.ceil(label.implicitWidth) + (label.useEdit ? 6 : 0), maxWidth)
                         height: label.useEdit ? captionFlick.height : label.height
                         readonly property real actionBtnH: reportBtn.visible ? reportBtn.height : 0
                         y: actionBtnH > 0 && height < actionBtnH ? Math.round((actionBtnH - height) / 2) : 0
@@ -1343,20 +1263,23 @@ Item {
                             id: label
 
                             readonly property bool lighting: root.phase === "speaking" && root.spoken >= 0
-                            readonly property bool useEdit: bubble.canCopy && !root.isCommand
-                                                            && ((!lighting && root.kind !== "heard") || bubble.holdOpen)
+                            readonly property bool useEdit: bubble.canCopy
+                                                            && ((!lighting && root.kind !== "heard" && !root.runningCommand) || bubble.holdOpen)
 
-                            visible: !root.isCommand
-                            width: Math.min(implicitWidth, win.textWidth)
+                            width: Math.min(implicitWidth, captionBox.maxWidth)
                             opacity: useEdit ? 0 : 1
-                            textFormat: lighting ? Text.StyledText : Text.PlainText
-                            text: lighting ? root.lit(root.caption, root.spoken) : root.caption
+                            textFormat: lighting || bubble.writing ? Text.StyledText : Text.PlainText
+                            text: lighting ? root.lit(bubble.displayCaption, root.spoken)
+                                : bubble.writing ? root.plain(bubble.displayCaption) + '<font color="#8fa3bd">▏</font>'
+                                : bubble.displayCaption
                             color: root.phase === "error" ? "#ffb4ab"
+                                 : root.runningCommand ? "#c8ffd8"
+                                 : bubble.writing ? "#f4f8ff"
                                  : root.kind === "heard" ? Qt.rgba(1, 1, 1, 0.6) : "#ffffff"
                             font.family: "monospace"
-                            font.pixelSize: root.kind === "answer" ? 16 : 14
-                            font.italic: root.kind === "heard"
-                            horizontalAlignment: Text.AlignHCenter
+                            font.pixelSize: root.kind === "answer" ? 16 : bubble.writing ? 15 : 14
+                            font.italic: root.kind === "heard" && !bubble.writing
+                            horizontalAlignment: root.runningCommand ? Text.AlignLeft : Text.AlignHCenter
                             wrapMode: Text.Wrap
                             maximumLineCount: root.kind === "answer" ? 9 : root.kind === "heard" ? 5 : 2
                             elide: Text.ElideRight
@@ -1366,7 +1289,7 @@ Item {
                         Flickable {
                             id: captionFlick
 
-                            visible: !root.isCommand && label.useEdit
+                            visible: label.useEdit
                             width: captionBox.width
                             height: Math.min(Math.max(selectableEdit.contentHeight, 20), 220)
                             contentWidth: width
@@ -1388,7 +1311,7 @@ Item {
                                 id: selectableEdit
 
                                 width: captionFlick.width
-                                text: root.caption
+                                text: bubble.displayCaption
                                 readOnly: true
                                 selectByMouse: true
                                 persistentSelection: true
@@ -1398,13 +1321,15 @@ Item {
                                 topPadding: 0
                                 bottomPadding: 0
                                 color: root.phase === "error" ? "#ffb4ab"
+                                     : root.runningCommand ? "#c8ffd8"
+                                     : bubble.writing ? "#f4f8ff"
                                      : root.kind === "heard" ? Qt.rgba(1, 1, 1, 0.6) : "#ffffff"
                                 selectionColor: Qt.rgba(0.18, 0.84, 1.0, 0.36)
                                 selectedTextColor: "#ffffff"
                                 font.family: "monospace"
-                                font.pixelSize: root.kind === "answer" ? 16 : 14
-                                font.italic: root.kind === "heard"
-                                horizontalAlignment: TextEdit.AlignHCenter
+                                font.pixelSize: root.kind === "answer" ? 16 : bubble.writing ? 15 : 14
+                                font.italic: root.kind === "heard" && !bubble.writing
+                                horizontalAlignment: root.runningCommand ? TextEdit.AlignLeft : TextEdit.AlignHCenter
                                 wrapMode: TextEdit.Wrap
 
                                 HoverHandler {
@@ -1493,7 +1418,7 @@ Item {
 
                 anchors.fill: parent
                 radius: bubble.radius
-                color: root.palette[0]
+                color: root.runningCommand ? "#44ff88" : root.palette[0]
                 opacity: 0
                 z: 10
 

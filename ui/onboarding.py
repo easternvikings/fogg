@@ -24,6 +24,7 @@ from ui import (  # noqa: E402
     bind_close_shortcuts,
     float_center_on_hyprland,
     load_fogg,
+    read_hyprland_binds,
     run_bg,
 )
 from ui.onboarding_wizard import (  # noqa: E402
@@ -46,98 +47,55 @@ def _default_fogg_exec() -> str:
 
 
 def hyprland_binding_snippet() -> str:
-    """Recommended Hyprland keybindings for push-to-talk / tap-to-latch (either Alt key)."""
+    """Recommended Hyprland keybindings: Right Alt for Fogg, Left Alt for plain dictation."""
     fogg_exec = _default_fogg_exec()
     return (
-        "# Fogg voice layer (hold = push-to-talk, tap = latch; either Alt key)\n"
+        "# Fogg voice layer (Right Alt = Fogg voice router, Left Alt = plain STT dictation)\n"
         f"bindi  = ALT, Alt_R, exec, {fogg_exec} down\n"
         f"bindri = ALT, Alt_R, exec, {fogg_exec} up\n"
-        f"bindi  = ALT, Alt_L, exec, {fogg_exec} down\n"
-        f"bindri = ALT, Alt_L, exec, {fogg_exec} up\n"
+        f"bindni = ALT, Alt_L, exec, {fogg_exec} dictate down\n"
+        f"bindrni = ALT, Alt_L, exec, {fogg_exec} dictate up\n"
     )
 
 
 def hyprland_lua_binding_snippet() -> str:
-    """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua (either Alt key)."""
+    """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua."""
     lua_bin = '"/usr/bin/fogg"' if os.path.isfile("/usr/bin/fogg") else 'os.getenv("HOME") .. "/.local/bin/fogg"'
     return (
-        "-- Fogg voice layer (hold = push-to-talk, tap = latch; either Alt key)\n"
+        "-- Fogg voice layer (Right Alt = Fogg, Left Alt = plain STT dictation)\n"
         f"local fogg_bin = {lua_bin}\n"
         'hl.unbind("ALT + Alt_R")\n'
         'o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)",\n'
         '            fogg_bin .. " down", "Fogg: Right Alt released", fogg_bin .. " up", { ignore_mods = true })\n'
-        'o.bind_hold("ALT + Alt_L", "Fogg: Left Alt talk key (tap: latch, hold: push-to-talk)",\n'
-        '            fogg_bin .. " down", "Fogg: Left Alt released", fogg_bin .. " up", { ignore_mods = true })\n'
+        'o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (tap: latch, hold: push-to-talk)",\n'
+        '            fogg_bin .. " dictate down", "Fogg: Left Alt released", fogg_bin .. " dictate up", { ignore_mods = true, non_consuming = true })\n'
     )
-
-
-def _decode_hypr_modmask(modmask: int, key: str = "") -> list[str]:
-    low = str(key or "").strip().lower()
-    mods: list[str] = []
-    if modmask & 64:
-        mods.append("Super")
-    if (modmask & 4) and low not in ("control_r", "control_l"):
-        mods.append("Ctrl")
-    if (modmask & 8) and low not in ("alt_r", "alt_l"):
-        mods.append("Alt")
-    if (modmask & 1) and low not in ("shift_r", "shift_l"):
-        mods.append("Shift")
-    return mods
-
-
-def _pretty_hypr_key(key: str) -> str:
-    k = str(key or "").strip()
-    if not k:
-        return "Space"
-    low = k.lower()
-    mapping = {
-        "space": "Space",
-        "return": "Enter",
-        "escape": "Esc",
-        "tab": "Tab",
-        "backspace": "Backspace",
-        "alt_r": "Right Alt",
-        "alt_l": "Left Alt",
-        "control_r": "Right Ctrl",
-        "control_l": "Left Ctrl",
-        "shift_r": "Right Shift",
-        "shift_l": "Left Shift",
-    }
-    return mapping.get(low, k.upper() if len(k) == 1 else k.capitalize())
 
 
 def detect_hyprland_talk_key() -> tuple[str, ...] | None:
     """Inspect live Hyprland binds to discover the user's real Fogg talk-key chord."""
-    if not shutil.which("hyprctl"):
+    binds = read_hyprland_binds()
+    if not binds:
         return None
-    try:
-        r = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=1.5)
-        if r.returncode != 0 or not r.stdout.strip():
-            return None
-        binds = json.loads(r.stdout)
-        if not isinstance(binds, list):
-            return None
-        best = None
+    best = None
+    for b in binds:
+        arg = str(b.get("arg") or "").lower()
+        desc = str(b.get("description") or "").lower()
+        if ("fogg" in arg and "down" in arg) or ("fogg" in desc and not b.get("release")):
+            best = b
+            break
+    if best is None:
         for b in binds:
-            if not isinstance(b, dict):
-                continue
-            arg = str(b.get("arg") or "").lower()
-            desc = str(b.get("description") or "").lower()
-            if ("fogg" in arg and "down" in arg) or ("fogg" in desc and not b.get("release")):
+            if "fogg" in str(b.get("description") or "").lower():
                 best = b
                 break
-        if best is None:
-            for b in binds:
-                if isinstance(b, dict) and "fogg" in str(b.get("description") or "").lower():
-                    best = b
-                    break
-        if best is not None:
-            raw_key = str(best.get("key") or "")
-            parts = _decode_hypr_modmask(int(best.get("modmask") or 0), raw_key)
-            parts.append(_pretty_hypr_key(raw_key))
-            return tuple(parts)
-    except Exception:
-        pass
+    if best is not None:
+        parts = load_fogg().decode_hypr_chord(
+            int(best.get("modmask") or 0),
+            best.get("key") or "",
+            int(best.get("keycode") or 0),
+        )
+        return tuple(parts) if parts else ("Space",)
     return None
 
 
@@ -186,18 +144,26 @@ def install_hyprland_binding(
     except OSError:
         existing = ""
 
+    def _reload() -> tuple[bool, str]:
+        if not reload_hypr or not shutil.which("hyprctl"):
+            return False, ""
+        try:
+            r = subprocess.run(["hyprctl", "reload"], capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return True, ""
+            err = (r.stderr or r.stdout or f"hyprctl reload exited {r.returncode}").strip().splitlines()
+            return False, (err[-1][:140] if err else "hyprctl reload failed")
+        except Exception as e:
+            return False, str(e)[:140]
+
     already = ("fogg down" in existing) or ("fogg" in existing and '" down"' in existing)
     if already:
-        reloaded = False
-        if reload_hypr and shutil.which("hyprctl"):
-            try:
-                reloaded = subprocess.run(["hyprctl", "reload"], capture_output=True, timeout=3).returncode == 0
-            except Exception:
-                reloaded = False
+        reloaded, reload_err = _reload()
         return {
             "installed": True,
             "already_present": True,
             "reloaded": reloaded,
+            "reload_error": reload_err,
             "path": target,
             "dialect": "lua" if use_lua else "conf",
         }
@@ -209,31 +175,106 @@ def install_hyprland_binding(
     with open(target, "a", encoding="utf-8") as fh:
         fh.write(f"{prefix}{sep}{snippet}")
 
-    reloaded = False
-    if reload_hypr and shutil.which("hyprctl"):
-        try:
-            reloaded = subprocess.run(["hyprctl", "reload"], capture_output=True, timeout=3).returncode == 0
-        except Exception:
-            reloaded = False
+    reloaded, reload_err = _reload()
     return {
         "installed": True,
         "already_present": False,
         "reloaded": reloaded,
+        "reload_error": reload_err,
         "path": target,
         "dialect": "lua" if use_lua else "conf",
     }
 
 
-def summarize_readiness(info: dict, *, overlay_unit: str = "fogg-overlay.service") -> list[tuple[str, str, bool, str]]:
-    """Turn fogg.system_readiness() output into (title, detail, ok, fix_cmd) rows."""
-    vox = info.get("voxtype") or ""
+def summarize_readiness(info: dict, *, overlay_unit: str = "fogg-overlay.service") -> list[dict[str, Any]]:
+    """Turn fogg.system_readiness() output into structured readiness rows with install/start actions."""
+    vox = str(info.get("voxtype") or "").strip()
+    stt_ready = bool(info.get("stt_ready"))
+    has_whisper = bool(info.get("whisper_server"))
+    has_model = bool(info.get("whisper_model_exists"))
+    model_name = str(info.get("whisper_model_name") or "").strip()
+    rec_model = str(info.get("whisper_model_recommended") or "ggml-base.en.bin").strip()
+    rec_mb = int(info.get("whisper_model_mb") or 141)
+
+    if stt_ready:
+        stt_detail = f"Ready · {model_name}" if model_name else "Ready"
+        stt_ok, stt_action, stt_argv = True, "", []
+    elif vox:
+        stt_detail = f"Running via voxtype ({vox})"
+        stt_ok, stt_action, stt_argv = True, "", []
+    elif not has_whisper:
+        stt_detail = f"Not installed · whisper-cpp + {rec_model} (~{rec_mb} MB)"
+        stt_ok, stt_action, stt_argv = False, "Install", [FOGG_BIN, "subtitles", "install"]
+    elif not has_model:
+        stt_detail = f"Model missing · {rec_model} (~{rec_mb} MB)"
+        stt_ok, stt_action, stt_argv = False, "Download", [FOGG_BIN, "subtitles", "install"]
+    else:
+        stt_detail = f"Stopped · {model_name}" if model_name else "Stopped"
+        stt_ok, stt_action, stt_argv = False, "Start", [FOGG_BIN, "subtitles", "start"]
+
+    ov_ok = bool(info.get("overlay"))
+    voice_ready = bool(info.get("voice_ready"))
+    voice_installed = bool(info.get("voice_runtime_installed"))
+    if voice_ready:
+        voice_detail = f"Ready · {info.get('voice_backend', 'kokoro')}"
+        voice_action, voice_argv = "", []
+    elif not voice_installed:
+        voice_detail = "Optional · captions work without it"
+        voice_action, voice_argv = "Install", [FOGG_BIN, "voice", "install"]
+    else:
+        voice_detail = "Stopped · captions still work"
+        voice_action, voice_argv = "Start", [FOGG_BIN, "voice", "start"]
+
+    aec_ok = bool(info.get("aec_available"))
+    wtype_ok = bool(info.get("wtype"))
+    grim_ok = bool(info.get("grim"))
+
     return [
-        ("Speech Daemon (voxtype)", f"Running ({vox})" if vox else "Stopped", bool(vox), "systemctl --user start voxtype"),
-        ("Spark Overlay", "Ready" if info.get("overlay") else f"Stopped ({overlay_unit})", bool(info.get("overlay")), f"systemctl --user start {overlay_unit}"),
-        ("Streaming STT (fogg-stt)", "Ready" if info.get("stt_ready") else "Stopped", bool(info.get("stt_ready")), f"{FOGG_BIN} subtitles start"),
-        ("Local Voice (fogg-voice)", f"Ready · {info.get('voice_backend', 'kokoro')}" if info.get("voice_ready") else "Stopped", bool(info.get("voice_ready")), f"{FOGG_BIN} voice start"),
-        ("Echo Cancellation (AEC)", "Active" if info.get("aec_available") else "Optional · say \"install echo cancellation\"", bool(info.get("aec_available")), ""),
-        ("Desktop Tools", "wtype + grim" if (info.get("wtype") and info.get("grim")) else ("Missing wtype" if not info.get("wtype") else "wtype ready (grim optional)"), bool(info.get("wtype")), ""),
+        {
+            "id": "stt",
+            "title": "Speech Recognition (fogg-stt)",
+            "detail": stt_detail,
+            "ok": stt_ok,
+            "required": True,
+            "action_label": stt_action,
+            "argv": stt_argv,
+        },
+        {
+            "id": "overlay",
+            "title": "Spark Overlay",
+            "detail": "Ready" if ov_ok else f"Stopped ({overlay_unit})",
+            "ok": ov_ok,
+            "required": True,
+            "action_label": "" if ov_ok else "Start",
+            "argv": [] if ov_ok else ["systemctl", "--user", "start", overlay_unit],
+        },
+        {
+            "id": "voice",
+            "title": "Local Voice (Kokoro)",
+            "detail": voice_detail,
+            "ok": voice_ready,
+            "required": False,
+            "action_label": voice_action,
+            "argv": voice_argv,
+        },
+        {
+            "id": "aec",
+            "title": "Echo Cancellation (AEC)",
+            "detail": "Active" if aec_ok else "Optional · for hands-free over speakers",
+            "ok": aec_ok,
+            "required": False,
+            "action_label": "" if aec_ok else "Install",
+            "argv": [] if aec_ok else [FOGG_BIN, "audio", "aec", "install"],
+        },
+        {
+            "id": "tools",
+            "title": "Desktop Tools",
+            "detail": "wtype + grim" if (wtype_ok and grim_ok) else ("Missing wtype" if not wtype_ok else "wtype ready (grim optional)"),
+            "ok": wtype_ok,
+            "required": True,
+            "action_label": "",
+            "argv": [],
+        },
     ]
 
 
@@ -289,6 +330,8 @@ def _setup_extra_css(theme: dict[str, str]) -> str:
     return f"""
 .fogg-ok {{ color: {green}; font-weight: 700; }}
 .fogg-warn {{ color: {warn}; font-weight: 700; }}
+.fogg-err {{ color: {red}; font-weight: 700; }}
+.fogg-opt {{ color: {dim}; font-weight: 600; }}
 .fogg-code {{ font-family: monospace; font-size: 12px; padding: 10px 12px; border-radius: 8px; background-color: {dark_bg}; }}
 
 .fogg-status-glyph {{ font-size: 14px; min-width: 18px; }}
@@ -325,8 +368,12 @@ def run_app(argv: list[str]) -> int:
             self.cfg = self.fogg.load_config()
             self._css_provider = Gtk.CssProvider()
             self._readiness_info: dict[str, Any] = {}
-            self._readiness_summary: list[tuple[str, str, bool, str]] = []
+            self._readiness_summary: list[dict[str, Any]] = []
             self._svc_subrows: list[Adw.ActionRow] = []
+            self._svc_row_widgets: dict[str, tuple[Adw.ActionRow, Gtk.Button | None]] = {}
+            self._active_status: dict[str, str] = {}
+            self._row_errors: dict[str, str] = {}
+            self._claude_signing_in = False
             self._initial_sync_done = False
             self._collapse_svc_when_ok = False
             self._floated_once = False
@@ -528,6 +575,11 @@ def run_app(argv: list[str]) -> int:
             self._model_glyph = self._make_glyph("◌", "pending")
             self._model_exp.add_prefix(self._model_glyph)
 
+            self._claude_login_btn = Gtk.Button(label="Sign in", valign=Gtk.Align.CENTER, visible=False)
+            self._claude_login_btn.add_css_class("suggested-action")
+            self._claude_login_btn.connect("clicked", lambda _b: self._run_claude_login())
+            self._model_exp.add_suffix(self._claude_login_btn)
+
             self._prov_opts = [(s["label"], s["id"]) for s in self.fogg.provider_list()]
             self._prov_row = Adw.ComboRow(
                 title="Provider",
@@ -676,6 +728,8 @@ def run_app(argv: list[str]) -> int:
             if self._model_test_failed:
                 return False
             if prov == "claude":
+                if "claude_logged_in" in self._readiness_info:
+                    return bool(self._readiness_info.get("claude_installed") and self._readiness_info.get("claude_logged_in"))
                 if "claude_installed" in self._readiness_info:
                     return bool(self._readiness_info["claude_installed"])
                 return bool(shutil.which(self.fogg.claude_command(self.cfg)[0]))
@@ -717,17 +771,42 @@ def run_app(argv: list[str]) -> int:
                         f"Saved · {ks['masked']}" if ks["configured"] else ("Not set" if ks["needs_key"] else "Optional")
                     )
 
-                ready = self._current_provider_ready() if not override_prov else (
-                    bool(shutil.which(self.fogg.claude_command(self.cfg)[0]))
-                    if prov == "claude"
-                    else bool(ks["configured"] or not ks["needs_key"])
+                claude_installed = bool(
+                    self._readiness_info["claude_installed"]
+                    if "claude_installed" in self._readiness_info
+                    else shutil.which(self.fogg.claude_command(self.cfg)[0])
                 )
-                self._set_glyph(self._model_glyph, "ok" if ready else "warn")
-                if ready:
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · {cur_m}"))
-                elif prov == "claude":
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · CLI not found"))
+                claude_auth_known = "claude_logged_in" in self._readiness_info
+                claude_logged_in = bool(self._readiness_info.get("claude_logged_in", True))
+
+                if prov == "claude":
+                    ready = claude_installed and claude_logged_in and not self._model_test_failed
                 else:
+                    ready = (bool(ks["configured"] or not ks["needs_key"]) and not self._model_test_failed) if not override_prov else bool(ks["configured"] or not ks["needs_key"])
+
+                show_login = (prov == "claude" and claude_installed and claude_auth_known and not claude_logged_in)
+                self._claude_login_btn.set_visible(show_login)
+                self._claude_login_btn.set_sensitive(not self._claude_signing_in)
+                self._claude_login_btn.set_label("Signing in…" if self._claude_signing_in else "Sign in")
+
+                if prov == "claude" and not claude_auth_known and claude_installed:
+                    self._set_glyph(self._model_glyph, "pending")
+                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · Checking sign-in…"))
+                elif ready:
+                    self._set_glyph(self._model_glyph, "ok")
+                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · {cur_m}"))
+                elif prov == "claude" and not claude_installed:
+                    self._set_glyph(self._model_glyph, "warn")
+                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · CLI not found"))
+                elif prov == "claude" and not claude_logged_in:
+                    self._set_glyph(self._model_glyph, "warn")
+                    sub_txt = "Signing in…" if self._claude_signing_in else "Not signed in · sign in or choose another provider"
+                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · {sub_txt}"))
+                elif prov == "claude":
+                    self._set_glyph(self._model_glyph, "warn")
+                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · Connection failed"))
+                else:
+                    self._set_glyph(self._model_glyph, "warn")
                     self._model_exp.set_subtitle(html.escape(f"{spec['label']} · Needs API key"))
             finally:
                 self._model_syncing = False
@@ -831,7 +910,7 @@ def run_app(argv: list[str]) -> int:
 
         def _populate_readiness(
             self,
-            rows: list[tuple[str, str, bool, str]],
+            rows: list[dict[str, Any]],
             info: dict[str, Any],
             bind_ok: bool,
             detected_key: tuple[str, ...] | None,
@@ -854,34 +933,95 @@ def run_app(argv: list[str]) -> int:
             for old in self._svc_subrows:
                 self._svc_exp.remove(old)
             self._svc_subrows.clear()
+            self._svc_row_widgets.clear()
 
-            failing = [r for r in rows if not r[2] and r[3]]
-            self.tracker.services_down = len(failing)
-            self._fix_btn.set_visible(bool(failing))
+            req_failing = [r for r in rows if r["required"] and not r["ok"] and r["argv"]]
+            self.tracker.services_down = len(req_failing)
+            any_busy = bool(self._active_status)
+            self._fix_btn.set_visible(bool(req_failing))
+            if req_failing:
+                needs_install = any(r["action_label"] in ("Install", "Download") for r in req_failing)
+                self._fix_btn.set_label("Working…" if any_busy else ("Install & Start" if needs_install else "Start"))
+                self._fix_btn.set_sensitive(not any_busy)
 
-            ordered = sorted(rows, key=lambda r: (1 if r[2] else 0))
-            for title, detail, ok, fix_cmd in ordered:
+            ordered = sorted(rows, key=lambda r: (0 if (r["required"] and not r["ok"]) else (1 if not r["ok"] else 2)))
+            for row in ordered:
+                rid = row["id"]
+                title = row["title"]
+                ok = bool(row["ok"])
+                req = bool(row["required"])
+                argv = list(row["argv"])
+                action_lbl = str(row["action_label"] or "")
+                if ok:
+                    self._row_errors.pop(rid, None)
+
+                active_line = self._active_status.get(rid)
+                err_line = self._row_errors.get(rid) if not ok else ""
+                if active_line:
+                    detail = active_line
+                elif err_line:
+                    detail = f"Failed: {err_line}"
+                else:
+                    detail = row["detail"]
+
                 subrow = Adw.ActionRow(title=html.escape(title), subtitle=html.escape(detail))
-                badge = Gtk.Label(label="OK" if ok else ("Optional" if not fix_cmd else "Off"), valign=Gtk.Align.CENTER)
-                badge.add_css_class("fogg-ok" if ok else "fogg-warn")
+                if ok:
+                    badge_txt, badge_cls = "OK", "fogg-ok"
+                elif active_line:
+                    badge_txt, badge_cls = "Working", "fogg-warn"
+                elif err_line:
+                    badge_txt, badge_cls = "Error", "fogg-err"
+                elif not req:
+                    badge_txt, badge_cls = "Optional", "fogg-opt"
+                elif action_lbl in ("Install", "Download"):
+                    badge_txt, badge_cls = "Missing", "fogg-warn"
+                else:
+                    badge_txt, badge_cls = "Off", "fogg-warn"
+
+                badge = Gtk.Label(label=badge_txt, valign=Gtk.Align.CENTER)
+                badge.add_css_class(badge_cls)
                 subrow.add_suffix(badge)
-                if not ok and fix_cmd:
-                    btn = Gtk.Button(label="Start", valign=Gtk.Align.CENTER)
-                    btn.connect("clicked", lambda _b, cmd=fix_cmd, t=title: self._run_fix_cmd(cmd, t))
+
+                btn: Gtk.Button | None = None
+                if not ok and argv:
+                    lbl = "Working…" if active_line else ("Retry" if err_line else (action_lbl or "Start"))
+                    btn = Gtk.Button(label=lbl, valign=Gtk.Align.CENTER)
+                    btn.set_sensitive(not active_line)
+                    if req and not active_line:
+                        btn.add_css_class("suggested-action")
+                    btn.connect("clicked", lambda _b, a=argv, t=title, i=rid: self._run_action_cmds([(a, t, i)]))
                     subrow.add_suffix(btn)
+
                 self._svc_exp.add_row(subrow)
                 self._svc_subrows.append(subrow)
+                self._svc_row_widgets[rid] = (subrow, btn)
 
-            if not failing and info.get("wtype", True):
+            voice_row = next((r for r in rows if r["id"] == "voice"), None)
+            if not req_failing and info.get("wtype", True):
                 self._set_glyph(self._svc_glyph, "ok")
-                self._svc_exp.set_subtitle("All running")
-                if not self._initial_sync_done or self._collapse_svc_when_ok:
+                if voice_row and not voice_row["ok"]:
+                    self._svc_exp.set_subtitle("Ready · local voice optional")
+                else:
+                    self._svc_exp.set_subtitle("All running")
+                if (not self._initial_sync_done or self._collapse_svc_when_ok) and not any_busy:
                     self._svc_exp.set_expanded(False)
                     self._collapse_svc_when_ok = False
-            elif failing:
+            elif req_failing:
                 self._set_glyph(self._svc_glyph, "warn")
-                n = len(failing)
-                self._svc_exp.set_subtitle(f"{n} {'service' if n == 1 else 'services'} stopped")
+                if len(req_failing) == 1 and req_failing[0]["id"] == "stt":
+                    self._svc_exp.set_subtitle(
+                        "Speech recognition needs install"
+                        if req_failing[0]["action_label"] in ("Install", "Download")
+                        else "Speech recognition stopped"
+                    )
+                else:
+                    n = len(req_failing)
+                    needs_inst = any(r["action_label"] in ("Install", "Download") for r in req_failing)
+                    self._svc_exp.set_subtitle(
+                        f"{n} {'service needs' if n == 1 else 'services need'} setup"
+                        if needs_inst
+                        else f"{n} {'service' if n == 1 else 'services'} stopped"
+                    )
                 if not self._initial_sync_done:
                     self._svc_exp.set_expanded(True)
             else:
@@ -899,36 +1039,150 @@ def run_app(argv: list[str]) -> int:
             self._write_ipc_state()
             return False
 
+        def _update_row_progress(self, row_id: str, text: str) -> bool:
+            self._active_status[row_id] = text
+            pair = self._svc_row_widgets.get(row_id)
+            if pair is not None:
+                subrow, btn = pair
+                subrow.set_subtitle(html.escape(text))
+                if btn is not None:
+                    btn.set_sensitive(False)
+                    btn.set_label("Working…")
+            self._set_trace(text, "live")
+            return False
+
         def _run_fix_all(self) -> None:
-            cmds = [(cmd, title) for title, _det, ok, cmd in self._readiness_summary if not ok and cmd]
-            if not cmds:
+            tasks = [
+                (list(r["argv"]), str(r["title"]), str(r["id"]))
+                for r in self._readiness_summary
+                if r["required"] and not r["ok"] and r["argv"]
+            ]
+            if not tasks:
                 return
             self._collapse_svc_when_ok = True
-            self._show_saved("Starting services…")
+            self._run_action_cmds(tasks)
+
+        def _run_action_cmds(self, tasks: list[tuple[list[str], str, str]]) -> None:
+            pending = [(argv, label, rid) for argv, label, rid in tasks if rid not in self._active_status]
+            if not pending:
+                return
+            for _argv, label, rid in pending:
+                self._row_errors.pop(rid, None)
+                self._update_row_progress(rid, f"Starting {label}…")
+            self._fix_btn.set_sensitive(False)
 
             def _worker() -> None:
-                for cmd, _title in cmds:
-                    subprocess.run(cmd.split(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                GLib.idle_add(self._show_saved, "Services started ✓")
-                GLib.idle_add(self._refresh_readiness_async)
+                failures: list[tuple[str, str, str]] = []
+                for argv, label, rid in pending:
+                    last_line = ""
+                    rc = 1
+                    try:
+                        proc = subprocess.Popen(
+                            argv,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            bufsize=1,
+                        )
+                        assert proc.stdout is not None
+                        for raw in proc.stdout:
+                            line = raw.strip()
+                            if not line:
+                                continue
+                            last_line = line[:160]
+                            GLib.idle_add(self._update_row_progress, rid, last_line)
+                        rc = proc.wait()
+                    except Exception as e:
+                        last_line = str(e)[:160]
+                        rc = 1
+                    finally:
+                        def _clear(r_id: str = rid, ok_flag: bool = (rc == 0), err_txt: str = last_line) -> bool:
+                            self._active_status.pop(r_id, None)
+                            if ok_flag:
+                                self._row_errors.pop(r_id, None)
+                            else:
+                                self._row_errors[r_id] = err_txt or f"Exited with code {rc}"
+                            return False
+                        GLib.idle_add(_clear)
+                    if rc != 0:
+                        failures.append((rid, label, last_line or f"Exited with code {rc}"))
+
+                def _finish() -> bool:
+                    if failures:
+                        _rid, label, err = failures[-1]
+                        self._collapse_svc_when_ok = False
+                        self._show_saved("Setup failed")
+                        self._set_trace(f"! {label}: {err}", "err")
+                    elif len(pending) == 1:
+                        self._show_saved(f"{pending[0][1]} ready ✓")
+                        self._set_trace(f"✓ {pending[0][1]} ready", "ok")
+                    else:
+                        self._show_saved("Services ready ✓")
+                        self._set_trace("✓ Required services ready", "ok")
+                    self._refresh_readiness_async()
+                    return False
+
+                GLib.idle_add(_finish)
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        def _run_fix_cmd(self, cmd: str, label: str) -> None:
-            self._show_saved(f"Starting {label}…")
+        def _run_claude_login(self) -> None:
+            if self._claude_signing_in:
+                return
+            self._claude_signing_in = True
+            self._sync_model_ui()
+            self._set_trace("Opening terminal for Claude sign-in…", "live")
 
             def _worker() -> None:
-                subprocess.run(cmd.split(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                GLib.idle_add(self._show_saved, f"{label} started ✓")
-                GLib.idle_add(self._refresh_readiness_async)
+                err = ""
+                ok = False
+                try:
+                    r = subprocess.run(
+                        [FOGG_BIN, "model", "login"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    ok = (r.returncode == 0)
+                    if not ok:
+                        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+                        err = (lines[-1][:140] if lines else f"Exited with code {r.returncode}")
+                except Exception as e:
+                    err = str(e)[:140]
+
+                def _done() -> bool:
+                    self._claude_signing_in = False
+                    if ok:
+                        self._model_test_failed = False
+                        self._show_saved("Claude signed in ✓")
+                        self._set_trace("✓ Signed in to Claude", "ok")
+                    else:
+                        self._show_saved("Sign-in failed")
+                        self._set_trace(f"! Claude sign-in: {err}", "err")
+                    self._refresh_readiness_async()
+                    return False
+
+                GLib.idle_add(_done)
 
             threading.Thread(target=_worker, daemon=True).start()
 
         def _run_install_key(self) -> None:
             def _worker() -> None:
-                res = install_hyprland_binding()
-                msg = "Talk key already bound" if res.get("already_present") else "Talk key bound ✓"
-                GLib.idle_add(self._show_saved, msg)
+                try:
+                    self.fogg.ensure_plugin_integration()
+                except Exception:
+                    pass
+                try:
+                    res = install_hyprland_binding()
+                    if res.get("reload_error"):
+                        GLib.idle_add(self._show_saved, "Reload failed")
+                        GLib.idle_add(self._set_trace, f"! Talk key saved, but hyprctl reload failed: {res['reload_error']}", "err")
+                    else:
+                        msg = "Talk key already bound" if res.get("already_present") else "Talk key bound ✓"
+                        GLib.idle_add(self._show_saved, msg)
+                        GLib.idle_add(self._set_trace, f"✓ {msg}", "ok")
+                except Exception as e:
+                    GLib.idle_add(self._show_saved, "Bind failed")
+                    GLib.idle_add(self._set_trace, f"! Could not bind talk key: {e}", "err")
                 GLib.idle_add(self._refresh_readiness_async)
 
             threading.Thread(target=_worker, daemon=True).start()

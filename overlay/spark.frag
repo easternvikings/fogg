@@ -13,6 +13,11 @@
 // wait remains; when the last sliver slips under the rim, fogg has stopped
 // listening. A voice lifts the shadow at once.
 //
+// Plain dictation is the same bead with the colour taken out of it: every
+// light keeps its place and its motion and turns one cool white, so a glance
+// from the corner of the eye tells it from fogg and nothing else has to be
+// learned.
+//
 // Compile after editing:
 //   /usr/lib/qt6/bin/qsb --qt6 -o spark.frag.qsb spark.frag
 
@@ -31,6 +36,7 @@ layout(std140, binding = 0) uniform buf {
     float wane;    // 0 awake .. 1 asleep: how far night has fallen across the bead
     float dusk;    // 0..1 the last moments of the wait: the light that is left gathers
     float ask;     // 0..1 waiting for a spoken yes: the light warms and breathes
+    float dictate; // 0 fogg .. 1 plain dictation: the same bead, without colour
     vec4 c1;
     vec4 c2;
     vec4 c3;
@@ -40,6 +46,7 @@ layout(std140, binding = 0) uniform buf {
 const float PI = 3.14159265;
 const float SOFT = 0.07;    // half-width of the shadow's edge, in latitude
 const float NIGHT = 0.88;   // how solid the glass stays where no light is left
+const vec3 ICE = vec3(0.84, 0.91, 1.00);   // dictation's one colour, a cool white
 
 vec2 rot(vec2 v, float a) {
     float c = cos(a), s = sin(a);
@@ -183,6 +190,12 @@ void main() {
     glint *= smoothstep(1.0, 0.75, r);
     rgb += vec3(1.0, 0.98, 0.94) * glint;
     a += glint * 0.8;
+
+    // Dictation takes the colour out and leaves the light. Halfway between
+    // luminance and the brightest channel, so that a deep blue ribbon is not
+    // lost and the four still differ.
+    float grey = mix(dot(rgb, vec3(0.30, 0.59, 0.11)), max(rgb.r, max(rgb.g, rgb.b)), 0.5);
+    rgb = mix(rgb, ICE * grey, dictate);
 
     // An error turns the whole thing red.
     float lum = dot(rgb, vec3(0.30, 0.59, 0.11));

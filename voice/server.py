@@ -34,19 +34,12 @@ DEFAULT_SPEED = 1.25
 DEFAULT_TRIM_SILENCE = True
 DEFAULT_MAX_PAUSE_MS = 35.0
 
-KOKORO_LANG_PREFIXES = frozenset("abefhijpz")
+KOKORO_LANG_PREFIXES = frozenset("ab")
 KOKORO_LANG_MAP = {
     "a": "a", "en": "a", "en-us": "a", "en_us": "a", "english": "a", "american": "a", "american english": "a",
     "b": "b", "en-gb": "b", "en_gb": "b", "british": "b", "british english": "b",
-    "e": "e", "es": "e", "spanish": "e",
-    "f": "f", "fr": "f", "fr-fr": "f", "french": "f",
-    "h": "h", "hi": "h", "hindi": "h",
-    "i": "i", "it": "i", "italian": "i",
-    "j": "j", "ja": "j", "japanese": "j",
-    "p": "p", "pt": "p", "pt-br": "p", "portuguese": "p",
-    "z": "z", "zh": "z", "chinese": "z", "mandarin": "z",
 }
-_KOKORO_VOICE_PART_RE = re.compile(r"^[abefhijpz][fm]_[a-z0-9_]+$", re.IGNORECASE)
+_KOKORO_VOICE_PART_RE = re.compile(r"^[ab][fm]_[a-z0-9_]+$", re.IGNORECASE)
 _ESPEAK_INITIALIZED = False
 
 
@@ -103,7 +96,7 @@ class StreamingSilenceTrimmer:
 
     def __init__(
         self, sample_rate: int = 24000, max_pause_ms: float = DEFAULT_MAX_PAUSE_MS,
-        threshold: float = 0.014, frame_ms: float = 10.0, fade_ms: float = 5.0, trim_edges: bool = True,
+        threshold: float = 0.006, frame_ms: float = 10.0, fade_ms: float = 5.0, trim_edges: bool = True,
     ) -> None:
         self.sr = max(1, int(sample_rate))
         self.frame_len = max(1, int(round(self.sr * frame_ms / 1000.0)))
@@ -243,7 +236,6 @@ class KokoroVoiceEngine:
         self._gpu_lock = threading.Lock()
         self._cancel_lock = threading.Lock()
         self._cancels: set[threading.Event] = set()
-        self.last_cancelled: bool = False
         self.kmodel: Any = None
         self._pipelines: dict[str, Any] = {}
 
@@ -337,11 +329,9 @@ class KokoroVoiceEngine:
         try:
             with self._gpu_lock:
                 if cancel.is_set():
-                    self.last_cancelled = True
                     return
-                self.last_cancelled = False
                 t0, first_ms, total_bytes, sr = time.monotonic(), None, 0, self.sample_rate
-                trimmer = StreamingSilenceTrimmer(sample_rate=sr, max_pause_ms=pause_ms, threshold=0.006) if do_trim else None
+                trimmer = StreamingSilenceTrimmer(sample_rate=sr, max_pause_ms=pause_ms) if do_trim else None
                 emit_samples = max(1200, int(sr * 0.20))
                 gen = self._generate_raw(text, voice=voice, lang_code=lang_code, speed=spd)
                 try:
@@ -370,7 +360,6 @@ class KokoroVoiceEngine:
                         gen.close()
                     except Exception:
                         pass
-                    self.last_cancelled = cancel.is_set()
                     log.info(
                         "synthesized %d chars -> %.2fs audio (backend=kokoro, voice=%s, native_speed=%.2fx, trim=%s, ttfa=%s ms, total=%d ms, cancelled=%s)",
                         len(text), total_bytes / (sr * 2) if sr else 0.0, voice, spd, do_trim,

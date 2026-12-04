@@ -11,11 +11,12 @@ depends=(
   'python-gobject'
   'gtk4'
   'libadwaita'
+  'whisper-cpp'
   'wtype'
   'wl-clipboard'
 )
 optdepends=(
-  'voxtype-bin: speech recognition backend'
+  'voxtype-bin: legacy fallback speech recognition daemon'
   'quickshell: standalone spark overlay'
   'grim: Hyprland screen capture for vision route'
   'pipewire: echo-cancelled microphone and media control'

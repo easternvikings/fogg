@@ -19,7 +19,7 @@ a hidden setting) or when answering a question, keep a brief spoken reply.
 no markdown, no bold/italics, no bullet lists, no code blocks, no backticks, and no "As an AI".
 - Keep responses maximally efficient, short, concise, neutral, and to the point (usually 1 short sentence, at most 2 \
 when strictly necessary). State only what was asked — no extra figures, background, source lists, apologies, \
-filler, parenthetical pauses, commentary, or unsolicited follow-up offers. Answer in the language the user spoke.
+filler, parenthetical pauses, commentary, or unsolicited follow-up offers.
 - For structured log inspection (including Steam/Proton with automatic AppID lookup, compacted journalctl, and \
 Fogg's own runtime logs), you can run `fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T]` \
 or inspect logs directly (`journalctl`, `~/.local/share/Steam/logs/`, `~/steam-*.log`, `~/.local/state/fogg/`).
@@ -298,7 +298,7 @@ def _harness_claude_env(timeout_s):
     """
     import shlex
     import shutil
-    env = dict(os.environ)
+    env = _claude_cli_env(single_turn=False)
     default_ms = min(25_000, max(10_000, int(timeout_s * 250)))
     max_ms = min(60_000, max(default_ms, int(timeout_s * 500)))
     for key, cap in (("BASH_DEFAULT_TIMEOUT_MS", default_ms), ("BASH_MAX_TIMEOUT_MS", max_ms)):
@@ -1406,6 +1406,72 @@ def reset_onboarding():
         pass
 
 
+def claude_auth_status(cfg, *, timeout=3.0):
+    """Check whether the configured Claude CLI is installed and authenticated."""
+    import json
+    import shutil
+    import subprocess
+    cmd = claude_command(cfg)[0]
+    exe = shutil.which(os.path.expanduser(cmd))
+    if not exe:
+        return {"installed": False, "logged_in": False, "auth_method": "", "error": "CLI not installed"}
+    try:
+        r = subprocess.run(
+            [exe, "auth", "status", "--json"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        raw = (r.stdout or "").strip()
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict) and "loggedIn" in data:
+                return {
+                    "installed": True,
+                    "logged_in": bool(data.get("loggedIn")),
+                    "auth_method": str(data.get("authMethod") or ""),
+                    "error": "",
+                }
+        if r.returncode == 0 and raw:
+            return {"installed": True, "logged_in": True, "auth_method": "", "error": ""}
+        err_lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+        return {
+            "installed": True,
+            "logged_in": False,
+            "auth_method": "",
+            "error": (err_lines[-1][:140] if err_lines else "Not signed in"),
+        }
+    except Exception as e:
+        # Conservative fallback: treat credentials file presence as signed in if CLI check failed unexpectedly.
+        cred_path = os.path.expanduser("~/.claude/.credentials.json")
+        if os.path.isfile(cred_path) and os.path.getsize(cred_path) > 2:
+            return {"installed": True, "logged_in": True, "auth_method": "credentials", "error": ""}
+        return {"installed": True, "logged_in": False, "auth_method": "", "error": str(e)[:140]}
+
+
+def claude_login(cfg):
+    """Launch `claude auth login` in the current TTY or a floating interactive terminal."""
+    import shlex
+    import shutil
+    import subprocess
+    cmd = claude_command(cfg)[0]
+    exe = shutil.which(os.path.expanduser(cmd))
+    if not exe:
+        raise Problem(f"Claude CLI not found ({cmd})")
+    login_cmd = f"{shlex.quote(exe)} auth login"
+    if sys.stdin and sys.stdin.isatty():
+        r = subprocess.run([exe, "auth", "login"])
+        if r.returncode != 0:
+            raise Problem(f"Claude sign-in failed (exit {r.returncode})")
+    else:
+        rc = _run_in_terminal(login_cmd, title="Sign in to Claude")
+        if rc != 0:
+            raise Problem(f"Claude sign-in was cancelled or failed (exit {rc})")
+    st = claude_auth_status(cfg)
+    if not st["logged_in"]:
+        raise Problem("Claude is still not signed in")
+    print("Signed in to Claude ✓", flush=True)
+    return 0
+
+
 def system_readiness(cfg):
     """Collect a structured readiness snapshot for onboarding & diagnostics."""
     import shutil
@@ -1415,6 +1481,8 @@ def system_readiness(cfg):
     )
     stt_ep = subtitles_endpoint(cfg)
     voice_info = voice_health(cfg, timeout=1.0) if vs["url"] else None
+    rec_model, rec_mb = recommended_stt_model(gpu=ss["gpu"])
+    c_auth = claude_auth_status(cfg)
     return {
         "config_path": user_config_path(create=False),
         "onboarding_completed": onboarding_completed(),
@@ -1423,19 +1491,26 @@ def system_readiness(cfg):
         "grim": bool(shutil.which("grim")),
         "whisper_server": bool(shutil.which("whisper-server")),
         "whisper_model_exists": os.path.exists(ss["model"]),
+        "whisper_model_name": os.path.basename(ss["model"]),
+        "whisper_model_recommended": rec_model,
+        "whisper_model_mb": rec_mb,
+        "stt_gpu_vram_mb": detect_gpu_vram_mb(),
         "overlay": overlay_send({"state": "ping"}),
         "tray_active": _svc_active(TRAY_UNIT),
         "wake_active": _svc_active(WAKE_UNIT),
         "stt_ready": bool(stt_ep),
-        "stt_url": stt_ep[0] if stt_ep else ss["url"],
+        "stt_url": stt_ep or ss["url"],
         "voice_ready": bool(voice_info and voice_info.get("ready")),
+        "voice_runtime_installed": voice_runtime_installed(cfg),
         "voice_backend": (voice_info or {}).get("backend") or vs["backend"],
         "aec_available": aec_device() == AEC_SOURCE,
         "provider": provider_of(cfg),
         "model": provider_default_model(cfg),
         "model_label": model_client(cfg).describe(),
         "model_key_status": provider_key_status(cfg, provider_of(cfg)),
-        "claude_installed": bool(shutil.which(claude_command(cfg)[0])),
+        "claude_installed": c_auth["installed"],
+        "claude_logged_in": c_auth["logged_in"],
+        "claude_auth_method": c_auth["auth_method"],
         "stream_stt": sp["stream"],
         "stream_replies": sp["stream_replies"],
         "vocab_words": len(vb["words"]),
@@ -1549,9 +1624,9 @@ def ensure_plugin_integration(*, here=None, home=None, plugins_root=None, system
     so `fogg` works on PATH immediately after `omarchy plugin add ... --enable`."""
     if IS_DEV_SANDBOX and here is None:
         return False
-    cur = os.path.realpath(here or HERE)
     if system_bin and os.path.isfile(system_bin):
         return False
+    cur = os.path.realpath(here or HERE)
     user_home = os.path.expanduser(home or "~")
     proot = os.path.realpath(plugins_root or os.path.join(user_home, ".config", "omarchy", "plugins"))
     if not (cur == proot or cur.startswith(proot + os.sep)):
@@ -1623,6 +1698,47 @@ def ensure_plugin_integration(*, here=None, home=None, plugins_root=None, system
     return changed
 
 
+def maybe_autolaunch_first_run_setup(snap=None, *, here=None, allow_dev=False):
+    """Detached fallback that launches `fogg setup --first-run` once on a fresh
+    install in a live GUI session, even if omarchy-shell is still running a
+    cached Service.qml component from before a plugin reinstall."""
+    if IS_DEV_SANDBOX and not allow_dev:
+        return False
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+    if isinstance(snap, dict) and snap.get("onboarding_completed"):
+        return False
+    prompted_path = os.path.join(STATE_DIR, "setup_prompted")
+    if onboarding_completed() or os.path.exists(prompted_path) or setup_wizard_ipc().is_alive():
+        return False
+    if isinstance(snap, dict) and snap.get("activation_keys"):
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            fd = os.open(prompted_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.close(fd)
+        except OSError:
+            pass
+        return False
+    base = os.path.realpath(here or HERE)
+    fogg_bin = os.path.join(base, "fogg")
+    onboarding_script = os.path.join(base, "ui", "onboarding.py")
+    if not (os.path.isfile(fogg_bin) and os.path.isfile(onboarding_script)):
+        return False
+    try:
+        import subprocess
+        subprocess.Popen(
+            [fogg_bin, "setup", "--first-run"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
 def cmd_setup(cfg, argv):
     """fogg setup [--cli] [--reset] [--status] [--first-run] | cmd CMD:
     launch or control Fogg's Setup window."""
@@ -1655,10 +1771,24 @@ def cmd_setup(cfg, argv):
         if len(argv) == 1:
             print("Reset onboarding state. Run `fogg setup` to launch setup again.")
             return 0
-    if "--first-run" in argv:
-        prompted_path = os.path.join(STATE_DIR, "setup_prompted")
+    first_run = "--first-run" in argv
+    prompted_path = os.path.join(STATE_DIR, "setup_prompted")
+    if first_run:
+        argv = [a for a in argv if a != "--first-run"]
         if onboarding_completed() or os.path.exists(prompted_path) or setup_wizard_ipc().is_alive():
             return 0
+        if "--cli" not in argv:
+            if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+                return 0
+            onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
+            if not os.path.isfile(onboarding_script):
+                return 0
+            try:
+                import gi
+                gi.require_version("Gtk", "4.0")
+                gi.require_version("Adw", "1")
+            except Exception:
+                return 0
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
             fd = os.open(prompted_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -1669,7 +1799,6 @@ def cmd_setup(cfg, argv):
             pass
         if detect_activation_keys():
             return 0
-        argv = [a for a in argv if a != "--first-run"]
     want_cli = "--cli" in argv or (not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"))
     if not want_cli:
         onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
@@ -1680,7 +1809,15 @@ def cmd_setup(cfg, argv):
                 gi.require_version("Adw", "1")
                 os.execv(sys.executable, [sys.executable, onboarding_script, *argv])
             except Exception:
+                if first_run:
+                    try:
+                        os.unlink(prompted_path)
+                    except OSError:
+                        pass
+                    return 1
                 pass
+    if first_run and "--cli" not in argv:
+        return 0
     return run_onboarding_cli(cfg)
 
 
@@ -1891,6 +2028,8 @@ def cmd_model(cfg, argv):
             return 0
         print("Usage: fogg model key status|set|clear [PROVIDER]", file=sys.stderr)
         return 1
+    if what == "login":
+        return claude_login(cfg)
     if what == "test":
         routes = routes_of(cfg)
         client = model_client(cfg)
@@ -2550,16 +2689,13 @@ def status_snapshot(cfg):
         if txt:
             reply_list.append(" ".join(txt.split())[:160])
     reply_text = reply_list[0] if reply_list else ""
-    if not reply_text:
-        lr = last_reply(1)
-        reply_text = str(lr.get("text") or "").strip() if isinstance(lr, dict) else ""
-        if reply_text:
-            reply_list = [" ".join(reply_text.split())[:160]]
     audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
     wake_cfg = cfg.get("wake", {}) if isinstance(cfg.get("wake"), dict) else {}
     vs = voice_settings(cfg)
     ks = keys_settings(cfg)
+    ds = dictation_settings(cfg)
     act_keys = detect_activation_keys()
+    dict_keys = detect_dictation_keys()
     hs = harness_settings(cfg)
     rtasks = tasks_snapshot()
     client = model_client(cfg)
@@ -2592,6 +2728,10 @@ def status_snapshot(cfg):
         "open_bug_id": open_bug_id,
         "activation_keys": act_keys,
         "activation_key": act_keys[0] if act_keys else "",
+        "dictation_keys": dict_keys,
+        "dictation_key": dict_keys[0] if dict_keys else "",
+        "dictation_enabled": ds["enabled"],
+        "dictation_output": ds["output"],
         "active_press": ks["active_press"],
         "double_tap_action": ks["double_tap_action"],
         "tap_ms": ks["tap_ms"],
@@ -2606,13 +2746,35 @@ def status_snapshot(cfg):
     }
 
 
+def _ensure_plugin_integration_once():
+    """Fast-path wrapper for polling callers like `fogg status --json`."""
+    if IS_DEV_SANDBOX or os.path.isfile("/usr/bin/fogg"):
+        return False
+    marker = os.path.join(RUN, "plugin_integrated")
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            if fh.read().strip() == HERE:
+                return False
+    except OSError:
+        pass
+    changed = ensure_plugin_integration()
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write(HERE)
+    except OSError:
+        pass
+    return changed
+
+
 def cmd_status(cfg, argv):
     """fogg status [--json]"""
     import json
-    ensure_plugin_integration()
+    _ensure_plugin_integration_once()
     snap = status_snapshot(cfg)
     if "--json" in argv:
-        print(json.dumps(snap))
+        print(json.dumps(snap), flush=True)
+        maybe_autolaunch_first_run_setup(snap)
         return 0
     env_label = f"dev sandbox ({snap['install_dir']} · config {snap['config_dir']})" if snap["is_dev_sandbox"] else f"prod ({snap['install_dir']})"
     print(f"environment: {env_label}")
@@ -2624,6 +2786,9 @@ def cmd_status(cfg, argv):
     print(f"model:       {snap['model_label']}")
     act_keys = snap.get("activation_keys") or []
     print(f"activation:  {', '.join(act_keys) if act_keys else 'not bound'}")
+    dict_keys = snap.get("dictation_keys") or []
+    dict_out = str(snap.get("dictation_output") or "type")
+    print(f"dictation:   {', '.join(dict_keys) if dict_keys else 'not bound'} ({dict_out})")
     print(f"tasks:       {snap['running_task_count']} running (on interrupt: {snap['harness_on_interrupt']})")
     return 0
 
@@ -2676,6 +2841,8 @@ def main(argv):
         "toggle": lambda c, _: cmd_toggle(c),
         "cancel": lambda c, _: cmd_cancel(c),
         "_worker": lambda c, r: cmd_worker(c, r[0] if r else ""),
+        "dictate": cmd_dictate,
+        "_dictate_worker": lambda c, r: cmd_dictate_worker(c, r[0] if r else ""),
         "listen": cmd_listen,
         "wake": lambda c, r: cmd_wake(r, c),
         "voice": cmd_voice,
@@ -2718,7 +2885,7 @@ def main(argv):
     if handler is None:
         print(f"Unknown command: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "_task", "show", "hide", "note", "status"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_task", "show", "hide", "note", "status"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)

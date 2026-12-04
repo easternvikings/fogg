@@ -29,11 +29,17 @@ DEFAULT_THEME = {
 }
 
 
+_FOGG_MOD_CACHE = {}
+
+
 def load_fogg():
-    loader = importlib.machinery.SourceFileLoader("fogg_cli_mod", FOGG_BIN)
-    spec = importlib.util.spec_from_loader("fogg_cli_mod", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = _FOGG_MOD_CACHE.get(FOGG_BIN)
+    if mod is None:
+        loader = importlib.machinery.SourceFileLoader("fogg_cli_mod", FOGG_BIN)
+        spec = importlib.util.spec_from_loader("fogg_cli_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _FOGG_MOD_CACHE[FOGG_BIN] = mod
     return mod
 
 
@@ -81,8 +87,8 @@ def read_omarchy_bar_foreground(
 def build_theme_css(theme: dict[str, str]) -> str:
     """Build GTK 4 / Libadwaita CSS variables matching Omarchy's live theme."""
     bg, dark_bg, card_bg = theme["background"], theme["dark_background"], theme["lighter_background"]
-    fg, dim_fg, accent, muted, green = (
-        theme["bright_foreground"], theme["dark_foreground"], theme["accent"], theme["muted"], theme["green"],
+    fg, accent, muted, green = (
+        theme["bright_foreground"], theme["accent"], theme["muted"], theme["green"],
     )
     return f"""
 @define-color window_bg_color {bg};
@@ -106,12 +112,9 @@ window {{ background-color: {bg}; color: {fg}; }}
 .fogg-sidebar row {{ border-radius: 8px; margin: 2px 8px; padding: 4px 8px; }}
 .fogg-sidebar row:selected {{ background-color: alpha({accent}, 0.22); color: {fg}; }}
 .fogg-brand-title {{ font-size: 1.15em; font-weight: 800; letter-spacing: 0.5px; }}
-.fogg-brand-sub {{ font-size: 0.85em; color: {dim_fg}; }}
 .fogg-speed-pill {{ background-color: alpha({accent}, 0.20); color: {accent}; border: 1px solid alpha({accent}, 0.45); border-radius: 999px; padding: 3px 12px; font-family: monospace; font-weight: 700; font-size: 1.0em; }}
 .fogg-value-pill {{ background-color: alpha({muted}, 0.35); color: {fg}; border-radius: 6px; padding: 2px 9px; font-family: monospace; font-size: 0.85em; }}
 .fogg-saved-badge {{ color: {green}; font-size: 0.85em; font-weight: 600; padding: 2px 8px; }}
-.fogg-preset-btn {{ padding: 3px 10px; min-height: 26px; font-family: monospace; font-size: 0.85em; }}
-.fogg-swatch {{ border-radius: 6px; border: 1px solid alpha({fg}, 0.28); min-width: 24px; min-height: 24px; }}
 """
 
 
@@ -327,62 +330,31 @@ def float_center_on_hyprland(
     return False
 
 
-def _format_hypr_chord(modmask: int, key: str) -> str:
+def read_hyprland_binds() -> list[dict]:
+    """Return live Hyprland keybindings via `hyprctl binds -j`, or [] if unavailable."""
+    import shutil
+
+    if not shutil.which("hyprctl"):
+        return []
+    binds = load_fogg()._hypr_json("binds", [])
+    return [b for b in binds if isinstance(b, dict)] if isinstance(binds, list) else []
+
+
+def _format_hypr_chord(modmask: int, key: str, keycode: int = 0) -> str:
     """Format a Hyprland modmask + key into a compact, readable shortcut label."""
-    k = str(key or "").strip()
-    low = k.lower()
-    special = {
-        "space": "Space",
-        "return": "Enter",
-        "escape": "Esc",
-        "tab": "Tab",
-        "backspace": "Backspace",
-        "alt_r": "Right Alt",
-        "alt_l": "Left Alt",
-        "control_r": "Right Ctrl",
-        "control_l": "Left Ctrl",
-        "shift_r": "Right Shift",
-        "shift_l": "Left Shift",
-        "xf86audiomute": "Mute Key",
-        "xf86audiomicmute": "Mic Mute Key",
-        "xf86audioraisevolume": "Vol+ Key",
-        "xf86audiolowervolume": "Vol- Key",
-    }
-    pretty_key = special.get(low, k.upper() if len(k) == 1 else k)
-    # Don't prefix redundant modifier when the key itself IS that modifier (e.g. ALT + Alt_R -> Right Alt).
-    mods: list[str] = []
-    if modmask & 64:
-        mods.append("Super")
-    if (modmask & 4) and low not in ("control_r", "control_l"):
-        mods.append("Ctrl")
-    if (modmask & 8) and low not in ("alt_r", "alt_l"):
-        mods.append("Alt")
-    if (modmask & 1) and low not in ("shift_r", "shift_l"):
-        mods.append("Shift")
-    return "+".join(mods + [pretty_key]) if pretty_key else "+".join(mods)
+    return "+".join(load_fogg().decode_hypr_chord(modmask, key, keycode))
 
 
 def detect_hyprland_hotkeys() -> dict[str, list[str]]:
     """Inspect live Hyprland bindings and return formatted chords for fogg and audio/mic actions."""
-    import json
-    import shutil
-
     found: dict[str, list[str]] = {
         "talk": [],
         "mute_audio": [],
         "mute_mic": [],
         "audio_panel": [],
     }
-    if not shutil.which("hyprctl"):
-        return found
-    try:
-        r = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=1.5)
-        if r.returncode != 0 or not r.stdout.strip():
-            return found
-        binds = json.loads(r.stdout)
-        if not isinstance(binds, list):
-            return found
-    except Exception:
+    binds = read_hyprland_binds()
+    if not binds:
         return found
 
     def _add(bucket: str, chord: str) -> None:
@@ -390,13 +362,13 @@ def detect_hyprland_hotkeys() -> dict[str, list[str]]:
             found[bucket].append(chord)
 
     for b in binds:
-        if not isinstance(b, dict) or b.get("release"):
+        if b.get("release"):
             continue
         mod = int(b.get("modmask") or 0)
         key = str(b.get("key") or "")
         desc = str(b.get("description") or "").lower()
         arg = str(b.get("arg") or "").lower()
-        chord = _format_hypr_chord(mod, key)
+        chord = _format_hypr_chord(mod, key, int(b.get("keycode") or 0))
         if ("fogg" in arg and ("down" in arg or "toggle" in arg)) or ("fogg" in desc and "released" not in desc):
             _add("talk", chord)
         elif key.lower() == "xf86audiomicmute" or ("mute microphone" in desc):

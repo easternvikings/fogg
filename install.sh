@@ -35,7 +35,7 @@ for arg in "$@"; do
   esac
 done
 
-for cmd in voxtype wtype python3; do
+for cmd in wtype python3; do
   command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd" >&2; exit 1; }
 done
 

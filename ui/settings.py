@@ -33,27 +33,11 @@ from ui import (  # noqa: E402
 )
 
 VOICE_SPEAKERS = [
-    ("af_bella · Kokoro US Female (Default)", "af_bella"),
-    ("af_heart · Kokoro US Female", "af_heart"),
-    ("af_nicole · Kokoro US Female", "af_nicole"),
-    ("af_sarah · Kokoro US Female", "af_sarah"),
-    ("af_sky · Kokoro US Female", "af_sky"),
-    ("am_michael · Kokoro US Male", "am_michael"),
-    ("am_fenrir · Kokoro US Male", "am_fenrir"),
-    ("am_echo · Kokoro US Male", "am_echo"),
-    ("am_eric · Kokoro US Male", "am_eric"),
-    ("am_liam · Kokoro US Male", "am_liam"),
-    ("am_onyx · Kokoro US Male", "am_onyx"),
-    ("am_puck · Kokoro US Male", "am_puck"),
-    ("bf_emma · Kokoro UK Female", "bf_emma"),
-    ("bf_isabella · Kokoro UK Female", "bf_isabella"),
-    ("bm_george · Kokoro UK Male", "bm_george"),
-    ("bm_lewis · Kokoro UK Male", "bm_lewis"),
-    ("bm_fable · Kokoro UK Male", "bm_fable"),
-]
-VOICE_LANGUAGES = [
-    "English", "Spanish", "French", "Hindi", "Italian",
-    "Japanese", "Portuguese", "Chinese",
+    (
+        f"{s['id']} · Kokoro {s['region']} {s['gender']}" + (" (Default)" if s.get("flagship") else ""),
+        s["id"],
+    )
+    for s in load_fogg().VOICE_SPEAKER_CATALOG
 ]
 EFFORT_OPTS = [("Low", "low"), ("Medium", "medium"), ("High", "high")]
 
@@ -75,17 +59,6 @@ PAGE_SHORTCUTS = {
     "model": "Ctrl+3",
     "overlay": "Ctrl+4",
     "system": "Ctrl+5",
-}
-
-WINDOW_SHORTCUTS = {
-    "mute_voice": "Ctrl+M",
-    "mute_mic": "Ctrl+Shift+M",
-    "mute_audio": "Ctrl+Shift+A",
-    "refresh": "Ctrl+R",
-    "setup": "Ctrl+Shift+W",
-    "bug_report": "Ctrl+Shift+B",
-    "reset_defaults": "Ctrl+Shift+R",
-    "close": "Esc",
 }
 
 PAGE_ALIASES = {
@@ -716,15 +689,6 @@ def run_app(argv: list[str]) -> int:
             factory.connect("unbind", _unbind)
             return factory
 
-        def _configure_combo_row(self, row: Adw.ComboRow, *, use_subtitle: bool = False) -> Adw.ComboRow:
-            row.set_list_factory(self._make_combo_list_factory(row))
-            if use_subtitle:
-                row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
-                row.set_use_subtitle(True)
-            else:
-                row.set_factory(self._make_combo_selected_factory(xalign=1.0))
-            return row
-
         def _dropdown_row(
             self, title: str, subtitle: str, labels: list[str], selected_idx: int = 0,
             *, shortcut=None, expander=None,
@@ -1284,10 +1248,9 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+S",
             )
             speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_bella", shortcut="Alt+K")
-            lang_row = self._combo_row("Language", "", "voice", "language", [(l, l) for l in VOICE_LANGUAGES], "English", shortcut="Alt+L")
 
             def _sync_voice_deps(on: bool):
-                for w in (speed_row, speaker_row, lang_row, test_btn):
+                for w in (speed_row, speaker_row, test_btn):
                     w.set_sensitive(bool(on))
                 self._sync_voice_mute_ui(bool(on))
 
@@ -1300,7 +1263,6 @@ def run_app(argv: list[str]) -> int:
             g_voice.add(self._voice_switch_row)
             g_voice.add(speed_row)
             g_voice.add(speaker_row)
-            g_voice.add(lang_row)
             _sync_voice_deps(voice_on)
             page.add(g_voice)
 
@@ -1581,12 +1543,10 @@ def run_app(argv: list[str]) -> int:
                 ("slider", "Minimum Audio Length", "", "subtitles", "min_audio_ms", 160, 120, 800, 20, lambda v: f"{int(v)} ms", True, {"shortcut": "Alt+6"}),
                 ("slider", "VAD Threshold", "Higher filters more background noise", "subtitles", "vad_threshold", 0.35, 0.05, 0.95, 0.05, lambda v: f"{float(v):.2f}", {"shortcut": "Alt+7"}),
                 ("spin", "Max Displayed Characters", "", "subtitles", "max_chars", 280, 60, 800, 20, {"shortcut": "Alt+8"}),
-                ("entry", "Language", "subtitles", "language", "en", {"shortcut": "Alt+9"}),
                 ("entry", "Spelling Hint", "subtitles", "hint", "Fogg.", {"shortcut": "Alt+0"}),
                 ("entry", "Microphone Device", "subtitles", "device", "auto", {"shortcut": "Alt+Shift+1"}),
-                ("entry", "Whisper Model Path", "subtitles", "model", "~/.local/share/voxtype/models/ggml-base.en.bin", {"shortcut": "Alt+Shift+2"}),
+                ("entry", "Whisper Model Path", "subtitles", "model", "auto", False, "auto (GPU/CPU) or .bin path", {"shortcut": "Alt+Shift+2"}),
                 ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference", {"shortcut": "Alt+Shift+3"}),
-                ("entry", "Secondary STT URL", "subtitles", "lt_url", "", False, "Optional", {"shortcut": "Alt+Shift+4"}),
                 ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5, {"shortcut": "Alt+Shift+5"}),
             ])
             g_adv.add(exp_stt)
@@ -1594,7 +1554,6 @@ def run_app(argv: list[str]) -> int:
             exp_wake = self._expander_row("Wake Word Tuning", "Words, sensitivity, and turn timings", shortcut="Alt+K")
             self._add_rows(exp_wake, [
                 ("entry", "Wake Words", "wake", "words", "fogg, fog", True, "Comma-separated", {"shortcut": "Alt+Shift+W"}),
-                ("entry", "Wake Language", "wake", "language", "en", {"shortcut": "Alt+Shift+L"}),
                 ("entry", "Wake Spelling Hint", "wake", "hint", "Assistant name: Fogg. Commands start with Fogg or Hey Fogg.", {"shortcut": "Alt+Shift+H"}),
                 ("entry", "Wake Microphone Device", "wake", "device", "auto", {"shortcut": "Alt+Shift+D"}),
                 ("slider", "Speech Loudness Threshold", "Lower if missed; raise if noise wakes it", "wake", "loudness", 2.0, 1.0, 5.0, 0.1, lambda v: f"{float(v):.1f}x", {"shortcut": "Alt+Shift+T"}),
@@ -2066,7 +2025,7 @@ def run_app(argv: list[str]) -> int:
                 "Custom Double-Tap Command",
                 "keys", "double_tap",
                 subtitle="Command run when Double-Tap Action is set to Custom Command",
-                placeholder="e.g. ~/.local/bin/voxtype-lang toggle",
+                placeholder="e.g. omarchy-toggle-nightlight",
                 shortcut="Alt+M",
             )
             dt_cmd_row.set_visible(ks["double_tap_action"] == "command")
