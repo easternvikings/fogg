@@ -37,6 +37,7 @@ Item {
   property bool pauseOther: true
   property bool overlayLive: true
   property bool onboardingCompleted: true
+  property bool firstRunChecked: false
   property bool hasLastReply: false
   property string lastReply: ""
   property var recentReplies: []
@@ -237,6 +238,10 @@ Item {
         root.pauseOther = data.pause_other !== undefined ? Boolean(data.pause_other) : true
         root.overlayLive = Boolean(data.overlay_live)
         root.onboardingCompleted = Boolean(data.onboarding_completed)
+        if (!root.onboardingCompleted && !root.firstRunChecked) {
+          root.firstRunChecked = true
+          Quickshell.execDetached([root.foggBin, "setup", "--first-run"])
+        }
         root.hasLastReply = Boolean(data.has_last_reply)
         root.lastReply = String(data.last_reply || "").slice(0, 160)
         const rawReplies = Array.isArray(data.recent_replies) ? data.recent_replies : []

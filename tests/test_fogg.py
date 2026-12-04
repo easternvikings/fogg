@@ -9472,6 +9472,67 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         # Idempotent on second sync
         self.assertEqual(fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_path), [])
 
+    def test_plugin_auto_integration_and_first_run_setup_once(self):
+        fake_home = os.path.join(self.tmp.name, "home")
+        plugin_dir = os.path.join(fake_home, ".config", "omarchy", "plugins", "suns.fogg")
+        os.makedirs(plugin_dir, exist_ok=True)
+        fake_fogg = os.path.join(plugin_dir, "fogg")
+        with open(fake_fogg, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\n")
+        with open(os.path.join(plugin_dir, "config.toml"), "w", encoding="utf-8") as fh:
+            fh.write('[model]\nprovider = "claude"\n')
+
+        # Auto-links ~/.local/bin/fogg, copies default config.toml, and creates desktop entries.
+        changed = fogg.ensure_plugin_integration(
+            here=plugin_dir,
+            home=fake_home,
+            system_bin=os.path.join(self.tmp.name, "nonexistent-usr-bin-fogg"),
+        )
+        self.assertTrue(changed)
+        bin_link = os.path.join(fake_home, ".local", "bin", "fogg")
+        self.assertTrue(os.path.islink(bin_link))
+        self.assertEqual(os.path.realpath(bin_link), os.path.realpath(fake_fogg))
+        self.assertTrue(os.path.isfile(os.path.join(fake_home, ".config", "fogg", "config.toml")))
+        self.assertTrue(os.path.isfile(os.path.join(fake_home, ".local", "share", "applications", "fogg-setup.desktop")))
+
+        # Second call is a clean no-op.
+        self.assertFalse(fogg.ensure_plugin_integration(
+            here=plugin_dir,
+            home=fake_home,
+            system_bin=os.path.join(self.tmp.name, "nonexistent-usr-bin-fogg"),
+        ))
+
+        # Skips when /usr/bin/fogg already exists (system package install).
+        fake_sys = os.path.join(self.tmp.name, "sys-fogg")
+        open(fake_sys, "w", encoding="utf-8").close()
+        self.assertFalse(fogg.ensure_plugin_integration(here=plugin_dir, home=fake_home, system_bin=fake_sys))
+
+        # `--first-run` does not interrupt an already-bound user, and only prompts once ever on fresh install.
+        st_dir = os.path.join(self.tmp.name, "state-fr")
+        run_dir = os.path.join(self.tmp.name, "run-fr")
+        os.makedirs(st_dir)
+        os.makedirs(run_dir)
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(fogg, "run_onboarding_cli") as m_cli:
+            self.assertEqual(fogg.cmd_setup({}, ["--first-run", "--cli"]), 0)
+            m_cli.assert_not_called()
+            self.assertTrue(os.path.isfile(os.path.join(st_dir, "setup_prompted")))
+
+        # After --reset, a fresh install with no talk key launches setup exactly once.
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
+             mock.patch.object(fogg, "run_onboarding_cli", return_value=0) as m_cli:
+            fogg.cmd_setup({}, ["--reset"])
+            self.assertFalse(os.path.exists(os.path.join(st_dir, "setup_prompted")))
+            self.assertEqual(fogg.cmd_setup({}, ["--first-run", "--cli"]), 0)
+            self.assertEqual(m_cli.call_count, 1)
+            # Second call is suppressed by setup_prompted marker.
+            self.assertEqual(fogg.cmd_setup({}, ["--first-run", "--cli"]), 0)
+            self.assertEqual(m_cli.call_count, 1)
+
 class TestOmarchyPluginReadiness(unittest.TestCase):
     """Verify Omarchy marketplace packaging, modular file limits, and status CLI."""
 

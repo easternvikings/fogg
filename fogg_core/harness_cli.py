@@ -1543,9 +1543,90 @@ def setup_wizard_run(cfg, command="", target="", dry=False, source="voice", wind
     return _act(f"Fogg Setup · {cmd}")
 
 
+def ensure_plugin_integration(*, here=None, home=None, plugins_root=None, system_bin="/usr/bin/fogg"):
+    """When running from an Omarchy plugin checkout (~/.config/omarchy/plugins/...),
+    idempotently ensure ~/.local/bin/fogg, default config.toml, and .desktop entries exist
+    so `fogg` works on PATH immediately after `omarchy plugin add ... --enable`."""
+    if IS_DEV_SANDBOX and here is None:
+        return False
+    cur = os.path.realpath(here or HERE)
+    if system_bin and os.path.isfile(system_bin):
+        return False
+    user_home = os.path.expanduser(home or "~")
+    proot = os.path.realpath(plugins_root or os.path.join(user_home, ".config", "omarchy", "plugins"))
+    if not (cur == proot or cur.startswith(proot + os.sep)):
+        return False
+    fogg_src = os.path.join(cur, "fogg")
+    if not os.path.isfile(fogg_src):
+        return False
+
+    changed = False
+    local_bin = os.path.join(user_home, ".local", "bin")
+    bin_link = os.path.join(local_bin, "fogg")
+    try:
+        need_link = (not os.path.lexists(bin_link)) or (
+            os.path.islink(bin_link) and os.path.realpath(bin_link) != fogg_src
+        )
+        if need_link:
+            os.makedirs(local_bin, exist_ok=True)
+            tmp_link = f"{bin_link}.tmp.{os.getpid()}"
+            try:
+                os.unlink(tmp_link)
+            except OSError:
+                pass
+            os.symlink(fogg_src, tmp_link)
+            os.replace(tmp_link, bin_link)
+            changed = True
+    except OSError:
+        pass
+
+    cfg_dst = os.path.join(user_home, ".config", "fogg", "config.toml")
+    cfg_src = os.path.join(cur, "config.toml")
+    try:
+        if not os.path.exists(cfg_dst) and os.path.isfile(cfg_src):
+            import shutil
+            os.makedirs(os.path.dirname(cfg_dst), exist_ok=True)
+            shutil.copy2(cfg_src, cfg_dst)
+            changed = True
+    except OSError:
+        pass
+
+    apps_dir = os.path.join(user_home, ".local", "share", "applications")
+    desktop_entries = (
+        (
+            "fogg-settings.desktop",
+            "[Desktop Entry]\nType=Application\nName=Fogg Settings\n"
+            "GenericName=Voice Layer Settings\n"
+            "Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety\n"
+            f"Exec={bin_link} settings\nIcon=audio-input-microphone\n"
+            "Categories=Settings;AudioVideo;\nTerminal=false\nStartupWMClass=dev.fogg.Settings\n",
+        ),
+        (
+            "fogg-setup.desktop",
+            "[Desktop Entry]\nType=Application\nName=Fogg Setup\n"
+            "GenericName=Voice Layer Setup\n"
+            "Comment=Set up Fogg voice layer\n"
+            f"Exec={bin_link} setup\nIcon=preferences-system\n"
+            "Categories=Settings;AudioVideo;\nTerminal=false\nStartupWMClass=dev.fogg.Setup\n",
+        ),
+    )
+    try:
+        for fname, body in desktop_entries:
+            dpath = os.path.join(apps_dir, fname)
+            if not os.path.exists(dpath):
+                os.makedirs(apps_dir, exist_ok=True)
+                with open(dpath, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                changed = True
+    except OSError:
+        pass
+    return changed
+
+
 def cmd_setup(cfg, argv):
-    """fogg setup [--cli] [--reset] [--status] | cmd CMD:
+    """fogg setup [--cli] [--reset] [--status] [--first-run] | cmd CMD:
     launch or control Fogg's Setup window."""
+    ensure_plugin_integration()
     if argv and argv[0] == "cmd":
         if len(argv) < 2:
             print("Usage: fogg setup cmd <command> [target...]", file=sys.stderr)
@@ -1566,7 +1647,7 @@ def cmd_setup(cfg, argv):
         return 0
     if "--reset" in argv:
         reset_onboarding()
-        for fname in ("setup_progress.json", "first_light.json"):
+        for fname in ("setup_progress.json", "first_light.json", "setup_prompted"):
             try:
                 os.unlink(os.path.join(STATE_DIR, fname))
             except OSError:
@@ -1574,6 +1655,21 @@ def cmd_setup(cfg, argv):
         if len(argv) == 1:
             print("Reset onboarding state. Run `fogg setup` to launch setup again.")
             return 0
+    if "--first-run" in argv:
+        prompted_path = os.path.join(STATE_DIR, "setup_prompted")
+        if onboarding_completed() or os.path.exists(prompted_path) or setup_wizard_ipc().is_alive():
+            return 0
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            fd = os.open(prompted_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.close(fd)
+        except FileExistsError:
+            return 0
+        except OSError:
+            pass
+        if detect_activation_keys():
+            return 0
+        argv = [a for a in argv if a != "--first-run"]
     want_cli = "--cli" in argv or (not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"))
     if not want_cli:
         onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
@@ -2513,6 +2609,7 @@ def status_snapshot(cfg):
 def cmd_status(cfg, argv):
     """fogg status [--json]"""
     import json
+    ensure_plugin_integration()
     snap = status_snapshot(cfg)
     if "--json" in argv:
         print(json.dumps(snap))
