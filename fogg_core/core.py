@@ -1003,21 +1003,49 @@ def start_recording(session):
     write("recording", session)
 
 
-def after_start(cfg, session, carrying=False):
+def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=False, reply_ctx="", confirm=False):
     """Everything that can wait until the microphone is already open.
     `carrying`: this press takes up what was said a moment ago; those words
-    stay on screen, so that it is seen they are kept."""
+    stay on screen, so that it is seen they are kept.
+    `barge_hold`: pressed while speaking or waiting in deactivate mode; stay
+    visually quiet until `tap_ms` proves it is a push-to-talk reply hold rather
+    than a quick dismiss tap.
+    `reply_ctx`: Fogg's active reply text to keep visible while responding."""
     if read("recording") != session:
         return
     style = style_of(cfg)
-    kept = None
-    if carrying and cfg.get("overlay", {}).get("show_heard", True):
-        kept = read("stage_heard") or None
-    if not overlay("listening", style=style, heard=kept):
-        if overlay_start():
-            # Only if we are still listening: a quick tap may already be over.
-            if read("recording") == session:
-                overlay("listening", style=style, heard=kept)
+    if barge_hold:
+        if was_speaking and reply_ctx:
+            msg = {
+                "state": "speaking",
+                "text": reply_ctx,
+                "kind": "answer",
+                "style": style,
+                "said": len(reply_ctx),
+                "hold": 15000,
+            }
+            if confirm:
+                msg["confirm"] = True
+            if not overlay_send(msg) and overlay_start():
+                if read("recording") == session:
+                    overlay_send(msg)
+    else:
+        kept = None
+        if carrying and cfg.get("overlay", {}).get("show_heard", True):
+            kept = read("stage_heard") or None
+        fields = {"style": style}
+        if kept:
+            fields["heard"] = kept
+        elif reply_ctx:
+            fields["text"] = reply_ctx
+            fields["kind"] = "answer"
+            if confirm:
+                fields["confirm"] = True
+        if not overlay("listening", **fields):
+            if overlay_start():
+                # Only if we are still listening: a quick tap may already be over.
+                if read("recording") == session:
+                    overlay("listening", **fields)
     if read("recording") == session:
         spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
 
@@ -1395,10 +1423,15 @@ def recent_exchanges(cfg):
             continue
         if not 0 <= age <= memory or not did:
             continue
-        # An answer spoken aloud and cut short: the rest of it was on screen,
-        # but the user may not have taken it in.
-        cut = (f" (said aloud; the user cut in when you had got as far as: \"{e.get('said', '')}\")"
-               if e.get("barged_in") else "")
+        # An answer spoken aloud and cut short: distinguish whether the full
+        # text had already been displayed on screen vs cut mid-generation.
+        if e.get("barged_in"):
+            if e.get("displayed_in_full"):
+                cut = f" (shown in full on screen; the user cut voice playback off early after: \"{e.get('said', '')}\")"
+            else:
+                cut = f" (said aloud; the user cut in when you had got as far as: \"{e.get('said', '')}\")"
+        else:
+            cut = ""
         parts = []
         for d in did:
             if not isinstance(d.get("args", {}), dict):
@@ -2784,6 +2817,11 @@ def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
             event["voice_error"] = str(e)
     if spoken:
         event.update(spoken)
+        if spoken.get("barged_in"):
+            if voice_stream is None:
+                event["displayed_in_full"] = True
+            elif voice_stream.show_overlay and voice_stream.shown_text.strip() == (answer or "").strip():
+                event["displayed_in_full"] = True
         if "voice_error" in spoken:
             overlay("done", text=answer, kind="answer", heard=said_line,
                     hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
@@ -3594,6 +3632,113 @@ def activation_key_run(cfg, op="", value="", dry=False):
     raise Problem(f"Unknown activation key operation: {op}")
 
 
+def _barge_hold_eligible_locked(state, ours, free, cfg=None):
+    """True when a key-down in `active_press == 'deactivate'` mode should
+    disambiguate a quick tap (dismiss) from a hold >= tap_ms (instant reply).
+
+    Applies while Fogg is speaking aloud or waiting for a follow-up / spoken
+    confirmation — never while a latched recording, wake-word utterance, plain
+    dictation, or non-speaking thinking/acting turn owns the floor.
+    """
+    if ours or state in ("recording", "transcribing", "streaming"):
+        return False
+    if speaking_now():
+        return True
+    if not free:
+        return False
+    if read("awake"):
+        return False
+    if read("followup") or read("stay") or read("followup_handoff.json"):
+        return True
+    return load_pending_confirmation(cfg) is not None
+
+
+def _active_reply_context(cfg=None):
+    """Return Fogg's currently visible reply text (while speaking or awaiting follow-up/confirmation)."""
+    import json
+    words = speaking_words().strip()
+    if words:
+        return words
+    raw_ho = read("followup_handoff.json")
+    if raw_ho:
+        try:
+            ho = json.loads(raw_ho)
+            if isinstance(ho, dict):
+                txt = str(ho.get("text") or "").strip()
+                if txt:
+                    return txt
+        except (ValueError, TypeError):
+            pass
+    pending = load_pending_confirmation(cfg)
+    if pending:
+        prompt = str(pending.get("prompt") or "").strip()
+        if prompt:
+            return prompt
+    if read("followup") or read("stay"):
+        lr = _read_json(last_reply_path(), default={})
+        if isinstance(lr, dict):
+            txt = str(lr.get("text") or "").strip()
+            ts = float(lr.get("ts") or 0)
+            mem_s = float((cfg or {}).get("conversation", {}).get("memory_s", 180) or 180)
+            if txt and (ts <= 0 or (time.time() - ts) <= max(60.0, mem_s)):
+                return txt
+    return ""
+
+
+def _write_barge_reply(session, text, confirm=False):
+    import json
+    if not text and not confirm:
+        remove("barge_reply")
+        return
+    write("barge_reply", json.dumps({"session": str(session), "text": str(text or ""), "confirm": bool(confirm)}))
+
+
+def _read_barge_reply(session):
+    import json
+    raw = read("barge_reply")
+    if not raw:
+        return "", False
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and str(data.get("session") or "") == str(session):
+            return str(data.get("text") or ""), bool(data.get("confirm"))
+    except (ValueError, TypeError):
+        pass
+    return "", False
+
+
+def _promote_barge_hold_ui(cfg, session, reply_ctx="", confirm=False):
+    """Transition the overlay into active listening once a barge-hold press crosses `tap_ms`."""
+    if read("recording") != session:
+        return
+    fields = {"style": style_of(cfg)}
+    if reply_ctx:
+        fields["text"] = reply_ctx
+        fields["kind"] = "answer"
+    if confirm:
+        fields["confirm"] = True
+    if not overlay("listening", **fields) and overlay_start():
+        if read("recording") == session:
+            overlay("listening", **fields)
+
+
+def _maybe_promote_barge_hold(cfg, session, ks, reply_ctx="", confirm=False):
+    """Promote an active `barge_hold` press to `started` once held >= `tap_ms`.
+
+    Returns 'wait', 'promoted', or 'done' (no longer in barge_hold).
+    """
+    with locked("lock"):
+        if read("recording") != session or read("mode") != "barge_hold":
+            return "done"
+        pressed = read_ms("pressed")
+        if pressed > 0 and (now_ms() - pressed) < ks["tap_ms"]:
+            return "wait"
+        write("mode", "started")
+        remove("barge_reply")
+    _promote_barge_hold_ui(cfg, session, reply_ctx=reply_ctx, confirm=confirm)
+    return "promoted"
+
+
 def _fogg_is_active_locked(state, ours, free, cfg=None):
     """True when fogg is currently listening, thinking, acting, speaking, or awaiting follow-up.
 
@@ -3639,6 +3784,7 @@ def _deactivate_locked(now, ours, free, abort=False):
         write("hush", "stop")
     remove("again")
     remove("carry")
+    remove("barge_reply")
     remove("followup")
     remove("stay")
     remove("awake")
@@ -3685,7 +3831,7 @@ def _key_audio_hold_ready_locked(ks, session, now):
     mode = read("mode")
     pressed = read_ms("pressed")
     last_tap = read_ms("last_tap")
-    if mode == "started" and pressed > 0:
+    if mode in ("started", "barge_hold") and pressed > 0:
         return "ready" if (now - pressed) >= ks["tap_ms"] else "wait"
     if last_tap > 0:
         return "ready" if (now - last_tap) >= ks["double_ms"] else "wait"
@@ -3728,6 +3874,8 @@ def cmd_down(cfg):
     ks = keys_settings(cfg)
     defer_audio = _defer_key_audio_hold(ks)
     todo, session, carrying = None, str(now_ms()), False
+    was_speaking, reply_ctx, has_confirm = False, "", False
+    hold_audio_now, barge_err = (not defer_audio), ""
     with locked("lock"):
         now = now_ms()
         write("down_at", now)
@@ -3743,6 +3891,47 @@ def cmd_down(cfg):
             write("mode", "ignore")
             _deactivate_locked(now, ours, free)
             todo = "double"
+        elif ks["active_press"] == "deactivate" and _barge_hold_eligible_locked(state, ours, free, cfg=cfg):
+            # While speaking or awaiting a follow-up/confirmation, stop voice right away
+            # and open the mic at t=0ms: releasing before `tap_ms` dismisses cleanly,
+            # while holding >= `tap_ms` replies immediately without clipping words.
+            was_speaking = speaking_now()
+            reply_ctx = _active_reply_context(cfg)
+            has_confirm = load_pending_confirmation(cfg) is not None
+            stage_raw = read("stage")
+            if not free:
+                _, _, whose = stage_raw.partition(" ")
+                _request_interrupt(whose, cutoff_ms=_session_ms(session))
+            else:
+                remove("interrupt")
+            if not free or read("speaking") or was_speaking:
+                write("hush", "stop")
+            remove("followup_handoff.json")
+            remove("followup")
+            remove("stay")
+            hold_audio_now = (not defer_audio) or audio_has_saved_state()
+            try:
+                if hold_audio_now:
+                    audio_hold(cfg, "fogg-key")
+                start_recording(session)
+            except Problem as e:
+                if hold_audio_now:
+                    audio_release(cfg, "fogg-key")
+                _deactivate_locked(now, False, free)
+                write("pressed", now)
+                write("mode", "deactivated")
+                barge_err = str(e)
+                todo = "barge_fail"
+            except BaseException:
+                if hold_audio_now:
+                    audio_release(cfg, "fogg-key")
+                write("mode", "ignore")
+                raise
+            else:
+                write("pressed", now)
+                write("mode", "barge_hold")
+                _write_barge_reply(session, reply_ctx, has_confirm)
+                todo = "barge_hold"
         elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free, cfg=cfg):
             # Pressing the activation button while fogg is active deactivates fogg (toggle off).
             _deactivate_locked(now, ours, free)
@@ -3755,7 +3944,14 @@ def cmd_down(cfg):
         elif state in ("recording", "transcribing", "streaming"):
             write("mode", "ignore")  # plain dictation is using the recognizer
         else:
+            was_speaking = speaking_now()
+            if (was_speaking or read("followup") or read("stay")
+                    or read("followup_handoff.json") or load_pending_confirmation(cfg) is not None):
+                reply_ctx = _active_reply_context(cfg)
+                has_confirm = load_pending_confirmation(cfg) is not None
             remove("followup_handoff.json")
+            remove("followup")
+            remove("stay")
             stage, _, whose = read("stage").partition(" ")
             if not free and stage == "deciding" and whose:
                 # The model has not answered yet and the key is down again:
@@ -3767,36 +3963,54 @@ def cmd_down(cfg):
                 _request_interrupt(whose, cutoff_ms=_session_ms(session))
             else:
                 remove("interrupt")
+            if was_speaking or read("speaking"):
+                write("hush", "stop")
+            hold_audio_now = (not defer_audio) or audio_has_saved_state()
             try:
-                if not defer_audio:
+                if hold_audio_now:
                     audio_hold(cfg, "fogg-key")
                 start_recording(session)
             except Problem as e:
-                if not defer_audio:
+                if hold_audio_now:
                     audio_release(cfg, "fogg-key")
                 write("mode", "ignore")
                 overlay_start()
                 overlay("error", text=str(e), hold=2600)
                 return 1
             except BaseException:
-                if not defer_audio:
+                if hold_audio_now:
                     audio_release(cfg, "fogg-key")
                 write("mode", "ignore")
                 raise
             write("pressed", now)
             write("mode", "started")
+            remove("barge_reply")
             todo = "started"
     if todo == "double":
         _run_double_tap_action(cfg, ks)
     elif todo == "deactivate":
         _deactivate_post(cfg)
+    elif todo == "barge_fail":
+        _deactivate_post(cfg)
+        if barge_err:
+            overlay_start()
+            overlay("error", text=barge_err, hold=2600)
+        return 1
     elif todo == "finish":
         release(cfg)
+    elif todo == "barge_hold":
+        try:
+            after_start(cfg, session, False, barge_hold=True, was_speaking=was_speaking,
+                        reply_ctx=reply_ctx, confirm=has_confirm)
+        except BaseException:
+            if hold_audio_now:
+                audio_release(cfg, "fogg-key")
+            raise
     elif todo == "started":
         try:
-            after_start(cfg, session, carrying)
+            after_start(cfg, session, carrying, reply_ctx=reply_ctx, confirm=has_confirm)
         except BaseException:
-            if not defer_audio:
+            if hold_audio_now:
                 audio_release(cfg, "fogg-key")
             raise
     return 0
@@ -3804,20 +4018,35 @@ def cmd_down(cfg):
 
 def cmd_up(cfg):
     ks = keys_settings(cfg)
+    dismissed = False
     with locked("lock"):
         now = now_ms()
         write("up_at", now)
         mode = read("mode")
         remove("mode")
+        remove("barge_reply")
         if mode == "deactivated":
             if now - read_ms("pressed") < ks["tap_ms"]:
                 write("last_tap", now)  # allow a quick second tap to trigger double-tap
             return 0
-        if mode != "started":
+        if mode == "barge_hold":
+            if now - read_ms("pressed") < ks["tap_ms"]:
+                # Quick tap while speaking/waiting: cancel the silent recording and dismiss.
+                ours = bool(read("recording"))
+                with locked("busy", wait=False) as busy:
+                    free = busy.held
+                _deactivate_locked(now, ours, free)
+                write("last_tap", now)
+                dismissed = True
+            # Held >= tap_ms before the worker promoted: fall through to submit the reply.
+        elif mode != "started":
             return 0
-        if now - read_ms("pressed") < ks["tap_ms"]:
+        elif now - read_ms("pressed") < ks["tap_ms"]:
             write("last_tap", now)  # a tap: keep listening until the next one
             return 0
+    if dismissed:
+        _deactivate_post(cfg)
+        return 0
     release(cfg)
     return 0
 
@@ -3826,6 +4055,8 @@ def cmd_toggle(cfg):
     ks = keys_settings(cfg)
     defer_audio = _defer_key_audio_hold(ks)
     todo, session, carrying = None, str(now_ms()), False
+    reply_ctx, has_confirm = "", False
+    hold_audio_now = not defer_audio
     with locked("lock"):
         now = now_ms()
         write("down_at", now)
@@ -3847,7 +4078,13 @@ def cmd_toggle(cfg):
         elif state in ("recording", "transcribing", "streaming"):
             return 0
         else:
+            if (speaking_now() or read("followup") or read("stay")
+                    or read("followup_handoff.json") or load_pending_confirmation(cfg) is not None):
+                reply_ctx = _active_reply_context(cfg)
+                has_confirm = load_pending_confirmation(cfg) is not None
             remove("followup_handoff.json")
+            remove("followup")
+            remove("stay")
             stage, _, whose = read("stage").partition(" ")
             if not free and stage == "deciding" and whose:
                 write("again", f"{whose} {session}")
@@ -3858,21 +4095,23 @@ def cmd_toggle(cfg):
                 remove("interrupt")
             if not free or read("speaking"):
                 write("hush", "stop")
+            hold_audio_now = (not defer_audio) or audio_has_saved_state()
             try:
-                if not defer_audio:
+                if hold_audio_now:
                     audio_hold(cfg, "fogg-key")
                 start_recording(session)
             except Problem as e:
-                if not defer_audio:
+                if hold_audio_now:
                     audio_release(cfg, "fogg-key")
                 overlay_start()
                 overlay("error", text=str(e), hold=2600)
                 return 1
             except BaseException:
-                if not defer_audio:
+                if hold_audio_now:
                     audio_release(cfg, "fogg-key")
                 raise
             write("last_tap", now)
+            remove("barge_reply")
             todo = "started"
     if todo == "double":
         _run_double_tap_action(cfg, ks)
@@ -3882,9 +4121,9 @@ def cmd_toggle(cfg):
         release(cfg)
     elif todo == "started":
         try:
-            after_start(cfg, session, carrying)
+            after_start(cfg, session, carrying, reply_ctx=reply_ctx, confirm=has_confirm)
         except BaseException:
-            if not defer_audio:
+            if hold_audio_now:
                 audio_release(cfg, "fogg-key")
             raise
     return 0
@@ -3917,11 +4156,16 @@ def cmd_worker(cfg, session):
     audio_defer_thread = None
     write("worker", f"{os.getpid()} {session}")
     try:
+        if read("recording") != session:
+            return 0
+        ks = keys_settings(cfg)
+        barge_pending = read("mode") == "barge_hold"
+        barge_reply, barge_confirm = _read_barge_reply(session) if barge_pending else ("", False)
         audio_defer_thread = _start_deferred_key_audio_hold(cfg, session, stop_audio_defer)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
         want_stream_stt = speech_settings(cfg)["stream"]
         if want_partials or want_stream_stt:
-            live = LiveSubtitles(cfg, session, emit_partials=want_partials)
+            live = LiveSubtitles(cfg, session, emit_partials=want_partials, defer_emit=barge_pending)
             if not live.start():
                 live = None
         routes = routes_of(cfg)
@@ -3931,6 +4175,14 @@ def cmd_worker(cfg, session):
             brain = None
         seen_recording, started = False, time.monotonic()
         while read("recording") == session and time.monotonic() - started < 3600:
+            if barge_pending:
+                st_barge = _maybe_promote_barge_hold(cfg, session, ks, reply_ctx=barge_reply, confirm=barge_confirm)
+                if st_barge == "promoted":
+                    barge_pending = False
+                    if live is not None:
+                        live.enable_partials()
+                elif st_barge == "done":
+                    barge_pending = False
             state = voxtype_state()
             if state == "recording":
                 seen_recording = True

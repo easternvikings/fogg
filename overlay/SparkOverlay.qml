@@ -119,7 +119,11 @@ Item {
     property var palette: ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
     property real sensitivity: 1.0
 
-    readonly property string runDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/fogg"
+    // The runtime directory of the install that launched this overlay. `fogg overlay`
+    // passes it in FOGG_RUNTIME_DIR, so one run from a checkout binds the dev sandbox's
+    // socket and can never take the live one from under the installed overlay.
+    readonly property string runDir: Quickshell.env("FOGG_RUNTIME_DIR")
+                                     || ((Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/fogg")
 
     // Room noise differs from desk to desk and hour to hour, so measure
     // against what this microphone has been giving: the floor drops fast to
@@ -266,7 +270,10 @@ Item {
             if (phase === "listening" && typeof m.text === "string") {
                 if (m.text.length > 0) {
                     clearTimer.stop();
-                    said = "";
+                    if (kind === "answer" && caption.length > 0)
+                        said = caption;
+                    else if (kind !== "heard")
+                        said = "";
                     if (followup)
                         followupPaused = true;
                 }

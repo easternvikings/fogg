@@ -1478,8 +1478,8 @@ def run_app(argv: list[str]) -> int:
             g_wake.add(self._wake_switch)
             self._add_rows(g_wake, [
                 ("combo", "Voice Barge-In", "Speak over Fogg to interrupt", "wake", "barge_in", [
-                    ("Auto (echo-cancelled mic)", "auto"),
-                    ("Always On (headphones)", True),
+                    ("Auto (AEC mic or headphones)", "auto"),
+                    ("Always On", True),
                     ("Off (talk key only)", False),
                 ], "auto", {"shortcut": "Alt+B"}),
                 ("spin", "Follow-Up Window (s)", "Keep listening after replies (0 = off)", "wake", "converse_s", 10, 0, 600, 5, {"shortcut": "Alt+F"}),
@@ -2042,7 +2042,7 @@ def run_app(argv: list[str]) -> int:
                 "What pressing the activation button does while Fogg is listening, thinking, or speaking",
                 "keys", "active_press",
                 [
-                    ("Deactivate Fogg (Toggle off)", "deactivate"),
+                    ("Deactivate (Tap to Dismiss · Hold to Reply)", "deactivate"),
                     ("Finish / Interrupt & Listen", "interrupt"),
                 ],
                 ks["active_press"],

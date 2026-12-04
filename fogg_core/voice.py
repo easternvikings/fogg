@@ -265,7 +265,7 @@ class VoiceStream:
         self._aborted = threading.Event()
         self._barged = threading.Event()
         self._finished, self._count, self._total_chars, self._said = False, 0, 0, 0
-        self._display_text, self._first_error, self._active_conn = "", None, None
+        self._display_text, self._shown_text, self._first_error, self._active_conn = "", "", None, None
         self._facts = {"spoken": True}
         self._fetcher = threading.Thread(target=self._fetch_loop, daemon=True)
         self._player_thread = threading.Thread(target=self._play_loop, daemon=True)
@@ -310,6 +310,11 @@ class VoiceStream:
     @property
     def barged_in(self):
         return self._barged.is_set() or bool(self._facts.get("barged_in"))
+
+    @property
+    def shown_text(self):
+        with self._lock:
+            return self._shown_text
 
     def wait(self):
         self.finish()
@@ -481,6 +486,8 @@ class VoiceStream:
                     if self.show_overlay:
                         if not spark.send(msg) and overlay_start():
                             spark.send(msg)
+                        with self._lock:
+                            self._shown_text = disp
                     if not self.dry:
                         if self.hold_audio:
                             audio_hold(self.cfg, "fogg-speak", pid=os.getpid())
@@ -645,6 +652,10 @@ class VoiceStream:
                                 self.on_progress(self._said, disp)
                             except Exception:
                                 pass
+                        if self._aborted.is_set() or theirs() or (not self.dry and read("hush") == "stop"):
+                            barged = True
+                            self._barged.set()
+                            break
                         lvl_msg = {"state": "level", "level": norm_lvl, "said": self._said}
                         if disp != last_disp:
                             lvl_msg["text"] = last_disp = disp
@@ -652,6 +663,9 @@ class VoiceStream:
                                 write("speaking", f"{os.getpid()} {self.kind}\n{disp}")
                         if self.show_overlay:
                             spark.send(lvl_msg)
+                            if "text" in lvl_msg:
+                                with self._lock:
+                                    self._shown_text = disp
                         last_keepalive = time.monotonic()
                         time.sleep(FRAME_S)
 

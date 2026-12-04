@@ -1695,17 +1695,24 @@ class LiveSubtitles:
     """Streams live partial transcripts while push-to-talk is active and optionally
     finalizes the transcript directly on the warm local STT server on key release."""
 
-    def __init__(self, cfg, session, emit_partials=True):
+    def __init__(self, cfg, session, emit_partials=True, defer_emit=False):
         import threading
         self.cfg, self.session, self.ss = cfg, session, subtitles_settings(cfg)
         self.emit_partials = bool(emit_partials)
         self.last_text = ""
         self._stop, self._lock = threading.Event(), threading.Lock()
+        self._emit_gate = threading.Event()
+        if not defer_emit:
+            self._emit_gate.set()
         self._pcm = bytearray()
         self._total_bytes = self._last_inferred_total = 0
         self._proc = self._reader = self._worker = self._endpoint = None
         self._device = ""
         self._use_norm = False
+
+    def enable_partials(self):
+        """Allow partial subtitle updates to be sent to the overlay."""
+        self._emit_gate.set()
 
     def start(self):
         import shutil
@@ -1772,12 +1779,13 @@ class LiveSubtitles:
                         break
                     if text:
                         self.last_text, self._last_inferred_total = text, snap_total
-                        if spark is not None:
-                            shown = subtitles_display_text(text, max_chars)
-                            if shown != last_sent:
-                                last_sent = shown
-                                spark.send({"state": "partial", "text": shown})
-                self._stop.wait(max(0.02, interval_s - (time.monotonic() - t0)))
+                if spark is not None and self._emit_gate.is_set() and self.last_text:
+                    shown = subtitles_display_text(self.last_text, max_chars)
+                    if shown != last_sent:
+                        last_sent = shown
+                        spark.send({"state": "partial", "text": shown})
+                wait_s = 0.02 if (self.last_text and not self._emit_gate.is_set()) else max(0.02, interval_s - (time.monotonic() - t0))
+                self._stop.wait(wait_s)
         finally:
             if spark is not None:
                 spark.close()
