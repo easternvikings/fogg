@@ -2642,13 +2642,15 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
         self.assertEqual([type(c) for c in spin_btn.ctrls], [FakeKeyCtrl])
         self.assertEqual([type(c) for c in other_child.ctrls], [FakeKeyCtrl])
 
-        # Verify every Scale and SpinRow helper in Settings & Onboarding uses disable_scroll_wheel.
+        # Verify every Scale and SpinRow helper in Settings uses disable_scroll_wheel,
+        # and minimal Setup has no unguarded SpinRow/Scale widgets.
         with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
             settings_src = fh.read()
         self.assertGreaterEqual(settings_src.count("disable_scroll_wheel("), 4)
         with open(os.path.join(HERE, "ui", "onboarding.py"), encoding="utf-8") as fh:
             onb_src = fh.read()
-        self.assertIn("disable_scroll_wheel(", onb_src)
+        self.assertNotIn("SpinRow(", onb_src)
+        self.assertNotIn("Gtk.Scale(", onb_src)
 
     def test_reset_config_and_settings_reset_button(self):
         import tomllib
@@ -4571,14 +4573,6 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
         self.assertEqual(argv_ok, ["/usr/bin/t3", "app", self.tmp.name])
         self.assertEqual(sum_ok["action_label"], "Open T3 Code")
 
-        # Onboarding wizard exposes T3 Code companion step and persists evolve_fallback.
-        step_ids = [s[0] for s in ui_onb.ONBOARDING_STEPS]
-        self.assertIn("t3code", step_ids)
-        updates = ui_onb.collect_onboarding_updates({"provider": "claude", "evolve_fallback": "none"})
-        self.assertEqual(updates[("self_improve", "fallback")], "none")
-        updates2 = ui_onb.collect_onboarding_updates({"provider": "claude", "evolve_fallback": True})
-        self.assertEqual(updates2[("self_improve", "fallback")], "terminal")
-
 
 class TestLogInspectionAndVoiceHarness(unittest.TestCase):
     def setUp(self):
@@ -5915,11 +5909,8 @@ class TestPluginReadinessUX(unittest.TestCase):
         self.assertFalse(fogg.onboarding_completed())
         with open(self.cfg_path, "w", encoding="utf-8") as f:
             f.write('[model]\nprovider = "claude"\n[voice]\nenabled = true\nspeed = 1.25\n[speech]\ntimeout_s = 60\n')
-        answers = iter([
-            "claude", "sonnet", "y", "y", "y", "y",
-            "cliamp",
-            "Omarchy, Alex", "y", "y",
-        ])
+        # Minimal CLI setup only prompts for provider + model, then points users to real Fogg voice usage.
+        answers = iter(["claude", "sonnet"])
         out_lines = []
         with mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}):
             rc = fogg.run_onboarding_cli(fogg.load_config(), input_fn=lambda _p: next(answers, ""), output_fn=out_lines.append)
@@ -5927,34 +5918,20 @@ class TestPluginReadinessUX(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(fogg.onboarding_completed())
         self.assertEqual(saved_cfg["model"]["claude"]["model"], "sonnet")
-        self.assertEqual(saved_cfg["audio"]["music_player"], "cliamp")
-        self.assertEqual(saved_cfg["vocabulary"]["words"], ["Omarchy", "Alex"])
-        self.assertTrue(saved_cfg["safety"]["confirm_destructive"])
-        self.assertTrue(saved_cfg["speech"]["stream"])
+        joined_out = "\n".join(out_lines)
+        self.assertIn("speak faster", joined_out)
+        self.assertIn("turn on the wake word", joined_out)
 
         fogg.reset_onboarding()
         self.assertFalse(fogg.onboarding_completed())
 
         # Pure helpers in ui/onboarding.py
-        reps = ui_onb.parse_replacements_text("omarchi=Omarchy, pipe wire -> PipeWire")
-        self.assertEqual(reps, {"omarchi": "Omarchy", "pipe wire": "PipeWire"})
         updates = ui_onb.collect_onboarding_updates({
             "provider": "claude",
             "claude_model": "opus",
-            "voice_enabled": True,
-            "voice_speed": 1.35,
-            "stream_stt": True,
-            "stream_replies": True,
-            "music_player": "Spotify",
-            "vocab_words": "Omarchy, Hyprland",
-            "vocab_replacements": "omarchi=Omarchy",
-            "confirm_destructive": True,
-            "confirm_timeout_s": 25,
         })
-        self.assertEqual(updates[("voice", "speed")], 1.35)
-        self.assertEqual(updates[("audio", "music_player")], "spotify")
-        self.assertEqual(updates[("vocabulary", "replacements")], {"omarchi": "Omarchy"})
-        self.assertEqual(updates[("safety", "confirm_timeout_s")], 25)
+        self.assertEqual(updates[("model", "provider")], "claude")
+        self.assertEqual(updates[("model.claude", "model")], "opus")
         rows = ui_onb.summarize_readiness({"voxtype": "idle", "overlay": True, "stt_ready": False, "voice_ready": True, "wtype": True, "grim": True})
         self.assertEqual(len(rows), 6)
         self.assertIn("fogg down", ui_onb.hyprland_binding_snippet())
@@ -9195,108 +9172,75 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def test_checks_match_and_cross_credit(self):
+    def test_setup_tracker_observes_real_fogg_usage(self):
         from ui import onboarding_wizard as ow
 
-        all_pending = {"ptt", "wake", "followup", "action"}
+        tracker = ow.SetupTracker()
+        self.assertEqual(ow.SETUP_ITEM_IDS, ("voice", "model", "music", "wake"))
+        self.assertFalse(tracker.talk_key_verified)
 
-        # Push-to-talk check passes on key turn (including wizard control turns).
-        t_key = ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [{"route": "answer", "args": {"text": "Noon."}}]})
-        self.assertEqual(ow.match_checks(t_key, all_pending), {"ptt"})
+        # Model error surfaces trace + model_error hint without marking anything done.
+        r_err = tracker.feed(ow.normalize_entry({"heard": "use sonnet", "via": "key", "did": [], "error": "timeout"}))
+        self.assertTrue(r_err["model_error"])
+        self.assertEqual(r_err["trace"].status, "err")
+        self.assertEqual(tracker.done, {})
 
-        t_key_wiz = ow.normalize_entry({"heard": "next", "via": "key", "did": [{"route": "setup_wizard", "args": {"command": "next"}}]})
-        self.assertEqual(ow.match_checks(t_key_wiz, all_pending), {"ptt"})
+        # Voice speed/speaker turn verifies talk key and ticks `voice`.
+        r_voice = tracker.feed(ow.normalize_entry({
+            "heard": "use Michael's voice",
+            "via": "key",
+            "did": [{"route": "voice", "args": {"speaker": "Michael"}}],
+            "model_ms": 620,
+        }))
+        self.assertTrue(tracker.talk_key_verified)
+        self.assertEqual(r_voice["completed"], ["voice"])
+        self.assertIn("voice", tracker.done)
+        self.assertEqual(r_voice["trace"].action, "voice · Michael")
 
-        # Wake turn with desktop action cross-credits BOTH `wake` and `action` silently!
-        t_wake_vol = ow.normalize_entry({"heard": "volume down", "via": "wake", "wake": True, "did": [{"route": "volume", "args": {"change": "down"}}]})
-        self.assertEqual(ow.match_checks(t_wake_vol, all_pending), {"wake", "action"})
+        # Model turn ticks `model`.
+        r_mod = tracker.feed(ow.normalize_entry({
+            "heard": "use sonnet",
+            "via": "key",
+            "did": [{"route": "model", "args": {"op": "switch", "model": "sonnet"}}],
+        }))
+        self.assertEqual(r_mod["completed"], ["model"])
 
-        # Follow-up turn (explicit via or wake + followup_seen_recently fallback) passes `followup`.
-        t_fu = ow.normalize_entry({"heard": "and how far is that", "wake": True, "did": [{"route": "answer", "args": {"text": "Far."}}]}, followup_seen_recently=True)
-        self.assertEqual(t_fu.via, "follow")
-        self.assertEqual(ow.match_checks(t_fu, all_pending), {"followup"})
+        # Turning wake word on updates wake_active and shifts prompt to trying hands-free "Fogg, ...".
+        self.assertIn("turn on the wake word", tracker.prompt_for("wake"))
+        r_wake_on = tracker.feed(ow.normalize_entry({
+            "heard": "turn on the wake word",
+            "via": "key",
+            "did": [{"route": "wake_word", "args": {"state": "on"}}],
+        }))
+        self.assertTrue(tracker.wake_active)
+        self.assertTrue(r_wake_on["wake_changed"])
+        self.assertTrue(r_wake_on["refresh_readiness"])
+        self.assertNotIn("wake", tracker.done)
+        self.assertIn("Fogg,", tracker.prompt_for("wake"))
 
-        # Harness turn with app/volume keywords passes `action`; setup_wizard never counts for `action`.
-        t_har = ow.normalize_entry({"heard": "open calculator", "via": "key", "did": [{"route": "harness", "args": {"task": "open calculator"}}]})
-        self.assertEqual(ow.match_checks(t_har, all_pending), {"ptt", "action"})
-        self.assertNotIn("action", ow.match_checks(t_key_wiz, {"action"}))
+        # Hands-free wake turn configuring music player cross-credits BOTH `music` and `wake`!
+        r_wake_music = tracker.feed(ow.normalize_entry({
+            "heard": "use Spotify for music",
+            "via": "wake",
+            "wake": True,
+            "did": [{"route": "music_player", "args": {"op": "set", "player": "spotify"}}],
+        }))
+        self.assertEqual(set(r_wake_music["completed"]), {"music", "wake"})
+        self.assertIn("music", tracker.done)
+        self.assertIn("wake", tracker.done)
 
-        # Ignored entries (announce, ignore route) never satisfy checks.
+        # Echo cancellation voice command triggers readiness refresh.
+        r_aec = tracker.feed(ow.normalize_entry({
+            "heard": "install echo cancellation",
+            "via": "key",
+            "did": [{"route": "audio_enhance", "args": {"target": "aec", "op": "install"}}],
+        }))
+        self.assertTrue(r_aec["refresh_readiness"])
+
+        # Ignored entries (announce, ignore route) never mutate state.
         t_ign = ow.normalize_entry({"heard": "(fogg upgrade complete)", "announce": True, "did": [{"route": "answer"}]})
         self.assertTrue(t_ign.ignored)
-        self.assertEqual(ow.match_checks(t_ign, all_pending), set())
-
-    def test_wizard_engine_step_flow(self):
-        from ui import onboarding_wizard as ow
-
-        now = [100.0]
-        prog_path = os.path.join(self.tmp.name, "setup_progress.json")
-        legacy_path = os.path.join(self.tmp.name, "first_light.json")
-        with open(legacy_path, "w", encoding="utf-8") as fh:
-            json.dump({"guide_voice": False}, fh)
-
-        # Legacy first_light.json carries over guide_voice and is cleaned up.
-        eng = ow.WizardEngine(clock=lambda: now[0], progress_path=prog_path, legacy_progress_path=legacy_path)
-        self.assertFalse(eng.guide_voice)
-        self.assertFalse(os.path.exists(legacy_path))
-        eng.guide_voice = True
-
-        eng.set_talk_key(("Super", "Ctrl", "Alt", "Shift", "Space"))
-        eng.binding_ok = True
-
-        # Step speaks ONCE on first visit, then caption-only on revisit unless Repeat is requested.
-        e1 = eng.enter_step("talk")
-        say1 = [e for e in e1 if isinstance(e, ow.Say)]
-        self.assertTrue(say1 and say1[0].spoken)
-        self.assertIn("Super, Ctrl, Alt, Shift, Space", say1[0].text)
-
-        e2 = eng.enter_step("talk")
-        say2 = [e for e in e2 if isinstance(e, ow.Say)]
-        self.assertTrue(say2 and not say2[0].spoken)
-
-        rep = eng.command("repeat", source="voice")
-        self.assertTrue(any(isinstance(e, ow.Say) and e.spoken for e in rep))
-
-        # Model failure during `ptt` marks row warn with Go to Model link.
-        err_effs = eng.feed(ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [], "error": "timeout"}))
-        self.assertTrue(any(isinstance(e, ow.CheckState) and e.id == "ptt" and e.status == "warn" and e.show_model_link for e in err_effs))
-
-        # Quiet 20 s visual-only tip (never speaks!).
-        now[0] += 21.0
-        tip_effs = eng.tick(now[0], user_busy=False)
-        self.assertTrue(any(isinstance(e, ow.CheckState) and e.id == "ptt" and e.detail for e in tip_effs))
-        self.assertFalse(any(isinstance(e, ow.Say) for e in tip_effs))
-
-        # Completing `ptt` passes check and introduces "say next".
-        ok_ptt = eng.feed(ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [{"route": "answer", "args": {"text": "Noon."}}], "model_ms": 800}))
-        self.assertEqual(eng.checks["ptt"], "passed")
-        self.assertTrue(any(isinstance(e, ow.Say) and e.spoken and "next" in e.text.lower() for e in ok_ptt))
-
-        # On `voice` with wake on: `wake` pass emits caption-only line (NEVER spoken!) so follow-up ring survives.
-        eng.wake_active = True
-        eng.enter_step("voice")
-        ok_wake = eng.feed(ow.normalize_entry({"heard": "what is the capital of Australia", "via": "wake", "wake": True, "did": [{"route": "answer", "args": {"text": "Canberra."}}]}))
-        self.assertEqual(eng.checks["wake"], "passed")
-        wake_says = [e for e in ok_wake if isinstance(e, ow.Say)]
-        self.assertEqual(len(wake_says), 1)
-        self.assertFalse(wake_says[0].spoken)
-
-        # Follow-up passes cleanly and speaks short confirmation.
-        ok_fu = eng.feed(ow.normalize_entry({"heard": "how far is that", "via": "follow", "wake": True, "did": [{"route": "answer", "args": {"text": "Far."}}]}))
-        self.assertEqual(eng.checks["followup"], "passed")
-        self.assertTrue(any(isinstance(e, ow.Say) and e.spoken for e in ok_fu))
-
-        # On `safety`: `skip` skips the pending check first; a second `skip` advances to `t3code`.
-        eng.enter_step("safety")
-        self.assertEqual(eng.active_check_for_step(), "action")
-        eng.command("skip", source="voice")
-        self.assertEqual(eng.checks["action"], "skipped")
-        self.assertEqual(eng.step, "safety")
-        eng.command("skip", source="voice")
-        self.assertEqual(eng.step, "t3code")
-        eng.command("next", source="voice")
-        self.assertEqual(eng.step, "finish")
-        self.assertTrue(os.path.isfile(prog_path))
+        self.assertEqual(tracker.feed(t_ign), {})
 
     def test_log_tail_partial_truncation_and_missing(self):
         from ui import onboarding_wizard as ow
@@ -9318,75 +9262,82 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             fh.write('{"a":1}\n')
         self.assertEqual(tail.poll(), [{"a": 1}])
 
-    def test_match_wizard_command_hits_and_deliberate_misses(self):
+    def test_match_wizard_command_minimal_lifecycle_only(self):
         from ui import onboarding_wizard as ow
 
-        self.assertEqual(ow.match_wizard_command("fogg, next"), ("next", ""))
-        self.assertEqual(ow.match_wizard_command("Hey fogg, please skip this"), ("skip", ""))
-        self.assertEqual(ow.match_wizard_command("step three"), ("goto", "talk"))
-        self.assertEqual(ow.match_wizard_command("go to the voice step"), ("goto", "voice"))
-        self.assertEqual(ow.match_wizard_command("go to the t3 code step"), ("goto", "t3code"))
-        self.assertEqual(ow.match_wizard_command("fogg, finish"), ("finish", ""))
-        self.assertEqual(ow.match_wizard_command("mute guide"), ("mute", ""))
-        self.assertEqual(ow.match_wizard_command("yes", allow_yes_for_wake=True), ("enable_wake", ""))
-        self.assertIsNone(ow.match_wizard_command("yes", allow_yes_for_wake=False))
+        self.assertEqual(ow.match_wizard_command("open setup"), ("open", ""))
+        self.assertEqual(ow.match_wizard_command("fogg, close setup"), ("close", ""))
+        self.assertEqual(ow.match_wizard_command("finish setup", wizard_focused=False), ("close", ""))
+        self.assertEqual(ow.match_wizard_command("start services"), ("fix", ""))
+        self.assertEqual(ow.match_wizard_command("bind talk key"), ("install_key", ""))
+        self.assertEqual(ow.match_wizard_command("done", wizard_focused=True), ("close", ""))
+        self.assertIsNone(ow.match_wizard_command("done", wizard_focused=False))
 
-        # Deliberate misses: conversational questions, bare app launches, unfocused bare words, action media conflict.
-        self.assertIsNone(ow.match_wizard_command("What's next on my calendar?"))
-        self.assertIsNone(ow.match_wizard_command("fogg, open settings"))
-        self.assertIsNone(ow.match_wizard_command("fogg, open T3 Code"))
-        self.assertIsNone(ow.match_wizard_command("next", wizard_focused=False))
-        self.assertEqual(ow.match_wizard_command("next step", wizard_focused=False), ("next", ""))
-        self.assertEqual(ow.match_wizard_command("close wizard", wizard_focused=False), ("close", ""))
-        self.assertIsNone(ow.match_wizard_command("next", current_check="action"))
-        self.assertIsNone(ow.match_wizard_command("skip", current_check="action"))
-        self.assertEqual(ow.match_wizard_command("next step", current_check="action"), ("next", ""))
+        # Real Fogg self-setup utterances must NEVER be hijacked by setup fast-path!
+        for real_fogg_phrase in (
+            "speak faster",
+            "use Michael's voice",
+            "use Sonnet",
+            "use Spotify for music",
+            "turn on the wake word",
+            "turn on hands-free",
+            "fogg, open settings",
+            "fogg, open T3 Code",
+            "next",
+            "skip",
+            "yes",
+        ):
+            self.assertIsNone(ow.match_wizard_command(real_fogg_phrase), real_fogg_phrase)
 
-    def test_ipc_fast_path_binding_lua_and_orb_rendering(self):
+    def test_ipc_fast_path_binding_lua_and_minimal_css(self):
         from ui import onboarding as ui_onb
         from ui import onboarding_wizard as ow
-        from ui import onboarding_visuals as ov
         from ui import DEFAULT_THEME
-        import cairo
 
         # 1. IPC state & command queue round-trip + stale-state check
         run_dir = os.path.join(self.tmp.name, "run")
         os.makedirs(run_dir)
         ipc = ow.WizardIPC(run_dir)
         self.assertFalse(ipc.is_alive())
-        ipc.write_state({"step": "talk", "pending_check": "ptt", "offering_wake": False})
+        ipc.write_state({"done": ["voice"], "wake_active": False, "talk_key_verified": True})
         self.assertTrue(ipc.is_alive())
         self.assertFalse(ipc.is_alive(now_ms=int(time.time() * 1000) + 10_000))
 
         ctail = ipc.command_tail(start_at_end=False)
-        ipc.append_command("next", source="voice")
-        self.assertEqual(ctail.poll()[0]["command"], "next")
+        ipc.append_command("close", source="voice")
+        self.assertEqual(ctail.poll()[0]["command"], "close")
 
-        # 2. Fast path in handle() skips LLM (`decide` never called)
+        # 2. Fast path in handle() handles explicit setup lifecycle without LLM (`decide` never called)
         cfg = {"wake": {"words": ["fogg", "fog"]}, "overlay": {"show_heard": True}, "voice": {"enabled": False}, "sounds": {"enabled": False}}
-        with mock.patch.object(fogg, "RUN", run_dir),              mock.patch.object(fogg, "STATE_DIR", self.tmp.name),              mock.patch.object(fogg, "LOG", os.path.join(self.tmp.name, "log.jsonl")),              mock.patch.object(fogg, "overlay"),              mock.patch.object(fogg, "focused_window", return_value={"class": "dev.fogg.Setup"}),              mock.patch.object(fogg, "routes_of", return_value={
+        with mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "STATE_DIR", self.tmp.name), \
+             mock.patch.object(fogg, "LOG", os.path.join(self.tmp.name, "log.jsonl")), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "focused_window", return_value={"class": "dev.fogg.Setup"}), \
+             mock.patch.object(fogg, "routes_of", return_value={
                  "setup_wizard": {
                      "name": "setup_wizard",
                      "action": "setup_wizard",
                      "silent": True,
-                     "args": {"command": {"map": {"next": "next", "open": "open"}}, "target": {"optional": True}},
+                     "args": {"command": {"map": {"close": "close", "open": "open"}}, "target": {"optional": True}},
                  }
-             }),              mock.patch.object(fogg, "decide", side_effect=AssertionError("decide must not be called on fast path")):
-            ev = fogg.handle(cfg, "fogg, next")
+             }), \
+             mock.patch.object(fogg, "decide", side_effect=AssertionError("decide must not be called on fast path")):
+            ev = fogg.handle(cfg, "fogg, close setup")
         self.assertTrue(ev.get("fast"))
         self.assertEqual(ev.get("model_ms"), 0)
-        self.assertEqual(ctail.poll()[0]["command"], "next")
+        self.assertEqual(ctail.poll()[0]["command"], "close")
 
-        # 3. setup_wizard_run when closed: `open` spawns with optional step, other commands answer politely
+        # 3. setup_wizard_run when closed: `open` spawns setup, other commands answer politely
         ipc.clear_state()
         with mock.patch.object(fogg, "RUN", run_dir), mock.patch.object(fogg, "spawn") as m_spawn:
-            r_closed = fogg.setup_wizard_run(cfg, command="skip")
+            r_closed = fogg.setup_wizard_run(cfg, command="close")
             self.assertIn("isn't open", r_closed["answer"])
             m_spawn.assert_not_called()
-            r_open = fogg.setup_wizard_run(cfg, command="open", target="model")
+            r_open = fogg.setup_wizard_run(cfg, command="open")
             self.assertEqual(r_open["kind"], "action")
             m_spawn.assert_called_once()
-            self.assertEqual(m_spawn.call_args[0][0][-2:], ["setup", "model"])
+            self.assertEqual(m_spawn.call_args[0][0][-1], "setup")
 
         # 4. Hyprland Lua + conf binding detection & idempotent install + modmask decode
         fake_binds = json.dumps([
@@ -9397,7 +9348,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=fake_binds)):
             self.assertEqual(ui_onb.detect_hyprland_talk_key(), ("Super", "Ctrl", "Alt", "Shift", "Space"))
 
-        # Either Alt key (Right Alt & Left Alt) is bound by default and decoded without redundant Alt prefix.
         lua_snip = ui_onb.hyprland_lua_binding_snippet()
         self.assertIn("ALT + Alt_R", lua_snip)
         self.assertIn("ALT + Alt_L", lua_snip)
@@ -9431,23 +9381,96 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertFalse(ui_onb.install_hyprland_binding(conf_file, reload_hypr=False)["already_present"])
         self.assertTrue(ui_onb.install_hyprland_binding(conf_file, reload_hypr=False)["already_present"])
 
-        # 5. Live Cairo orb render across all states + karaoke markup + dark/light CSS
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 44, 44)
-        cr = cairo.Context(surf)
-        orb = ov.OrbModel(base_radius=13.5)
-        orb.pulse()
-        for st in ("idle", "speaking", "listening", "followup", "thinking", "watching", "blocked"):
-            orb.set_state(st)
-            orb.set_followup(6.0, 10.0)
-            orb.step(0.016, animations=True)
-            ov.draw_orb(cr, 44.0, 44.0, orb.time, orb, DEFAULT_THEME, animations=True)
+        # 5. Compact setup dimensions, CSS dark/light, and no obsolete orb module
+        self.assertLessEqual(ui_onb.SETUP_DEFAULT_SIZE[0], 560)
+        self.assertIn(".fogg-setup-footer", ui_onb._setup_extra_css(DEFAULT_THEME))
+        self.assertIn(".fogg-setup-footer", ui_onb._setup_extra_css({**DEFAULT_THEME, "mode": "light"}))
+        self.assertFalse(os.path.exists(os.path.join(HERE, "ui", "onboarding_visuals.py")))
 
-        self.assertIn("&lt;fogg&gt;", ui_onb._karaoke_markup("Hi <fogg>", 3, DEFAULT_THEME))
-        self.assertIn(".fogg-guide-bar", ui_onb._wizard_extra_css(DEFAULT_THEME))
-        self.assertIn(".fogg-guide-bar", ui_onb._wizard_extra_css({**DEFAULT_THEME, "mode": "light"}))
-        self.assertEqual(len(ui_onb.ONBOARDING_STEPS), 8)
-        self.assertEqual(tuple(s[0] for s in ui_onb.ONBOARDING_STEPS), ow.STEP_IDS)
-        self.assertIn("music", ow.STEP_IDS)
+    def test_voice_route_speed_speaker_and_list(self):
+        import tomllib
+        cfg_path = os.path.join(self.tmp.name, "config.toml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write('[voice]\nenabled = true\nspeaker = "af_bella"\nspeed = 1.25\n')
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        voice_route = next(r for r in shipped["route"] if r["name"] == "voice")
+
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}), \
+             mock.patch.object(fogg, "STATE_DIR", self.tmp.name):
+            cfg = fogg.load_config()
+            fogg.set_voice_persisted(True, cfg)
+
+            # Speed faster & numeric speed
+            r_fast = fogg.perform(cfg, voice_route, {"speed": "faster"}, "speak faster", dry=False)
+            self.assertEqual(r_fast["kind"], "answer")
+            self.assertAlmostEqual(cfg["voice"]["speed"], 1.4, places=2)
+            self.assertIn("1.4x", r_fast["label"])
+
+            r_num = fogg.perform(cfg, voice_route, {"speed": "1.6x"}, "set voice speed to 1.6", dry=False)
+            self.assertAlmostEqual(cfg["voice"]["speed"], 1.6, places=2)
+            self.assertIn("1.6x", r_num["label"])
+
+            r_norm = fogg.perform(cfg, voice_route, {"speed": "normal"}, "normal speed", dry=False)
+            self.assertAlmostEqual(cfg["voice"]["speed"], 1.0, places=2)
+
+            # Speaker switch by spoken name updates cfg immediately & persists
+            r_spk = fogg.perform(cfg, voice_route, {"speaker": "Michael's voice"}, "use Michael's voice", dry=False)
+            self.assertEqual(cfg["voice"]["speaker"], "am_michael")
+            self.assertIn("Michael", r_spk["label"])
+            reloaded = fogg.load_config()
+            self.assertEqual(reloaded["voice"]["speaker"], "am_michael")
+
+            # List & status report speaker + speed cleanly
+            r_list = fogg.perform(cfg, voice_route, {"state": "list"}, "list voices", dry=False)
+            self.assertIn("Bella", r_list["label"])
+            self.assertIn("Michael", r_list["label"])
+
+            r_st = fogg.perform(cfg, voice_route, {"state": "status"}, "what voice are you using?", dry=False)
+            self.assertIn("Michael", r_st["label"])
+            self.assertIn("1x", r_st["label"])
+
+            # Dry run does not mutate cfg
+            r_dry = fogg.perform(cfg, voice_route, {"speaker": "Emma", "speed": "1.5"}, "use Emma at 1.5", dry=True)
+            self.assertIn("Would switch", r_dry["label"])
+            self.assertEqual(cfg["voice"]["speaker"], "am_michael")
+
+            # Unknown speaker raises clean Problem
+            with self.assertRaises(fogg.Problem):
+                fogg.perform(cfg, voice_route, {"speaker": "NonexistentVoice99"}, "use nonexistent", dry=False)
+
+    def test_sync_config_defaults_refreshes_builtin_setup_and_voice_routes(self):
+        import tomllib
+        dst_path = os.path.join(self.tmp.name, "user_config.toml")
+        with open(dst_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[model]\nprovider = "claude"\n\n'
+                '[[route]]\nname = "wake_word"\n'
+                'description = "Switch the wake word \'Fogg\' itself off or on, so that calling its name does nothing: \'turn off the wake word\', \'stop listening for your name\', \'go to sleep\'."\n'
+                'run = ["fogg", "wake", "{state}"]\nlabel = "Wake word {state}"\n'
+                '[route.args.state]\nmap = { on = "on", off = "off" }\n\n'
+                '[[route]]\nname = "voice"\n'
+                'description = "Turn Fogg\'s own spoken voice on or off: \'speak aloud\'."\n'
+                'action = "voice"\n[route.args.state]\nmap = { on = "on", off = "off" }\n\n'
+                '[[route]]\nname = "setup_wizard"\n'
+                'description = "Open or voice-control Fogg\'s Setup Wizard."\n'
+                'action = "setup_wizard"\nsilent = true\n'
+                '[route.args.command]\nmap = { open = "open", next = "next", goto = "goto", close = "close" }\n\n'
+                '[[route]]\nname = "ignore"\ndescription = "Do nothing."\naction = "none"\n'
+            )
+        added = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_path)
+        self.assertIn("~route.voice", added)
+        self.assertIn("~route.wake_word", added)
+        self.assertIn("~route.setup_wizard", added)
+        with open(dst_path, "rb") as fh:
+            parsed = tomllib.load(fh)
+        by_name = {r["name"]: r for r in parsed["route"]}
+        self.assertIn("speed", by_name["voice"]["args"])
+        self.assertIn("speaker", by_name["voice"]["args"])
+        self.assertIn("turn on the wake word", by_name["wake_word"]["description"])
+        self.assertNotIn("goto", by_name["setup_wizard"]["args"]["command"]["map"])
+        # Idempotent on second sync
+        self.assertEqual(fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_path), [])
 
 class TestOmarchyPluginReadiness(unittest.TestCase):
     """Verify Omarchy marketplace packaging, modular file limits, and status CLI."""
@@ -10123,16 +10146,16 @@ class TestDefaultMusicPlayer(unittest.TestCase):
         from ui import onboarding_wizard as ow
         from ui import settings as ui_settings
 
-        self.assertEqual(ow.match_wizard_command("go to the music step"), ("goto", "music"))
-        self.assertEqual(ow.match_wizard_command("step five"), ("goto", "music"))
-        self.assertEqual(ow.match_wizard_command("step eight"), ("goto", "t3code"))
         self.assertEqual(ow.pretty_did_label([{"route": "music_player", "args": {"op": "set", "player": "cliamp"}}]), "music player · cliamp")
-
-        eng = ow.WizardEngine()
-        effs = eng.enter_step("music")
-        says = [e for e in effs if isinstance(e, ow.Say)]
-        self.assertTrue(says and says[0].spoken)
-        self.assertIn("music", says[0].text.lower())
+        self.assertIn("music", ow.SETUP_ITEM_IDS)
+        tracker = ow.SetupTracker()
+        self.assertIn("Spotify", tracker.prompt_for("music"))
+        res = tracker.feed(ow.normalize_entry({
+            "heard": "use cliamp for music",
+            "via": "key",
+            "did": [{"route": "music_player", "args": {"op": "set", "player": "cliamp"}}],
+        }))
+        self.assertEqual(res["completed"], ["music"])
 
         self.assertEqual(ui_settings.resolve_page_id("music"), "voice")
         self.assertEqual(ui_settings.resolve_page_id("music_player"), "voice")
@@ -11264,8 +11287,7 @@ class BrandCapitalizationTests(unittest.TestCase):
 
         title, _ = ui_tray.format_tooltip({"voice_on": True, "subtitles_on": True, "wake_on": False, "speed": 1.25})
         self.assertEqual(title, "Fogg")
-        self.assertIn("I'm Fogg", ow.STEP_SCRIPTS["welcome_ok"])
-        self.assertIn("Fogg", ow.CHECK_BY_ID["wake"].prompt)
+        self.assertIn("Fogg", ow.SETUP_ITEM_BY_ID["wake"].active_prompt)
 
     def test_sync_config_defaults_migrates_brand_casing_safely(self):
         import tomllib

@@ -1448,7 +1448,7 @@ def system_readiness(cfg):
 
 
 def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
-    """Interactive terminal fallback for first-run setup when GUI is unavailable or --cli is passed."""
+    """Minimal interactive terminal fallback for first-run setup when GUI is unavailable or --cli is passed."""
     def ask(prompt, default=""):
         suffix = f" [{default}]" if default != "" else ""
         try:
@@ -1457,16 +1457,7 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
             ans = ""
         return ans if ans else default
 
-    def ask_yn(prompt, default=True):
-        d = "Y/n" if default else "y/N"
-        ans = ask(prompt, d).lower()
-        if ans in ("y", "yes", "true", "1", "y/n"):
-            return True
-        if ans in ("n", "no", "false", "0"):
-            return False
-        return default
-
-    output_fn("\n=== Fogg First-Run Setup ===\n")
+    output_fn("\n=== Set up Fogg ===\n")
     updates = {}
     cur_prov = provider_of(cfg)
     prov_choices = " / ".join(_providers().PROVIDER_ORDER)
@@ -1489,42 +1480,13 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
             if new_key:
                 set_provider_api_key(prov, new_key)
 
-    updates[("voice", "enabled")] = ask_yn("Speak replies aloud?", voice_enabled(cfg))
-    updates[("speech", "stream")] = ask_yn("Enable fast streaming speech recognition?", speech_settings(cfg)["stream"])
-    updates[("speech", "stream_replies")] = ask_yn("Stream replies live as they generate?", speech_settings(cfg)["stream_replies"])
-    updates[("subtitles", "enabled")] = ask_yn("Show live subtitles while speaking?", subtitles_enabled(cfg))
-
-    cur_mp = music_player_of(cfg)
-    raw_mp = ask("Default music player (youtube / youtube_music / cliamp / spotify / mpv / auto / custom)", cur_mp)
-    updates[("audio", "music_player")] = normalize_music_player(raw_mp, default=cur_mp)
-
-    vb = vocabulary_settings(cfg)
-    raw_words = ask("Custom vocabulary words (comma-separated names/projects/apps)", ", ".join(vb["words"]))
-    updates[("vocabulary", "enabled")] = True
-    updates[("vocabulary", "include_apps")] = ask_yn("Include installed desktop app names in vocabulary?", vb["include_apps"])
-    updates[("vocabulary", "words")] = [p.strip() for p in raw_words.split(",") if p.strip()]
-
-    sf = safety_settings(cfg)
-    updates[("safety", "confirm_destructive")] = ask_yn(
-        "Require spoken 'yes' confirmation before destructive/risky commands?", sf["confirm_destructive"]
-    )
-    updates[("harness", "confirm_destructive")] = updates[("safety", "confirm_destructive")]
-
     update_config(updates)
     mark_onboarding_completed({"mode": "cli"})
-    output_fn(f"\nSaved settings to {user_config_path(create=False)}.")
-    t3s = t3_code_status(cfg)
-    if t3s["installed"]:
-        fb_note = f" (terminal fallback: {t3s['fallback_terminal']})" if t3s["fallback_ready"] else ""
-        output_fn(f"Companion: T3 Code detected — ready for background voice self-upgrades{fb_note}.")
-    else:
-        fb_desc = t3s["fallback_terminal"] + (f" + {t3s['fallback_agent']}" if t3s["fallback_agent"] else "") if t3s["fallback_ready"] else "a terminal"
-        output_fn(
-            f"Recommended companion: T3 Code ({t3s['url']}) — pairs with Fogg for background voice "
-            f"self-upgrades in organized threads. Install with `{t3s['install_hint']}` "
-            f"(otherwise upgrades fall back to {fb_desc})."
-        )
-    output_fn("Run `fogg settings` anytime to fine-tune, or `fogg check` to verify services.")
+    output_fn(f"\nSaved to {user_config_path(create=False)}.")
+    output_fn("Hold your talk key and talk to Fogg to customize live:")
+    output_fn('  "speak faster" / "use Michael\'s voice"')
+    output_fn('  "use Sonnet" / "use Spotify for music" / "turn on the wake word"')
+    output_fn("Run `fogg check` to verify services or `fogg settings` anytime.")
     return 0
 
 
@@ -1540,53 +1502,50 @@ def setup_wizard_ipc():
 
 
 def _match_live_wizard_fast_path(cfg, heard, window=None):
-    """If the Setup Wizard window is alive, fast-match concise wizard voice commands."""
+    """If the Setup window is alive, fast-match explicit setup window commands."""
     try:
         ipc = setup_wizard_ipc()
         if not ipc.is_alive():
             return None
-        st = ipc.read_state() or {}
         wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
         cls = str((window or {}).get("class") or "").strip().lower()
         wizard_focused = (cls == "dev.fogg.setup") if window else True
         return _onboarding_wizard_mod().match_wizard_command(
             heard,
             wake_words,
-            allow_yes_for_wake=bool(st.get("offering_wake")),
             wizard_focused=wizard_focused,
-            current_check=str(st.get("pending_check") or ""),
         )
     except Exception:
         return None
 
 
 def setup_wizard_run(cfg, command="", target="", dry=False, source="voice", window=None):
-    """Launch or voice-control fogg's Setup Wizard."""
+    """Launch or control Fogg's Setup window."""
     cmd = str(command or "open").strip().lower()
+    if cmd == "finish":
+        cmd = "close"
     tgt = str(target or "").strip()
     ipc = setup_wizard_ipc()
     alive = ipc.is_alive()
 
     if not alive:
-        if cmd in ("open", "goto"):
+        if cmd == "open":
             argv = [os.path.join(HERE, "fogg"), "setup"]
-            if tgt:
-                argv.append(tgt)
             if dry:
-                return _act(f"Would launch Setup Wizard ({tgt or 'welcome'})")
+                return _act("Would open Fogg Setup")
             spawn(argv)
-            return _act("Setup Wizard" + (f" · {tgt}" if tgt else ""))
-        return _ans("The setup wizard isn't open. Say 'open setup wizard'.")
+            return _act("Fogg Setup")
+        return _ans("Fogg Setup isn't open. Say 'open setup'.")
 
     if dry:
-        return _act(f"Would send '{cmd}' to Setup Wizard")
+        return _act(f"Would send '{cmd}' to Fogg Setup")
     ipc.append_command(cmd, tgt, source=source)
-    return _act(f"Setup Wizard · {cmd}" + (f" ({tgt})" if tgt else ""))
+    return _act(f"Fogg Setup · {cmd}")
 
 
 def cmd_setup(cfg, argv):
-    """fogg setup [STEP] [--cli] [--reset] [--status] | cmd CMD [TARGET]:
-    launch or control fogg's voice-guided Setup Wizard."""
+    """fogg setup [--cli] [--reset] [--status] | cmd CMD:
+    launch or control Fogg's Setup window."""
     if argv and argv[0] == "cmd":
         if len(argv) < 2:
             print("Usage: fogg setup cmd <command> [target...]", file=sys.stderr)
@@ -1613,7 +1572,7 @@ def cmd_setup(cfg, argv):
             except OSError:
                 pass
         if len(argv) == 1:
-            print("Reset onboarding state. Run `fogg setup` to launch the wizard again.")
+            print("Reset onboarding state. Run `fogg setup` to launch setup again.")
             return 0
     want_cli = "--cli" in argv or (not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"))
     if not want_cli:

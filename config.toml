@@ -506,7 +506,7 @@ optional = true
 
 [[route]]
 name = "wake_word"
-description = "Switch the wake word 'Fogg' itself off or on, so that calling its name does nothing: 'turn off the wake word', 'stop listening for your name', 'go to sleep'."
+description = "Switch the hands-free wake word 'Fogg' on or off: 'turn on the wake word', 'turn on hands-free', 'listen for your name' (on), or 'turn off the wake word', 'stop listening for your name', 'go to sleep' (off)."
 run = ["fogg", "wake", "{state}"]
 label = "Wake word {state}"
 [route.args.state]
@@ -514,10 +514,17 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Check or turn Fogg's own spoken voice on, off, or toggle mute: 'speak aloud', 'talk to me', 'unmute Fogg', 'turn on your voice' (on), 'be quiet', 'text only', 'mute your voice', 'mute Fogg', 'stop talking' (off), 'toggle voice mute' (toggle), or 'is your voice muted?' (status)."
+description = "Check or configure Fogg's own spoken voice — mute/unmute ('speak aloud', 'talk to me', 'unmute Fogg', 'mute Fogg', 'stop talking', 'toggle voice mute'), speed ('speak faster', 'talk slower', 'set voice speed to 1.5', 'normal speed'), speaker ('use Michael's voice', 'switch voice to Emma', 'use Bella', 'list voices'), or status ('is your voice muted?', 'what voice are you using?')."
 action = "voice"
 [route.args.state]
-map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status" }
+description = "on/unmute, off/mute, toggle, status, or list (list available voices)"
+map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status", list = "list" }
+optional = true
+[route.args.speed]
+description = "speaking speed: faster, slower, normal, default, or a number from 0.5 to 2.5 (e.g. 1.25, 1.5)"
+optional = true
+[route.args.speaker]
+description = "voice name or ID (e.g. Bella, Michael, Emma, Heart, Sky, George, af_bella)"
 optional = true
 
 [[route]]
@@ -743,14 +750,14 @@ optional = true
 
 [[route]]
 name = "setup_wizard"
-description = "Open or voice-control Fogg's Setup Wizard ('open setup wizard', 'open setup', 'run setup', 'next step', 'previous step', 'skip this step', 'repeat that', 'mute guide', 'unmute guide', 'go to model', 'go to the voice step', 'step three', 'fix everything', 'check again', 'turn on hands-free', 'start voice', 'install the talk key', 'test voice', 'test the model', 'finish setup', 'close setup wizard')."
+description = "Open or control Fogg's Setup window ('open setup wizard', 'open setup', 'run setup', 'start services', 'fix everything', 'check again', 'bind talk key', 'finish setup', 'close setup wizard')."
 action = "setup_wizard"
 silent = true
 [route.args.command]
-description = "wizard command to execute"
-map = { open = "open", next = "next", back = "back", skip = "skip", repeat = "repeat", mute = "mute", unmute = "unmute", goto = "goto", fix = "fix", recheck = "recheck", enable_wake = "enable_wake", start_voice = "start_voice", install_key = "install_key", test_voice = "test_voice", test_model = "test_model", finish = "finish", close = "close" }
+description = "setup window command to execute"
+map = { open = "open", fix = "fix", recheck = "recheck", install_key = "install_key", finish = "close", close = "close" }
 [route.args.target]
-description = "optional target step (welcome, model, talk, voice, music, vocab, safety, t3code, or 1-8) for open/goto"
+description = "optional target (unused)"
 optional = true
 
 [[route]]

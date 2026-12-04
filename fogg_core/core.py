@@ -2825,15 +2825,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
                 remove("followup")
             result["label"] = "Okay · call me by name"
     elif action == "voice":
-        st = str(values.get("state") or "on").strip().lower()
-        if st in ("status", "check", "get"):
-            cur = voice_enabled(cfg)
-            result.update(_ans("Voice is on." if cur else "Voice is muted.", voice_muted=not cur))
-        else:
-            on = (not voice_enabled(cfg)) if st in ("toggle", "flip", "switch") else (st in ("on", "unmute", "true", "enable"))
-            if not dry:
-                set_voice_persisted(on, cfg)
-            result.update(label="Voice on" if on else "Voice off", voice_muted=not on, voice_toggle=True)
+        result.update(voice_run(cfg, state=val("state"), speed=val("speed"),
+                                speaker=val("speaker"), dry=dry))
     elif action == "activation_key":
         result.update(activation_key_run(cfg, op=val("op"), value=val("value"), dry=dry))
     elif action == "followup_window":
@@ -3647,6 +3640,125 @@ def set_voice_persisted(on, cfg=None):
     elif read("hush") == "stop":
         remove("hush")
     return want
+
+
+def voice_speaker_label(speaker_id):
+    """Human-friendly short display name for a Kokoro speaker ID (e.g. 'af_bella' -> 'Bella')."""
+    sid = str(speaker_id or "").strip()
+    if not sid:
+        return "Bella"
+    low = sid.lower()
+    for item in VOICE_SPEAKER_CATALOG:
+        if item["id"].lower() == low:
+            return item["name"]
+    if "_" in sid:
+        tail = sid.split("_", 1)[1].strip()
+        if tail:
+            return tail.capitalize()
+    return sid
+
+
+def _resolve_voice_speaker(raw):
+    """Resolve a spoken voice name or speaker ID to `(id, display_name)`, or None."""
+    import re
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    cleaned = re.sub(r"(?i)(?:'s|’s)\b", "", txt)
+    cleaned = re.sub(r"(?i)\b(?:voice|speaker)\b", "", cleaned)
+    cleaned = re.sub(r"[^a-zA-Z0-9_ ]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip().lower()
+    if not cleaned:
+        return None
+    for item in VOICE_SPEAKER_CATALOG:
+        if cleaned in (item["id"].lower(), item["name"].lower()):
+            return (item["id"], item["name"])
+    tokens = cleaned.split()
+    for item in VOICE_SPEAKER_CATALOG:
+        if item["name"].lower() in tokens or item["id"].lower() in tokens:
+            return (item["id"], item["name"])
+    return None
+
+
+def _parse_voice_speed(raw, current_speed):
+    """Parse spoken speed ('faster', 'slower', 'normal', '1.5', '1.5x', '150%') into 0.5..2.5."""
+    import re
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    cur = max(0.5, min(2.5, float(current_speed or DEFAULT_VOICE_SPEED)))
+    if s in ("faster", "up", "quicker", "speed up", "increase", "bit faster", "a bit faster"):
+        return min(2.5, round(cur + 0.15, 2))
+    if s in ("slower", "down", "slow down", "decrease", "bit slower", "a bit slower"):
+        return max(0.5, round(cur - 0.15, 2))
+    if s in ("normal", "1x", "1.0x"):
+        return 1.0
+    if s in ("default", "reset"):
+        return float(DEFAULT_VOICE_SPEED)
+    m_pct = re.match(r"^(\d+(?:\.\d+)?)\s*%$", s)
+    if m_pct:
+        return max(0.5, min(2.5, round(float(m_pct.group(1)) / 100.0, 2)))
+    m_num = re.match(r"^(\d+(?:\.\d+)?)\s*[x×]?$", s)
+    if m_num:
+        return max(0.5, min(2.5, round(float(m_num.group(1)), 2)))
+    raise Problem(f"Couldn't understand voice speed {raw!r}. Try faster, slower, or a number like 1.5.")
+
+
+def voice_run(cfg, state="", speed="", speaker="", dry=False):
+    """Voice route handler: mute/unmute, speed, speaker, list, or status."""
+    st = str(state or "").strip().lower()
+    sp_raw = str(speed or "").strip()
+    spk_raw = str(speaker or "").strip()
+    vs = voice_settings(cfg)
+
+    if st == "list":
+        names = ", ".join(s["name"] for s in VOICE_SPEAKER_CATALOG)
+        return _ans(f"Available voices: {names}.")
+
+    if sp_raw or spk_raw:
+        new_speed = _parse_voice_speed(sp_raw, vs["speed"]) if sp_raw else None
+        new_spk = _resolve_voice_speaker(spk_raw) if spk_raw else None
+        if spk_raw and new_spk is None:
+            raise Problem(f"Unknown voice {spk_raw!r}. Try Bella, Michael, Emma, Heart, Sky, or George.")
+        want_on = None
+        if st in ("on", "unmute", "true", "enable"):
+            want_on = True
+        elif st in ("off", "mute", "false", "disable"):
+            want_on = False
+
+        if not dry:
+            if want_on is not None:
+                set_voice_persisted(want_on, cfg)
+            if new_speed is not None:
+                new_speed = float(apply_setting("voice", "speed", new_speed))
+                if isinstance(cfg, dict):
+                    cfg.setdefault("voice", {})["speed"] = new_speed
+            if new_spk is not None:
+                apply_setting("voice", "speaker", new_spk[0])
+                if isinstance(cfg, dict):
+                    cfg.setdefault("voice", {})["speaker"] = new_spk[0]
+
+        verb = "Would switch" if dry else "Switched"
+        verb_set = "Would set" if dry else "Voice speed set"
+        if new_spk and new_speed is not None:
+            msg = f"{verb} voice to {new_spk[1]} at {new_speed:g}x."
+        elif new_spk:
+            msg = f"{verb} voice to {new_spk[1]}."
+        else:
+            msg = f"{verb_set} to {new_speed:g}x." if not dry else f"Would set voice speed to {new_speed:g}x."
+        return _ans(msg, voice_muted=not voice_enabled(cfg))
+
+    if st in ("status", "check", "get"):
+        cur = voice_enabled(cfg)
+        if cur:
+            return _ans(f"Voice is on — {voice_speaker_label(vs['speaker'])} at {vs['speed']:g}x.", voice_muted=False)
+        return _ans("Voice is muted.", voice_muted=True)
+
+    eff_st = st or "on"
+    on = (not voice_enabled(cfg)) if eff_st in ("toggle", "flip", "switch") else (eff_st in ("on", "unmute", "true", "enable"))
+    if not dry:
+        set_voice_persisted(on, cfg)
+    return {"kind": "action", "label": "Voice on" if on else "Voice off", "voice_muted": not on, "voice_toggle": True}
 
 
 def _overlay_voice_status(cfg, voice_on):

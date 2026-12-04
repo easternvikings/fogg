@@ -2094,6 +2094,64 @@ def _cleanup_legacy_browser_bridge(config_home=None):
     return removed
 
 
+def _needs_builtin_route_refresh(name, dst_route, src_route):
+    """Return True if `dst_route` is a known older shipped built-in route block that should
+    be upgraded to `src_route` without touching user-customized routes."""
+    if not isinstance(dst_route, dict) or not isinstance(src_route, dict):
+        return False
+    desc = str(dst_route.get("description") or "")
+    args = dst_route.get("args") if isinstance(dst_route.get("args"), dict) else {}
+    if name == "voice" and dst_route.get("action") == "voice":
+        if "speed" not in args and "speaker" not in args and "own spoken voice" in desc.lower():
+            return True
+    elif name == "wake_word" and dst_route.get("run") == src_route.get("run"):
+        if "turn on the wake word" not in desc.lower() and "so that calling its name does nothing" in desc.lower():
+            return True
+    elif name == "setup_wizard" and dst_route.get("action") == "setup_wizard":
+        cmd_arg = args.get("command") if isinstance(args.get("command"), dict) else {}
+        cmd_map = cmd_arg.get("map") if isinstance(cmd_arg.get("map"), dict) else {}
+        if "goto" in cmd_map or "next" in cmd_map:
+            return True
+    return False
+
+
+def _replace_route_blocks(toml_text, replacements):
+    """Replace named [[route]] blocks in `toml_text` in-place while preserving surrounding content."""
+    import tomllib
+
+    if not replacements:
+        return toml_text, []
+    lines = toml_text.splitlines(keepends=True)
+    starts = [i for i, ln in enumerate(lines) if ln.strip() == "[[route]]"]
+    edits = []
+    updated = []
+    for idx, start in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
+        cut = end
+        for j in range(start + 1, end):
+            s = lines[j].strip()
+            if s.startswith("[") and not s.startswith("[route.") and not s.startswith("[[route."):
+                cut = j
+                break
+        block_end = cut
+        while block_end > start and (not lines[block_end - 1].strip() or lines[block_end - 1].lstrip().startswith("#")):
+            block_end -= 1
+        raw = "".join(lines[start:block_end]).rstrip() + "\n"
+        try:
+            parsed = tomllib.loads(raw)
+        except tomllib.TOMLDecodeError:
+            continue
+        rlist = parsed.get("route")
+        if isinstance(rlist, list) and rlist and isinstance(rlist[0], dict):
+            name = str(rlist[0].get("name") or "").strip()
+            if name in replacements:
+                edits.append((start, block_end, replacements[name].strip() + "\n"))
+                updated.append(f"~route.{name}")
+    for start, block_end, new_blk in reversed(edits):
+        lines[start:block_end] = [new_blk]
+    return "".join(lines), updated
+
+
 def sync_config_defaults(src_toml_path, dst_toml_path):
     """Safely add any newly introduced scalar/list default keys and built-in [[route]]
     blocks from `src_toml_path` into `dst_toml_path` without overwriting existing user settings."""
@@ -2144,21 +2202,29 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
     if ("audio", "followup_pause") in missing and isinstance(dst.get("audio"), dict) and "followup_duck" in dst["audio"]:
         missing[("audio", "followup_pause")] = bool(dst["audio"]["followup_duck"])
 
-    src_routes = {
-        str(r.get("name")).strip()
+    src_routes_map = {
+        str(r.get("name")).strip(): r
         for r in (src.get("route") or ())
         if isinstance(r, dict) and r.get("name")
     }
-    existing_routes = {
-        str(r.get("name")).strip()
+    dst_routes_map = {
+        str(r.get("name")).strip(): r
         for r in (dst.get("route") or ())
         if isinstance(r, dict) and r.get("name")
     }
+    src_routes = set(src_routes_map)
+    existing_routes = set(dst_routes_map)
+    src_blocks = dict(_extract_route_blocks(src_text))
     missing_routes = [
         (name, block)
         for name, block in _extract_route_blocks(src_text)
         if name not in existing_routes
     ]
+    refresh_routes = {
+        name: src_blocks[name]
+        for name in existing_routes & src_routes
+        if name in src_blocks and _needs_builtin_route_refresh(name, dst_routes_map[name], src_routes_map[name])
+    }
     remove_routes = {name for name in _DEPRECATED_ROUTES if name in existing_routes and name not in src_routes}
     remove_keys = {
         (sec, key)
@@ -2172,7 +2238,7 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
     migrated_text = _migrate_config_brand_casing(dst_text)
     needs_brand_migration = migrated_text != dst_text
 
-    if not missing and not missing_routes and not remove_routes and not remove_keys and not needs_brand_migration:
+    if not missing and not missing_routes and not refresh_routes and not remove_routes and not remove_keys and not needs_brand_migration:
         return []
     try:
         shutil.copy2(dst_toml_path, dst_toml_path + ".bak")
@@ -2184,7 +2250,7 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
         update_config(missing, path=dst_toml_path)
         added.extend(f"{sec}.{key}" for (sec, key) in sorted(missing))
 
-    if missing_routes or remove_routes or remove_keys or needs_brand_migration:
+    if missing_routes or refresh_routes or remove_routes or remove_keys or needs_brand_migration:
         with open(dst_toml_path, "r", encoding="utf-8") as f:
             cur_text = f.read()
         new_text = _migrate_config_brand_casing(cur_text) if needs_brand_migration else cur_text
@@ -2193,6 +2259,9 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
             new_text, stripped_items = _strip_deprecated_config(
                 new_text, remove_routes=remove_routes, remove_keys=remove_keys,
             )
+        refreshed_items = []
+        if refresh_routes:
+            new_text, refreshed_items = _replace_route_blocks(new_text, refresh_routes)
         if missing_routes:
             blocks_text = "\n\n".join(blk.strip() for _, blk in missing_routes) + "\n"
             # Prefer inserting right before the catch-all `ignore` route if present.
@@ -2219,6 +2288,7 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
             if needs_brand_migration and _migrate_config_brand_casing(cur_text) != cur_text:
                 added.append("brand.Fogg")
             added.extend(stripped_items)
+            added.extend(refreshed_items)
             added.extend(f"route.{name}" for name, _ in missing_routes)
 
     return added
