@@ -274,7 +274,10 @@ Item {
             if (phase === "listening" && typeof m.text === "string") {
                 if (m.text.length > 0) {
                     clearTimer.stop();
-                    said = "";
+                    if (kind === "answer" && caption.length > 0)
+                        said = caption;
+                    else if (kind !== "heard")
+                        said = "";
                     if (followup)
                         followupPaused = true;
                 }

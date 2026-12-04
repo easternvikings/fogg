@@ -96,15 +96,75 @@ def wake_whisper_url(cfg, w):
     return None
 
 
-def _barge_in_active(cfg, device):
-    """Whether voice barge-in is currently active for `device`."""
+def _sink_looks_like_headphones(sink):
+    """True when a PipeWire/PulseAudio sink JSON dict represents headphones or a headset."""
+    if not isinstance(sink, dict):
+        return False
+    name = str(sink.get("name") or "").lower()
+    desc = str(sink.get("description") or "").lower()
+    active_port = str(sink.get("active_port") or "").lower()
+    props = sink.get("properties") if isinstance(sink.get("properties"), dict) else {}
+    form = str(props.get("device.form_factor") or "").lower()
+    icon = str(props.get("device.icon_name") or "").lower()
+    port_desc = ""
+    for p in sink.get("ports") or ():
+        if isinstance(p, dict) and str(p.get("name") or "").lower() == active_port:
+            port_desc = str(p.get("description") or "").lower()
+            break
+    hp_tokens = ("headphone", "headset", "earphone", "earbud", "airpods", "handsfree")
+    if any(tok in field for tok in hp_tokens for field in (active_port, port_desc, form, icon)):
+        return True
+    if name.startswith("bluez_output.") or "a2dp" in active_port:
+        speaker_tokens = ("speaker", "soundbar", "boombox", "tv", "hdmi", "monitor")
+        if not any(tok in field for tok in speaker_tokens for field in (desc, active_port, port_desc, form)):
+            return True
+    if any(tok in desc for tok in hp_tokens) and not any(tok in active_port for tok in ("lineout", "speaker", "hdmi")):
+        return True
+    return False
+
+
+def output_is_headphones():
+    """True when the default PipeWire/PulseAudio output sink is headphones or a headset."""
+    import json
+    import subprocess
+    try:
+        cur = subprocess.run(["pactl", "get-default-sink"],
+                             capture_output=True, text=True, timeout=1.5).stdout.strip()
+        if not cur:
+            return False
+        raw = subprocess.run(["pactl", "-f", "json", "list", "sinks"],
+                             capture_output=True, text=True, timeout=1.5).stdout
+        sinks = json.loads(raw or "[]")
+        if not isinstance(sinks, list):
+            return False
+        for s in sinks:
+            if isinstance(s, dict) and str(s.get("name") or "").strip() == cur:
+                return _sink_looks_like_headphones(s)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return False
+
+
+def _default_barge_x(device, headphones=False):
+    """Default loudness multiplier for voice barge-in based on acoustic isolation."""
+    if headphones:
+        return 1.6
+    if device == AEC_SOURCE:
+        return 2.4
+    return 3.6
+
+
+def _barge_in_active(cfg, device, *, headphones=None):
+    """Whether voice barge-in is currently active for `device` (or active headphones)."""
     w = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
     raw = w.get("barge_in", "auto")
     if isinstance(raw, bool):
         return raw
     s = str(raw).strip().lower()
     if s in ("", "auto"):
-        return device == AEC_SOURCE
+        if device == AEC_SOURCE:
+            return True
+        return output_is_headphones() if headphones is None else bool(headphones)
     return s in ("true", "1", "yes", "on")
 
 
@@ -141,6 +201,7 @@ def wake_settings(cfg):
     base_hint = str(w.get("hint") or "").strip() or default_wake_hint(words)
     hint = build_stt_hint(cfg, base_hint)
     default_min_level = 0.0003 if device == AEC_SOURCE else 0.001
+    is_hp = output_is_headphones()
     return {
         "words": words,
         "language": w.get("language", "en"),
@@ -164,8 +225,9 @@ def wake_settings(cfg):
         "max_check_s": float(w.get("max_check_s", 4.5)),
         "pause_s": float(w.get("pause_s", 0.6)),
         "unfinished_s": float(w.get("unfinished_s", 1.6)),
-        "barge_in": _barge_in_active(cfg, device),
-        "barge_x": float(w.get("barge_x", 3.6)),
+        "headphones": is_hp,
+        "barge_in": _barge_in_active(cfg, device, headphones=is_hp),
+        "barge_x": float(w.get("barge_x", _default_barge_x(device, is_hp))),
         "follow_s": float(w.get("follow_s", 6)),
         "converse_s": float(w.get("converse_s", 10)),
         "ask_s": float(w.get("ask_s", 10)),
@@ -652,7 +714,8 @@ def barge_in_run(cfg, state="", dry=False):
     raw_norm = normalize_setting("wake", "barge_in", raw) if raw is not None else "auto"
     device_cfg = str(w_cfg.get("device", "auto") or "auto").strip()
     effective_dev = aec_device() if device_cfg == "auto" else device_cfg
-    active_now = _barge_in_active(cfg, effective_dev)
+    is_hp = output_is_headphones()
+    active_now = _barge_in_active(cfg, effective_dev, headphones=is_hp)
     act = str(state or "").strip().lower()
 
     if not act or act in ("status", "get", "check", "show"):
@@ -660,8 +723,12 @@ def barge_in_run(cfg, state="", dry=False):
             return _ans("Voice interruption is off.")
         if raw_norm == "auto":
             if active_now:
-                return _ans("Voice interruption is on, auto with echo cancellation.")
-            return _ans("Voice interruption is off, no echo-cancelled mic detected.")
+                if effective_dev == AEC_SOURCE and is_hp:
+                    return _ans("Voice interruption is on, auto with echo cancellation and headphones.")
+                if effective_dev == AEC_SOURCE:
+                    return _ans("Voice interruption is on, auto with echo cancellation.")
+                return _ans("Voice interruption is on, auto with headphones.")
+            return _ans("Voice interruption is off, no echo-cancelled mic or headphones detected.")
         return _ans("Voice interruption is on.")
 
     if act in ("on", "true", "enable", "enabled", "yes", "always"):
@@ -1230,9 +1297,10 @@ def cmd_listen(cfg, argv):
                 return 0
 
         cfg_mtime = _cfg_mtime()
+        hp_checked_at = time.monotonic()
 
-        def sync_live_wake():
-            nonlocal cfg_mtime, voice_echo_floor
+        def sync_live_wake(refresh_hp=False):
+            nonlocal cfg_mtime, voice_echo_floor, hp_checked_at
             mt = _cfg_mtime()
             reloaded = False
             if mt and mt != cfg_mtime:
@@ -1242,10 +1310,16 @@ def cmd_listen(cfg, argv):
                     reloaded = True
                 except Problem:
                     pass
+            now_m = time.monotonic()
+            if refresh_hp or (now_m - hp_checked_at) >= 3.0:
+                hp_checked_at = now_m
+                w["headphones"] = output_is_headphones()
             wc = state["cfg"].get("wake", {}) if isinstance(state["cfg"], dict) else {}
-            w["barge_in"] = _barge_in_active(state["cfg"], w["device"])
+            w["barge_in"] = _barge_in_active(state["cfg"], w["device"], headphones=w["headphones"])
             if "barge_x" in wc:
                 w["barge_x"] = float(wc["barge_x"])
+            else:
+                w["barge_x"] = _default_barge_x(w["device"], w["headphones"])
             if "loudness" in wc:
                 w["loudness"] = float(wc["loudness"])
             if "pause_s" in wc:
@@ -1438,7 +1512,7 @@ def cmd_listen(cfg, argv):
                         else:
                             if hushed:
                                 remove("hush")
-                                if barge_trigger_peak > 0:
+                                if barge_trigger_peak > 0 and not w.get("headphones"):
                                     voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
                             deaf_until = n + 10   # the room rings on for a moment
                             voice, voice_kind, hushed, false_stops = "", "", False, 0
@@ -1447,7 +1521,7 @@ def cmd_listen(cfg, argv):
                             over.clear()
                             over_levels.clear()
                     else:
-                        sync_live_wake()
+                        sync_live_wake(refresh_hp=True)
                         if turn is None and phase != "idle":
                             let_go()
                             reset()
@@ -1558,17 +1632,23 @@ def cmd_listen(cfg, argv):
                         let_go()
                         reset()
                     continue
+                is_hp = bool(w.get("headphones"))
                 if not hushed:
                     voice_frames += 1
                     lead.append(frame)
-                    barge_bar = max(bar * w["barge_x"], voice_echo_floor)
+                    barge_bar = max(bar * w["barge_x"], 0.0 if is_hp else voice_echo_floor)
                     if voice_frames > 3:
                         over.append(level > barge_bar)
                         over_levels.append(level)
-                    # ~180 ms of sustained voice within a 240 ms window: catches
-                    # normal conversational speech while rejecting brief clicks
-                    # and PipeWire AEC echo transients.
-                    if false_stops < 2 and len(over) == over.maxlen and sum(over) >= 6:
+                    # On headphones (no speaker bleed), ~120 ms of voice cuts in
+                    # promptly; on speakers/AEC, require ~180 ms within 240 ms to
+                    # reject clicks and echo transients.
+                    max_false = 5 if is_hp else 2
+                    triggered = (
+                        (len(over) >= 4 and sum(over) >= 4) if is_hp
+                        else (len(over) == over.maxlen and sum(over) >= 6)
+                    )
+                    if false_stops < max_false and triggered:
                         barge_trigger_peak = max(over_levels) if over_levels else level
                         hushed, seg_over, quiet_over = True, bytearray(b"".join(lead)), 0
                         over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
@@ -1577,8 +1657,8 @@ def cmd_listen(cfg, argv):
                     continue
                 seg_over += frame
                 hush_frames += 1
-                drain_frames = 5
-                post_bar = max(bar, voice_echo_floor * 0.5, barge_trigger_peak * 0.35)
+                drain_frames = 2 if is_hp else 4
+                post_bar = max(bar, 0.0 if is_hp else voice_echo_floor * 0.5, barge_trigger_peak * 0.35)
                 post_loud = level > post_bar
                 quiet_over = 0 if post_loud else quiet_over + 1
                 if hush_frames > drain_frames and post_loud:
@@ -1588,34 +1668,43 @@ def cmd_listen(cfg, argv):
                 seg_s = len(seg_over) / (RATE * 2)
                 paused_enough = quiet_over * FRAME_S >= 0.35
                 if paused_enough or seg_s >= over_check_s:
-                    user_spoke_after_pause = loud_after_pause >= 3
-                    user_spoke_in_silence = loud_after_pause >= 4
-                    if not user_spoke_after_pause:
+                    user_spoke_after_pause = loud_after_pause >= (1 if is_hp else 2)
+                    user_spoke_in_silence = loud_after_pause >= (2 if is_hp else 4)
+                    text = None
+                    pending_conf = load_pending_confirmation(state["cfg"]) is not None
+                    if not user_spoke_after_pause and not is_hp:
                         if not paused_enough and quiet_over < 4 and seg_s < 1.35:
                             # Still right after the speaker drain window; give active
                             # speech one more slice before classifying it as echo.
                             over_check_s = seg_s + 0.35
                             continue
-                        if barge_trigger_peak > 0:
-                            voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
-                        note(f"a sound over Fogg's voice stopped on pause (echo; floor {voice_echo_floor:.4f}) -> the voice goes on")
-                        write("hush", "go")
-                        hushed, false_stops = False, false_stops + 1
-                        over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
-                        barge_trigger_peak = 0.0
-                        over.clear()
-                        over_levels.clear()
-                        lead.clear()
-                        continue
-                    text = hear(seg_over)
+                        short_confirm_ok = False
+                        if pending_conf:
+                            text = hear(seg_over)
+                            short_confirm_ok = classify_confirmation_reply(text, w["words"]) in ("yes", "no")
+                        if not short_confirm_ok:
+                            if barge_trigger_peak > 0:
+                                voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
+                            note(f"a sound over Fogg's voice stopped on pause (echo; floor {voice_echo_floor:.4f}) -> the voice goes on")
+                            write("hush", "go")
+                            hushed, false_stops = False, false_stops + 1
+                            over_check_s, hush_frames, loud_after_pause = w["check_s"], 0, 0
+                            barge_trigger_peak = 0.0
+                            over.clear()
+                            over_levels.clear()
+                            lead.clear()
+                            continue
+                    if text is None:
+                        text = hear(seg_over)
                     woke, rest_over = split_wake(text, pattern)
                     # Over fogg's own answer (whether started by wake word,
                     # talk key, or announcement) any words are a reply; over
                     # an external `fogg speak` recording it takes fogg's name.
                     is_own_answer = (voice_kind in ("answer", "guide")) or (speaking_kind() in ("answer", "guide")) or (turn is not None)
-                    is_echo = (not user_spoke_in_silence) and echo_of(text, speaking_words())
+                    is_echo = (not is_hp) and (not user_spoke_in_silence) and echo_of(text, speaking_words())
+                    is_conf_word = pending_conf and classify_confirmation_reply(text, w["words"]) in ("yes", "no")
                     for_fogg = bool(text) and not is_echo \
-                        and (woke or not is_noise_transcript(rest_over, followup=True)) \
+                        and (woke or is_conf_word or not is_noise_transcript(rest_over, followup=True)) \
                         and (woke or is_own_answer or staying())
                     if not for_fogg and not paused_enough and quiet_over < 4 and seg_s < 1.35 and not is_echo:
                         # Still actively speaking (e.g. opened with "So..." / "Um..."):
@@ -1623,6 +1712,7 @@ def cmd_listen(cfg, argv):
                         over_check_s = seg_s + 0.35
                         continue
                     if for_fogg:
+                        over_reply = speaking_words().strip()
                         note(f"said over Fogg's voice: {text[:70]!r} -> the voice stops")
                         write("hush", "stop")
                         remove("followup")
@@ -1644,7 +1734,11 @@ def cmd_listen(cfg, argv):
                         if not dry:
                             audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
                             audio_held_wake = True
-                        spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                        barge_msg = {"state": "listening", "style": style_of(state["cfg"])}
+                        if over_reply:
+                            barge_msg["text"] = over_reply
+                            barge_msg["kind"] = "answer"
+                        spark.send(barge_msg)
                         initial_over = rest_over if woke else text
                         if initial_over and subtitles_enabled(state["cfg"]) \
                                 and state["cfg"].get("overlay", {}).get("show_heard", True):
@@ -1657,7 +1751,7 @@ def cmd_listen(cfg, argv):
                                 partial_state["last_at"] = time.monotonic()
                         get_ready()
                     else:
-                        if (is_echo or not text or is_noise_transcript(rest_over, followup=True)) and barge_trigger_peak > 0:
+                        if (not is_hp) and (is_echo or not text or is_noise_transcript(rest_over, followup=True)) and barge_trigger_peak > 0:
                             voice_echo_floor = max(voice_echo_floor, min(barge_trigger_peak * 1.25, 0.08))
                         note(f"a sound over Fogg's voice, not words for Fogg ({text[:40]!r}) -> the voice goes on")
                         write("hush", "go")

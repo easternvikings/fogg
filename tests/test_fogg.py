@@ -286,6 +286,7 @@ class TestConfigAndRoutes(unittest.TestCase):
         self.assertTrue(auto_cpu["barge_in"])
 
         with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=False), \
              mock.patch("os.path.exists", return_value=False):
             fallback = fogg.wake_settings({})
         self.assertTrue(fallback["model"].endswith("ggml-large-v3-turbo.bin"))
@@ -294,6 +295,14 @@ class TestConfigAndRoutes(unittest.TestCase):
         self.assertEqual(fallback["device"], "@DEFAULT_SOURCE@")
         self.assertEqual(fallback["min_level"], 0.001)
         self.assertFalse(fallback["barge_in"])
+        self.assertEqual(fallback["barge_x"], 3.6)
+        with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=True), \
+             mock.patch("os.path.exists", return_value=False):
+            hp_auto = fogg.wake_settings({})
+        self.assertTrue(hp_auto["barge_in"])
+        self.assertTrue(hp_auto["headphones"])
+        self.assertEqual(hp_auto["barge_x"], 1.6)
         self.assertTrue(fogg.wake_settings({"wake": {"device": "my-mic", "barge_in": True}})["barge_in"])
         self.assertFalse(fogg.wake_settings({"wake": {"device": fogg.AEC_SOURCE, "barge_in": False}})["barge_in"])
 
@@ -8123,13 +8132,21 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
             route = routes["barge_in"]
 
             # Status reports auto with AEC when echo-cancelled source is present.
-            with mock.patch.object(fogg, "aec_device", return_value=fogg.AEC_SOURCE):
+            with mock.patch.object(fogg, "aec_device", return_value=fogg.AEC_SOURCE), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=False):
                 st = fogg.perform(cfg, route, {"state": "status"}, "is interruption on?")
                 self.assertEqual(st["kind"], "answer")
                 self.assertIn("auto with echo cancellation", st["answer"])
 
-            # Status reports off when auto and AEC is not detected.
-            with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"):
+            # Status reports auto with headphones when no AEC is present but headphones are active.
+            with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=True):
+                st_hp = fogg.perform(cfg, route, {"state": "status"}, "is interruption on?")
+                self.assertIn("auto with headphones", st_hp["answer"])
+
+            # Status reports off when auto and neither AEC nor headphones are detected.
+            with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=False):
                 st_no_aec = fogg.perform(cfg, route, {"state": "status"}, "is barge-in on?")
                 self.assertIn("no echo-cancelled mic", st_no_aec["answer"])
 
@@ -8209,7 +8226,8 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
                 (int(amp * math.sin(2 * math.pi * 800 * i / fogg.RATE)) for i in range(total)),
             ).tobytes()
 
-        def run_scenario(cfg_wake, speaking_content, audio_bytes, transcripts, *, expect_clear_on_stop=True):
+        def run_scenario(cfg_wake, speaking_content, audio_bytes, transcripts, *, expect_clear_on_stop=True,
+                         headphones=False, pending_confirm=False):
             hush_history = []
             handled = []
             orig_write = fogg.write
@@ -8265,6 +8283,7 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
                  mock.patch.object(fogg, "STATE_DIR", state_dir), \
                  mock.patch.object(fogg, "SOCK", sock_path), \
                  mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:1/inference"), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=headphones), \
                  mock.patch.object(fogg, "whisper_text", side_effect=fake_whisper), \
                  mock.patch.object(fogg, "handle", side_effect=fake_handle), \
                  mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -8275,10 +8294,18 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
                  mock.patch.object(fogg, "audio_will_resume_mpris", return_value=False), \
                  mock.patch.object(fogg, "write", side_effect=spy_write), \
                  mock.patch("subprocess.Popen", return_value=fake_source):
+                if pending_confirm:
+                    fogg.save_pending_confirmation(
+                        cfg, [("lock", {})], "lock computer", {},
+                        {"prompt": "Lock computer? Say yes to confirm.", "summary": "lock", "reason": "lock"},
+                    )
+                else:
+                    fogg.clear_pending_confirmation()
                 orig_write("speaking", speaking_content)
                 orig_write("hush", "")
                 fogg.remove("hush")
                 rc = fogg.cmd_listen(cfg, [])
+                fogg.clear_pending_confirmation()
                 fogg.remove("speaking")
                 fogg.remove("hush")
             time.sleep(0.08)
@@ -8423,6 +8450,7 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
              mock.patch.object(fogg, "STATE_DIR", state_dir), \
              mock.patch.object(fogg, "SOCK", sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:1/inference"), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=False), \
              mock.patch.object(fogg, "whisper_text", return_value="All right."), \
              mock.patch.object(fogg, "handle", side_effect=lambda *a, **k: handled_short.append(a[1])), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -8440,6 +8468,89 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
             fogg.remove("hush")
         self.assertEqual(hush_short, ["pause"])
         self.assertEqual(handled_short, [])
+
+        # 8) On headphones without AEC, barge_in='auto' is active, triggers faster (~120 ms),
+        #    accepts crisp short replies ("Yes") without dropping them as echo, and preserves
+        #    Fogg's reply text in the listening overlay message.
+        audio_short_hp = (
+            tone_frames(6, 2)
+            + tone_frames(6, 200)   # 180ms crisp "Yes" (ends during drain window)
+            + tone_frames(20, 2)
+        )
+        _, hushes_hp, handled_hp, msgs_hp = run_scenario(
+            {"device": "@DEFAULT_SOURCE@"},
+            f"{pid} answer\nRun the second test?",
+            audio_short_hp,
+            ["Yes", "Yes"],
+            headphones=True,
+        )
+        self.assertEqual(hushes_hp[:2], ["pause", "stop"])
+        self.assertEqual(handled_hp, ["Yes"])
+        self.assertTrue(any(
+            m.get("state") == "listening" and m.get("text") == "Run the second test?" and m.get("kind") == "answer"
+            for m in msgs_hp
+        ))
+
+        # 9) Over AEC speakers while a safety confirmation is pending, a crisp short "Yes"
+        #    is rescued instead of dropped as echo, while garbled echo ("Park.") is still rejected.
+        audio_short_confirm = (
+            tone_frames(6, 2)
+            + tone_frames(8, 200)   # 240ms crisp "Yes"
+            + tone_frames(20, 2)
+        )
+        _, hushes_cy, handled_cy, _ = run_scenario(
+            {}, f"{pid} answer\nLock computer? Say yes to confirm.",
+            audio_short_confirm, ["Yes", "Yes"],
+            headphones=False, pending_confirm=True,
+        )
+        self.assertEqual(hushes_cy[:2], ["pause", "stop"])
+        self.assertEqual(handled_cy, ["Yes"])
+
+        _, hushes_ce, handled_ce, _ = run_scenario(
+            {}, f"{pid} answer\nLock computer? Say yes to confirm.",
+            audio_short_confirm, ["Park."],
+            headphones=False, pending_confirm=True,
+        )
+        self.assertEqual(hushes_ce, ["pause", "go"])
+        self.assertEqual(handled_ce, [])
+
+    def test_sink_looks_like_headphones_classification(self):
+        self.assertFalse(fogg._sink_looks_like_headphones({
+            "name": "alsa_output.pci-0000_30_00.6.analog-stereo",
+            "description": "Ryzen HD Audio Controller Analog Stereo",
+            "active_port": "analog-output-lineout",
+            "properties": {"device.icon_name": "audio-card-analog"},
+        }))
+        self.assertFalse(fogg._sink_looks_like_headphones({
+            "name": "alsa_output.pci-0000_10_00.1.hdmi-stereo",
+            "description": "GA102 HDMI [LEN P27u-10]",
+            "active_port": "hdmi-output-0",
+            "properties": {"device.icon_name": "audio-card-analog"},
+        }))
+        self.assertTrue(fogg._sink_looks_like_headphones({
+            "name": "alsa_output.pci-0000_30_00.6.analog-stereo",
+            "description": "Ryzen HD Audio Controller Analog Stereo",
+            "active_port": "analog-output-headphones",
+            "properties": {"device.icon_name": "audio-card-analog"},
+        }))
+        self.assertTrue(fogg._sink_looks_like_headphones({
+            "name": "bluez_output.AA_BB_CC.1",
+            "description": "WH-1000XM5",
+            "active_port": "headphone-output",
+            "properties": {"device.form_factor": "headphone"},
+        }))
+        self.assertFalse(fogg._sink_looks_like_headphones({
+            "name": "bluez_output.11_22_33.1",
+            "description": "JBL Flip Speaker",
+            "active_port": "speaker-output",
+            "properties": {"device.form_factor": "speaker"},
+        }))
+        self.assertTrue(fogg._sink_looks_like_headphones({
+            "name": "alsa_output.usb-HyperX_Cloud-00.analog-stereo",
+            "description": "HyperX Cloud Headset",
+            "active_port": "analog-output",
+            "properties": {"device.form_factor": "headset"},
+        }))
 
 
 class TestCopyFoggReplies(unittest.TestCase):
@@ -10399,16 +10510,27 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
         self.assertGreaterEqual(m_audio_rel.call_count, 1)
 
-        # 2. Speaking -> pressing activation button stops voice and deactivates without starting recording.
+        # 2. Speaking -> quick tap (< tap_ms) stops voice, cancels silent buffer, and dismisses cleanly.
         fogg.remove("mode")
         fogg.remove("last_tap")
         fogg.write("speaking", f"{os.getpid()} answer\nHello world")
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "start_recording") as m_start:
+        clock = [40_000]
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)) as m_start, \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype") as m_vox:
             self.assertEqual(fogg.cmd_down(cfg), 0)
-        m_start.assert_not_called()
-        self.assertEqual(fogg.read("hush"), "stop")
-        self.assertEqual(fogg.read("mode"), "deactivated")
+            self.assertEqual(fogg.read("hush"), "stop")
+            self.assertEqual(fogg.read("mode"), "barge_hold")
+            clock[0] += 80  # quick tap (< tap_ms)
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        m_start.assert_called_once()
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        self.assertEqual(fogg.read("recording"), "")
+        self.assertEqual(self.server.messages[-1]["state"], "idle")
+        self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
+        self.assertEqual(fogg.read_ms("last_tap"), 40_080)
         fogg.remove("speaking")
         fogg.remove("hush")
 
@@ -10427,17 +10549,36 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("interrupt")
         fogg.remove("hush")
 
-        # 4. Wake-word follow-up / staying / awake -> clears markers and writes cancel_at.
-        for marker in ("followup", "stay", "awake", "followup_handoff.json"):
+        # 4. Wake-word awake -> immediately deactivates on press without starting recording.
+        fogg.remove("mode")
+        fogg.remove("last_tap")
+        fogg.write("awake", "1")
+        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording") as m_start:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        m_start.assert_not_called()
+        self.assertEqual(fogg.read("awake"), "")
+        self.assertEqual(fogg.read("mode"), "deactivated")
+
+        # 5. Follow-up / staying / handoff -> quick tap clears markers, cancels silent buffer, and writes cancel_at.
+        for marker in ("followup", "stay", "followup_handoff.json"):
             fogg.remove("mode")
             fogg.remove("last_tap")
             fogg.write(marker, "1")
-            with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-                 mock.patch.object(fogg, "start_recording") as m_start:
+            clock[0] += 1000
+            with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+                 mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+                 mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+                 mock.patch.object(fogg, "after_start"), \
+                 mock.patch.object(fogg, "voxtype") as m_vox:
                 self.assertEqual(fogg.cmd_down(cfg), 0)
-            m_start.assert_not_called()
-            self.assertEqual(fogg.read(marker), "")
-            self.assertEqual(fogg.read("mode"), "deactivated")
+                self.assertEqual(fogg.read(marker), "")
+                self.assertEqual(fogg.read("mode"), "barge_hold")
+                clock[0] += 70
+                self.assertEqual(fogg.cmd_up(cfg), 0)
+            m_vox.assert_called_once_with("record", "cancel", timeout=5)
+            self.assertEqual(fogg.read("recording"), "")
+            self.assertEqual(self.server.messages[-1]["state"], "idle")
 
     def test_stale_stage_file_never_blocks_activation_and_finish_cleans_stage(self):
         cfg = self._cfg()
@@ -10560,29 +10701,271 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.set_voice_persisted(True, cfg)
         fogg.write("speaking", f"{os.getpid()} answer\nTalking now")
         clock = [90_000]
+        started = []
+
+        def fake_start(sess):
+            started.append(sess)
+            fogg.write("recording", sess)
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
              mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "start_recording") as m_start:
-            # Tap 1 deactivates speaking
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype") as m_vox, \
+             mock.patch.object(fogg, "audio_hold") as m_hold:
+            # Tap 1 stops speaking immediately; quick release (< tap_ms) cancels silent buffer and sets last_tap.
             self.assertEqual(fogg.cmd_down(cfg), 0)
-            self.assertEqual(fogg.read("mode"), "deactivated")
+            self.assertEqual(fogg.read("mode"), "barge_hold")
             self.assertEqual(fogg.read("hush"), "stop")
             fogg.remove("speaking")
             clock[0] += 70
             self.assertEqual(fogg.cmd_up(cfg), 0)
             self.assertEqual(fogg.read_ms("last_tap"), 90_070)
-            # Tap 2 within double_ms triggers mute without starting recording
+            self.assertEqual(fogg.read("recording"), "")
+            # Tap 2 within double_ms triggers mute without starting a second recording or pausing audio.
             clock[0] += 130
             self.assertEqual(fogg.cmd_down(cfg), 0)
             clock[0] += 70
             self.assertEqual(fogg.cmd_up(cfg), 0)
 
-        m_start.assert_not_called()
+        self.assertEqual(len(started), 1)  # only Tap 1's cancelled silent buffer, never Tap 2
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        m_hold.assert_not_called()
         self.assertFalse(fogg.voice_enabled(cfg))
         last = self.server.messages[-1]
         self.assertEqual(last["text"], "Voice muted")
         self.assertNotIn("voice_toggle", last)
+
+    def test_hold_while_speaking_cuts_in_preserves_reply_confirmation_and_submits(self):
+        cfg = self._cfg(tap_ms=250, double_ms=400, active_press="deactivate")
+        reply = "Three tests failed: alpha, beta, and gamma."
+        fogg.write("speaking", f"{os.getpid()} answer\n{reply}")
+        fogg.save_pending_confirmation(
+            cfg,
+            [("window", {"action": "close"})],
+            "close firefox",
+            {"class": "firefox", "title": "Docs"},
+            {"prompt": "Close Firefox? Say yes to confirm.", "summary": "close Firefox", "reason": "window:close"},
+        )
+        clock = [100_000]
+        started = []
+
+        def fake_start(sess):
+            started.append(sess)
+            fogg.write("recording", sess)
+
+        # Media was already paused by the speaking turn -> barge-hold carries fogg-key seamlessly.
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "spawn"), \
+             mock.patch.object(fogg, "audio_has_saved_state", return_value=True), \
+             mock.patch.object(fogg, "audio_hold") as m_hold, \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            self.assertEqual(len(started), 1)
+            sess = started[0]
+            self.assertEqual(fogg.read("hush"), "stop")
+            self.assertEqual(fogg.read("mode"), "barge_hold")
+            # Pending confirmation stays intact while holding to respond.
+            self.assertIsNotNone(fogg.load_pending_confirmation(cfg))
+            # Already-paused media gets handed over to fogg-key immediately (no glitch-resume).
+            m_hold.assert_called_once_with(cfg, "fogg-key")
+            # Overlay snapped the full reply text bright (said == len(reply)) without flashing listening yet.
+            snap_msg = self.server.messages[-1]
+            self.assertEqual(snap_msg["state"], "speaking")
+            self.assertEqual(snap_msg["text"], reply)
+            self.assertEqual(snap_msg["said"], len(reply))
+
+            # Before tap_ms: worker waits in barge_hold.
+            ks = fogg.keys_settings(cfg)
+            barge_txt, barge_confirm = fogg._read_barge_reply(sess)
+            self.assertEqual(barge_txt, reply)
+            self.assertTrue(barge_confirm)
+            clock[0] += 100
+            self.assertEqual(fogg._maybe_promote_barge_hold(cfg, sess, ks, reply_ctx=barge_txt, confirm=barge_confirm), "wait")
+            self.assertEqual(fogg.read("mode"), "barge_hold")
+
+            # Once held >= tap_ms: promotes to listening while keeping Fogg's reply on screen!
+            clock[0] += 160
+            self.assertEqual(fogg._maybe_promote_barge_hold(cfg, sess, ks, reply_ctx=barge_txt, confirm=barge_confirm), "promoted")
+            self.assertEqual(fogg.read("mode"), "started")
+            listen_msg = self.server.messages[-1]
+            self.assertEqual(listen_msg["state"], "listening")
+            self.assertEqual(listen_msg["text"], reply)
+            self.assertEqual(listen_msg["kind"], "answer")
+            self.assertTrue(listen_msg["confirm"])
+
+            # Releasing submits the push-to-talk reply and keeps pending_confirmation for handle().
+            clock[0] += 600
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+
+        m_rel.assert_called_once_with(cfg)
+        self.assertIsNotNone(fogg.load_pending_confirmation(cfg))
+        self.assertEqual(fogg.read_ms("last_tap"), 0)
+
+    def test_hold_while_speaking_submits_even_if_released_before_worker_promotes(self):
+        cfg = self._cfg(tap_ms=250, double_ms=400, active_press="deactivate")
+        fogg.write("speaking", f"{os.getpid()} answer\nShort reply")
+        clock = [110_000]
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            self.assertEqual(fogg.read("mode"), "barge_hold")
+            clock[0] += 300  # >= tap_ms without calling _maybe_promote_barge_hold
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+
+        m_rel.assert_called_once_with(cfg)
+        self.assertEqual(fogg.read_ms("last_tap"), 0)
+
+    def test_hold_vs_tap_during_followup_and_pending_confirmation(self):
+        cfg = self._cfg(tap_ms=250, double_ms=400, active_press="deactivate")
+        clock = [115_000]
+
+        # 1. Hold during pending confirmation preserves confirmation and submits reply.
+        fogg.save_pending_confirmation(
+            cfg,
+            [("lock", {})],
+            "lock the screen",
+            {},
+            {"prompt": "Lock the computer? Say yes to confirm.", "summary": "lock", "reason": "lock"},
+        )
+        fogg.write("followup", "10.0")
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+             mock.patch.object(fogg, "spawn"), \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            sess = fogg.read("recording")
+            self.assertEqual(fogg.read("mode"), "barge_hold")
+            txt, conf = fogg._read_barge_reply(sess)
+            self.assertEqual(txt, "Lock the computer? Say yes to confirm.")
+            self.assertTrue(conf)
+            clock[0] += 400
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        m_rel.assert_called_once_with(cfg)
+        self.assertIsNotNone(fogg.load_pending_confirmation(cfg))
+
+        # 2. Quick tap during pending confirmation cancels recording, clears confirmation, and dismisses.
+        fogg.remove("recording")
+        clock[0] += 1000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "voxtype") as m_vox:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        self.assertIsNone(fogg.load_pending_confirmation(cfg))
+        self.assertEqual(self.server.messages[-1]["state"], "idle")
+
+    def test_live_subtitles_defer_emit_buffers_until_enabled_and_finalizes_full_audio(self):
+        cfg = {
+            **self._cfg(),
+            "subtitles": {
+                "enabled": True,
+                "url": "http://127.0.0.1:8179/inference",
+                "interval_ms": 50,
+                "min_audio_ms": 120,
+                "max_chars": 280,
+                "timeout_s": 2.0,
+            },
+        }
+        sess = "defer-sess-1"
+        fogg.write("recording", sess)
+
+        class _FakeProc:
+            def __init__(self, pcm):
+                self._buf = io.BytesIO(pcm)
+                self.stdout = self._buf
+                self._done = False
+            def poll(self):
+                return 0 if self._done else None
+            def terminate(self):
+                self._done = True
+            def wait(self, timeout=None):
+                self._done = True
+                return 0
+            def kill(self):
+                self._done = True
+
+        pcm = b"\x10\x00" * (fogg.RATE // 4)  # 250ms of audio (> min_audio_ms)
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value=("http://127.0.0.1:8179/inference", False)), \
+             mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch("subprocess.Popen", return_value=_FakeProc(pcm)), \
+             mock.patch.object(fogg, "whisper_infer_url", return_value="Yes do that"):
+            live = fogg.LiveSubtitles(cfg, sess, emit_partials=True, defer_emit=True)
+            self.assertTrue(live.start())
+            deadline = time.monotonic() + 1.5
+            while not live.last_text and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(live.last_text, "Yes do that")
+            # While deferred, zero partial frames were sent to the overlay.
+            self.assertEqual([m for m in self.server.messages if m.get("state") == "partial"], [])
+            # Enabling partials flushes the already-buffered text right away.
+            live.enable_partials()
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("state") == "partial" for m in self.server.messages) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            partials = [m["text"] for m in self.server.messages if m.get("state") == "partial"]
+            self.assertEqual(partials[-1], "Yes do that")
+            final = live.finalize()
+            self.assertEqual(final, "Yes do that")
+
+    def test_read_ahead_barge_in_memory_and_overlay_reference_promotion(self):
+        cfg = self._cfg()
+        answer = "Three tests failed: alpha, beta, and gamma."
+
+        # 1. Non-streaming speak_answer barge-in marks displayed_in_full=True.
+        ev_full = {"heard": "which tests failed"}
+        with mock.patch.object(fogg, "speak_answer", return_value={"spoken": True, "barged_in": True, "said": "Three tests"}):
+            fogg._deliver_answer(cfg, ev_full, answer, "which tests failed")
+        self.assertTrue(ev_full.get("barged_in"))
+        self.assertTrue(ev_full.get("displayed_in_full"))
+
+        # 2. Streaming VoiceStream barge-in sets displayed_in_full ONLY when full text had reached overlay.
+        class _FakeVS:
+            def __init__(self, shown):
+                self.show_overlay = True
+                self.shown_text = shown
+            def finish(self, text):
+                pass
+            def wait(self):
+                return {"spoken": True, "barged_in": True, "said": "Three tests"}
+
+        ev_stream_full = {"heard": "which tests failed"}
+        fogg._deliver_answer(cfg, ev_stream_full, answer, "which tests failed", voice_stream=_FakeVS(answer))
+        self.assertTrue(ev_stream_full.get("displayed_in_full"))
+
+        ev_stream_partial = {"heard": "which tests failed"}
+        fogg._deliver_answer(cfg, ev_stream_partial, answer, "which tests failed", voice_stream=_FakeVS("Three tests"))
+        self.assertNotIn("displayed_in_full", ev_stream_partial)
+
+        # 3. recent_exchanges() distinguishes full on-screen display from mid-generation cut-in.
+        now_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 5))
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "time": now_s, "heard": "which tests failed",
+                "barged_in": True, "displayed_in_full": True, "said": "Three tests",
+                "did": [{"route": "answer", "args": {"text": answer}}],
+            }) + "\n")
+        out = fogg.recent_exchanges({"conversation": {"memory_s": 180, "turns": 4}})
+        self.assertIn("shown in full on screen; the user cut voice playback off early", out)
+        self.assertNotIn("when you had got as far as", out)
+
+        # 4. SparkOverlay promotes an active answer caption into the compact `said` reference on live partials.
+        with open(os.path.join(fogg.HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        self.assertIn('if (kind === "answer" && caption.length > 0)', qml)
+        self.assertIn("said = caption;", qml)
 
     def test_double_tap_command_and_off_modes(self):
         # Custom command mode
