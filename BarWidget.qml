@@ -695,6 +695,9 @@ BarWidget {
               glyph: root.isActivePhase ? "󰓛" : "󰍬"
               tooltip: {
                 var keySuffix = root.activationKey !== "" ? (" · " + root.activationKey) : ""
+                if (root.isListening) {
+                  return "Send / stop listening (S" + keySuffix + ")"
+                }
                 if (root.isActivePhase) {
                   return (root.activePress === "deactivate" ? "Deactivate Fogg" : "Stop listening") + " (S" + keySuffix + ")"
                 }
@@ -1708,7 +1711,7 @@ BarWidget {
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: root.activationKeys.length > 0
-                  ? ("Hold (" + root.tapMs + "ms+): push-to-talk · Tap: latch")
+                  ? ("Hold (" + root.tapMs + "ms+): push-to-talk · Tap: latch (tap again to send)")
                   : "Bind \"fogg down\" and \"fogg up\" in ~/.config/hypr/bindings.lua to talk with a key."
                 color: root.dimForeground
                 font.family: root.widgetFontFamily

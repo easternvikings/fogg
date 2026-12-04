@@ -13,6 +13,8 @@
 //       night falls across the spark as the follow-up window runs out
 //   {"state": "partial", "text": "live transcript as you speak"}
 //       updates the caption while listening, without resetting timers or carried text
+//   {"state": "latched", "latched": true}
+//       marks the current listening session as tap-latched hands-free (shows Send / Cancel pill)
 //   {"state": "streaming", "text": "partial reply as model writes it", "heard": "..."}
 //       streams reply words live above the spark while thinking/before TTS starts
 //   {"state": "thinking", "text": "what was heard"}
@@ -81,6 +83,7 @@ Item {
     property int spoken: -1         // characters of the caption said aloud so far; -1: not kept
     property bool followup: false   // follow-up listening window active (no wake word needed)
     property bool confirm: false    // awaiting spoken "yes" confirmation for a risky action
+    property bool latched: false    // tap-latched hands-free recording active
     property real followupTotalMs: 0
     property real followupRemainingMs: 0
     property double followupEndAt: 0
@@ -213,6 +216,16 @@ Item {
             Quickshell.execDetached([bin, "bug", "open"]);
     }
 
+    function submitLatched() {
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "toggle"]);
+    }
+
+    function cancelLatched() {
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "cancel"]);
+    }
+
     onCaptionChanged: {
         if (!editPointer.active)
             selectableEdit.deselect();
@@ -234,6 +247,7 @@ Item {
         followupRemainingMs = 0;
         followupEndAt = 0;
         confirm = false;
+        latched = false;
         bugId = "";
         copiedFeedback = false;
         peekCopiedFeedback = false;
@@ -287,6 +301,11 @@ Item {
             }
             return close;
         }
+        if (m.state === "latched") {
+            if (phase === "listening")
+                latched = Boolean(m.latched);
+            return close;
+        }
         if (m.state === "streaming") {
             if (typeof m.text === "string" && m.text.length > 0 && phase !== "speaking") {
                 const wasIdleStream = phase === "idle";
@@ -301,6 +320,7 @@ Item {
                 }
                 followup = false;
                 followupPaused = false;
+                latched = false;
                 quietNotice = false;
                 if (typeof m.heard === "string")
                     said = m.heard;
@@ -354,6 +374,7 @@ Item {
         clearDeferred = false;
         followup = false;
         confirm = Boolean(m.confirm);
+        latched = false;
         quietNotice = Boolean(m.quiet);
         bugId = (m.state !== "idle" && typeof m.bug_id === "string") ? m.bug_id : "";
         followupPaused = false;
@@ -370,6 +391,7 @@ Item {
             // With text: fogg has answered and is listening for a reply.
             caption = m.text || "";
             kind = m.text ? (m.kind || "answer") : "";
+            latched = Boolean(m.latched);
             if (m.followup && m.followup_ms > 0) {
                 followup = true;
                 followupPaused = false;
@@ -640,6 +662,7 @@ Item {
             item: bubble.interactive ? bubble : null
             Region { item: orbHit.interactive ? orbHit : null }
             Region { item: commandPeek.interactive ? commandPeek : null }
+            Region { item: latchBar.interactive ? latchBar : null }
         }
 
         FrameAnimation {
@@ -1015,6 +1038,116 @@ Item {
             }
         }
 
+        // Compact hands-free pill beneath the orb when tap-latched: click to send or cancel.
+        Rectangle {
+            id: latchBar
+
+            readonly property bool hasSpoken: root.kind === "heard" && root.caption.length > 0
+            readonly property bool wanted: root.phase === "listening" && root.latched && !root.followup
+                                           && !win.orbPeeking && win.visible
+            readonly property bool interactive: wanted && visible
+
+            x: Math.round((parent.width - width) / 2)
+            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
+            width: latchRow.width + 20
+            height: latchRow.height + 10
+            radius: Math.min(height / 2, 13)
+            color: Qt.rgba(0.042, 0.048, 0.078, 0.90)
+            border.width: 1
+            border.color: cancelLatchMouse.containsMouse ? Qt.rgba(1, 0.55, 0.45, 0.48)
+                        : (latchBar.hasSpoken || sendLatchMouse.containsMouse)
+                          ? Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.48)
+                        : Qt.rgba(1, 1, 1, 0.20)
+            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
+            visible: opacity > 0.004
+            z: 7
+
+            Behavior on opacity {
+                enabled: !root.fadingOut
+                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+            }
+            Behavior on border.color {
+                ColorAnimation { duration: 140 }
+            }
+
+            Row {
+                id: latchRow
+
+                anchors.centerIn: parent
+                spacing: 10
+
+                Item {
+                    id: sendLatchItem
+                    width: sendLatchLbl.implicitWidth
+                    height: Math.max(sendLatchLbl.implicitHeight, 16)
+
+                    Text {
+                        id: sendLatchLbl
+                        anchors.centerIn: parent
+                        text: latchBar.hasSpoken ? "Tap to send" : "Listening · Tap to send"
+                        color: sendLatchMouse.containsMouse ? "#ffffff"
+                             : latchBar.hasSpoken ? "#e6f6ff"
+                             : Qt.rgba(1, 1, 1, 0.78)
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                        font.bold: latchBar.hasSpoken
+
+                        Behavior on color {
+                            ColorAnimation { duration: 110 }
+                        }
+                    }
+
+                    MouseArea {
+                        id: sendLatchMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        enabled: latchBar.interactive
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.submitLatched()
+                    }
+                }
+
+                Rectangle {
+                    width: 1
+                    height: 11
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.rgba(1, 1, 1, 0.18)
+                }
+
+                Item {
+                    id: cancelLatchItem
+                    width: cancelLatchLbl.implicitWidth
+                    height: Math.max(cancelLatchLbl.implicitHeight, 16)
+
+                    Text {
+                        id: cancelLatchLbl
+                        anchors.centerIn: parent
+                        text: "Cancel"
+                        color: cancelLatchMouse.containsMouse ? "#ffb4a6" : Qt.rgba(1, 1, 1, 0.56)
+                        font.family: "monospace"
+                        font.pixelSize: 11
+
+                        Behavior on color {
+                            ColorAnimation { duration: 110 }
+                        }
+                    }
+
+                    MouseArea {
+                        id: cancelLatchMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        enabled: latchBar.interactive
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.cancelLatched()
+                    }
+                }
+            }
+        }
+
         // Passive muted indicator beneath the orb whenever Fogg's spoken voice is muted.
         Rectangle {
             id: voiceMuteLabel
@@ -1024,7 +1157,7 @@ Item {
                                                   || root.caption === "Fogg muted"
                                                   || root.caption === "Voice off")
             readonly property bool wanted: root.voiceMuted && !muteToast && !win.orbPeeking
-                                           && root.phase !== "idle" && win.visible
+                                           && !latchBar.wanted && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
             y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))

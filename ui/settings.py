@@ -2039,7 +2039,7 @@ def run_app(argv: list[str]) -> int:
             ks = self.fogg.keys_settings(self.cfg)
             ap_row = self._combo_row(
                 "Press While Active",
-                "What pressing the activation button does while Fogg is listening, thinking, or speaking",
+                "While thinking or speaking; tapping a latched recording sends if spoken or cancels if silent",
                 "keys", "active_press",
                 [
                     ("Deactivate (Tap to Dismiss · Hold to Reply)", "deactivate"),

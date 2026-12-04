@@ -109,9 +109,9 @@ extra = { reasoning_effort = "none", response_format = { type = "json_object" } 
 prewarm = false
 
 [keys]
-tap_ms = 250                     # shorter tap latches; longer hold is push-to-talk
+tap_ms = 250                     # shorter tap latches hands-free; longer hold is push-to-talk
 double_ms = 400                  # two quick taps trigger double_tap_action
-active_press = "deactivate"      # "deactivate" (tap to dismiss, hold while speaking/waiting to reply) or "interrupt" (submit latched / interrupt & listen)
+active_press = "deactivate"      # "deactivate" (tap latched to send/cancel silent, tap active to dismiss, hold to reply) or "interrupt" (submit latched / interrupt & listen)
 double_tap_action = "mute_voice" # "mute_voice" (mute/unmute spoken voice), "command" (run double_tap), or "off"
 double_tap = []
 

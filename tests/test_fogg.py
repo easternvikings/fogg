@@ -10576,8 +10576,23 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
     def test_press_while_active_deactivates_across_all_active_states(self):
         cfg = self._cfg()
-        # 1. Latched recording -> pressing activation button cancels/deactivates instead of finishing.
+        # 1a. Active latched recording -> 2nd press finishes via release(latched=True)
+        #     (submits if spoken, or silently cancels inside finish() if nothing was said).
         fogg.write("recording", "1000")
+        fogg.write("latched", "1000")
+        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "voxtype") as m_vox, \
+             mock.patch.object(fogg, "release") as m_rel, \
+             mock.patch.object(fogg, "start_recording") as m_start:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        m_rel.assert_called_once_with(cfg, latched=True)
+        m_vox.assert_not_called()
+        m_start.assert_not_called()
+        self.assertEqual(fogg.read("mode"), "ignore")
+
+        # 1b. Already-releasing/claimed recording (quick 2-tap cancel while finalizing) -> deactivates immediately.
+        fogg.write("recording", "1000")
+        fogg.write("claimed", "1000")
         with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
              mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "release") as m_rel, \
@@ -10588,11 +10603,15 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         m_rel.assert_not_called()
         m_start.assert_not_called()
         self.assertEqual(fogg.read("recording"), "")
+        self.assertEqual(fogg.read("latched"), "")
+        self.assertEqual(fogg.read("interrupt"), "1000")
         self.assertEqual(fogg.read("mode"), "deactivated")
         self.assertTrue(fogg.read_ms("cancel_at") > 0)
         self.assertEqual(self.server.messages[-1]["state"], "idle")
         self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
         self.assertGreaterEqual(m_audio_rel.call_count, 1)
+        fogg.remove("claimed")
+        fogg.remove("interrupt")
 
         # 2. Speaking -> quick tap (< tap_ms) stops voice, cancels silent buffer, and dismisses cleanly.
         fogg.remove("mode")
@@ -11301,6 +11320,247 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(ui_settings.resolve_page_id("activation"), "overlay")
         self.assertEqual(ui_settings.resolve_page_id("button"), "overlay")
         self.assertEqual(ui_settings.resolve_page_id("keys"), "overlay")
+
+    def test_smart_hybrid_latched_submits_spoken_and_silently_cancels_empty(self):
+        cfg = self._cfg(tap_ms=250, double_ms=400, active_press="deactivate")
+        clock = [500_000]
+
+        def fake_start(sess):
+            fogg.write("recording", sess)
+
+        # 1. Quick tap (< tap_ms) latches recording and sets `latched`; 2nd tap after double_ms calls release(latched=True).
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            sess = fogg.read("recording")
+            self.assertEqual(fogg.read("latched"), "")
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        self.assertEqual(fogg.read("latched"), sess)
+        self.assertEqual(fogg.read_ms("last_tap"), 500_080)
+
+        clock[0] += 1500
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            clock[0] += 70
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        m_rel.assert_called_once_with(cfg, latched=True)
+
+        # 2. finish(from_latch=True) with speech submits to handle() and does not set last_tap.
+        fogg.remove("last_tap")
+        fogg.remove("cancel_at")
+        fogg.write("recording", "500001")
+        fogg.write("latched", "500001")
+        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "voxtype") as m_vox, \
+             mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "handle", return_value={"heard": "check disk space", "did": [{"route": "answer", "args": {"text": "634 GB free."}}]}) as m_handle:
+            fogg.finish(cfg, session="500001", preheard="check disk space", from_latch=True)
+        m_handle.assert_called_once()
+        self.assertEqual(m_handle.call_args[0][1], "check disk space")
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        self.assertEqual(fogg.read("latched"), "")
+        self.assertEqual(fogg.read_ms("last_tap"), 0)
+
+        # 3. finish(from_latch=True) with stream-confirmed silence cancels immediately without
+        #    flashing 'thinking', calling heard_text(), or showing 'Heard nothing'.
+        self.server.messages.clear()
+        fogg.remove("last_tap")
+        fogg.remove("cancel_at")
+        fogg.write("recording", "500002")
+        fogg.write("latched", "500002")
+        with mock.patch.object(fogg, "now_ms", return_value=505_000), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "voxtype") as m_vox, \
+             mock.patch.object(fogg, "heard_text") as m_heard, \
+             mock.patch.object(fogg, "handle") as m_handle:
+            fogg.finish(cfg, session="500002", preheard="", from_latch=True, stream_confirmed_empty=True)
+        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        m_heard.assert_not_called()
+        m_handle.assert_not_called()
+        self.assertEqual(fogg.read("latched"), "")
+        self.assertEqual(fogg.read_ms("cancel_at"), 505_000)
+        self.assertEqual(fogg.read_ms("last_tap"), 505_000)
+        self.assertEqual([m["state"] for m in self.server.messages], ["idle"])
+        self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
+
+        # 4. finish(from_latch=True) with batch STT fallback returning empty cancels silently (no 'Heard nothing').
+        self.server.messages.clear()
+        fogg.remove("last_tap")
+        fogg.remove("cancel_at")
+        fogg.write("recording", "500003")
+        fogg.write("latched", "500003")
+        with mock.patch.object(fogg, "now_ms", return_value=508_000), \
+             mock.patch.object(fogg, "focused_window", return_value={}), \
+             mock.patch.object(fogg, "heard_text", return_value=""), \
+             mock.patch.object(fogg, "handle") as m_handle:
+            fogg.finish(cfg, session="500003", preheard="", from_latch=True, stream_confirmed_empty=False)
+        m_handle.assert_not_called()
+        self.assertEqual(fogg.read_ms("cancel_at"), 508_000)
+        self.assertEqual(fogg.read_ms("last_tap"), 508_000)
+        self.assertEqual(self.server.messages[-1]["state"], "idle")
+        self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
+        self.assertFalse(any(m.get("text") == "Heard nothing" for m in self.server.messages))
+
+        # 5. finish(from_latch=True) with batch STT fallback returning speech submits normally.
+        fogg.write("recording", "500004")
+        fogg.write("latched", "500004")
+        with mock.patch.object(fogg, "focused_window", return_value={}), \
+             mock.patch.object(fogg, "heard_text", return_value="open browser"), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "handle", return_value={"heard": "open browser", "did": []}) as m_handle:
+            fogg.finish(cfg, session="500004", preheard="", from_latch=True, stream_confirmed_empty=False)
+        m_handle.assert_called_once()
+        self.assertEqual(m_handle.call_args[0][1], "open browser")
+
+        # 6. cmd_toggle sets `latched` on start, and 2nd press while recording calls release(latched=True).
+        clock[0] = 520_000
+        fogg.remove("recording")
+        fogg.remove("latched")
+        fogg.remove("last_tap")
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+            t_sess = fogg.read("recording")
+        self.assertEqual(fogg.read("latched"), t_sess)
+        clock[0] += 1000
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+        m_rel.assert_called_once_with(cfg, latched=True)
+
+        # 7. Duplicate cmd_down within 120ms while holding (multi-bound chord) keeps active hold intact.
+        clock[0] = 530_000
+        fogg.remove("recording")
+        fogg.remove("latched")
+        fogg.remove("last_tap")
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+            hold_sess = fogg.read("recording")
+        clock[0] += 25
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "voxtype") as m_vox, \
+             mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        m_vox.assert_not_called()
+        m_rel.assert_not_called()
+        self.assertEqual(fogg.read("recording"), hold_sess)
+        self.assertEqual(fogg.read("mode"), "started")
+        fogg.remove("recording")
+        fogg.remove("mode")
+
+        # 8. LiveSubtitles.finalize() sets final_ok=True on clean empty inference and False on STT error.
+        sub_cfg = {
+            **cfg,
+            "subtitles": {
+                "enabled": True,
+                "url": "http://127.0.0.1:8179/inference",
+                "interval_ms": 50,
+                "min_audio_ms": 120,
+                "max_chars": 280,
+                "timeout_s": 2.0,
+            },
+        }
+        pcm = b"\x01\x00" * (fogg.RATE // 4)
+        live_ok = fogg.LiveSubtitles(sub_cfg, "s-empty", emit_partials=False)
+        live_ok._endpoint = ("http://127.0.0.1:8179/inference", False)
+        live_ok._pcm = bytearray(pcm)
+        live_ok._total_bytes = len(pcm)
+        with mock.patch.object(fogg, "whisper_infer_url", return_value=""):
+            self.assertEqual(live_ok.finalize(), "")
+        self.assertTrue(live_ok.final_ok)
+
+        live_err = fogg.LiveSubtitles(sub_cfg, "s-err", emit_partials=False)
+        live_err._endpoint = ("http://127.0.0.1:8179/inference", False)
+        live_err._pcm = bytearray(pcm)
+        live_err._total_bytes = len(pcm)
+        with mock.patch.object(fogg, "whisper_infer_url", side_effect=OSError("down")):
+            self.assertEqual(live_err.finalize(), "")
+        self.assertFalse(live_err.final_ok)
+
+        # 9. SparkOverlay.qml wires the latched Send/Cancel pill without stealing keyboard focus.
+        with open(os.path.join(fogg.HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        self.assertIn("property bool latched: false", qml)
+        self.assertIn('if (m.state === "latched")', qml)
+        self.assertIn("id: latchBar", qml)
+        self.assertIn("function submitLatched()", qml)
+        self.assertIn("function cancelLatched()", qml)
+        self.assertIn("Region { item: latchBar.interactive ? latchBar : null }", qml)
+        self.assertIn("WlrKeyboardFocus.None", qml)
+
+    def test_worker_emits_latched_ui_after_double_tap_window_and_finalizes_latch(self):
+        import threading
+
+        cfg = self._cfg(tap_ms=250, double_ms=400, active_press="deactivate")
+        sess = "600001"
+        clock = [600_000]
+        fogg.write("recording", sess)
+        fogg.write("latched", sess)
+        fogg.write("last_tap", 600_000)
+
+        class _FakeLive:
+            def __init__(self, *args, **kwargs):
+                self.last_text = ""
+                self.final_ok = True
+            def start(self):
+                return True
+            def stop(self):
+                return self.last_text
+            def finalize(self):
+                self.final_ok = True
+                return ""
+
+        fin_calls = []
+
+        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+            fin_calls.append({
+                "session": s, "draft": draft, "preheard": preheard,
+                "from_latch": from_latch, "stream_confirmed_empty": stream_confirmed_empty,
+            })
+            fogg.remove("recording")
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
+             mock.patch.object(fogg, "ready_brain", return_value=None), \
+             mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
+             mock.patch.object(fogg, "audio_hold"), \
+             mock.patch.object(fogg, "audio_release"), \
+             mock.patch.object(fogg, "finish", side_effect=fake_finish):
+            t = threading.Thread(target=fogg.cmd_worker, args=(cfg, sess), daemon=True)
+            t.start()
+            # Before double_ms elapses, latched pill must NOT flash.
+            time.sleep(0.06)
+            self.assertFalse(any(m.get("state") == "latched" for m in self.server.messages))
+            # Once double_ms elapses, latched pill is sent once.
+            clock[0] += 450
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("state") == "latched" for m in self.server.messages) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            latched_msgs = [m for m in self.server.messages if m.get("state") == "latched"]
+            self.assertEqual(len(latched_msgs), 1)
+            self.assertTrue(latched_msgs[0]["latched"])
+            # Trigger latched release and verify worker passes from_latch & stream_confirmed_empty.
+            fogg.write("release", f"{sess} latch")
+            t.join(timeout=2.0)
+        self.assertEqual(len(fin_calls), 1)
+        self.assertTrue(fin_calls[0]["from_latch"])
+        self.assertTrue(fin_calls[0]["stream_confirmed_empty"])
+        self.assertEqual(fogg.read("latched"), "")
+        self.assertEqual(fogg.read("release"), "")
 
 
 class BrandCapitalizationTests(unittest.TestCase):

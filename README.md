@@ -63,8 +63,8 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt talk key",
 ```
 
 - **Hold, speak, release**: push-to-talk (also cuts in immediately to reply while Fogg is speaking or waiting for follow-up).
-- **Tap while speaking/waiting**: silence and dismiss (double-tap to mute/unmute spoken voice).
-- **Tap from idle**: latched recording.
+- **Tap from idle**: hands-free latch — tap again to send (or cancel silently if nothing was said); click **Cancel** or double-tap to discard.
+- **Tap while thinking/speaking/waiting**: silence and dismiss (double-tap to mute/unmute spoken voice).
 
 ### Recommended Companion: T3 Code
 

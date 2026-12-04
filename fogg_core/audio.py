@@ -1700,12 +1700,13 @@ class LiveSubtitles:
         self.cfg, self.session, self.ss = cfg, session, subtitles_settings(cfg)
         self.emit_partials = bool(emit_partials)
         self.last_text = ""
+        self.final_ok = False
         self._stop, self._lock = threading.Event(), threading.Lock()
         self._emit_gate = threading.Event()
         if not defer_emit:
             self._emit_gate.set()
         self._pcm = bytearray()
-        self._total_bytes = self._last_inferred_total = 0
+        self._total_bytes = self._last_inferred_total = self._last_ok_total = 0
         self._proc = self._reader = self._worker = self._endpoint = None
         self._device = ""
         self._use_norm = False
@@ -1770,13 +1771,17 @@ class LiveSubtitles:
                         snap, snap_total = bytes(self._pcm), self._total_bytes
                         last_total = snap_total
                 if snap is not None:
+                    infer_ok = False
                     try:
                         pcm_in = normalize_pcm(snap) if self._use_norm else snap
                         text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=hint, timeout=timeout_s))
+                        infer_ok = True
                     except Exception:
                         text = ""
                     if self._stop.is_set() or read("recording") != self.session:
                         break
+                    if infer_ok:
+                        self._last_ok_total = snap_total
                     if text:
                         self.last_text, self._last_inferred_total = text, snap_total
                 if spark is not None and self._emit_gate.is_set() and self.last_text:
@@ -1812,6 +1817,7 @@ class LiveSubtitles:
 
     def finalize(self):
         """Stop capture and return a crisp final streamed transcript via the warm local STT server."""
+        self.final_ok = False
         self.stop()
         if not self._endpoint:
             return ""
@@ -1822,10 +1828,15 @@ class LiveSubtitles:
         if len(snap) < min_bytes:
             return self.last_text
         if self.last_text and (total - self._last_inferred_total) <= int(RATE * 2 * 0.08):
+            self.final_ok = True
             return apply_vocabulary(self.cfg, self.last_text)
+        if not self.last_text and self._last_ok_total > 0 and (total - self._last_ok_total) <= int(RATE * 2 * 0.08):
+            self.final_ok = True
+            return ""
         try:
             pcm_in = normalize_pcm(snap) if self._use_norm else snap
             text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=self._effective_hint(is_lt), timeout=self.ss["timeout_s"]))
+            self.final_ok = True
             if text:
                 self.last_text, self._last_inferred_total = text, total
                 return text
