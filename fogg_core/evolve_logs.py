@@ -14,13 +14,18 @@ SELF_IMPROVE_PROMPT = """Live self-improvement mode is ON (local development onl
 The user may coach you while talking to you about how you should work or what you should be able to do:
 - If the user tells you to upgrade or modify Fogg itself — adding a new route/UI/voice/subtitles feature \
 to Fogg, changing how Fogg behaves internally, or fixing a Fogg bug (e.g., "make subtitles faster", \
-"change the spark color behavior", "add a new Fogg shortcut") — pick the `evolve` route to dispatch the \
+"change the spark color behavior", "add a new Fogg shortcut") — pick the `evolve` route (`op: "send"`) to dispatch the \
 upgrade to T3 Code, with a concise, self-contained task description in `request` (include prior-turn \
 details only when directly referenced by this request) and a short spoken acknowledgement in `reply`.
-- On `evolve`, set `new_thread` to `"yes"` (and give a concise `title`) whenever the user asks to create \
+- On `evolve` (`op: "send"`), set `new_thread` to `"yes"` (and give a concise `title`) whenever the user asks to create \
 or start a new T3 thread OR the task is a distinct feature unrelated to the active upgrade thread; set \
 `new_thread` to `"no"` only when following up on or refining the current upgrade thread. Set `include_logs` \
 to `"yes"` only when debugging or fixing a Fogg error, failure, or misroute that just occurred.
+- If the user asks to cancel, stop, or abort a running or queued T3 Code upgrade/command (e.g., "cancel that upgrade", \
+"stop the T3 Code task", "cancel it", "never mind, stop that", "cancel all upgrades"), pick `evolve` with `op: "cancel"` \
+(and `scope: "all"` if they say all) — NEVER send a follow-up prompt asking the agent to cancel, because follow-up \
+prompts only queue behind the active run and do not interrupt it. Use `evolve` with `op: "status"` to check whether \
+a T3 Code upgrade is currently running.
 - If the user asks you to actually do a task on this computer (inspect logs, run commands, check files, \
 edit configs, diagnose or fix an app/game/service), use `logs` or `harness` — NOT `evolve`.
 - For pure behavioral preferences, tone rules, or managing Fogg's learned-preferences memory \
@@ -35,15 +40,39 @@ def self_improve_routes():
         {
             "name": "evolve",
             "description": (
-                "Upgrade or modify Fogg itself via the T3 Code builder agent: use whenever the user "
-                "says Fogg should be able to do something it currently cannot ('you should be able to see logs', "
-                "'you should be able to see my screen'), or asks to add a route/tool/feature, or change Fogg's "
-                "code, UI, subtitles, voice, or fix a Fogg bug."
+                "Upgrade or modify Fogg itself via the T3 Code builder agent, check active upgrade status, "
+                "or immediately interrupt/cancel a running or queued T3 Code upgrade: use op='send' (default) "
+                "when the user asks to add a route/tool/feature, change Fogg's code/UI/subtitles/voice, or fix a Fogg bug; "
+                "use op='cancel' to immediately interrupt a running T3 Code turn and clear queued messages ('cancel that upgrade', "
+                "'stop the T3 Code command', 'cancel it', 'cancel all upgrades'); use op='status' to check if an upgrade is running."
             ),
             "action": "evolve",
             "args": {
-                "request": "concise, self-contained description of what to build, change, or fix in Fogg; include earlier-turn details only if directly referenced by this request",
-                "reply": "brief 1-sentence spoken confirmation to the user",
+                "op": {
+                    "description": "send (default) to dispatch an upgrade, cancel to immediately interrupt the running T3 Code turn and clear queued messages, status to check active T3 Code upgrade status",
+                    "map": {
+                        "send": "send",
+                        "cancel": "cancel",
+                        "stop": "cancel",
+                        "abort": "cancel",
+                        "interrupt": "cancel",
+                        "status": "status",
+                    },
+                    "optional": True,
+                },
+                "scope": {
+                    "description": "for op='cancel': current (default, last/active Fogg upgrade thread) or all (all active T3 Code threads for this repo)",
+                    "map": {"current": "current", "all": "all"},
+                    "optional": True,
+                },
+                "request": {
+                    "description": "for op='send': concise, self-contained description of what to build, change, or fix in Fogg; include earlier-turn details only if directly referenced by this request",
+                    "optional": True,
+                },
+                "reply": {
+                    "description": "brief 1-sentence spoken confirmation to the user (omit for op='cancel' or op='status' so Fogg reports the actual live result)",
+                    "optional": True,
+                },
                 "new_thread": {
                     "description": "yes when the user asks for a new T3 thread or the task is unrelated to the current upgrade thread; no only for follow-ups on the active thread",
                     "map": {"yes": "yes", "no": "no"},
@@ -807,11 +836,628 @@ def _evolve_thread_title(si, request="", explicit_title="", want_new=False):
     return si["thread_title"]
 
 
+def evolve_cancel_at_path():
+    return os.path.join(STATE_DIR, "evolve_cancel_at")
+
+
+def _evolve_cancel_at_ms():
+    try:
+        with open(evolve_cancel_at_path(), encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _write_evolve_cancel_at(ts_ms):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(evolve_cancel_at_path(), "w", encoding="utf-8") as f:
+            f.write(str(int(ts_ms)))
+    except OSError:
+        pass
+
+
+_EVOLVE_ACTIVE_STATUSES = frozenset({"preparing", "queued", "starting", "running", "waiting"})
+
+
+def _is_evolve_cancel_intent(heard="", request="", op="", new_thread=False):
+    """True when an evolve invocation is cancelling/stopping an active T3 Code upgrade
+    rather than sending a new feature/fix prompt."""
+    import re
+    norm_op = str(op or "").strip().lower()
+    if norm_op in ("cancel", "stop", "abort", "interrupt"):
+        return True
+    if norm_op in ("send", "status") or new_thread:
+        return False
+    req = " ".join(str(request or "").split()).strip()
+    if not req:
+        return False
+    # Never misclassify feature/fix requests ("Add a cancel command...", "Fix T3 cancellation...").
+    if re.match(
+        r"^(?:add|create|build|implement|make|fix|change|update|allow|let|support|enable|disable|when|whenever|if)\b",
+        req,
+        flags=re.I,
+    ):
+        return False
+    return bool(re.match(
+        r"^(?:please\s+)?(?:cancel|stop|abort|halt|kill|terminate|interrupt)\b"
+        r"(?:\s+(?:work(?:ing)?\s+on|running|executing))?"
+        r"\s+(?:(?:the|that|this|my|our)\s+)?"
+        r"(?:(?:previous|prior|current|active|running|last|recent|pending|queued|ongoing|all)\s+)*"
+        r"(?:(?:t3(?:\s+code)?|fogg|self[- ]?(?:upgrade|evolution|improve(?:ment)?))\s+)*"
+        r"(?:task|upgrade|upgrades|command|commands|run|runs|job|jobs|request|requests|thread|threads|turn|prompt|work|it)\b",
+        req,
+        flags=re.I,
+    ))
+
+
+def _t3_base_dir(t3_cmd=None):
+    """Resolve the T3 Code base directory (matching --base-dir, T3CODE_HOME, or ~/.t3)."""
+    cmd = list(t3_cmd or ())
+    for i, arg in enumerate(cmd):
+        if arg == "--base-dir" and i + 1 < len(cmd):
+            return os.path.expanduser(cmd[i + 1])
+        if arg.startswith("--base-dir="):
+            return os.path.expanduser(arg.split("=", 1)[1])
+    env_dir = (os.environ.get("T3CODE_HOME") or "").strip()
+    return os.path.expanduser(env_dir) if env_dir else os.path.expanduser("~/.t3")
+
+
+def _t3_server_origin(t3_cmd=None):
+    """Discover the running local T3 Code server origin from userdata/server-runtime.json."""
+    rt_path = os.path.join(_t3_base_dir(t3_cmd), "userdata", "server-runtime.json")
+    data = _read_json(rt_path, default={})
+    if isinstance(data, dict):
+        origin = str(data.get("origin") or "").strip().rstrip("/")
+        if origin.startswith(("http://", "https://")):
+            return origin
+        port = data.get("port")
+        if isinstance(port, int) and port > 0:
+            return f"http://127.0.0.1:{port}"
+    return "http://127.0.0.1:3773"
+
+
+def _t3_issue_session(t3_cmd, scopes=("orchestration:read", "orchestration:operate"),
+                      label="fogg-cancel", ttl="1m"):
+    """Mint a short-lived scoped T3 Code bearer session via `t3 auth session issue`."""
+    import json
+    import subprocess
+    argv = [*t3_cmd, "auth", "session", "issue"]
+    for sc in scopes:
+        argv += ["--scope", sc]
+    argv += ["--ttl", ttl, "--label", label, "--json"]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            return "", "", (r.stderr or r.stdout or "t3 auth session issue failed").strip()[:240]
+        obj = json.loads(r.stdout or "{}")
+        token = str(obj.get("token") or "").strip()
+        sid = str(obj.get("sessionId") or "").strip()
+        if not token:
+            return "", sid, "T3 Code returned no session token"
+        return token, sid, ""
+    except FileNotFoundError as e:
+        return "", "", str(e)[:240]
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return "", "", str(e)[:240]
+
+
+def _t3_revoke_session(t3_cmd, session_id):
+    """Best-effort revoke a temporary T3 Code bearer session."""
+    import subprocess
+    if not session_id:
+        return
+    try:
+        subprocess.run([*t3_cmd, "auth", "session", "revoke", str(session_id)],
+                       capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _t3_ws_rpc(origin, token, requests, timeout=8.0):
+    """Send Effect RPC requests to T3 Code's `/ws?orchestrationProtocol=2` endpoint.
+
+    `requests` is a list of `(tag, payload)` tuples. Returns a list of parsed
+    Effect `Exit` dicts corresponding 1:1 to `requests`.
+    """
+    import base64
+    import json
+    import socket
+    import ssl
+    import struct
+    import urllib.parse
+
+    if not requests:
+        return []
+    parsed = urllib.parse.urlparse(origin)
+    scheme = (parsed.scheme or "http").lower()
+    use_tls = scheme in ("https", "wss")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if use_tls else 80)
+    base_path = (parsed.path or "").rstrip("/")
+    ws_path = f"{base_path}/ws?orchestrationProtocol=2"
+
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if use_tls else raw_sock
+    sock.settimeout(timeout)
+
+    buf = bytearray()
+
+    def _exact(n):
+        while len(buf) < n:
+            chunk = sock.recv(max(4096, n - len(buf)))
+            if not chunk:
+                raise EOFError("T3 Code WebSocket closed unexpectedly")
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    def _ws_send(opcode, data_bytes):
+        mask = os.urandom(4)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(data_bytes)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", n)
+        header += mask
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data_bytes))
+        sock.sendall(bytes(header) + masked)
+
+    def _ws_recv_text():
+        msg_chunks = []
+        while True:
+            b1, b2 = _exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", _exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", _exact(8))[0]
+            mask_key = _exact(4) if masked else b""
+            payload = _exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x9:  # Ping -> Pong
+                _ws_send(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise EOFError("T3 Code WebSocket closed by server")
+            if opcode in (0x0, 0x1, 0x2):
+                msg_chunks.append(payload)
+                if fin:
+                    return b"".join(msg_chunks).decode("utf-8", errors="replace")
+
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        http_req = (
+            f"GET {ws_path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Origin: {origin}\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"\r\n"
+        )
+        sock.sendall(http_req.encode("utf-8"))
+        hdr_buf = b""
+        while b"\r\n\r\n" not in hdr_buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("T3 Code closed connection during WebSocket handshake")
+            hdr_buf += chunk
+        hdr_raw, leftover = hdr_buf.split(b"\r\n\r\n", 1)
+        if leftover:
+            buf.extend(leftover)
+        status_line = hdr_raw.split(b"\r\n", 1)[0].decode("utf-8", errors="replace")
+        if " 101 " not in status_line:
+            raise RuntimeError(f"T3 Code WebSocket handshake failed: {status_line}")
+
+        results = {}
+        pending = {}
+        for idx, (tag, payload) in enumerate(requests, 1):
+            req_id = str(idx)
+            pending[req_id] = idx - 1
+            frame = {
+                "_tag": "Request",
+                "id": req_id,
+                "tag": tag,
+                "payload": payload,
+                "headers": [],
+            }
+            _ws_send(0x1, json.dumps(frame, ensure_ascii=False).encode("utf-8"))
+
+        deadline = time.monotonic() + timeout
+        while len(results) < len(pending):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for T3 Code RPC response")
+            sock.settimeout(remaining)
+            raw_text = _ws_recv_text()
+            try:
+                msg = json.loads(raw_text)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("_tag") == "Exit":
+                rid = str(msg.get("requestId") or "")
+                if rid in pending:
+                    results[rid] = msg.get("exit") or {}
+        try:
+            _ws_send(0x8, b"")
+        except OSError:
+            pass
+        return [results[str(i)] for i in range(1, len(requests) + 1)]
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _t3_list_project_threads(t3_cmd, repo, timeout=6.0):
+    """List T3 Code threads for `repo` via `t3 thread list --project <repo> --json`."""
+    import json
+    import subprocess
+    try:
+        r = subprocess.run([*t3_cmd, "thread", "list", "--project", repo, "--json"],
+                           capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0:
+            data = json.loads(r.stdout or "[]")
+            if isinstance(data, list):
+                return [t for t in data if isinstance(t, dict)]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
+def _t3_show_thread(t3_cmd, tid, timeout=6.0):
+    """Inspect one T3 Code thread via `t3 thread show --json <tid>`."""
+    import json
+    import subprocess
+    if not tid:
+        return {}
+    try:
+        r = subprocess.run([*t3_cmd, "thread", "show", "--json", tid],
+                           capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0:
+            obj = json.loads(r.stdout or "{}")
+            if isinstance(obj, dict):
+                th = obj.get("thread")
+                return th if isinstance(th, dict) else obj
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return {}
+
+
+def _t3_known_evolve_thread_ids(limit=40):
+    """Return thread IDs known to have been dispatched by Fogg (`evolve_thread.json` + `evolve.jsonl`)."""
+    import json
+    ids = []
+    saved = _evolve_load_thread()
+    stid = str(saved.get("thread_id") or "").strip()
+    if stid:
+        ids.append(stid)
+    try:
+        with open(evolve_log_path(), encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+        for raw in reversed(lines):
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            tid = str(e.get("thread_id") or "").strip()
+            if tid and tid not in ids:
+                ids.append(tid)
+    except OSError:
+        pass
+    return ids
+
+
+def _t3_utc_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def evolve_thread_status(cfg, thread_id="", check_live=True):
+    """Return structured status for the active/latest Fogg T3 Code upgrade thread."""
+    si = self_improve_settings(cfg)
+    t3 = si["t3_command"]
+    saved = _evolve_load_thread()
+    known_ids = set(_t3_known_evolve_thread_ids())
+    target_tid = str(thread_id or saved.get("thread_id") or "").strip()
+    title = str(saved.get("title") or "").strip()
+    link = str(saved.get("link") or "").strip()
+    status = "unknown"
+    active_threads = []
+
+    if check_live:
+        threads = _t3_list_project_threads(t3, si["repo"], timeout=4.0)
+        by_id = {str(t.get("threadId") or t.get("id") or ""): t for t in threads}
+        for th in threads:
+            if th.get("parentThreadId"):
+                continue
+            tid = str(th.get("threadId") or th.get("id") or "").strip()
+            st = str(th.get("status") or "").strip().lower()
+            th_title = str(th.get("title") or "").strip()
+            is_fogg = (
+                tid in known_ids
+                or (str(th.get("creationSource") or "").lower() == "mcp" and th_title.lower().startswith("fogg"))
+            )
+            if st in _EVOLVE_ACTIVE_STATUSES and is_fogg:
+                active_threads.append({
+                    "thread_id": tid,
+                    "title": th_title,
+                    "status": st,
+                    "link": str(th.get("link") or ""),
+                })
+        info = by_id.get(target_tid) if target_tid else None
+        if not info and target_tid:
+            info = _t3_show_thread(t3, target_tid, timeout=4.0)
+        if isinstance(info, dict) and info:
+            status = str(info.get("status") or "unknown").strip().lower()
+            title = str(info.get("title") or title).strip()
+            link = str(info.get("link") or link).strip()
+        if status not in _EVOLVE_ACTIVE_STATUSES and active_threads:
+            newest = active_threads[0]
+            target_tid = newest["thread_id"]
+            title = newest["title"] or title
+            link = newest["link"] or link
+            status = newest["status"]
+
+    active = status in _EVOLVE_ACTIVE_STATUSES or bool(active_threads)
+    return {
+        "thread_id": target_tid,
+        "title": title,
+        "link": link,
+        "status": status,
+        "active": active,
+        "active_count": len(active_threads) if active_threads else (1 if active else 0),
+        "active_threads": active_threads,
+    }
+
+
+def evolve_cancel(cfg, thread_id="", cancel_all=False, reason="Cancelled by user via Fogg"):
+    """Immediately interrupt running T3 Code upgrade turn(s) and cancel any queued messages.
+
+    Uses T3 Code's Orchestration v2 WebSocket RPC (`queued-run.cancel` + `thread.stop`)
+    with an ephemeral scoped bearer session (always revoked in `finally`) rather than
+    sending a follow-up prompt via `t3 thread send` (which only queues behind active turns).
+    """
+    import uuid
+
+    si = self_improve_settings(cfg)
+    t3 = si["t3_command"]
+    _write_evolve_cancel_at(now_ms())
+
+    with locked("evolve_send", wait=15):
+        saved = _evolve_load_thread()
+        known_ids = _t3_known_evolve_thread_ids()
+        known_set = set(known_ids)
+        project_threads = _t3_list_project_threads(t3, si["repo"], timeout=6.0)
+        by_id = {str(t.get("threadId") or t.get("id") or ""): t for t in project_threads}
+
+        targets = []  # list of {"thread_id", "title", "link", "status"}
+        seen = set()
+
+        def _add_target(tid, fallback_title="", fallback_link="", fallback_status=""):
+            tid = str(tid or "").strip()
+            if not tid or tid in seen:
+                return
+            info = by_id.get(tid) or _t3_show_thread(t3, tid, timeout=6.0) or {}
+            targets.append({
+                "thread_id": tid,
+                "title": str(info.get("title") or fallback_title or "").strip(),
+                "link": str(info.get("link") or fallback_link or "").strip(),
+                "status": str(info.get("status") or fallback_status or "").strip().lower(),
+            })
+            seen.add(tid)
+
+        if thread_id:
+            _add_target(thread_id)
+        elif cancel_all:
+            for th in project_threads:
+                if th.get("parentThreadId"):
+                    continue
+                st = str(th.get("status") or "").strip().lower()
+                if st in _EVOLVE_ACTIVE_STATUSES:
+                    _add_target(th.get("threadId") or th.get("id"))
+            if saved.get("thread_id"):
+                _add_target(saved["thread_id"], saved.get("title", ""), saved.get("link", ""))
+        else:
+            saved_tid = str(saved.get("thread_id") or "").strip()
+            saved_info = (by_id.get(saved_tid) or _t3_show_thread(t3, saved_tid, timeout=6.0)) if saved_tid else {}
+            saved_status = str((saved_info or {}).get("status") or "").strip().lower()
+            if saved_tid and saved_status in _EVOLVE_ACTIVE_STATUSES:
+                _add_target(saved_tid, saved.get("title", ""), saved.get("link", ""), saved_status)
+            else:
+                # Look for the newest currently active Fogg-dispatched thread in this repo.
+                active_fogg = None
+                for th in project_threads:
+                    if th.get("parentThreadId"):
+                        continue
+                    tid = str(th.get("threadId") or th.get("id") or "").strip()
+                    st = str(th.get("status") or "").strip().lower()
+                    th_title = str(th.get("title") or "").strip()
+                    is_fogg = (
+                        tid in known_set
+                        or (str(th.get("creationSource") or "").lower() == "mcp" and th_title.lower().startswith("fogg"))
+                    )
+                    if st in _EVOLVE_ACTIVE_STATUSES and is_fogg:
+                        active_fogg = th
+                        break
+                if active_fogg:
+                    _add_target(active_fogg.get("threadId") or active_fogg.get("id"))
+                elif saved_tid:
+                    # Still inspect saved thread in case it has queued runs waiting.
+                    _add_target(saved_tid, saved.get("title", ""), saved.get("link", ""), saved_status)
+                elif known_ids:
+                    _add_target(known_ids[0])
+
+        if not targets:
+            msg = "No active T3 Code upgrade to cancel."
+            return {
+                "ok": True, "cancelled": False, "active_stopped": 0,
+                "queued_cancelled": 0, "threads": [], "message": msg,
+            }
+
+        token, session_id, tok_err = _t3_issue_session(
+            t3, scopes=("orchestration:read", "orchestration:operate"),
+            label="fogg-cancel", ttl="1m",
+        )
+        if not token:
+            err = tok_err or "Could not authenticate with T3 Code"
+            _evolve_log_append({"ok": False, "action": "cancel", "backend": "t3",
+                                "thread_id": targets[0]["thread_id"], "error": err})
+            return {
+                "ok": False, "cancelled": False, "active_stopped": 0,
+                "queued_cancelled": 0, "threads": targets,
+                "error": err, "message": f"Could not reach T3 Code to cancel: {err}",
+            }
+
+        origin = _t3_server_origin(t3)
+        active_stopped = 0
+        queued_cancelled = 0
+        outcomes = []
+        rpc_error = ""
+
+        try:
+            proj_reqs = [("orchestration.getThreadProjection", {"threadId": t["thread_id"]}) for t in targets]
+            proj_exits = _t3_ws_rpc(origin, token, proj_reqs, timeout=8.0)
+
+            dispatch_reqs = []
+            dispatch_meta = []  # (target_index, kind, run_id)
+            per_target = []
+
+            for idx, (target, p_exit) in enumerate(zip(targets, proj_exits)):
+                tid = target["thread_id"]
+                queued_ids = []
+                proj_active = False
+                proj_ok = isinstance(p_exit, dict) and p_exit.get("_tag") == "Success"
+                if proj_ok:
+                    val = p_exit.get("value") or {}
+                    runs = val.get("runs") if isinstance(val, dict) else []
+                    if isinstance(runs, list):
+                        for run in runs:
+                            if not isinstance(run, dict):
+                                continue
+                            rst = str(run.get("status") or "").strip().lower()
+                            rid = str(run.get("id") or "").strip()
+                            if rst == "queued" and rid:
+                                queued_ids.append(rid)
+                            elif rst in _EVOLVE_ACTIVE_STATUSES:
+                                proj_active = True
+                was_active = (target["status"] in _EVOLVE_ACTIVE_STATUSES) or proj_active
+                # Cancel queued runs BEFORE stopping the active turn so nothing queued fires on stop.
+                for qid in queued_ids:
+                    dispatch_reqs.append(("orchestration.dispatchCommand", {
+                        "type": "queued-run.cancel",
+                        "commandId": str(uuid.uuid4()),
+                        "threadId": tid,
+                        "runId": qid,
+                        "createdAt": _t3_utc_now(),
+                    }))
+                    dispatch_meta.append((idx, "queued", qid))
+                if was_active or not proj_ok:
+                    dispatch_reqs.append(("orchestration.dispatchCommand", {
+                        "type": "thread.stop",
+                        "commandId": str(uuid.uuid4()),
+                        "threadId": tid,
+                        "createdAt": _t3_utc_now(),
+                    }))
+                    dispatch_meta.append((idx, "stop", ""))
+                per_target.append({
+                    **target,
+                    "was_active": was_active,
+                    "proj_ok": proj_ok,
+                    "stopped": False,
+                    "queued_cancelled": 0,
+                })
+
+            if dispatch_reqs:
+                cmd_exits = _t3_ws_rpc(origin, token, dispatch_reqs, timeout=8.0)
+                for (t_idx, kind, _rid), c_exit in zip(dispatch_meta, cmd_exits):
+                    ok_cmd = isinstance(c_exit, dict) and c_exit.get("_tag") == "Success"
+                    if ok_cmd:
+                        if kind == "queued":
+                            per_target[t_idx]["queued_cancelled"] += 1
+                            queued_cancelled += 1
+                        elif kind == "stop":
+                            per_target[t_idx]["stopped"] = True
+                            if per_target[t_idx]["was_active"] or (not per_target[t_idx]["proj_ok"] and not per_target[t_idx]["status"]):
+                                active_stopped += 1
+                    elif kind == "stop" and not rpc_error:
+                        rpc_error = f"thread.stop failed for {per_target[t_idx]['thread_id']}"
+            outcomes = per_target
+        except Exception as e:
+            rpc_error = str(e)[:240]
+            outcomes = targets
+        finally:
+            _t3_revoke_session(t3, session_id)
+
+        if rpc_error and active_stopped == 0 and queued_cancelled == 0:
+            _evolve_log_append({"ok": False, "action": "cancel", "backend": "t3",
+                                "thread_id": targets[0]["thread_id"], "error": rpc_error})
+            return {
+                "ok": False, "cancelled": False, "active_stopped": 0,
+                "queued_cancelled": 0, "threads": outcomes,
+                "error": rpc_error, "message": f"Could not cancel the T3 Code upgrade: {rpc_error}",
+            }
+
+        cancelled_any = (active_stopped > 0) or (queued_cancelled > 0)
+        if active_stopped and queued_cancelled:
+            q_txt = "1 queued message" if queued_cancelled == 1 else f"{queued_cancelled} queued messages"
+            if active_stopped == 1:
+                msg = f"Stopped the T3 Code upgrade and cleared {q_txt}."
+            else:
+                msg = f"Stopped {active_stopped} T3 Code upgrades and cleared {q_txt}."
+        elif active_stopped == 1:
+            msg = "Stopped the running T3 Code upgrade."
+        elif active_stopped > 1:
+            msg = f"Stopped {active_stopped} running T3 Code upgrades."
+        elif queued_cancelled:
+            q_txt = "1 queued T3 Code message" if queued_cancelled == 1 else f"{queued_cancelled} queued T3 Code messages"
+            msg = f"Cleared {q_txt}."
+        else:
+            msg = "The T3 Code upgrade had already finished."
+
+        _evolve_log_append({
+            "ok": True,
+            "action": "cancel",
+            "backend": "t3",
+            "thread_id": targets[0]["thread_id"],
+            "thread_ids": [t["thread_id"] for t in targets],
+            "active_stopped": active_stopped,
+            "queued_cancelled": queued_cancelled,
+            "reason": reason,
+            "request": msg,
+        })
+        return {
+            "ok": True,
+            "cancelled": cancelled_any,
+            "active_stopped": active_stopped,
+            "queued_cancelled": queued_cancelled,
+            "threads": outcomes,
+            "message": msg,
+        }
+
+
 def evolve_enqueue(cfg, request, heard, window=None, new_thread=False, title="",
                    include_logs=False, is_bug_report=False):
     """Write a self-improvement payload and dispatch it asynchronously to T3 Code."""
     import json
     os.makedirs(STATE_DIR, exist_ok=True)
+    ts = now_ms()
     payload = {
         "request": request,
         "heard": heard,
@@ -820,8 +1466,9 @@ def evolve_enqueue(cfg, request, heard, window=None, new_thread=False, title="",
         "title": (title or "").strip(),
         "include_logs": bool(include_logs),
         "is_bug_report": bool(is_bug_report),
+        "queued_at_ms": ts,
     }
-    pfile = os.path.join(STATE_DIR, f"evolve-pending-{now_ms()}-{os.getpid()}.json")
+    pfile = os.path.join(STATE_DIR, f"evolve-pending-{ts}-{os.getpid()}.json")
     with open(pfile, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
     spawn([os.path.join(HERE, "fogg"), "evolve", "_send", pfile], "evolve.log")
@@ -932,6 +1579,13 @@ def evolve_send_to_t3(cfg, payload):
             return False, "", "", str(e)[:240], False
 
     with locked("evolve_send", wait=30):
+        queued_at = int(payload.get("queued_at_ms") or 0)
+        if queued_at and queued_at <= _evolve_cancel_at_ms():
+            _evolve_log_append({
+                "ok": True, "action": "cancel", "backend": "t3", "skipped": True,
+                "heard": heard_text_val, "request": req_text,
+            })
+            return {"ok": True, "cancelled": True, "skipped": True}
         saved = _evolve_load_thread()
         prev_tid = str(saved.get("thread_id") or "")
         reuse_saved = (si["thread_mode"] == "persistent") and not want_new
@@ -997,7 +1651,7 @@ def evolve_send_to_t3(cfg, payload):
 
 
 def cmd_evolve(cfg, argv):
-    """fogg evolve on|off|status|now|rules|forget|thread|reset|log"""
+    """fogg evolve on|off|status|now|cancel|rules|forget|clear|thread|reset|log"""
     import json
     what, rest = (argv[0], argv[1:]) if argv else ("status", [])
     if what == "on":
@@ -1055,6 +1709,18 @@ def cmd_evolve(cfg, argv):
         else:
             print(f"Dispatched to T3 Code thread {res.get('thread_id')}" + (f"\n{res['link']}" if res.get("link") else ""))
         return 0
+    if what in ("cancel", "stop"):
+        cancel_all, target_tid = False, ""
+        for a in rest:
+            if a in ("--all", "-a", "all"):
+                cancel_all = True
+            elif not a.startswith("-") and not target_tid:
+                target_tid = a.strip()
+        res = evolve_cancel(cfg, thread_id=target_tid, cancel_all=cancel_all)
+        if not res.get("ok"):
+            raise Problem(res.get("error") or res.get("message") or "Failed to cancel T3 Code upgrade")
+        print(res.get("message") or "Cancelled T3 Code upgrade.")
+        return 0
     if what == "rules":
         rules = learned_rules(cfg)
         print("\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1)) if rules else "No learned rules yet.")
@@ -1098,7 +1764,7 @@ def cmd_evolve(cfg, argv):
                 e = json.loads(raw)
             except ValueError:
                 continue
-            status = "OK" if e.get("ok") else f"ERR ({e.get('error', '')})"
+            status = ("CANCEL" if e.get("action") == "cancel" else "OK") if e.get("ok") else f"ERR ({e.get('error', '')})"
             if e.get("backend") == "terminal":
                 tag = f" [terminal: {e.get('terminal', '?')}/{e.get('agent', 'shell')}]"
             else:
@@ -1113,32 +1779,21 @@ def cmd_evolve(cfg, argv):
         except OSError:
             pass
         return 0 if (isinstance(payload, dict) and evolve_send_to_t3(cfg, payload).get("ok")) else 1
-    print("Usage: fogg evolve on|off|status|now|rules|forget|clear|thread|reset|log", file=sys.stderr)
+    print("Usage: fogg evolve on|off|status|now|cancel|rules|forget|clear|thread|reset|log", file=sys.stderr)
     return 1
 
 
-def cmd_announce(cfg, argv):
-    """Speak or show an asynchronous update (e.g. when a self-evolution finishes),
-    waiting patiently until fogg and the microphone are idle."""
-    quiet = False
-    no_log = False
-    words = []
-    for a in argv:
-        if not words and a == "--quiet":
-            quiet = True
-        elif not words and a == "--no-log":
-            no_log = True
-        else:
-            words.append(a)
-    text = " ".join(words).strip()
-    if not text:
-        print("Usage: fogg announce [--quiet] [--no-log] TEXT...", file=sys.stderr)
-        return 1
+def _announce_message(cfg, text, *, quiet=False, no_log=False, heard="(Fogg upgrade complete)",
+                      source="announce", extra_event=None, allow_followup=False):
+    """Speak or show an asynchronous update once Fogg and the microphone are idle."""
     deadline = time.monotonic() + 30.0
     while (voxtype_state() not in ("", "idle") or read("recording")) and time.monotonic() < deadline:
         time.sleep(0.1)
+    event = None
+    will_resume_mpris = False
+    keep_for_followup = False
     with locked("busy", wait=30) as busy:
-        record_last_reply(text, source="announce")
+        record_last_reply(text, source=source)
         if not busy.held:
             overlay("done", text=text, kind="answer", hold=reading_ms(cfg, text))
             return 0
@@ -1152,17 +1807,60 @@ def cmd_announce(cfg, argv):
         if not spoken:
             overlay_start()
             overlay("done", text=text, kind="answer", hold=reading_ms(cfg, text))
+        event = {
+            "heard": heard,
+            "window": {},
+            "did": [{"route": "answer", "args": {"text": text}}],
+            "announce": True,
+            **(extra_event or {}),
+        }
+        if spoken:
+            event.update(spoken)
         if not no_log:
-            event = {
-                "heard": "(Fogg upgrade complete)",
-                "window": {},
-                "did": [{"route": "answer", "args": {"text": text}}],
-                "announce": True,
-            }
-            if spoken:
-                event.update(spoken)
             log_event(**event)
+        if allow_followup and event is not None and not read("recording") and listener_alive():
+            fo = followup_outcome(cfg, event)
+            stay_active = os.path.exists(path("stay"))
+            win_s, _, _ = followup_window_s(cfg, fo, staying=stay_active)
+            is_confirm = bool(fo.get("confirm"))
+            expect_reply = bool(fo.get("expect_reply"))
+            has_media = audio_will_resume_mpris(cfg) or other_audio_playing(cfg)
+            if is_confirm or (win_s > 0 and expect_reply and has_media and audio_settings(cfg)["followup_pause"]):
+                lpid = read("listening")
+                audio_hold(cfg, "fogg-wake", pid=int(lpid) if lpid.isdigit() else 0)
+                keep_for_followup = True
+        will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
+    if allow_followup and event is not None and not read("recording"):
+        if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and keep_for_followup:
+            audio_release(cfg, "fogg-wake")
     return 0
+
+
+def cmd_announce(cfg, argv):
+    """Speak or show an asynchronous update (e.g. when a self-evolution finishes),
+    waiting patiently until fogg and the microphone are idle."""
+    quiet = False
+    no_log = False
+    heard = "(Fogg upgrade complete)"
+    words = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if not words and a == "--quiet":
+            quiet = True
+        elif not words and a == "--no-log":
+            no_log = True
+        elif not words and a == "--heard" and i + 1 < len(argv):
+            heard = argv[i + 1]
+            i += 1
+        else:
+            words.append(a)
+        i += 1
+    text = " ".join(words).strip()
+    if not text:
+        print("Usage: fogg announce [--quiet] [--no-log] [--heard LABEL] TEXT...", file=sys.stderr)
+        return 1
+    return _announce_message(cfg, text, quiet=quiet, no_log=no_log, heard=heard)
 
 
 # ---------------------------------------------------- config default sync --

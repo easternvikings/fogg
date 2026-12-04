@@ -46,6 +46,9 @@ BarWidget {
     return ""
   }
   readonly property string activePress: foggService ? foggService.activePress : "deactivate"
+  readonly property var runningTasks: foggService && foggService.runningTasks ? foggService.runningTasks : []
+  readonly property int runningTaskCount: foggService ? foggService.runningTaskCount : 0
+  readonly property string harnessOnInterrupt: foggService ? foggService.harnessOnInterrupt : "background"
 
   readonly property var speedPresets: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
   readonly property var defaultVoiceSpeakers: [
@@ -538,6 +541,29 @@ BarWidget {
             onRunningChanged: if (!running) logoTint.opacity = 1.0
             NumberAnimation { from: 1.0; to: 0.45; duration: Style.duration(550); easing.type: Easing.InOutQuad }
             NumberAnimation { from: 0.45; to: 1.0; duration: Style.duration(550); easing.type: Easing.InOutQuad }
+          }
+        }
+
+        Rectangle {
+          visible: root.runningTaskCount > 0
+          anchors.right: parent.right
+          anchors.bottom: parent.bottom
+          anchors.rightMargin: -Style.space(3)
+          anchors.bottomMargin: -Style.space(2)
+          width: Math.max(Style.space(12), taskBadgeText.implicitWidth + Style.space(5))
+          height: Style.space(12)
+          radius: height / 2
+          color: Commons.Color.accent
+
+          Text {
+            id: taskBadgeText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: String(root.runningTaskCount)
+            color: Commons.Color.background
+            font.family: root.widgetFontFamily
+            font.pixelSize: Math.max(8, Style.font.caption - 2)
+            font.bold: true
           }
         }
       }
@@ -1078,6 +1104,150 @@ BarWidget {
           hasCursor: root.hasKey("bug", "bug")
           onHovered: function(on) { if (on) root.pointAt("bug", "bug") }
           onClicked: root.triggerOpenBugReport()
+        }
+
+        // ---------- Active background tasks ----------
+        PanelSeparator {
+          visible: root.runningTasks.length > 0
+          foreground: root.popupForeground
+        }
+
+        Column {
+          visible: root.runningTasks.length > 0
+          width: parent.width
+          spacing: Style.space(8)
+
+          Item {
+            width: parent.width
+            implicitHeight: tasksHeader.implicitHeight
+
+            PanelSectionHeader {
+              id: tasksHeader
+              text: "Active tasks"
+              foreground: root.popupForeground
+              fontFamily: root.widgetFontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              visible: root.runningTasks.length > 1
+              textFormat: Text.PlainText
+              text: "Stop all"
+              color: stopAllMouse.containsMouse ? root.urgentColor : root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+
+              MouseArea {
+                id: stopAllMouse
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  if (root.foggService) root.foggService.cancelAllTasks()
+                  else root.runFallback(["task", "cancel", "all"])
+                }
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Repeater {
+              model: root.runningTasks
+
+              Rectangle {
+                required property var modelData
+                width: parent.width
+                implicitHeight: taskRowContent.implicitHeight + Style.space(12)
+                radius: Style.cornerRadius > 0 ? Math.min(Style.space(8), Style.cornerRadius) : 0
+                color: root.alpha(Commons.Color.accent, 0.08)
+                border.width: 1
+                border.color: root.alpha(Commons.Color.accent, 0.25)
+
+                Item {
+                  id: taskRowContent
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(10)
+                  anchors.rightMargin: Style.space(8)
+                  implicitHeight: Math.max(taskMetaCol.implicitHeight, taskStopBtn.height)
+
+                  Column {
+                    id: taskMetaCol
+                    anchors.left: parent.left
+                    anchors.right: taskStopBtn.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(2)
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: String(modelData.label || "Task")
+                      elide: Text.ElideRight
+                      color: root.popupForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: String(modelData.progress || "Working…") + " · " + String(modelData.elapsed_s || 0) + "s"
+                      elide: Text.ElideRight
+                      color: root.dimForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Math.max(10, Style.font.caption - 1)
+                    }
+                  }
+
+                  Rectangle {
+                    id: taskStopBtn
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: taskStopLbl.implicitWidth + Style.space(14)
+                    height: Style.space(24)
+                    radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                    color: taskStopMouse.containsMouse ? root.alpha(root.urgentColor, 0.22) : root.alpha(root.popupForeground, 0.06)
+                    border.width: 1
+                    border.color: taskStopMouse.containsMouse ? root.alpha(root.urgentColor, 0.65) : root.alpha(root.popupForeground, 0.22)
+
+                    Text {
+                      id: taskStopLbl
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: "Stop"
+                      color: taskStopMouse.containsMouse ? root.urgentColor : root.popupForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Math.max(10, Style.font.caption - 1)
+                      font.bold: true
+                    }
+
+                    MouseArea {
+                      id: taskStopMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        var tid = String(modelData.id || "")
+                        if (root.foggService) root.foggService.cancelTask(tid)
+                        else root.runFallback(["task", "cancel", tid])
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
 
         // ---------- Recent replies (quick copy) ----------

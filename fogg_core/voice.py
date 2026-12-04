@@ -457,7 +457,7 @@ class VoiceStream:
             first_item = self._play_q.get()
             if first_item is not None and not self._aborted.is_set():
                 while not first_item.first_byte.is_set() and not first_item.done.is_set():
-                    if self._aborted.is_set() or theirs() or (not self.dry and read("hush") == "stop"):
+                    if self._aborted.is_set() or theirs() or (not self.dry and read_hush(self._began) == "stop"):
                         barged = True
                         self._barged.set()
                         break

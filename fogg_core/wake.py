@@ -710,6 +710,8 @@ def followup_outcome(cfg, event):
     barged_in = bool(event.get("barged_in"))
     if barged_in:
         return {**empty, "spoken": spoken, "barged_in": True}
+    if event.get("backgrounded"):
+        return {**empty, "spoken": False, "barged_in": True}
     if event.get("confirmation_pending"):
         did = event.get("did") or []
         last = did[-1] if did else {}
@@ -1116,7 +1118,8 @@ def cmd_listen(cfg, argv):
                     write("stage", "deciding " + wake_session)
                     try:
                         t["event"] = handle(state["cfg"], text, dry=dry, facts={"wake": True, "via": via},
-                                            brain=brain, taken_back=taken_back)
+                                            brain=brain, taken_back=taken_back,
+                                            abort_check=lambda: _is_abort_interrupt(wake_session))
                         if (not dry and isinstance(t["event"], dict)
                                 and any(d.get("model_switched") for d in (t["event"].get("did") or []))):
                             try:
@@ -1383,7 +1386,8 @@ def cmd_listen(cfg, argv):
                         if not take_back(turn):
                             with turn["lock"]:
                                 turn["interrupted"] = True
-                            _request_interrupt(turn.get("session", ""))
+                            if not _is_interrupted(turn.get("session", "")):
+                                _request_interrupt(turn.get("session", ""))
                         turn = None
                         act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
                     if phase != "idle" or voice or staying() or relight_at:
@@ -1531,7 +1535,8 @@ def cmd_listen(cfg, argv):
                     if not take_back(turn):
                         with turn["lock"]:
                             turn["interrupted"] = True
-                        _request_interrupt(turn.get("session", ""))
+                        if not _is_interrupted(turn.get("session", "")):
+                            _request_interrupt(turn.get("session", ""))
                     turn = None
                     act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
                 if phase != "idle":

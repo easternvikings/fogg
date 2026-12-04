@@ -62,6 +62,16 @@ def harness_enabled(cfg):
     return _cfg_enabled(cfg, "harness", True)
 
 
+def _parse_harness_on_interrupt(raw):
+    """Normalize harness.on_interrupt to 'background' or 'abort'."""
+    s = str(raw or "").strip().lower()
+    if s in ("background", "bg", "keep", "continue", "async", "detach", "on", "true", "yes"):
+        return "background"
+    if s in ("abort", "cancel", "kill", "stop", "sync", "off", "false", "no"):
+        return "abort"
+    raise Problem(f"Invalid harness on_interrupt mode: {raw!r} (expected 'background' or 'abort').")
+
+
 def harness_settings(cfg):
     h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
     raw_prov = str(h.get("provider") or "").strip().lower()
@@ -73,6 +83,14 @@ def harness_settings(cfg):
     perm = str(h.get("permission_mode") or "bypassPermissions").strip()
     perm = perm if perm in ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan") else "bypassPermissions"
     default_model = provider_default_model(cfg, prov)
+    try:
+        on_interrupt = _parse_harness_on_interrupt(h.get("on_interrupt", "background"))
+    except Problem:
+        on_interrupt = "background"
+    try:
+        max_concurrent = max(1, min(5, int(h.get("max_concurrent", 3))))
+    except (TypeError, ValueError):
+        max_concurrent = 3
     return {
         "enabled": bool(h.get("enabled", True)), "provider": prov,
         "model": str(h.get("model") or default_model).strip(),
@@ -83,6 +101,8 @@ def harness_settings(cfg):
         "session_ttl_s": max(0.0, float(h.get("session_ttl_s", 600))),
         "confirm_destructive": bool(h.get("confirm_destructive", True)),
         "max_steps": max(1, int(h.get("max_steps", 8))),
+        "on_interrupt": on_interrupt,
+        "max_concurrent": max_concurrent,
     }
 
 
@@ -599,7 +619,7 @@ _harness_run_openai = _harness_run_tool_loop
 
 
 def harness_run(cfg, task, heard="", window=None, history="", new_session=False, stop=None,
-                on_progress=None, on_delta=None, on_reset=None, confirmed=False):
+                on_progress=None, on_delta=None, on_reset=None, confirmed=False, save_session=True):
     """Execute an open-ended computer task via the configured voice harness."""
     hs = harness_settings(cfg)
     t0 = time.monotonic()
@@ -655,7 +675,7 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
     elif not res.get("silent") and gate is not None:
         gate.flush()
 
-    if res.get("session_id") and hs["session_ttl_s"] > 0:
+    if save_session and res.get("session_id") and hs["session_ttl_s"] > 0:
         _harness_save_session(res["session_id"], hs["cwd"], prev_turns=saved.get("turns") or 0)
     _harness_log_append({
         "ok": True,
@@ -668,6 +688,10 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
         "duration_ms": int((time.monotonic() - t0) * 1000),
     })
     return res
+
+
+_HARNESS_RUN_ORIG = harness_run
+_WINDOW_SNAPSHOT_ORIG = _window_snapshot
 
 
 def cmd_harness(cfg, argv):
@@ -732,6 +756,585 @@ def cmd_harness(cfg, argv):
             print(res["answer"])
         return 0
     print("Usage: fogg harness status|reset|run|log", file=sys.stderr)
+    return 1
+
+
+# ------------------------------------------------ background harness tasks --
+
+def tasks_path():
+    return os.path.join(STATE_DIR, "tasks.json")
+
+
+def _task_events_path(tid):
+    return os.path.join(RUN, f"task-{tid}.jsonl")
+
+
+def _task_payload_path(tid):
+    return os.path.join(RUN, f"task-{tid}.payload.json")
+
+
+def _task_short_label(text, max_len=72):
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= max_len:
+        return clean or "Background task"
+    return clean[:max_len - 1].rstrip() + "…"
+
+
+def _tasks_load():
+    return _bg_load(tasks_path())
+
+
+def _tasks_save(items):
+    _write_json_atomic(tasks_path(), items, indent=2)
+
+
+def tasks_list():
+    """Return currently alive tracked harness tasks sorted oldest-first."""
+    with locked("tasks.lock"):
+        raw = _read_json(tasks_path(), default=[])
+        items = _tasks_load()
+        if isinstance(raw, list) and len(items) != len(raw):
+            _tasks_save(items)
+    items.sort(key=lambda t: float(t.get("started_at") or 0))
+    return items
+
+
+def _has_foreground_task():
+    return any(t.get("mode") == "foreground" for t in tasks_list())
+
+
+def tasks_snapshot(limit=5):
+    """Compact JSON-safe summary of active tasks for BarWidget, tray, and status CLI."""
+    now_t = time.time()
+    out = []
+    for t in tasks_list()[:limit]:
+        out.append({
+            "id": str(t.get("id") or ""),
+            "label": str(t.get("label") or t.get("task") or "Task")[:80],
+            "progress": str(t.get("progress") or "Working on it…")[:80],
+            "elapsed_s": max(0, int(now_t - float(t.get("started_at") or now_t))),
+            "mode": str(t.get("mode") or "background"),
+        })
+    return out
+
+
+def running_tasks_context():
+    """Live background-task context block injected into the router prompt."""
+    items = tasks_list()
+    if not items:
+        return ""
+    now_t = time.time()
+    lines = []
+    for t in items[:5]:
+        el = max(0, int(now_t - float(t.get("started_at") or now_t)))
+        step = str(t.get("progress") or "Working on it…").strip()[:80]
+        lbl = str(t.get("label") or t.get("task") or "task").strip()[:96]
+        lines.append(f'- [{t["id"]}] "{lbl}" (running {el}s, step: {step})')
+    return "Running background tasks:\n" + "\n".join(lines) + "\n"
+
+
+def _task_notify_ui(count=None):
+    try:
+        if count is None:
+            count = len(tasks_list())
+        overlay_send({"state": "tasks_changed", "count": int(count)})
+    except Exception:
+        pass
+
+
+def _task_emit(ev_path, obj):
+    import json
+    try:
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+        with open(ev_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            f.flush()
+    except OSError:
+        pass
+
+
+def _task_update(tid, **fields):
+    with locked("tasks.lock"):
+        items = _tasks_load()
+        changed = False
+        for item in items:
+            if item.get("id") == tid:
+                item.update(fields)
+                changed = True
+                break
+        if changed:
+            _tasks_save(items)
+        return changed
+
+
+def _task_get_mode(tid):
+    with locked("tasks.lock"):
+        for item in _tasks_load():
+            if item.get("id") == tid:
+                return str(item.get("mode") or "background")
+    return ""
+
+
+def _task_background(tid):
+    """Atomically switch a live foreground task to background mode. Returns True if switched."""
+    with locked("tasks.lock"):
+        items = _tasks_load()
+        for item in items:
+            if item.get("id") == tid:
+                item["mode"] = "background"
+                _tasks_save(items)
+                return True
+    return False
+
+
+def task_cancel(target="", dry=False):
+    """Cancel one, matching, or all active tasks. Returns list of cancelled task dicts."""
+    import signal
+    q = str(target or "").strip().lower()
+    want_all = q in ("all", "everything", "tasks", "*")
+    with locked("tasks.lock"):
+        items = _tasks_load()
+        if not items:
+            return []
+        if want_all:
+            stopped, kept = list(items), []
+        elif not q:
+            # No target: cancel the most recently started task.
+            items.sort(key=lambda t: float(t.get("started_at") or 0))
+            stopped, kept = [items[-1]], items[:-1]
+        else:
+            stopped, kept = [], []
+            for item in items:
+                hay = " ".join(str(item.get(k) or "") for k in ("id", "label", "task", "progress")).lower()
+                if str(item.get("id") or "").lower().startswith(q) or q in hay:
+                    stopped.append(item)
+                else:
+                    kept.append(item)
+        if not dry and stopped:
+            _tasks_save(kept)
+            for item in stopped:
+                pid = int(item.get("pid") or 0)
+                if pid and _pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            rem = len(kept)
+        else:
+            rem = len(items)
+    if not dry and stopped:
+        _task_notify_ui(rem)
+    return stopped
+
+
+def _announce_task_result(cfg, entry, res=None, error=None):
+    """Deliver a finished background task's result once Fogg and the mic are idle."""
+    heard = str(entry.get("heard") or entry.get("task") or "(background task)").strip()
+    tid = str(entry.get("id") or "")
+    label = str(entry.get("label") or heard)[:80]
+    if error:
+        msg = f"Task failed: {str(error).strip()[:180]}"
+        _announce_message(cfg, msg, heard=heard, source="task",
+                          extra_event={"background_task": True, "task_id": tid, "task_error": str(error)[:240]},
+                          allow_followup=False)
+        return
+    res = res or {}
+    ans = str(res.get("answer") or "").strip()
+    if res.get("silent") or not ans:
+        log_event(
+            heard=heard, window={},
+            did=[{"route": "harness", "args": {"task": entry.get("task", "")},
+                  "harness_tools": res.get("tools") or [], "silent": True}],
+            background_task=True, task_id=tid,
+        )
+        return
+    _announce_message(
+        cfg, ans, heard=heard, source="task",
+        extra_event={
+            "background_task": True,
+            "task_id": tid,
+            "task_label": label,
+            "harness_tools": res.get("tools") or [],
+        },
+        allow_followup=True,
+    )
+
+
+def _cmd_task_daemon(cfg, task_id):
+    """Detached worker executing a single voice harness task (`fogg _task ID`)."""
+    import json
+    import signal
+    import threading
+    if not task_id:
+        return 1
+    cancel_ev = threading.Event()
+
+    def _on_term(_sig, _frame):
+        cancel_ev.set()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    ev_path = _task_events_path(task_id)
+    pay_path = _task_payload_path(task_id)
+    try:
+        with open(pay_path, encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError):
+        payload = {}
+    finally:
+        try:
+            os.unlink(pay_path)
+        except OSError:
+            pass
+
+    if not payload or not payload.get("task"):
+        with locked("tasks.lock"):
+            items = [t for t in _tasks_load() if t.get("id") != task_id]
+            _tasks_save(items)
+        _task_emit(ev_path, {"type": "error", "message": "Missing task payload"})
+        _task_notify_ui()
+        return 1
+
+    eff_cfg = payload.get("cfg") if isinstance(payload.get("cfg"), dict) else cfg
+    # Isolate session if any other harness task is already active so --resume never collides.
+    other_active = any(t.get("id") != task_id for t in tasks_list())
+    last_prog_save = [0.0, ""]
+
+    def _on_progress(text):
+        s = str(text or "").strip()
+        if not s:
+            return
+        now_t = time.monotonic()
+        if s != last_prog_save[1] or (now_t - last_prog_save[0]) >= 0.4:
+            last_prog_save[0], last_prog_save[1] = now_t, s
+            _task_update(task_id, progress=s[:100])
+        if _task_get_mode(task_id) == "foreground":
+            _task_emit(ev_path, {"type": "progress", "text": s})
+
+    def _on_delta(chunk):
+        if chunk and _task_get_mode(task_id) == "foreground":
+            _task_emit(ev_path, {"type": "delta", "text": str(chunk)})
+
+    def _on_reset():
+        if _task_get_mode(task_id) == "foreground":
+            _task_emit(ev_path, {"type": "reset"})
+
+    res, err_msg = None, ""
+    try:
+        res = harness_run(
+            eff_cfg,
+            task=str(payload.get("task") or ""),
+            heard=str(payload.get("heard") or ""),
+            window=payload.get("window") or {},
+            history=str(payload.get("history") or ""),
+            new_session=bool(payload.get("new_session")) or other_active,
+            stop=cancel_ev.is_set,
+            on_progress=_on_progress,
+            on_delta=_on_delta,
+            on_reset=_on_reset,
+            confirmed=bool(payload.get("confirmed")),
+            save_session=not other_active,
+        )
+    except TalkedOn:
+        cancel_ev.set()
+    except Problem as e:
+        err_msg = str(e)
+    except Exception as e:
+        err_msg = f"{type(e).__name__}: {e}"[:240]
+
+    # Atomically claim completion ownership under tasks.lock.
+    entry, rem_count = None, 0
+    with locked("tasks.lock"):
+        items = _tasks_load()
+        kept = []
+        for item in items:
+            if item.get("id") == task_id:
+                entry = item
+            else:
+                kept.append(item)
+        _tasks_save(kept)
+        rem_count = len(kept)
+        if entry is not None and entry.get("mode") == "foreground" and not cancel_ev.is_set():
+            if err_msg:
+                _task_emit(ev_path, {"type": "error", "message": err_msg})
+            else:
+                _task_emit(ev_path, {"type": "done", "result": res or {}})
+
+    _task_notify_ui(rem_count)
+
+    if cancel_ev.is_set() or entry is None:
+        try:
+            os.unlink(ev_path)
+        except OSError:
+            pass
+        return 0
+
+    if entry.get("mode") == "background":
+        try:
+            os.unlink(ev_path)
+        except OSError:
+            pass
+        _announce_task_result(eff_cfg, entry, res=res, error=err_msg or None)
+    return 0
+
+
+def _drain_task_events(ev_path, offset):
+    """Read complete JSONL lines from `ev_path` starting at byte `offset`."""
+    import json
+    events = []
+    try:
+        with open(ev_path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return events, offset
+    if not data:
+        return events, offset
+    last_nl = data.rfind(b"\n")
+    if last_nl < 0:
+        return events, offset
+    chunk = data[:last_nl + 1]
+    offset += len(chunk)
+    for line in chunk.splitlines():
+        try:
+            obj = json.loads(line.decode("utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                events.append(obj)
+        except ValueError:
+            continue
+    return events, offset
+
+
+def harness_start_and_wait(cfg, task, heard="", window=None, history="", new_session=False,
+                           stop=None, abort_check=None, on_progress=None, on_delta=None,
+                           confirmed=False):
+    """Launch a voice harness task in a detached worker and stream it in the foreground.
+
+    If interrupted while `harness.on_interrupt == 'background'` (and not an explicit
+    abort), transitions the worker cleanly to background mode and raises BackgroundedTask
+    so the voice turn releases `busy` immediately while the command keeps running.
+    """
+    import json
+    import uuid
+    hs = harness_settings(cfg)
+    active = tasks_list()
+    if len(active) >= hs["max_concurrent"]:
+        raise Problem(f"Already running {hs['max_concurrent']} tasks — cancel one first")
+
+    tid = uuid.uuid4().hex[:8]
+    label = _task_short_label(heard or task)
+    ev_path = _task_events_path(tid)
+    pay_path = _task_payload_path(tid)
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    fd = os.open(pay_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({
+            "task": task, "heard": heard, "window": window or {},
+            "history": history, "new_session": bool(new_session), "confirmed": bool(confirmed),
+            "cfg": cfg if isinstance(cfg, dict) else {},
+        }, f, ensure_ascii=False, default=str)
+
+    entry = {
+        "id": tid,
+        "pid": 0,
+        "task": task[:240],
+        "heard": str(heard or "")[:240],
+        "label": label,
+        "mode": "foreground",
+        "progress": "Working on it…",
+        "started_at": time.time(),
+    }
+    with locked("tasks.lock"):
+        items = _tasks_load()
+        items.append(entry)
+        _tasks_save(items)
+        count = len(items)
+
+    task_env = {
+        **os.environ,
+        "FOGG_RUNTIME_DIR": RUN,
+        "FOGG_STATE_DIR": STATE_DIR,
+        "FOGG_CONFIG_DIR": CONFIG_DIR,
+    }
+    proc = spawn([sys.executable, os.path.realpath(__file__), "_task", tid], log_name="tasks.log", env=task_env)
+    _task_update(tid, pid=proc.pid)
+    _task_notify_ui(count)
+
+    reset_cb = getattr(on_delta, "_on_reset", None) if on_delta is not None else None
+    offset = 0
+    while True:
+        events, offset = _drain_task_events(ev_path, offset)
+        for ev in events:
+            etype = ev.get("type")
+            if etype == "progress" and on_progress is not None:
+                on_progress(str(ev.get("text") or ""))
+            elif etype == "delta" and on_delta is not None:
+                on_delta(str(ev.get("text") or ""))
+            elif etype == "reset" and reset_cb is not None:
+                reset_cb()
+            elif etype == "done":
+                try:
+                    os.unlink(ev_path)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
+                return ev.get("result") or {}
+            elif etype == "error":
+                try:
+                    os.unlink(ev_path)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
+                raise Problem(str(ev.get("message") or "Voice harness failed"))
+
+        if stop and stop():
+            should_abort = (hs["on_interrupt"] == "abort") or bool(abort_check and abort_check())
+            if should_abort:
+                task_cancel(tid)
+                try:
+                    os.unlink(ev_path)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                raise TalkedOn()
+            if _task_background(tid):
+                import threading as _th
+                _th.Thread(target=proc.wait, daemon=True).start()
+                _task_notify_ui()
+                raise BackgroundedTask(task_id=tid, label=label)
+            # Race: daemon finished right before we locked tasks.lock. Drain result & announce if needed.
+            import threading as _th
+            _th.Thread(target=proc.wait, daemon=True).start()
+            tail_evs, _ = _drain_task_events(ev_path, offset)
+            try:
+                os.unlink(ev_path)
+            except OSError:
+                pass
+            for tev in tail_evs:
+                if tev.get("type") == "done":
+                    res = tev.get("result") or {}
+                    ans = str(res.get("answer") or "").strip()
+                    if ans and not res.get("silent"):
+                        spawn([sys.executable, os.path.realpath(__file__), "announce", "--heard", heard or label, ans],
+                              log_name="tasks.log")
+                elif tev.get("type") == "error":
+                    msg = f"Task failed: {str(tev.get('message') or 'error')[:180]}"
+                    spawn([sys.executable, os.path.realpath(__file__), "announce", "--heard", heard or label, msg],
+                          log_name="tasks.log")
+            _task_notify_ui()
+            raise BackgroundedTask(task_id=tid, label=label)
+
+        if not _pid_alive(proc.pid):
+            # Final drain in case the daemon wrote done/error just before exiting.
+            tail_evs, offset = _drain_task_events(ev_path, offset)
+            try:
+                os.unlink(ev_path)
+            except OSError:
+                pass
+            for ev in tail_evs:
+                if ev.get("type") == "done":
+                    return ev.get("result") or {}
+                if ev.get("type") == "error":
+                    raise Problem(str(ev.get("message") or "Voice harness failed"))
+            with locked("tasks.lock"):
+                _tasks_save([t for t in _tasks_load() if t.get("id") != tid])
+            _task_notify_ui()
+            raise Problem("Voice harness exited unexpectedly")
+        time.sleep(0.03)
+
+
+def task_run(cfg, op="", target="", value="", dry=False):
+    """Voice & CLI control for running background tasks and interrupt behavior."""
+    act = str(op or "").strip().lower() or "list"
+    tgt = str(target or "").strip()
+    val = str(value or "").strip().lower()
+
+    if act in ("list", "status", "check"):
+        items = tasks_list()
+        if not items:
+            return _ans("No tasks running.", tasks=0)
+        now_t = time.time()
+        parts = []
+        for t in items:
+            el = max(1, int(now_t - float(t.get("started_at") or now_t)))
+            step = str(t.get("progress") or "").strip()
+            lbl = str(t.get("label") or t.get("task") or "task").strip()
+            parts.append(f"{lbl} ({step}, {el}s)" if step and step != "Working on it…" else f"{lbl} ({el}s)")
+        prefix = "Running 1 task" if len(items) == 1 else f"Running {len(items)} tasks"
+        return _ans(f"{prefix}: {'; '.join(parts)}.", tasks=len(items))
+
+    if act in ("cancel", "stop", "abort", "kill"):
+        stopped = task_cancel(target=tgt, dry=dry)
+        if not stopped:
+            return _ans(f"No running task matching {tgt}." if tgt else "No tasks running.", cancelled=0)
+        if dry:
+            desc = stopped[0]["label"] if len(stopped) == 1 else f"{len(stopped)} tasks"
+            return _ans(f"Would cancel {desc}.", cancelled=len(stopped))
+        if len(stopped) == 1:
+            return _ans(f"Cancelled {stopped[0]['label']}.", cancelled=1)
+        return _ans(f"Cancelled {len(stopped)} tasks.", cancelled=len(stopped))
+
+    if act in ("mode", "interrupt", "on_interrupt"):
+        cur = harness_settings(cfg)["on_interrupt"]
+        if not val or val in ("status", "check", "get"):
+            return _ans(
+                "Tasks keep running in the background when you interrupt."
+                if cur == "background"
+                else "Interrupting aborts the running task."
+            )
+        target_mode = ("abort" if cur == "background" else "background") if val in ("toggle", "flip", "switch") else _parse_harness_on_interrupt(val)
+        if dry:
+            return _ans(
+                "Would keep tasks running in the background on interrupt."
+                if target_mode == "background"
+                else "Would abort tasks on interrupt."
+            )
+        applied = update_config({("harness", "on_interrupt"): target_mode})
+        target_mode = str(applied[("harness", "on_interrupt")])
+        if isinstance(cfg, dict):
+            cfg.setdefault("harness", {})["on_interrupt"] = target_mode
+        return _ans(
+            "Tasks will keep running in the background when you interrupt."
+            if target_mode == "background"
+            else "Interrupting will now abort the running task."
+        )
+
+    raise Problem(f"Unknown task operation: {op}")
+
+
+def cmd_task(cfg, argv):
+    """fogg task list | cancel [ID|NAME|all] | mode [background|abort|toggle|status]"""
+    what = argv[0].lower() if argv else "list"
+    rest = argv[1:]
+    if what in ("list", "status"):
+        items = tasks_list()
+        if not items:
+            print("No tasks running.")
+            return 0
+        now_t = time.time()
+        for t in items:
+            el = max(0, int(now_t - float(t.get("started_at") or now_t)))
+            print(f"{t['id']}  [{t.get('mode', 'bg')}]  {el:3d}s  {t.get('label', '')}  —  {t.get('progress', '')}")
+        return 0
+    if what in ("cancel", "stop", "abort"):
+        res = task_run(cfg, op="cancel", target=" ".join(rest).strip())
+        print(res["label"])
+        return 0
+    if what in ("mode", "on_interrupt"):
+        res = task_run(cfg, op="mode", value=(rest[0] if rest else "status"))
+        print(res["label"])
+        return 0
+    print("Usage: fogg task list | cancel [ID|NAME|all] | mode [background|abort|toggle|status]", file=sys.stderr)
     return 1
 
 
@@ -1901,6 +2504,8 @@ def status_snapshot(cfg):
     wake_cfg = cfg.get("wake", {}) if isinstance(cfg.get("wake"), dict) else {}
     vs = voice_settings(cfg)
     ks = keys_settings(cfg)
+    hs = harness_settings(cfg)
+    rtasks = tasks_snapshot()
     client = model_client(cfg)
     open_bug = latest_bug_report(only_open=True)
     open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
@@ -1930,6 +2535,9 @@ def status_snapshot(cfg):
         "open_bug_id": open_bug_id,
         "active_press": ks["active_press"],
         "double_tap_action": ks["double_tap_action"],
+        "running_tasks": rtasks,
+        "running_task_count": len(rtasks),
+        "harness_on_interrupt": hs["on_interrupt"],
         "env": RUNTIME_ENV,
         "is_dev_sandbox": IS_DEV_SANDBOX,
         "install_dir": HERE,
@@ -1952,6 +2560,7 @@ def cmd_status(cfg, argv):
     print(f"subtitles:   {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
     print(f"model:       {snap['model_label']}")
+    print(f"tasks:       {snap['running_task_count']} running (on interrupt: {snap['harness_on_interrupt']})")
     return 0
 
 
@@ -2023,6 +2632,8 @@ def main(argv):
         "timer": cmd_timer,
         "_timer": lambda c, r: _cmd_timer_daemon(c, r[0] if r else ""),
         "harness": cmd_harness,
+        "task": cmd_task,
+        "_task": lambda c, r: _cmd_task_daemon(c, r[0] if r else ""),
         "announce": cmd_announce,
         "audio": cmd_audio,
         "config": cmd_config,
@@ -2043,7 +2654,7 @@ def main(argv):
     if handler is None:
         print(f"Unknown command: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "show", "hide", "note", "status"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "_task", "show", "hide", "note", "status"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)

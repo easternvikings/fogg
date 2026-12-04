@@ -50,6 +50,7 @@ Item {
 
     // Executable path injected by Service.qml when hosted inside omarchy-shell.
     property string foggBin: "fogg"
+    signal tasksChanged(int count)
     // When hosted as an Omarchy shell plugin, ensure runDir exists and clear stale sockets first.
     property bool prepareSocket: false
     property bool socketReady: !prepareSocket
@@ -257,6 +258,10 @@ Item {
         const close = Boolean(m.close);
         if (!m.state || m.state === "ping")
             return close;
+        if (m.state === "tasks_changed") {
+            tasksChanged(typeof m.count === "number" ? m.count : 0);
+            return close;
+        }
         if (m.state === "partial") {
             if (phase === "listening" && typeof m.text === "string") {
                 if (m.text.length > 0) {
@@ -1058,12 +1063,12 @@ Item {
             readonly property bool fadeShowing: root.fadingOut
                                                 && hasSpeech
                                                 && root.fadeAlpha > 0.004
-            readonly property bool canCopy: root.phase !== "idle" && (
-                root.isCommand
-                    ? root.said.length > 0
-                    : (root.caption.length > 0
-                       && (root.kind === "answer" || root.kind === "heard" || root.phase === "error"))
-            )
+            // The reply on screen (answer, heard words, error) is what a click copies;
+            // otherwise fall back to the user's words shown above it.
+            readonly property bool captionCopyable: root.caption.length > 0
+                && (root.kind === "answer" || root.kind === "heard" || root.phase === "error")
+            readonly property string copyTarget: captionCopyable ? root.caption : root.said
+            readonly property bool canCopy: root.phase !== "idle" && copyTarget.length > 0
             readonly property bool canCopySaid: root.said.length > 0 && root.phase !== "idle"
             readonly property bool canReportBug: root.bugId.length > 0 && root.phase !== "idle"
             readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug) && visible
@@ -1126,7 +1131,7 @@ Item {
                 onClicked: {
                     if (selectableEdit.selectedText.length > 0)
                         selectableEdit.deselect();
-                    root.copyText(root.isCommand ? root.said : root.caption);
+                    root.copyText(bubble.copyTarget);
                 }
             }
 
@@ -1288,7 +1293,7 @@ Item {
                                                 if (selectableEdit.selectedText.length > 0)
                                                     root.copyText(selectableEdit.selectedText);
                                                 else if (moved < 8 && bubble.canCopy)
-                                                    root.copyText(root.caption);
+                                                    root.copyText(bubble.copyTarget);
                                             });
                                         }
                                     }

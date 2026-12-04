@@ -265,6 +265,27 @@ def build_menu_spec(state: dict) -> list[dict]:
         {"id": 6, "label": f"Voice Speed ({speed:g}x)", "children-display": "submenu", "children": speed_children},
     ]
 
+    running_tasks = list(state.get("running_tasks") or ())
+    if running_tasks:
+        task_children = [
+            {
+                "id": 300 + idx,
+                "action": f"cancel_task:{t.get('id', '')}",
+                "label": f"Stop: {_preview_reply(str(t.get('label') or 'Task'), 36)} ({int(t.get('elapsed_s') or 0)}s)",
+            }
+            for idx, t in enumerate(running_tasks[:5])
+        ]
+        if len(running_tasks) > 1:
+            task_children.append({"id": 398, "type": "separator"})
+            task_children.append({"id": 399, "action": "cancel_task:all", "label": "Stop All Tasks"})
+        items.append({"id": 19, "type": "separator"})
+        items.append({
+            "id": 20,
+            "label": f"Active Tasks ({len(running_tasks)})",
+            "children-display": "submenu",
+            "children": task_children,
+        })
+
     if replies:
         items.append({"id": 16, "type": "separator"})
         items.append({"id": 15, "action": "copy_reply:0", "label": f'Copy Last Reply · "{_preview_reply(replies[0], 34)}"'})
@@ -293,7 +314,9 @@ def format_tooltip(state: dict) -> tuple[str, str]:
     voice = f"On · {float(state.get('speed', 1.25)):g}x" if state.get("voice_on") else "Muted"
     subs = "On" if state.get("subtitles_on") else "Off"
     wake = " · Wake: On" if state.get("wake_on") else ""
-    return "Fogg", f"Voice: {voice} · Subtitles: {subs}{wake}"
+    ntasks = len(state.get("running_tasks") or ())
+    tasks_txt = f" · {ntasks} task{'s' if ntasks != 1 else ''}" if ntasks else ""
+    return "Fogg", f"Voice: {voice} · Subtitles: {subs}{wake}{tasks_txt}"
 
 
 class FoggTrayDaemon:
@@ -367,6 +390,17 @@ class FoggTrayDaemon:
             has_open_bug = bool(self.fogg.latest_bug_report(only_open=True))
         except Exception:
             has_open_bug = False
+        try:
+            running_tasks = tuple(
+                (t.get("id", ""), t.get("label", ""), t.get("progress", ""), int(t.get("elapsed_s") or 0))
+                for t in self.fogg.tasks_snapshot()
+            )
+            running_tasks_dicts = tuple(
+                {"id": a, "label": b, "progress": c, "elapsed_s": d}
+                for a, b, c, d in running_tasks
+            )
+        except Exception:
+            running_tasks_dicts = ()
         return {
             "voice_on": bool(self.fogg.voice_enabled(cfg)) if cfg else True,
             "subtitles_on": bool(self.fogg.subtitles_enabled(cfg)) if cfg else True,
@@ -377,6 +411,7 @@ class FoggTrayDaemon:
             "theme_fg": theme_fg,
             "recent_replies": replies,
             "has_open_bug": has_open_bug,
+            "running_tasks": running_tasks_dicts,
         }
 
     def _refresh_state(self, emit: bool = True) -> bool:
@@ -584,6 +619,15 @@ class FoggTrayDaemon:
                 except Exception:
                     pass
             threading.Thread(target=_copy, daemon=True).start()
+        elif action.startswith("cancel_task:"):
+            target = action.split(":", 1)[1].strip()
+            def _cancel():
+                try:
+                    self.fogg.task_cancel(target=target)
+                except Exception:
+                    pass
+                self.GLib.idle_add(self._refresh_state, True)
+            threading.Thread(target=_cancel, daemon=True).start()
         elif action == "quit":
             self.quit()
 

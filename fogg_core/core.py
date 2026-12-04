@@ -74,6 +74,15 @@ class TalkedOn(Exception):
     was done with what they had said so far: it no longer stands by itself."""
 
 
+class BackgroundedTask(Exception):
+    """A foreground harness task was moved cleanly to the background because
+    the user started speaking about something else."""
+    def __init__(self, task_id="", label=""):
+        super().__init__(label or task_id or "backgrounded")
+        self.task_id = str(task_id or "")
+        self.label = str(label or "")
+
+
 # ----------------------------------------------------------------- config --
 
 def config_path():
@@ -177,6 +186,8 @@ SETTING_RULES = {
     ("harness", "timeout_s"): ("int", 5, 1800, None),
     ("harness", "session_ttl_s"): ("int", 0, 86400, None),
     ("harness", "max_steps"): ("int", 1, 50, None),
+    ("harness", "on_interrupt"): ("harness_on_interrupt", None, None, None),
+    ("harness", "max_concurrent"): ("int", 1, 5, None),
     ("vision", "timeout_s"): ("int", 5, 300, None),
     ("vision", "quality"): ("int", 1, 100, None),
     ("vision", "max_dim"): ("int", 0, 4096, None),
@@ -255,6 +266,8 @@ def normalize_setting(section, key, value):
         return _parse_active_press(value)
     if kind == "double_tap_action":
         return _parse_double_tap_action(value)
+    if kind == "harness_on_interrupt":
+        return _parse_harness_on_interrupt(value)
     return value
 
 
@@ -646,6 +659,21 @@ def remove(name):
         pass
 
 
+def read_hush(since_ms=0):
+    """The `hush` marker, ignoring (and clearing) one older than `since_ms`.
+    A "stop" left over from an earlier turn or a mute must not silence a new voice."""
+    value = read("hush")
+    if value and since_ms:
+        try:
+            written = int(os.stat(path("hush")).st_mtime * 1000)
+        except OSError:
+            return ""
+        if written < since_ms:
+            remove("hush")
+            return ""
+    return value
+
+
 class locked:
     """Hold RUN/<name> exclusively. With wait=False, .held says whether we got
     it; with a number, it is tried for that many seconds."""
@@ -672,16 +700,16 @@ class locked:
         os.close(self.fd)
 
 
-def spawn(argv, log_name=None):
+def spawn(argv, log_name=None, env=None):
     """Start a command on its own, detached from this process."""
     import subprocess
     if log_name:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(os.path.join(STATE_DIR, log_name), "ab") as out:
             return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                    start_new_session=True)
+                                    start_new_session=True, env=env)
     return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True)
+                            stderr=subprocess.DEVNULL, start_new_session=True, env=env)
 
 
 def expand(argv):
@@ -1327,6 +1355,14 @@ def instructions(cfg, routes):
     if music_line:
         parts.append(music_line)
     _append_core_behavior(parts)
+    if "task" in routes:
+        parts.append(
+            "Background task rules: when running background tasks are listed, handle unrelated requests normally "
+            "without cancelling them; route 'stop', 'cancel that', 'never mind', or 'cancel <task>' to "
+            "task(op='cancel'); route status questions ('what are you working on?', 'how is that going?') to "
+            "task(op='list'); and when the user amends or redirects a running task, emit task(op='cancel') "
+            "followed by harness(task=...) in the same reply."
+        )
     if self_improve_enabled(cfg):
         parts.append(SELF_IMPROVE_PROMPT)
         _append_learned_rules(cfg, parts)
@@ -1414,7 +1450,8 @@ def question(heard, window, history=""):
         staying = ""
     noted = going_on()
     noted = f"Going on: {noted}\n" if noted else ""
-    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}"
+    running_tasks = running_tasks_context()
+    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}"
             f"Focused window: {where}\nHeard: {heard}")
 
 
@@ -2435,7 +2472,7 @@ def _said_line(cfg, heard):
 
 
 def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
-            history="", stop=None, on_answer_delta=None, confirmed=False):
+            history="", stop=None, abort_check=None, on_answer_delta=None, confirmed=False):
     """Carry out one decision. Returns {'label', 'kind'} for the spark."""
     name, action = route["name"], route.get("action")
     effective_args = _fill_action_arg_fallbacks(route, raw_args, heard)
@@ -2552,34 +2589,91 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             said_line = _said_line(cfg, heard)
             on_progress = lambda s: None if read("recording") else overlay("thinking", text=s, kind="command", heard=said_line)
             on_progress("Working on it…")
-            res = harness_run(cfg, task=task, heard=heard, window=win or {}, history=history,
-                              new_session=val("new_session").lower() in ("true", "yes", "1", "new"),
-                              stop=stop, on_progress=on_progress, on_delta=on_answer_delta, confirmed=confirmed)
+            new_sess = val("new_session").lower() in ("true", "yes", "1", "new")
+            if harness_run is _HARNESS_RUN_ORIG and _window_snapshot is _WINDOW_SNAPSHOT_ORIG:
+                res = harness_start_and_wait(
+                    cfg, task=task, heard=heard, window=win or {}, history=history,
+                    new_session=new_sess, stop=stop, abort_check=abort_check,
+                    on_progress=on_progress, on_delta=on_answer_delta, confirmed=confirmed,
+                )
+            else:
+                res = harness_run(cfg, task=task, heard=heard, window=win or {}, history=history,
+                                  new_session=new_sess, stop=stop, on_progress=on_progress,
+                                  on_delta=on_answer_delta, confirmed=confirmed)
             hmeta = {"harness_task": task, "harness_tools": res.get("tools") or [],
                      "harness_session": res.get("session_id") or ""}
             if res.get("silent") or not (res.get("answer") or "").strip():
                 result.update(_act("", silent=True, **hmeta))
             else:
                 result.update(_ans(res["answer"], **hmeta))
+    elif action == "task":
+        result.update(task_run(cfg, op=val("op", "list").lower(), target=val("target"), value=val("value"), dry=dry))
     elif action == "evolve":
         if not self_improve_enabled(cfg):
             raise Problem("Self-improvement mode is disabled")
+        ev_op = str(values.get("op") or "").strip().lower()
         req_text = val("request", heard)
-        default_reply = (
-            "Got it — sending that upgrade to T3 Code. I'll let you know once it's live."
-            if t3_code_status(cfg)["installed"] or self_improve_settings(cfg)["fallback"] != "terminal"
-            else "Got it — opening that upgrade in a terminal. I'll let you know once it's live."
-        )
-        reply = val("reply", default_reply)
         want_new, title = _wants_new_evolve_thread(heard, req_text, explicit=values.get("new_thread")), val("title")
-        want_logs = str(values.get("include_logs") or "").strip().lower() in ("yes", "true", "1")
-        result.update(kind="answer", label=reply, evolve_request=req_text,
-                      **({"evolve_new_thread": True} if want_new else {}),
-                      **({"evolve_title": title} if title else {}),
-                      **({"evolve_include_logs": True} if want_logs else {}))
-        if not dry:
-            evolve_enqueue(cfg, request=req_text, heard=heard, window=win or {},
-                           new_thread=want_new, title=title, include_logs=want_logs)
+        if ev_op == "status":
+            if dry:
+                reply = "Would check the active T3 Code upgrade status."
+                result.update(kind="answer", label=reply, answer=reply, evolve_op="status")
+            else:
+                st = evolve_thread_status(cfg, check_live=True)
+                if st.get("active"):
+                    cnt = int(st.get("active_count") or 1)
+                    lbl = f'"{st["title"]}"' if st.get("title") else "an upgrade"
+                    reply = (
+                        f"T3 Code is currently running {lbl}."
+                        if cnt <= 1
+                        else f"T3 Code has {cnt} upgrades running, including {lbl}."
+                    )
+                elif st.get("thread_id"):
+                    lbl = f'"{st["title"]}"' if st.get("title") else "The last T3 Code upgrade"
+                    reply = f"{lbl} is {st.get('status') or 'idle'}."
+                else:
+                    reply = "No T3 Code upgrade is currently running."
+                result.update(kind="answer", label=reply, answer=reply, evolve_op="status", evolve_status=st)
+        elif _is_evolve_cancel_intent(heard, req_text, op=ev_op, new_thread=want_new):
+            import re as _re
+            scope = str(values.get("scope") or "").strip().lower()
+            cancel_all = (scope == "all") or bool(_re.search(
+                r"\ball\s+(?:(?:running|active|pending|queued|open)\s+)*(?:t3(?:\s+code)?\s+)?(?:upgrades?|tasks?|commands?|threads?|runs?|jobs?)\b",
+                f"{heard or ''} {req_text or ''}",
+                flags=_re.I,
+            ))
+            if dry:
+                reply = "Would stop all running T3 Code upgrades." if cancel_all else "Would stop the running T3 Code upgrade."
+                result.update(kind="answer", label=reply, answer=reply, evolve_op="cancel", evolve_cancel_all=cancel_all)
+            else:
+                cres = evolve_cancel(cfg, cancel_all=cancel_all)
+                if not cres.get("ok"):
+                    raise Problem(cres.get("message") or cres.get("error") or "Could not cancel T3 Code upgrade")
+                reply = cres.get("message") or "Stopped the T3 Code upgrade."
+                result.update(
+                    kind="answer", label=reply, answer=reply, evolve_op="cancel",
+                    evolve_cancel={
+                        "cancelled": bool(cres.get("cancelled")),
+                        "active_stopped": int(cres.get("active_stopped") or 0),
+                        "queued_cancelled": int(cres.get("queued_cancelled") or 0),
+                        "thread_ids": [t.get("thread_id") for t in (cres.get("threads") or []) if isinstance(t, dict) and t.get("thread_id")],
+                    },
+                )
+        else:
+            default_reply = (
+                "Got it — sending that upgrade to T3 Code. I'll let you know once it's live."
+                if t3_code_status(cfg)["installed"] or self_improve_settings(cfg)["fallback"] != "terminal"
+                else "Got it — opening that upgrade in a terminal. I'll let you know once it's live."
+            )
+            reply = val("reply", default_reply)
+            want_logs = str(values.get("include_logs") or "").strip().lower() in ("yes", "true", "1")
+            result.update(kind="answer", label=reply, evolve_request=req_text,
+                          **({"evolve_new_thread": True} if want_new else {}),
+                          **({"evolve_title": title} if title else {}),
+                          **({"evolve_include_logs": True} if want_logs else {}))
+            if not dry:
+                evolve_enqueue(cfg, request=req_text, heard=heard, window=win or {},
+                               new_thread=want_new, title=title, include_logs=want_logs)
     elif action == "learn":
         if not self_improve_enabled(cfg):
             raise Problem("Self-improvement mode is disabled")
@@ -2702,7 +2796,8 @@ def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
             cue(cfg, "done")
 
 
-def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_back=None, confirmed=False):
+def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_back=None,
+           abort_check=None, confirmed=False):
     """Route what was heard and carry it out. Returns the log entry."""
     facts = dict(facts or {})
     o, sp = cfg.get("overlay", {}), speech_settings(cfg)
@@ -2913,7 +3008,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                             on_ans_delta._on_reset = _reset_harness_stream
                     result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
                                      window=exec_window, history=history, stop=_stop_or_barged,
-                                     on_answer_delta=on_ans_delta, confirmed=exec_confirmed)
+                                     abort_check=abort_check, on_answer_delta=on_ans_delta,
+                                     confirmed=exec_confirmed)
                     if txt_stream is not None and voice_stream is not None:
                         for piece in txt_stream.finish():
                             voice_stream.push(piece, txt_stream.text)
@@ -2929,7 +3025,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 entry.update({k: v for k, v in result.items()
                               if k in ("command", "typed", "copied", "clipboard_source", "web_source",
                                        "window_address", "watch_id", "note_id", "timer_id",
-                                       "evolve_request", "learned", "answer", "log_sources",
+                                       "evolve_request", "evolve_op", "evolve_cancel", "learned", "answer", "log_sources",
                                        "vision_scope", "vision_output", "vision_ms", "vision_bytes",
                                        "harness_task", "harness_tools", "harness_session", "silent",
                                        "model_switched", "model_provider", "model_name", "media_verify",
@@ -2941,7 +3037,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         entry["answer"] = answer
                 elif result["label"] and not result.get("silent"):
                     labels.append(result["label"])
-            except TalkedOn:
+            except (TalkedOn, BackgroundedTask):
                 raise
             except Problem as e:
                 entry["error"] = failed = str(e)
@@ -2954,6 +3050,13 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             done.append(entry)
             if failed:
                 break
+    except BackgroundedTask as bg:
+        if voice_stream is not None:
+            voice_stream.abort()
+        done.append({"route": "harness", "args": {"task": bg.label}, "backgrounded": True, "task_id": bg.task_id})
+        event = {"heard": heard, "window": window, "did": done, "backgrounded": True, "task_id": bg.task_id, **facts}
+        log_event(**event)
+        return event
     except TalkedOn:
         if voice_stream is not None and voice_stream.barged_in:
             return _finish_barged_turn()
@@ -3049,24 +3152,33 @@ def _session_ms(session):
     return int(s) if s.isdigit() else 0
 
 
-def _request_interrupt(target="", cutoff_ms=None):
-    """Signal an in-flight turn to stop without ever cancelling a newer session."""
+def _request_interrupt(target="", cutoff_ms=None, abort=False):
+    """Signal an in-flight turn to stop without ever cancelling a newer session.
+    When `abort=True`, foreground harness tasks are killed instead of backgrounded."""
+    prefix = "abort " if abort else ""
     if target:
-        write("interrupt", str(target))
+        write("interrupt", f"{prefix}{target}")
     else:
-        write("interrupt", f"before {int(now_ms() if cutoff_ms is None else cutoff_ms)}")
+        write("interrupt", f"{prefix}before {int(now_ms() if cutoff_ms is None else cutoff_ms)}")
+
+
+def _interrupt_body(mark):
+    s = str(mark or "").strip()
+    if s.startswith("abort "):
+        return True, s[6:].strip()
+    return False, s
 
 
 def _is_interrupted(session):
     """True when the runtime `interrupt` marker targets `session`."""
-    mark = read("interrupt")
-    if not mark:
+    _, body = _interrupt_body(read("interrupt"))
+    if not body:
         return False
-    if session and mark == session:
+    if session and body == session:
         return True
-    if mark.startswith("before "):
+    if body.startswith("before "):
         try:
-            cutoff = int(mark.split(" ", 1)[1])
+            cutoff = int(body.split(" ", 1)[1])
         except (IndexError, ValueError):
             return False
         sms = _session_ms(session)
@@ -3074,15 +3186,21 @@ def _is_interrupted(session):
     return False
 
 
+def _is_abort_interrupt(session):
+    """True when the runtime `interrupt` marker explicitly requests hard abort for `session`."""
+    is_abort, _ = _interrupt_body(read("interrupt"))
+    return bool(is_abort and _is_interrupted(session))
+
+
 def _clear_interrupt(session):
-    mark = read("interrupt")
-    if not mark:
+    _, body = _interrupt_body(read("interrupt"))
+    if not body:
         return
-    if session and mark == session:
+    if session and body == session:
         remove("interrupt")
-    elif mark.startswith("before "):
+    elif body.startswith("before "):
         try:
-            cutoff = int(mark.split(" ", 1)[1])
+            cutoff = int(body.split(" ", 1)[1])
         except (IndexError, ValueError):
             return
         sms = _session_ms(session)
@@ -3135,8 +3253,8 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
         if session and read("recording") != session:
             return   # the other of worker and key got here first, or it was cancelled
         remove("recording")
-        if session:
-            write("stage", "starting " + session)
+        stage_tag = session or f"pid-{os.getpid()}"
+        write("stage", "starting " + stage_tag)
         audio_hold(cfg, "fogg-turn", pid=os.getpid())
         event = None
         will_resume_mpris = False
@@ -3190,10 +3308,11 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
                 log_event(heard=heard, window=window, did=[], interrupted=True, **took)
                 return
             write("stage_heard", heard)
-            write("stage", "deciding " + session)
+            write("stage", "deciding " + stage_tag)
             try:
                 event = handle(cfg, heard, facts=took, window=window, brain=brain,
-                               taken_back=pressed_again(session) if session else None)
+                               taken_back=pressed_again(session) if session else None,
+                               abort_check=(lambda: _is_abort_interrupt(session)) if session else None)
             except TalkedOn:
                 nxt = read("again").partition(" ")[2] if session and read("again").startswith(session + " ") else ""
                 if nxt:
@@ -3213,13 +3332,14 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
                 by_voice=False,
             )
         finally:
-            if session and read("stage").endswith(" " + session):
+            if read("stage").endswith(" " + stage_tag):
                 remove("stage")
+                remove("stage_heard")
             if session and read("again").startswith(session + " "):
                 remove("again")
             if session:
                 _clear_interrupt(session)
-            if event is not None and not read("recording") and listener_alive():
+            if event is not None and not event.get("backgrounded") and not read("recording") and listener_alive():
                 fo = followup_outcome(cfg, event)
                 stay_active = os.path.exists(path("stay"))
                 win_s, _, _ = followup_window_s(cfg, fo, staying=stay_active)
@@ -3232,7 +3352,7 @@ def finish(cfg, brain=None, session="", draft="", preheard=""):
                     keep_for_followup = True
             will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
             audio_release(cfg, "fogg-turn")
-        if event is not None and not read("recording"):
+        if event is not None and not event.get("backgrounded") and not read("recording"):
             if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and keep_for_followup:
                 audio_release(cfg, "fogg-wake")
 
@@ -3332,7 +3452,10 @@ def set_voice_persisted(on, cfg=None):
         if isinstance(v_tbl, dict):
             v_tbl["enabled"] = want
     if not want:
-        write("hush", "stop")
+        if read("speaking") or speaking_now():
+            write("hush", "stop")
+    elif read("hush") == "stop":
+        remove("hush")
     return want
 
 
@@ -3471,13 +3594,14 @@ def activation_key_run(cfg, op="", value="", dry=False):
     raise Problem(f"Unknown activation key operation: {op}")
 
 
-def _fogg_is_active_locked(state, ours, free):
-    """True when fogg is currently listening, thinking, acting, speaking, or awaiting follow-up."""
+def _fogg_is_active_locked(state, ours, free, cfg=None):
+    """True when fogg is currently listening, thinking, acting, speaking, or awaiting follow-up.
+
+    When a harness task is running in the foreground with `harness.on_interrupt == 'background'`
+    and voice is not otherwise active, returns False so pressing the activation key seamlessly
+    backgrounds the task and starts listening for a new request in one press.
+    """
     if ours:
-        return True
-    if not free:
-        return True
-    if read("stage"):
         return True
     if speaking_now():
         return True
@@ -3485,18 +3609,32 @@ def _fogg_is_active_locked(state, ours, free):
         return True
     if load_pending_confirmation() is not None:
         return True
+    if not free:
+        if (cfg is not None
+                and harness_settings(cfg)["on_interrupt"] == "background"
+                and read("stage").startswith("acting ")
+                and _has_foreground_task()):
+            return False
+        return True
+    if read("stage"):
+        # `stage` is only written while holding `busy`; if `busy` is free, it is stale.
+        remove("stage")
+        remove("stage_heard")
     return False
 
 
-def _deactivate_locked(now, ours, free):
+def _deactivate_locked(now, ours, free, abort=False):
     """Cancel all active fogg work while holding `lock`."""
     if ours:
         remove("recording")
         voxtype("record", "cancel", timeout=5)
     stage_raw = read("stage")
-    if not free or stage_raw:
+    if not free:
         _, _, whose = stage_raw.partition(" ")
-        _request_interrupt(whose, cutoff_ms=now + 1)
+        _request_interrupt(whose, cutoff_ms=now + 1, abort=abort)
+    elif stage_raw:
+        remove("stage")
+        remove("stage_heard")
     if not free or read("speaking") or speaking_now():
         write("hush", "stop")
     remove("again")
@@ -3605,7 +3743,7 @@ def cmd_down(cfg):
             write("mode", "ignore")
             _deactivate_locked(now, ours, free)
             todo = "double"
-        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free):
+        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free, cfg=cfg):
             # Pressing the activation button while fogg is active deactivates fogg (toggle off).
             _deactivate_locked(now, ours, free)
             write("pressed", now)
@@ -3700,7 +3838,7 @@ def cmd_toggle(cfg):
         if is_double:
             _deactivate_locked(now, ours, free)
             todo = "double"
-        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free):
+        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free, cfg=cfg):
             _deactivate_locked(now, ours, free)
             write("last_tap", now)
             todo = "deactivate"
@@ -3760,7 +3898,7 @@ def cmd_cancel(cfg):
         remove("last_tap")
         with locked("busy", wait=False) as busy:
             free = busy.held
-        _deactivate_locked(now, ours, free)
+        _deactivate_locked(now, ours, free, abort=True)
     _deactivate_post(cfg)
     return 0
 

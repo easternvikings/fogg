@@ -1843,6 +1843,11 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Task Timeout (s)", "", "harness", "timeout_s", 120, 15, 600, 15, {"shortcut": "Alt+Shift+6"}),
                 ("spin", "Session Keep-Alive (s)", "", "harness", "session_ttl_s", 600, 0, 3600, 30, {"shortcut": "Alt+Shift+7"}),
                 ("spin", "Max Tool Steps (API / Local)", "", "harness", "max_steps", 8, 1, 25, 1, {"shortcut": "Alt+Shift+8"}),
+                ("combo", "When Interrupted", "What happens when you speak while a command runs", "harness", "on_interrupt", [
+                    ("Keep running in background", "background"),
+                    ("Abort running task", "abort"),
+                ], "background", {}),
+                ("spin", "Max Concurrent Tasks", "Maximum simultaneous background harness tasks", "harness", "max_concurrent", 3, 1, 5, 1, {}),
                 ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")], {"shortcut": "Alt+Shift+9"}),
                 ("entry", "Always-Confirm Routes", "safety", "confirm_routes", "lock", True, "Comma-separated", {"shortcut": "Alt+Shift+R"}),
                 ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close", True, "Comma-separated route:arg entries", {"shortcut": "Alt+Shift+A"}),
@@ -2226,6 +2231,20 @@ def run_app(argv: list[str]) -> int:
             )
             self._bind_shortcut("Alt+T", self._t3_action_btn)
 
+            self._evolve_thread_badge = Gtk.Label(label="Idle", valign=Gtk.Align.CENTER)
+            self._evolve_thread_badge.add_css_class("fogg-value-pill")
+            self._evolve_cancel_btn = Gtk.Button(
+                label="Cancel Upgrade",
+                valign=Gtk.Align.CENTER,
+                tooltip_text="Immediately interrupt the running T3 Code upgrade and clear queued prompts (Alt+C)",
+            )
+            self._evolve_cancel_btn.set_sensitive(False)
+            self._evolve_cancel_btn.connect("clicked", self._on_evolve_cancel)
+            self._evolve_thread_row = self._status_action_row(
+                "Active T3 Code Upgrade", "Checking…", self._evolve_thread_badge, [self._evolve_cancel_btn], shortcut="Alt+C",
+            )
+            self._bind_shortcut("Alt+C", self._evolve_cancel_btn)
+
             self._env_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
             self._env_badge.add_css_class("fogg-value-pill")
             env_fmt = format_runtime_env_summary({
@@ -2272,20 +2291,32 @@ def run_app(argv: list[str]) -> int:
                 ("cmd", "Agent CLI Override", "self_improve", "agent_command", {"shortcut": "Alt+Shift+2"}),
             ])
 
+            def _on_evolve_toggle(on: bool) -> None:
+                exp_evolve.set_visible(bool(on))
+                self._evolve_thread_row.set_visible(bool(on))
+                if on:
+                    self._refresh_server_statuses_async()
+
             g_dev.add(self._switch_row(
                 "Enable Voice Self-Upgrades", "Dev mode · speak upgrades aloud",
                 "self_improve", "enabled", False,
-                extra_cb=lambda on: exp_evolve.set_visible(bool(on)),
+                extra_cb=_on_evolve_toggle,
                 initial=evolve_on,
                 shortcut="Alt+E",
             ))
             g_dev.add(self._env_status_row)
             g_dev.add(self._t3_status_row)
+            g_dev.add(self._evolve_thread_row)
             g_dev.add(exp_evolve)
+            self._evolve_thread_row.set_visible(evolve_on)
             exp_evolve.set_visible(evolve_on)
             page.add(g_dev)
 
             self._apply_t3_status(self._t3_status)
+            self._apply_evolve_thread_status(
+                self.fogg.evolve_thread_status(self.cfg, check_live=False)
+                if hasattr(self.fogg, "evolve_thread_status") else None
+            )
             return page
 
         def _rebuild_learned_rules_rows(self) -> None:
@@ -2369,6 +2400,49 @@ def run_app(argv: list[str]) -> int:
             else:
                 open_url(self._t3_status.get("url") or "https://t3.codes")
 
+        def _apply_evolve_thread_status(self, st: dict | None) -> None:
+            if not hasattr(self, "_evolve_thread_row"):
+                return
+            info = st if isinstance(st, dict) else {}
+            active = bool(info.get("active"))
+            title = str(info.get("title") or "").strip()
+            status_txt = str(info.get("status") or "").strip().lower()
+            tid = str(info.get("thread_id") or "").strip()
+            if active:
+                badge = status_txt.capitalize() if status_txt and status_txt != "unknown" else "Running"
+                cnt = int(info.get("active_count") or 1)
+                sub = f"{title or tid} · {cnt} active" if cnt > 1 else (title or tid or "T3 Code upgrade running")
+                self._evolve_thread_badge.set_text(badge)
+                self._evolve_thread_row._sub_lbl.set_text(sub)
+                self._evolve_cancel_btn.set_sensitive(True)
+                self._evolve_cancel_btn.add_css_class("destructive-action")
+            else:
+                self._evolve_thread_badge.set_text(status_txt.capitalize() if status_txt and status_txt != "unknown" else "Idle")
+                self._evolve_thread_row._sub_lbl.set_text(
+                    f"Last: {title or tid}" if (title or tid) else "No running T3 Code upgrade"
+                )
+                self._evolve_cancel_btn.set_sensitive(False)
+                self._evolve_cancel_btn.remove_css_class("destructive-action")
+
+        def _on_evolve_cancel(self, _btn) -> None:
+            if not hasattr(self.fogg, "evolve_cancel"):
+                return
+            self._evolve_cancel_btn.set_sensitive(False)
+            self._toast("Stopping T3 Code upgrade…", timeout=2)
+
+            def _worker():
+                try:
+                    res = self.fogg.evolve_cancel(self.cfg)
+                    msg = res.get("message") or ("Stopped T3 Code upgrade." if res.get("ok") else res.get("error") or "Cancel failed")
+                    is_err = not bool(res.get("ok"))
+                except Exception as e:
+                    msg = f"Cancel failed: {e}"
+                    is_err = True
+                GLib.idle_add(self._flash_saved if not is_err else lambda m: self._flash_saved(m, is_error=True), msg)
+                GLib.idle_add(self._refresh_server_statuses_async)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
         # ---------------------------------------- background status ops --
 
         def _restart_service(self, unit: str, label: str) -> None:
@@ -2384,6 +2458,12 @@ def run_app(argv: list[str]) -> int:
 
         def _refresh_server_statuses_async(self) -> bool:
             def _probe():
+                evolve_st = None
+                if hasattr(self.fogg, "evolve_thread_status") and self.fogg.self_improve_enabled(self.cfg):
+                    try:
+                        evolve_st = self.fogg.evolve_thread_status(self.cfg, check_live=True)
+                    except Exception:
+                        evolve_st = None
                 GLib.idle_add(
                     self._apply_server_statuses,
                     self.fogg.voice_health(self.cfg, timeout=1.0),
@@ -2393,6 +2473,7 @@ def run_app(argv: list[str]) -> int:
                     self.fogg.t3_code_status(self.cfg, check_running=True),
                     self.fogg.system_audio_muted() if hasattr(self.fogg, "system_audio_muted") else False,
                     self.fogg.mic_is_muted() if hasattr(self.fogg, "mic_is_muted") else False,
+                    evolve_st,
                 )
 
             threading.Thread(target=_probe, daemon=True).start()
@@ -2401,6 +2482,7 @@ def run_app(argv: list[str]) -> int:
         def _apply_server_statuses(
             self, voice_info, stt_ep, wake_active: bool, overlay_active: bool,
             t3_status=None, sys_audio_muted: bool = False, mic_muted: bool = False,
+            evolve_thread_status=None,
         ) -> bool:
             voice_ready = bool(voice_info and voice_info.get("ready"))
             stt_ready = bool(stt_ep)
@@ -2449,6 +2531,8 @@ def run_app(argv: list[str]) -> int:
                 self._loading = prev
             if t3_status is not None:
                 self._apply_t3_status(t3_status)
+            if evolve_thread_status is not None:
+                self._apply_evolve_thread_status(evolve_thread_status)
             return False
 
     fogg_probe = load_fogg()

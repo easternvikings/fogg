@@ -47,6 +47,9 @@ Item {
   property var providers: []
   property string activePress: "deactivate"
   property string doubleTapAction: "mute_voice"
+  property var runningTasks: []
+  property int runningTaskCount: 0
+  property string harnessOnInterrupt: "background"
 
   function refreshStatus() {
     if (statusProcess.running) return
@@ -71,6 +74,16 @@ Item {
 
   function cancelListen() {
     Quickshell.execDetached([root.foggBin, "cancel"])
+  }
+
+  function cancelTask(taskId) {
+    var id = String(taskId || "").trim().slice(0, 32)
+    if (!id) return
+    runAction(["task", "cancel", id])
+  }
+
+  function cancelAllTasks() {
+    runAction(["task", "cancel", "all"])
   }
 
   function toggleWake() {
@@ -175,6 +188,10 @@ Item {
       if (voiceStateKnown)
         root.voiceEnabled = !voiceMuted
     }
+    onTasksChanged: function(count) {
+      root.runningTaskCount = Math.max(0, Number(count) || 0)
+      delayedRefresh.restart()
+    }
   }
 
   Process {
@@ -261,6 +278,22 @@ Item {
         if (boundedProviders.length > 0) root.providers = boundedProviders
         root.activePress = String(data.active_press || "deactivate")
         root.doubleTapAction = String(data.double_tap_action || "mute_voice")
+        const rawTasks = Array.isArray(data.running_tasks) ? data.running_tasks : []
+        const boundedTasks = []
+        for (var ti = 0; ti < rawTasks.length && boundedTasks.length < 5; ti++) {
+          const t = rawTasks[ti]
+          if (!t || !t.id) continue
+          boundedTasks.push({
+            id: String(t.id).slice(0, 32),
+            label: String(t.label || "Task").slice(0, 80),
+            progress: String(t.progress || "Working on it…").slice(0, 80),
+            elapsed_s: Math.max(0, Number(t.elapsed_s) || 0),
+            mode: String(t.mode || "background").slice(0, 16)
+          })
+        }
+        root.runningTasks = boundedTasks
+        root.runningTaskCount = boundedTasks.length
+        root.harnessOnInterrupt = String(data.harness_on_interrupt || "background")
         root.statusLoaded = true
       } catch (e) {
         console.warn("suns.fogg: failed to parse status json:", e)
@@ -284,7 +317,7 @@ Item {
 
   Timer {
     id: pollTimer
-    interval: 15000
+    interval: root.runningTaskCount > 0 ? 2000 : 15000
     repeat: true
     running: true
     onTriggered: root.refreshStatus()

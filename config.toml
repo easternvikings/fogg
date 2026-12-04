@@ -216,6 +216,8 @@ timeout_s = 120
 session_ttl_s = 600
 confirm_destructive = true
 max_steps = 8
+on_interrupt = "background"   # "background" (keep running when you speak again) or "abort" (kill on interrupt)
+max_concurrent = 3            # max concurrent background harness tasks (1-5)
 
 [wake]
 # Hands-free wake word (`fogg wake on|off|status`). Restart fogg-listen after edits.
@@ -712,6 +714,21 @@ map = { yes = "yes", no = "no" }
 optional = true
 
 [[route]]
+name = "task"
+description = "Inspect or control running background Fogg tasks, or change what happens when you interrupt a running task ('what are you working on?', 'any tasks running?', 'how is that going?', 'stop', 'cancel that', 'stop the build', 'cancel all tasks', 'keep tasks running in background', 'abort tasks when I interrupt', 'what happens when I interrupt a task?'). When amending/steering a running task, emit task(op='cancel') followed by harness(task=...) in the same reply."
+action = "task"
+[route.args.op]
+description = "list (check running tasks and progress), cancel (stop a running task or all tasks), or mode (check or set interrupt behavior: background vs abort)"
+map = { list = "list", status = "list", cancel = "cancel", stop = "cancel", abort = "cancel", mode = "mode" }
+optional = true
+[route.args.target]
+description = "for cancel: task ID, keyword from the task description, or 'all' (omit to cancel the active/latest task)"
+optional = true
+[route.args.value]
+description = "for mode: background, abort, toggle, or status"
+optional = true
+
+[[route]]
 name = "bug_report"
 description = "Open Fogg's Bug Report window, report a crash/timeout/bug to T3 Code or GitHub, copy the last bug report, or check/clear saved bug reports (e.g. 'report a bug', 'open bug report', 'report that bug to T3 Code', 'file a GitHub issue for that bug', 'copy the last bug report', 'what was the last bug?')."
 action = "bug_report"
@@ -737,5 +754,5 @@ optional = true
 
 [[route]]
 name = "ignore"
-description = "Do nothing: noise, a cough, 'never mind', 'cancel'."
+description = "Do nothing: noise, a cough, or 'never mind'/'cancel' when no background task is running."
 action = "none"

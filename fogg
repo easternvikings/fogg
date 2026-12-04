@@ -65,7 +65,7 @@
                         mute or unmute Fogg's spoken voice output
     fogg subtitles on|off|start|stop|restart|status
                         stream live subtitles above the spark while you speak
-    fogg evolve on|off|status|now|rules|forget|clear|thread|reset|log
+    fogg evolve on|off|status|now|cancel|rules|forget|clear|thread|reset|log
                         dev-only self-improvement mode backed by T3 Code & learned rules
     fogg announce [--quiet] TEXT...
                         speak/show an asynchronous update once Fogg is idle
