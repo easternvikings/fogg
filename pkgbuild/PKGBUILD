@@ -1,10 +1,10 @@
-# Maintainer: Teo <sunsakis@users.noreply.github.com>
+# Maintainer: Eastern Vikings <https://github.com/easternvikings>
 pkgname=fogg
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Voice layer and Omarchy shell plugin for Linux desktops"
 arch=('any')
-url="https://github.com/sunsakis/fogg"
+url="https://github.com/easternvikings/fogg"
 license=('MIT')
 depends=(
   'python'
@@ -96,13 +96,13 @@ Categories=Settings;AudioVideo;
 Terminal=false
 EOF
 
-  cat > "$pkgdir/usr/share/applications/fogg-setup.desktop" <<'EOF'
+  cat > "$pkgdir/usr/share/applications/fogg-tutorial.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Fogg Setup Wizard
-GenericName=Voice Layer Onboarding
-Comment=First-run setup wizard for Fogg
-Exec=/usr/bin/fogg setup
+Name=Fogg Tutorial
+GenericName=Voice Layer Quickstart
+Comment=Interactive quickstart guide for Fogg
+Exec=/usr/bin/fogg tutorial
 Icon=fogg-symbolic
 StartupWMClass=dev.fogg.Setup
 Categories=Settings;AudioVideo;

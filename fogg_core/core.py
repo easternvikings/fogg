@@ -63,6 +63,8 @@ LOG = os.path.join(STATE_DIR, "log.jsonl")
 VOXTYPE_STATE = os.path.join(RUNTIME, "voxtype", "state")
 UNIT = f"{_UNIT_PREFIX}overlay.service"
 TRAY_UNIT = f"{_UNIT_PREFIX}tray.service"
+HYPR_BINDINGS_LUA = os.path.expanduser("~/.config/hypr/bindings.lua")
+HYPR_BINDINGS_CONF = os.path.expanduser("~/.config/hypr/bindings.conf")
 
 
 class Problem(Exception):
@@ -1100,7 +1102,6 @@ def _iter_stream_json(proc, timeout, stop=None, timeout_msg=None, poll_s=0.25,
                 continue
             if isinstance(ev, dict):
                 last_event_at = time.monotonic()
-                last_wait_cb = last_event_at
                 yield ev
 
 
@@ -3204,7 +3205,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     heard = apply_vocabulary(cfg, heard)
     said_line = (heard if o.get("show_heard", True) else "") or None
     if not dry and not read("recording"):
-        overlay("thinking", text=heard if o.get("show_heard", True) else "")
+        overlay("thinking", text=heard if o.get("show_heard", True) else "", status="Understanding…")
 
     calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
     confirm_pending, confirm_timeout_s = False, 0
@@ -3684,7 +3685,7 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 return
             show_draft = (preheard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
             if not read("recording"):
-                overlay("thinking", text=show_draft or None)
+                overlay("thinking", text=show_draft or None, status="Understanding…")
             window = focused_window()
             t0 = time.monotonic()
             used_stream_stt = False
@@ -3708,6 +3709,8 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             if heard:
                 heard = apply_vocabulary(cfg, heard)
             took = {"heard_ms": int((time.monotonic() - t0) * 1000), "via": "key"}
+            if from_latch:
+                took["latched"] = True
             if used_stream_stt:
                 took["stream_stt"] = True
             if before and not heard:
@@ -3928,8 +3931,251 @@ def detect_activation_keys():
         chord = _format_hypr_activation_chord(int(b.get("modmask") or 0), b.get("key") or "", b.get("keycode") or 0)
         if chord and chord not in found:
             found.append(chord)
-    found.sort(key=lambda s: (len(s), s))
+    found.sort(key=lambda s: (s.count("+"), len(s), s))
     return found
+
+
+def _pick_primary_key(keys, preferred):
+    """Pick the primary Hyprland chord from `keys`, preferring `preferred` when bound."""
+    cleaned = [str(k).strip() for k in (keys or ()) if str(k).strip()]
+    if not cleaned:
+        return ""
+    for k in cleaned:
+        if k == preferred:
+            return k
+    cleaned.sort(key=lambda s: (s.count("+"), len(s), s))
+    return cleaned[0]
+
+
+def resolve_primary_keys():
+    """Single source of truth for Fogg's primary talk & dictation keys across CLI, orb tour, and UI."""
+    talk_all = detect_activation_keys()
+    dict_all = detect_dictation_keys()
+    talk_primary = _pick_primary_key(talk_all, "Right Alt")
+    dict_primary = _pick_primary_key(dict_all, "Left Alt")
+    talk_label = talk_primary or "Right Alt"
+    dict_label = dict_primary or "Left Alt"
+    return {
+        "talk": talk_label,
+        "talk_parts": tuple(p.strip() for p in talk_label.split("+") if p.strip()),
+        "talk_all": talk_all,
+        "talk_bound": bool(talk_primary),
+        "dictate": dict_label,
+        "dictate_parts": tuple(p.strip() for p in dict_label.split("+") if p.strip()),
+        "dictate_all": dict_all,
+        "dictate_bound": bool(dict_primary),
+    }
+
+
+def _strip_config_comment(line, marker):
+    """Strip a line comment (`--` or `#`) outside single/double quotes."""
+    quote = None
+    escaped = False
+    mlen = len(marker)
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif line[i:i + mlen] == marker:
+                return line[:i]
+    return line
+
+
+def _expand_binding_target(raw_path, home_dir=None):
+    p = str(raw_path or "").strip()
+    if not p:
+        return ""
+    home = os.path.expanduser(home_dir or "~")
+    if p == "~" or p.startswith("~/"):
+        return os.path.join(home, p[2:]) if p.startswith("~/") else home
+    if p.startswith("$HOME/"):
+        return os.path.join(home, p[len("$HOME/"):])
+    if p.startswith("${HOME}/"):
+        return os.path.join(home, p[len("${HOME}/"):])
+    return p
+
+
+def _fogg_target_executable(target):
+    import shutil
+    if not target:
+        return False
+    if target == "fogg":
+        return bool(shutil.which("fogg"))
+    return os.path.isfile(target) and os.access(target, os.X_OK)
+
+
+def _extract_lua_fogg_targets(expr, home_dir=None):
+    """Extract executable targets referenced by a Lua assignment like `local fogg = ...`."""
+    import re
+    targets = []
+    home = os.path.expanduser(home_dir or "~")
+
+    # 1. os.getenv("HOME") .. "/..." or paths.home .. "/..."
+    for m in re.finditer(
+        r"""(?:os\.getenv\(\s*["']HOME["']\s*\)|paths\.home)\s*\.\.\s*["'](/[^"']*?fogg)["']""",
+        expr,
+    ):
+        cand = os.path.join(home, m.group(1).lstrip("/"))
+        if cand not in targets:
+            targets.append(cand)
+
+    # 2. Quoted explicit paths or bare "fogg" outside predicate calls like o.cmd_present(...) / io.open(...)
+    cleaned = re.sub(r"""(?:o\.cmd_present|o\.cmd_missing|io\.open|os\.getenv)\s*\([^)]*\)""", "", expr)
+    for m in re.finditer(r"""["']([^"']+)["']""", cleaned):
+        val = m.group(1).strip()
+        if val == "fogg":
+            if "fogg" not in targets:
+                targets.append("fogg")
+        elif (val.startswith("/") or val.startswith("~/") or val.startswith("$HOME/") or val.startswith("${HOME}/")) and val.rstrip("/").endswith("/fogg"):
+            cand = _expand_binding_target(val, home_dir=home)
+            if cand and cand not in targets:
+                targets.append(cand)
+    return targets
+
+
+def diagnose_hyprland_fogg_bindings(lua_path=None, conf_path=None, *, home_dir=None):
+    """Inspect Hyprland bindings files for Fogg shortcuts pointing to a missing executable.
+
+    Returns a list of dicts describing broken targets (empty when all bindings resolve cleanly).
+    """
+    import re
+    lua_file = os.path.expanduser(lua_path) if lua_path is not None else HYPR_BINDINGS_LUA
+    conf_file = os.path.expanduser(conf_path) if conf_path is not None else HYPR_BINDINGS_CONF
+
+    targets_to_scan = []
+    if lua_path is not None or conf_path is not None:
+        if lua_path is not None and os.path.isfile(lua_file):
+            targets_to_scan.append(("lua", lua_file))
+        if conf_path is not None and os.path.isfile(conf_file):
+            targets_to_scan.append(("conf", conf_file))
+    else:
+        if os.path.isfile(lua_file):
+            targets_to_scan.append(("lua", lua_file))
+        elif os.path.isfile(conf_file):
+            targets_to_scan.append(("conf", conf_file))
+
+    broken = []
+    seen = set()
+
+    for dialect, filepath in targets_to_scan:
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+
+        marker = "--" if dialect == "lua" else "#"
+        fence_start = "-- >>> fogg" if dialect == "lua" else "# >>> fogg"
+        fence_end = "-- <<< fogg" if dialect == "lua" else "# <<< fogg"
+
+        stripped_lines = [_strip_config_comment(ln, marker) for ln in lines]
+        full_code = "\n".join(stripped_lines)
+        in_fenced = False
+
+        for lineno, (raw_ln, code_ln) in enumerate(zip(lines, stripped_lines), start=1):
+            s_raw = raw_ln.strip()
+            if s_raw == fence_start:
+                in_fenced = True
+                continue
+            if s_raw == fence_end:
+                in_fenced = False
+                continue
+
+            code = code_ln.strip()
+            if not code:
+                continue
+
+            if dialect == "lua":
+                # Check variable assignments such as `local fogg = "/usr/bin/fogg"`
+                m_var = re.match(r"^(?:local\s+)?([A-Za-z_]\w*)\s*=\s*(.+?)\s*$", code)
+                if m_var:
+                    var_name, rhs = m_var.group(1), m_var.group(2)
+                    cands = _extract_lua_fogg_targets(rhs, home_dir=home_dir)
+                    if cands:
+                        used_in_bind = bool(re.search(
+                            r"\b" + re.escape(var_name) + r"""\s*\.\.\s*["']\s*(?:down|up|toggle|dictate)\b""",
+                            full_code,
+                        ))
+                        if used_in_bind or "fogg" in var_name.lower():
+                            if not any(_fogg_target_executable(c) for c in cands):
+                                primary = cands[0]
+                                key = (filepath, primary)
+                                if key not in seen:
+                                    seen.add(key)
+                                    broken.append({
+                                        "file": filepath,
+                                        "line": lineno,
+                                        "target": primary,
+                                        "var": var_name,
+                                        "in_fenced_block": in_fenced,
+                                        "dialect": "lua",
+                                    })
+                    continue
+
+                # Check direct inline Lua command strings
+                for m_dir in re.finditer(
+                    r"""["']((?:/|~/|\$HOME/|\$\{HOME\}/)[^"'\s]*/fogg)\s+(?:down|up|toggle|dictate)\b""",
+                    code,
+                ):
+                    cand = _expand_binding_target(m_dir.group(1), home_dir=home_dir)
+                    if cand and not _fogg_target_executable(cand):
+                        key = (filepath, cand)
+                        if key not in seen:
+                            seen.add(key)
+                            broken.append({
+                                "file": filepath,
+                                "line": lineno,
+                                "target": cand,
+                                "var": "",
+                                "in_fenced_block": in_fenced,
+                                "dialect": "lua",
+                            })
+                for m_home in re.finditer(
+                    r"""(?:os\.getenv\(\s*["']HOME["']\s*\)|paths\.home)\s*\.\.\s*["'](/[^"'\s]*/fogg)\s+(?:down|up|toggle|dictate)\b""",
+                    code,
+                ):
+                    home = os.path.expanduser(home_dir or "~")
+                    cand = os.path.join(home, m_home.group(1).lstrip("/"))
+                    if cand and not _fogg_target_executable(cand):
+                        key = (filepath, cand)
+                        if key not in seen:
+                            seen.add(key)
+                            broken.append({
+                                "file": filepath,
+                                "line": lineno,
+                                "target": cand,
+                                "var": "",
+                                "in_fenced_block": in_fenced,
+                                "dialect": "lua",
+                            })
+            else:
+                for m_conf in re.finditer(
+                    r"""\bexec\s*,\s*["']?((?:/|~/|\$HOME/|\$\{HOME\}/)[^\s,"']*/fogg)\s+(?:down|up|toggle|dictate)\b""",
+                    code,
+                ):
+                    cand = _expand_binding_target(m_conf.group(1), home_dir=home_dir)
+                    if cand and not _fogg_target_executable(cand):
+                        key = (filepath, cand)
+                        if key not in seen:
+                            seen.add(key)
+                            broken.append({
+                                "file": filepath,
+                                "line": lineno,
+                                "target": cand,
+                                "var": "",
+                                "in_fenced_block": in_fenced,
+                                "dialect": "conf",
+                            })
+
+    return broken
 
 
 def keys_settings(cfg):
@@ -4249,7 +4495,7 @@ def _barge_hold_eligible_locked(state, ours, free, cfg=None):
     """
     if ours or state in ("recording", "transcribing", "streaming"):
         return False
-    if speaking_now():
+    if speaking_now() and speaking_kind() != "tour":
         return True
     if not free:
         return False
@@ -4357,7 +4603,7 @@ def _fogg_is_active_locked(state, ours, free, cfg=None):
     """
     if ours:
         return True
-    if speaking_now():
+    if speaking_now() and speaking_kind() != "tour":
         return True
     if read("awake") or read("followup") or read("stay") or read("followup_handoff.json"):
         return True
@@ -4590,7 +4836,8 @@ def cmd_down(cfg):
             write("mode", "ignore")  # plain dictation is using the recognizer
         else:
             was_speaking = speaking_now()
-            if (was_speaking or read("followup") or read("stay")
+            was_tour = was_speaking and speaking_kind() == "tour"
+            if ((was_speaking and not was_tour) or read("followup") or read("stay")
                     or read("followup_handoff.json") or load_pending_confirmation(cfg) is not None):
                 reply_ctx = _active_reply_context(cfg)
                 has_confirm = load_pending_confirmation(cfg) is not None
@@ -4735,7 +4982,7 @@ def cmd_toggle(cfg):
         elif state in ("recording", "transcribing", "streaming"):
             return 0
         else:
-            if (speaking_now() or read("followup") or read("stay")
+            if ((speaking_now() and speaking_kind() != "tour") or read("followup") or read("stay")
                     or read("followup_handoff.json") or load_pending_confirmation(cfg) is not None):
                 reply_ctx = _active_reply_context(cfg)
                 has_confirm = load_pending_confirmation(cfg) is not None
@@ -4798,6 +5045,13 @@ def cmd_cancel(cfg):
         with locked("busy", wait=False) as busy:
             free = busy.held
         _deactivate_locked(now, ours, free, abort=True)
+    try:
+        ipc = setup_wizard_ipc()
+        st = ipc.read_state() if ipc.is_alive() else None
+        if isinstance(st, dict) and st.get("mode") == "orb_tour":
+            ipc.append_command("close", "", source="cancel")
+    except Exception:
+        pass
     _deactivate_post(cfg)
     return 0
 
@@ -4875,6 +5129,9 @@ def cmd_worker(cfg, session):
                 stream_confirmed_empty = False
                 if live is not None:
                     if want_stream_stt:
+                        draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
+                        if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
+                            overlay("thinking", text=draft_preview or None, status="Transcribing…")
                         preheard = live.finalize()
                         draft = preheard
                         stream_confirmed_empty = bool(not preheard and getattr(live, "final_ok", False))

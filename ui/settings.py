@@ -1239,11 +1239,11 @@ def run_app(argv: list[str]) -> int:
             self._bind_shortcut("Alt+T", test_btn)
 
             voice_on = bool(self.fogg.voice_enabled(self.cfg))
-            cur_speed = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
+            cur_speed = float(self.fogg.voice_settings(self.cfg).get("speed", 1.1))
             speed_row, _, _ = self._slider_row(
                 "Voice Speed", "",
                 "voice", "speed", cur_speed, 0.70, 2.00, 0.05, lambda v: f"{float(v):.2f}x",
-                marks=[(0.70, "0.7x"), (1.00, "1.0x"), (1.25, "1.25x"), (1.50, "1.5x"), (2.00, "2.0x")],
+                marks=[(0.70, "0.7x"), (1.00, "1.0x"), (1.10, "1.1x"), (1.50, "1.5x"), (2.00, "2.0x")],
                 pill_class="fogg-speed-pill",
                 shortcut="Alt+S",
             )
@@ -1354,7 +1354,7 @@ def run_app(argv: list[str]) -> int:
 
         def _test_voice(self) -> None:
             self._flush_pending()
-            spd = float(self.fogg.voice_settings(self.cfg).get("speed", 1.25))
+            spd = float(self.fogg.voice_settings(self.cfg).get("speed", 1.1))
             phrase = f"Hello! This is Fogg speaking at {spd:g}x speed."
             if self._test_proc and self._test_proc.poll() is None:
                 try:

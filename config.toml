@@ -248,7 +248,7 @@ enabled = true
 url = "http://127.0.0.1:8177/stream"
 model = "hexgrad/Kokoro-82M"
 speaker = "af_bella"
-speed = 1.25
+speed = 1.1
 volume = 1.0               # Fogg's voice level, of the system volume, 0 to 1
 trim_silence = true
 max_pause_ms = 35
@@ -735,11 +735,11 @@ optional = true
 
 [[route]]
 name = "setup_wizard"
-description = "Open or control Fogg's Setup window ('open setup', 'fix everything', 'check again', 'bind talk key', 'close setup')."
+description = "Start or control Fogg's interactive orb voice setup tour ('open tutorial', 'skip', 'repeat', 'stop tutorial', 'close setup')."
 action = "setup_wizard"
 silent = true
 [route.args.command]
-map = { open = "open", fix = "fix", recheck = "recheck", install_key = "install_key", finish = "close", close = "close" }
+map = { open = "open", skip = "skip", repeat = "repeat", fix = "fix", recheck = "recheck", install_key = "install_key", finish = "close", close = "close" }
 [route.args.target]
 description = "unused"
 optional = true

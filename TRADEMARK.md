@@ -19,4 +19,4 @@ If you publish or distribute a **modified fork, derivative app, or commercial pr
 2. Replace the **Fogg icons and brand visuals** (`assets/icons/`, `preview.png`, etc.) with your own.
 3. Do not imply official endorsement or affiliation with the Fogg project.
 
-For permission outside these guidelines, open an issue or contact the maintainer via [github.com/sunsakis/fogg](https://github.com/sunsakis/fogg).
+For permission outside these guidelines, open an issue or contact the maintainer via [github.com/easternvikings/fogg](https://github.com/easternvikings/fogg).

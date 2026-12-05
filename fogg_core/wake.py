@@ -1739,11 +1739,11 @@ def cmd_listen(cfg, argv):
                         initial_over = rest_over if woke else text
                         if initial_over and subtitles_enabled(state["cfg"]) \
                                 and state["cfg"].get("overlay", {}).get("show_heard", True):
-                            shown = subtitles_display_text(initial_over, subtitles_settings(state["cfg"])["max_chars"])
-                            spark.send({"state": "partial", "text": shown})
+                            pmsg = partial_overlay_msg(initial_over, subtitles_settings(state["cfg"])["max_chars"])
+                            spark.send(pmsg)
                             had_partial = True
                             with partial_lock:
-                                partial_state["sent"] = shown
+                                partial_state["sent"] = (pmsg["text"], pmsg.get("full_text", ""))
                                 partial_state["last_len"] = len(seg)
                                 partial_state["last_at"] = time.monotonic()
                         get_ready()
@@ -1927,11 +1927,11 @@ def cmd_listen(cfg, argv):
                                 spark.send({"state": "listening", "style": style_of(state["cfg"])})
                                 if rest_act and subtitles_enabled(state["cfg"]) \
                                         and state["cfg"].get("overlay", {}).get("show_heard", True):
-                                    shown = subtitles_display_text(rest_act, subtitles_settings(state["cfg"])["max_chars"])
-                                    spark.send({"state": "partial", "text": shown})
+                                    pmsg = partial_overlay_msg(rest_act, subtitles_settings(state["cfg"])["max_chars"])
+                                    spark.send(pmsg)
                                     had_partial = True
                                     with partial_lock:
-                                        partial_state["sent"] = shown
+                                        partial_state["sent"] = (pmsg["text"], pmsg.get("full_text", ""))
                                         partial_state["last_len"] = len(seg)
                                         partial_state["last_at"] = time.monotonic()
                                 get_ready()
@@ -2064,11 +2064,11 @@ def cmd_listen(cfg, argv):
                             looked = text
                         if initial_rest and subtitles_enabled(state["cfg"]) \
                                 and state["cfg"].get("overlay", {}).get("show_heard", True):
-                            shown = subtitles_display_text(initial_rest, subtitles_settings(state["cfg"])["max_chars"])
-                            spark.send({"state": "partial", "text": shown})
+                            pmsg = partial_overlay_msg(initial_rest, subtitles_settings(state["cfg"])["max_chars"])
+                            spark.send(pmsg)
                             had_partial = True
                             with partial_lock:
-                                partial_state["sent"] = shown
+                                partial_state["sent"] = (pmsg["text"], pmsg.get("full_text", ""))
                                 partial_state["last_len"] = len(seg)
                                 partial_state["last_at"] = time.monotonic()
                     elif not text or is_whisper_hallucination(text):
@@ -2109,10 +2109,11 @@ def cmd_listen(cfg, argv):
                 to_send = None
                 with partial_lock:
                     if want_wake_partials and partial_state["text"]:
-                        cand = subtitles_display_text(partial_state["text"], ss["max_chars"])
-                        if cand != partial_state["sent"]:
-                            partial_state["sent"] = cand
-                            to_send = cand
+                        cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                        cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                        if cand_key != partial_state["sent"]:
+                            partial_state["sent"] = cand_key
+                            to_send = cand_msg
                     min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
                     if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
                             and len(seg) - partial_state["last_len"] >= min_step
@@ -2123,8 +2124,8 @@ def cmd_listen(cfg, argv):
                         partial_state["job"] = (partial_state["gen"], snap, len(seg))
                         partial_wakeup.set()
                 if to_send:
-                    spark.send({"state": "partial", "text": to_send})
-                    write("stage_heard", to_send)
+                    spark.send(to_send)
+                    write("stage_heard", to_send.get("full_text") or to_send["text"])
                     had_partial = True
             if loud:
                 hold_s, looked = w["pause_s"], None   # still speaking: nothing is settled
@@ -2383,6 +2384,26 @@ def cmd_check(cfg):
         "overlay (the spark)",
         f"omarchy plugin enable suns.fogg (or systemctl --user start {UNIT})",
     )
+    broken_binds = diagnose_hyprland_fogg_bindings()
+    if broken_binds:
+        b0 = broken_binds[0]
+        short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
+        line(
+            False,
+            f"Hyprland talk key ({b0['target']} in {short_f}:{b0['line']} not found)",
+            f"Run `fogg init` (or update {short_f} to use \"fogg\" and run `hyprctl reload`)",
+        )
+    else:
+        keys_info = resolve_primary_keys()
+        if keys_info["talk_bound"]:
+            k_lbl = (
+                f"{keys_info['talk']} talk · {keys_info['dictate']} dictation"
+                if keys_info["dictate_bound"]
+                else f"{keys_info['talk']} talk"
+            )
+            line(True, f"Hyprland keys ({k_lbl})")
+        elif os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            line(False, "Hyprland talk key (not bound)", "fogg init")
     if voice_enabled(cfg):
         vs = voice_settings(cfg)
         if vs["url"]:
@@ -2392,6 +2413,10 @@ def cmd_check(cfg):
             elif info:
                 line(False, f"voice server ({info.get('status', 'starting')})",
                      info.get("error") or f"Wait a moment or check: journalctl --user -u {VOICE_UNIT}")
+            elif is_voice_installing():
+                vp = read_voice_install_progress()
+                pct_s = f" {vp['percent']}%" if vp.get("percent") else ""
+                line(True, f"voice (installing Kokoro in background{pct_s} · live captions active)")
             else:
                 line(False, f"voice server ({vs['url']})",
                      "fogg voice start" if voice_runtime_installed(cfg) else "fogg voice install")
@@ -2412,8 +2437,10 @@ def cmd_check(cfg):
     if aec_st["aec_active"]:
         ref_lbl = "stereo FL+FR" if aec_st["stereo_ref"] else "mono-only (run `fogg audio aec repair`)"
         line(aec_st["stereo_ref"], f"PipeWire echo cancellation ({ref_lbl})", "fogg audio aec repair")
+    elif _svc_active(WAKE_UNIT):
+        line(False, "PipeWire echo cancellation (inactive — recommended for wake word)", "fogg audio aec install")
     else:
-        line(False, "PipeWire echo cancellation (inactive)", "fogg audio aec install")
+        line(True, "PipeWire echo cancellation (optional · run `fogg audio aec install` for wake word)")
     vb = vocabulary_settings(cfg)
     if vb["enabled"]:
         line(True, f"custom vocabulary ({len(vb['words'])} words, {len(vb['replacements'])} replacements"

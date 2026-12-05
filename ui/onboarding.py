@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Minimal voice-first Setup window for Fogg (GTK 4 + Libadwaita, Omarchy-themed)."""
+"""Interactive Try-It-Now Tutorial for Fogg (GTK 4 + Libadwaita, Omarchy-themed).
+
+Provisioning happens in `fogg init` (one-step terminal setup), so this window is a
+focused, zero-clutter interactive guide showing how to actually use Fogg — with live
+checkoffs as you talk, latch, dictate into the embedded scratch box, mute, and customize.
+If prerequisites are missing (e.g. opened before `fogg init`), an honest top banner
+offers a single button to launch `fogg init` in Omarchy's floating terminal.
+"""
 
 from __future__ import annotations
 
 import html
-import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,75 +36,272 @@ from ui import (  # noqa: E402
     run_bg,
 )
 from ui.onboarding_wizard import (  # noqa: E402
-    SETUP_ITEMS,
+    TUTORIAL_STEPS,
     LogTail,
-    SetupTracker,
+    TutorialTracker,
     WizardIPC,
     normalize_entry,
 )
 
-SETUP_DEFAULT_SIZE = (520, 620)
-SETUP_MIN_SIZE = (340, 380)
+SETUP_DEFAULT_SIZE = (540, 620)
+SETUP_MIN_SIZE = (360, 420)
 
 HYPR_BINDINGS_PATH = os.path.expanduser("~/.config/hypr/bindings.conf")
 HYPR_BINDINGS_LUA_PATH = os.path.expanduser("~/.config/hypr/bindings.lua")
 
+FOGG_LUA_MARKER_START = "-- >>> fogg"
+FOGG_LUA_MARKER_END = "-- <<< fogg"
+FOGG_CONF_MARKER_START = "# >>> fogg"
+FOGG_CONF_MARKER_END = "# <<< fogg"
+
+
+FOGG_LUA_BIN_EXPR = (
+    '(o.cmd_present and o.cmd_present("fogg")) and "fogg"'
+    ' or (o.cmd_present and o.cmd_present("/usr/bin/fogg")) and "/usr/bin/fogg"'
+    ' or (os.getenv("HOME") .. "/.local/bin/fogg")'
+)
+
 
 def _default_fogg_exec() -> str:
-    return "/usr/bin/fogg" if os.path.isfile("/usr/bin/fogg") else "~/.local/bin/fogg"
+    if os.path.isfile("/usr/bin/fogg"):
+        return "fogg"
+    found = shutil.which("fogg")
+    if found and os.path.dirname(found) in ("/usr/bin", "/usr/local/bin"):
+        return "fogg"
+    return "~/.local/bin/fogg"
 
 
 def hyprland_binding_snippet() -> str:
     """Recommended Hyprland keybindings: Right Alt for Fogg, Left Alt for plain dictation."""
     fogg_exec = _default_fogg_exec()
     return (
+        f"{FOGG_CONF_MARKER_START}\n"
         "# Fogg voice layer (Right Alt = Fogg voice router, Left Alt = plain STT dictation)\n"
         f"bindi  = ALT, Alt_R, exec, {fogg_exec} down\n"
         f"bindri = ALT, Alt_R, exec, {fogg_exec} up\n"
         f"bindni = ALT, Alt_L, exec, {fogg_exec} dictate down\n"
         f"bindrni = ALT, Alt_L, exec, {fogg_exec} dictate up\n"
+        f"{FOGG_CONF_MARKER_END}\n"
     )
 
 
 def hyprland_lua_binding_snippet() -> str:
     """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua."""
-    lua_bin = '"/usr/bin/fogg"' if os.path.isfile("/usr/bin/fogg") else 'os.getenv("HOME") .. "/.local/bin/fogg"'
     return (
+        f"{FOGG_LUA_MARKER_START}\n"
         "-- Fogg voice layer (Right Alt = Fogg, Left Alt = plain STT dictation)\n"
-        f"local fogg_bin = {lua_bin}\n"
+        f"local fogg_bin = {FOGG_LUA_BIN_EXPR}\n"
         'hl.unbind("ALT + Alt_R")\n'
         'o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)",\n'
         '            fogg_bin .. " down", "Fogg: Right Alt released", fogg_bin .. " up", { ignore_mods = true })\n'
         'o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (tap: latch, hold: push-to-talk)",\n'
         '            fogg_bin .. " dictate down", "Fogg: Left Alt released", fogg_bin .. " dictate up", { ignore_mods = true, non_consuming = true })\n'
+        f"{FOGG_LUA_MARKER_END}\n"
     )
 
 
+def repair_broken_hyprland_binding(
+    broken_entries: list[dict[str, Any]],
+    *,
+    reload_hypr: bool = True,
+) -> dict[str, Any]:
+    """Repair Hyprland Fogg bindings pointing to a missing executable (e.g. stale /usr/bin/fogg)."""
+    by_file: dict[str, list[dict[str, Any]]] = {}
+    for item in broken_entries or ():
+        fp = str(item.get("file") or "").strip()
+        if fp and os.path.isfile(fp):
+            by_file.setdefault(fp, []).append(item)
+
+    repaired_files: list[str] = []
+    home = os.path.expanduser("~")
+    conf_exec = _default_fogg_exec()
+    inline_lua_exec = "fogg" if shutil.which("fogg") else (
+        "/usr/bin/fogg" if os.path.isfile("/usr/bin/fogg") else os.path.join(home, ".local", "bin", "fogg")
+    )
+
+    for fp, items in by_file.items():
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                orig = fh.read()
+        except OSError:
+            continue
+        updated = orig
+        dialect = str(items[0].get("dialect") or ("lua" if fp.endswith(".lua") else "conf"))
+
+        if any(it.get("in_fenced_block") for it in items):
+            m_start = FOGG_LUA_MARKER_START if dialect == "lua" else FOGG_CONF_MARKER_START
+            m_end = FOGG_LUA_MARKER_END if dialect == "lua" else FOGG_CONF_MARKER_END
+            snippet = (hyprland_lua_binding_snippet() if dialect == "lua" else hyprland_binding_snippet()).rstrip("\n")
+            pat = re.compile(re.escape(m_start) + r".*?" + re.escape(m_end), re.DOTALL)
+            updated, _ = pat.subn(lambda _m: snippet, updated)
+
+        for it in items:
+            if it.get("in_fenced_block"):
+                continue
+            target = str(it.get("target") or "").strip()
+            var_name = str(it.get("var") or "").strip()
+            lineno = int(it.get("line") or 0)
+            if dialect == "lua" and var_name and lineno > 0:
+                lines = updated.splitlines(keepends=True)
+                if 1 <= lineno <= len(lines):
+                    ln = lines[lineno - 1]
+                    m_assign = re.match(
+                        r"^(\s*(?:local\s+)?" + re.escape(var_name) + r"\s*=\s*)(.*?)(\s*(?:--.*)?)\r?\n?$",
+                        ln,
+                    )
+                    if m_assign:
+                        eol = "\n" if ln.endswith("\n") else ""
+                        lines[lineno - 1] = f"{m_assign.group(1)}{FOGG_LUA_BIN_EXPR}{m_assign.group(3)}{eol}"
+                        updated = "".join(lines)
+                        continue
+            if target:
+                forms = [target]
+                if target.startswith(home + "/"):
+                    rel = target[len(home):]
+                    forms.extend([f"~{rel}", f"$HOME{rel}", f"${{HOME}}{rel}"])
+                repl = inline_lua_exec if dialect == "lua" else conf_exec
+                for form in forms:
+                    updated = re.sub(
+                        re.escape(form) + r"(?=\s+(?:down|up|toggle|dictate)\b)",
+                        lambda _m, r=repl: r,
+                        updated,
+                    )
+
+        if updated != orig:
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            repaired_files.append(fp)
+
+    reloaded = False
+    reload_err = ""
+    if repaired_files and reload_hypr and shutil.which("hyprctl"):
+        try:
+            r = subprocess.run(["hyprctl", "reload"], capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                reloaded = True
+            else:
+                err = (r.stderr or r.stdout or f"hyprctl reload exited {r.returncode}").strip().splitlines()
+                reload_err = err[-1][:140] if err else "hyprctl reload failed"
+        except Exception as e:
+            reload_err = str(e)[:140]
+    return {
+        "repaired": bool(repaired_files),
+        "paths": repaired_files,
+        "reloaded": reloaded,
+        "reload_error": reload_err,
+    }
+
+
+def remove_hyprland_binding(
+    bindings_path: str | None = None,
+    *,
+    reload_hypr: bool = True,
+    lua_path: str = HYPR_BINDINGS_LUA_PATH,
+) -> dict[str, Any]:
+    """Remove Fogg's fenced keybinding block from bindings.lua or bindings.conf if present."""
+    targets: list[str]
+    if bindings_path is not None:
+        targets = [os.path.expanduser(bindings_path)]
+    else:
+        targets = [os.path.expanduser(lua_path), os.path.expanduser(HYPR_BINDINGS_PATH)]
+
+    removed_paths: list[str] = []
+    for target in targets:
+        if not os.path.isfile(target):
+            continue
+        try:
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                orig = fh.read()
+        except OSError:
+            continue
+        use_lua = target.endswith(".lua")
+        m_start = FOGG_LUA_MARKER_START if use_lua else FOGG_CONF_MARKER_START
+        m_end = FOGG_LUA_MARKER_END if use_lua else FOGG_CONF_MARKER_END
+        pat = re.compile(r"\n?" + re.escape(m_start) + r".*?" + re.escape(m_end) + r"\n?", re.DOTALL)
+        updated, count = pat.subn("\n", orig)
+        if count <= 0:
+            continue
+        updated = updated.strip("\n") + ("\n" if updated.strip() else "")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(updated)
+        removed_paths.append(target)
+
+    reloaded = False
+    if removed_paths and reload_hypr and shutil.which("hyprctl"):
+        try:
+            r = subprocess.run(["hyprctl", "reload"], capture_output=True, text=True, timeout=4)
+            reloaded = r.returncode == 0
+        except Exception:
+            reloaded = False
+    return {"removed": bool(removed_paths), "paths": removed_paths, "reloaded": reloaded}
+
+
 def detect_hyprland_talk_key() -> tuple[str, ...] | None:
-    """Inspect live Hyprland binds to discover the user's real Fogg talk-key chord."""
+    """Inspect live Hyprland binds to discover the user's primary Fogg talk-key chord.
+
+    Prefers Right Alt when bound, then the simplest (fewest-modifier / shortest) chord.
+    """
     binds = read_hyprland_binds()
     if not binds:
         return None
-    best = None
+    fogg_mod = load_fogg()
+    candidates: list[tuple[str, ...]] = []
     for b in binds:
+        if b.get("release"):
+            continue
         arg = str(b.get("arg") or "").lower()
         desc = str(b.get("description") or "").lower()
-        if ("fogg" in arg and "down" in arg) or ("fogg" in desc and not b.get("release")):
-            best = b
-            break
-    if best is None:
-        for b in binds:
-            if "fogg" in str(b.get("description") or "").lower():
-                best = b
-                break
-    if best is not None:
-        parts = load_fogg().decode_hypr_chord(
-            int(best.get("modmask") or 0),
-            best.get("key") or "",
-            int(best.get("keycode") or 0),
-        )
-        return tuple(parts) if parts else ("Space",)
-    return None
+        if "dictate" in arg or "dictat" in desc or "released" in desc:
+            continue
+        if any(w in desc for w in ("settings", "setup", "cancel", "mute")):
+            continue
+        if ("fogg" in arg and ("down" in arg or "toggle" in arg)) or ("fogg" in desc):
+            parts = tuple(
+                fogg_mod.decode_hypr_chord(
+                    int(b.get("modmask") or 0),
+                    b.get("key") or "",
+                    int(b.get("keycode") or 0),
+                )
+            )
+            if parts and parts not in candidates:
+                candidates.append(parts)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: (0 if p == ("Right Alt",) else 1, len(p), len("+".join(p)), p))
+    return candidates[0]
+
+
+def detect_hyprland_dictate_key() -> tuple[str, ...] | None:
+    """Inspect live Hyprland binds to discover the user's primary Fogg dictation key chord.
+
+    Prefers Left Alt when bound, then the simplest (fewest-modifier / shortest) chord.
+    """
+    binds = read_hyprland_binds()
+    if not binds:
+        return None
+    fogg_mod = load_fogg()
+    candidates: list[tuple[str, ...]] = []
+    for b in binds:
+        if b.get("release"):
+            continue
+        arg = str(b.get("arg") or "").lower()
+        desc = str(b.get("description") or "").lower()
+        if "released" in desc:
+            continue
+        if ("fogg" in arg and "dictate" in arg) or ("fogg" in desc and "dictat" in desc):
+            parts = tuple(
+                fogg_mod.decode_hypr_chord(
+                    int(b.get("modmask") or 0),
+                    b.get("key") or "",
+                    int(b.get("keycode") or 0),
+                )
+            )
+            if parts and parts not in candidates:
+                candidates.append(parts)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: (0 if p == ("Left Alt",) else 1, len(p), len("+".join(p)), p))
+    return candidates[0]
 
 
 def _has_fogg_binding_in_file(filepath: str) -> bool:
@@ -279,7 +484,7 @@ def summarize_readiness(info: dict, *, overlay_unit: str = "fogg-overlay.service
 
 
 def collect_onboarding_updates(form: dict) -> dict[tuple[str, str], object]:
-    """Build normalized model config updates from Setup form values."""
+    """Build normalized model config updates from form values."""
     import providers as fogg_providers
     updates: dict[tuple[str, str], object] = {}
     raw_prov = str(form.get("provider") or "claude").strip().lower()
@@ -343,6 +548,7 @@ def _setup_extra_css(theme: dict[str, str]) -> str:
 .fogg-keycap.held {{ background-color: alpha({accent}, {0.25 * g:.2f}); border-color: {accent}; color: {accent}; }}
 
 .fogg-pill-active {{ background-color: alpha({green}, {0.18 * g:.2f}); color: {green}; }}
+.fogg-scratch-entry {{ margin-top: 6px; }}
 
 .fogg-setup-footer {{ background-color: {dark_bg}; border-top: 1px solid alpha({muted}, 0.42); padding: 10px 16px; }}
 .fogg-trace {{ font-family: monospace; font-size: 11.5px; color: {dim}; }}
@@ -352,49 +558,63 @@ def _setup_extra_css(theme: dict[str, str]) -> str:
 """
 
 
+def _launch_init_terminal(fogg_bin: str) -> None:
+    """Open `fogg init` inside Omarchy's native floating terminal."""
+    quoted = shlex.quote(fogg_bin)
+    if shutil.which("omarchy-launch-floating-terminal-with-presentation"):
+        run_bg(["omarchy-launch-floating-terminal-with-presentation", f"{quoted} init"])
+    elif shutil.which("xdg-terminal-exec"):
+        run_bg(["xdg-terminal-exec", "--app-id=org.omarchy.terminal", "--title=Fogg Setup", "-e", fogg_bin, "init"])
+    else:
+        run_bg(["foot", "-e", fogg_bin, "init"])
+
+
 # --------------------------------------------------------------- GTK 4 App --
 
 
 def run_app(argv: list[str]) -> int:
+    # If an existing Tutorial window is already alive, raise it instead of opening a second one.
+    fogg_mod = load_fogg()
+    ipc_probe = WizardIPC(fogg_mod.RUN)
+    if ipc_probe.is_alive():
+        ipc_probe.append_command("open", "", source="cli")
+        return 0
+
     import gi
     for ns, ver in (("GLib", "2.0"), ("Gio", "2.0"), ("Gdk", "4.0"), ("Gtk", "4.0"), ("Adw", "1")):
         gi.require_version(ns, ver)
     from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-    class FoggSetupWindow(Adw.ApplicationWindow):
+    class FoggTutorialWindow(Adw.ApplicationWindow):
         def __init__(self, app: Adw.Application) -> None:
-            super().__init__(application=app, title="Set up Fogg")
-            self.fogg = load_fogg()
+            super().__init__(application=app, title="How to use Fogg")
+            self.fogg = fogg_mod
             self.cfg = self.fogg.load_config()
             self._css_provider = Gtk.CssProvider()
-            self._readiness_info: dict[str, Any] = {}
-            self._readiness_summary: list[dict[str, Any]] = []
-            self._svc_subrows: list[Adw.ActionRow] = []
-            self._svc_row_widgets: dict[str, tuple[Adw.ActionRow, Gtk.Button | None]] = {}
-            self._active_status: dict[str, str] = {}
-            self._row_errors: dict[str, str] = {}
-            self._claude_signing_in = False
-            self._initial_sync_done = False
-            self._collapse_svc_when_ok = False
             self._floated_once = False
-            self._model_syncing = False
-            self._model_test_failed = False
             self._saved_fade_id = 0
             self._cfg_reload_id = 0
             self._last_heartbeat_at = 0.0
+            self._last_voice_prog_at = 0.0
             self._last_followup_seen = 0.0
             self._prev_stage = ""
+            self._last_voice_enabled = bool(self.fogg.voice_enabled(self.cfg))
             self._config_monitor = None
             self._theme_monitor = None
             self._cmd_monitor = None
 
-            self.tracker = SetupTracker()
-            detected_key = detect_hyprland_talk_key()
-            if detected_key:
-                self.tracker.set_talk_key(detected_key)
+            self.tracker = TutorialTracker()
+            detected_talk = detect_hyprland_talk_key()
+            if detected_talk:
+                self.tracker.set_talk_key(detected_talk)
                 self.tracker.binding_ok = True
             else:
                 self.tracker.binding_ok = check_hyprland_binding()
+
+            detected_dict = detect_hyprland_dictate_key()
+            if detected_dict:
+                self.tracker.set_dictate_key(detected_dict)
+                self.tracker.dictate_binding_ok = True
 
             self.ipc = WizardIPC(self.fogg.RUN)
             self.log_tail = LogTail(self.fogg.LOG, start_at_end=True)
@@ -410,7 +630,7 @@ def run_app(argv: list[str]) -> int:
             self.connect("close-request", self._on_close_request)
 
             self._poll_id = GLib.timeout_add(140, self._on_runtime_poll)
-            self._refresh_readiness_async()
+            self._refresh_status_async()
             self._write_ipc_state()
 
         def _on_mapped(self, _win) -> None:
@@ -471,8 +691,13 @@ def run_app(argv: list[str]) -> int:
             self._cfg_reload_id = 0
             try:
                 self.cfg = self.fogg.load_config()
-                self._sync_model_ui()
-                self._sync_voice_setup_rows()
+                now_voice = bool(self.fogg.voice_enabled(self.cfg))
+                if now_voice != self._last_voice_enabled:
+                    self._last_voice_enabled = now_voice
+                    self.tracker.mark_mute_toggled(not now_voice)
+                    self._sync_tutorial_rows()
+                    self._set_trace("✓ Voice muted" if not now_voice else "✓ Voice unmuted", "ok")
+                self._refresh_status_async()
             except Exception:
                 pass
             return False
@@ -483,16 +708,12 @@ def run_app(argv: list[str]) -> int:
             toolbar = Adw.ToolbarView()
 
             header = Adw.HeaderBar()
-            sub = "Dev sandbox" if getattr(self.fogg, "IS_DEV_SANDBOX", False) else ""
-            header.set_title_widget(Adw.WindowTitle(title="Set up Fogg", subtitle=sub))
+            sub = "Dev sandbox" if getattr(self.fogg, "IS_DEV_SANDBOX", False) else "Interactive quickstart"
+            header.set_title_widget(Adw.WindowTitle(title="How to use Fogg", subtitle=sub))
 
-            recheck_btn = Gtk.Button(
-                icon_name="view-refresh-symbolic",
-                tooltip_text="Re-check services and bindings",
-            )
-            recheck_btn.add_css_class("flat")
-            recheck_btn.connect("clicked", lambda _b: self._refresh_readiness_async())
-            header.pack_end(recheck_btn)
+            self._progress_lbl = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+            self._progress_lbl.add_css_class("fogg-value-pill")
+            header.pack_end(self._progress_lbl)
 
             self._saved_lbl = Gtk.Label(label="", opacity=0.0)
             self._saved_lbl.add_css_class("fogg-saved-badge")
@@ -500,15 +721,68 @@ def run_app(argv: list[str]) -> int:
             toolbar.add_top_bar(header)
 
             page = Adw.PreferencesPage()
-            page.add(self._build_ready_group())
-            page.add(self._build_voice_setup_group())
-            toolbar.set_content(page)
 
+            # 1. Conditional honest status banner (completely hidden when everything is ready!)
+            self._banner_group = Adw.PreferencesGroup(visible=False)
+            self._banner_row = Adw.ActionRow(title="", subtitle="")
+            self._banner_glyph = self._make_glyph("!", "warn")
+            self._banner_row.add_prefix(self._banner_glyph)
+            self._banner_btn = Gtk.Button(label="Finish setup", valign=Gtk.Align.CENTER)
+            self._banner_btn.add_css_class("suggested-action")
+            self._banner_btn.connect("clicked", self._on_banner_action)
+            self._banner_row.add_suffix(self._banner_btn)
+            self._banner_action_kind = "init"
+            self._banner_group.add(self._banner_row)
+            page.add(self._banner_group)
+
+            # 2. Live background Kokoro voice install progress bar (shown only while Kokoro downloads)
+            self._voice_bg_group = Adw.PreferencesGroup(visible=False)
+            vb_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=6,
+                margin_top=10,
+                margin_bottom=10,
+                margin_start=12,
+                margin_end=12,
+            )
+            vb_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self._voice_bg_title = Gtk.Label(
+                label="Installing local Kokoro voice…", xalign=0, hexpand=True, ellipsize=3,
+            )
+            self._voice_bg_title.add_css_class("heading")
+            self._voice_bg_pct = Gtk.Label(label="0%", valign=Gtk.Align.CENTER)
+            self._voice_bg_pct.add_css_class("fogg-value-pill")
+            vb_top.append(self._voice_bg_title)
+            vb_top.append(self._voice_bg_pct)
+            vb_box.append(vb_top)
+
+            self._voice_bg_bar = Gtk.ProgressBar(fraction=0.04, hexpand=True)
+            vb_box.append(self._voice_bg_bar)
+
+            self._voice_bg_sub = Gtk.Label(
+                label="Live captions already work — spoken replies turn on automatically.",
+                xalign=0, ellipsize=3,
+            )
+            self._voice_bg_sub.add_css_class("dim-label")
+            self._voice_bg_sub.add_css_class("caption")
+            vb_box.append(self._voice_bg_sub)
+
+            self._voice_bg_row = Adw.PreferencesRow(child=vb_box, activatable=False)
+            self._voice_bg_group.add(self._voice_bg_row)
+            page.add(self._voice_bg_group)
+
+            # 3. Controls at a glance (highlights live when you hold Right Alt / Left Alt)
+            page.add(self._build_keys_group())
+
+            # 4. Interactive Try-It-Now checklist (checks off live as you use Fogg!)
+            page.add(self._build_tutorial_group())
+
+            toolbar.set_content(page)
             toolbar.add_bottom_bar(self._build_footer())
             self.set_content(toolbar)
 
-            self._sync_model_ui()
-            self._sync_voice_setup_rows()
+            self._sync_keys_strip()
+            self._sync_tutorial_rows()
             self._set_idle_trace()
 
         def _make_glyph(self, text: str = "◌", kind: str = "pending") -> Gtk.Label:
@@ -524,176 +798,148 @@ def run_app(argv: list[str]) -> int:
             lbl.set_label(glyph_map.get(kind, "◌"))
             lbl.add_css_class(f"fogg-status-{kind}")
 
-        # -- Group 1: Ready (minimal prerequisites) --
+        def _build_keys_group(self) -> Adw.PreferencesGroup:
+            group = Adw.PreferencesGroup(title="Controls")
 
-        def _build_ready_group(self) -> Adw.PreferencesGroup:
-            group = Adw.PreferencesGroup(title="Ready")
-
-            # 1. Services
-            self._svc_exp = Adw.ExpanderRow(title="Services", subtitle="Checking…")
-            self._svc_glyph = self._make_glyph("◌", "pending")
-            self._svc_exp.add_prefix(self._svc_glyph)
-            self._fix_btn = Gtk.Button(label="Start", valign=Gtk.Align.CENTER, visible=False)
-            self._fix_btn.add_css_class("suggested-action")
-            self._fix_btn.connect("clicked", lambda _b: self._run_fix_all())
-            self._svc_exp.add_suffix(self._fix_btn)
-            group.add(self._svc_exp)
-
-            # 2. Talk key
-            use_lua = os.path.isfile(HYPR_BINDINGS_LUA_PATH)
-            self._bind_target_label = "bindings.lua" if use_lua else "bindings.conf"
-            self._key_exp = Adw.ExpanderRow(
-                title="Talk key",
-                subtitle="Hold to talk, tap to latch" if self.tracker.binding_ok else f"Not bound in {self._bind_target_label}",
+            self._talk_row = Adw.ActionRow(
+                title="Fogg voice assistant",
+                subtitle="Hold to talk · Tap to latch hands-free · 2× tap to mute voice",
             )
-            self._key_glyph = self._make_glyph("✓" if self.tracker.binding_ok else "!", "ok" if self.tracker.binding_ok else "warn")
-            self._key_exp.add_prefix(self._key_glyph)
+            self._talk_keycap = Gtk.Label(label=self.tracker.talk_key_label, valign=Gtk.Align.CENTER)
+            self._talk_keycap.add_css_class("fogg-keycap")
+            self._talk_row.add_suffix(self._talk_keycap)
+            group.add(self._talk_row)
 
-            self._keycaps_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
-            self._keycaps: list[Gtk.Label] = []
-            self._key_exp.add_suffix(self._keycaps_box)
-
-            self._bind_btn = Gtk.Button(label="Bind Alt", valign=Gtk.Align.CENTER, visible=not self.tracker.binding_ok)
-            self._bind_btn.add_css_class("suggested-action")
-            self._bind_btn.connect("clicked", lambda _b: self._run_install_key())
-            self._key_exp.add_suffix(self._bind_btn)
-
-            snippet = (hyprland_lua_binding_snippet() if use_lua else hyprland_binding_snippet()).strip()
-            sbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8, margin_start=12, margin_end=12)
-            slbl = Gtk.Label(label=snippet, xalign=0, selectable=True)
-            slbl.add_css_class("fogg-code")
-            sbox.append(slbl)
-            cbtn = Gtk.Button(label="Copy snippet", halign=Gtk.Align.START)
-            cbtn.connect("clicked", lambda _b: self._copy_text(snippet))
-            sbox.append(cbtn)
-            self._key_exp.add_row(Adw.PreferencesRow(child=sbox, activatable=False))
-            self._rebuild_keycaps()
-            group.add(self._key_exp)
-
-            # 3. Model
-            self._model_exp = Adw.ExpanderRow(title="Model", subtitle="")
-            self._model_glyph = self._make_glyph("◌", "pending")
-            self._model_exp.add_prefix(self._model_glyph)
-
-            self._claude_login_btn = Gtk.Button(label="Sign in", valign=Gtk.Align.CENTER, visible=False)
-            self._claude_login_btn.add_css_class("suggested-action")
-            self._claude_login_btn.connect("clicked", lambda _b: self._run_claude_login())
-            self._model_exp.add_suffix(self._claude_login_btn)
-
-            self._prov_opts = [(s["label"], s["id"]) for s in self.fogg.provider_list()]
-            self._prov_row = Adw.ComboRow(
-                title="Provider",
-                model=Gtk.StringList.new([lbl for lbl, _ in self._prov_opts]),
+            self._dict_row = Adw.ActionRow(
+                title="Plain dictation",
+                subtitle="Hold or tap to type straight at your cursor (0 AI, private)",
             )
-            self._prov_row.connect("notify::selected", self._on_prov_changed)
-            self._model_exp.add_row(self._prov_row)
+            self._dict_keycap = Gtk.Label(label=self.tracker.dictate_key_label, valign=Gtk.Align.CENTER)
+            self._dict_keycap.add_css_class("fogg-keycap")
+            self._dict_row.add_suffix(self._dict_keycap)
+            group.add(self._dict_row)
 
-            self._preset_opts: list[tuple[str, str]] = []
-            self._preset_row = Adw.ComboRow(title="Model")
-            self._preset_row.connect("notify::selected", self._on_preset_changed)
-            self._model_exp.add_row(self._preset_row)
-
-            self._custom_model_row = Adw.EntryRow(title="Custom model ID", show_apply_button=True, visible=False)
-            self._custom_model_row.connect("apply", lambda _r: self._save_model_fields())
-            self._model_exp.add_row(self._custom_model_row)
-
-            self._endpoint_row = Adw.EntryRow(title="Endpoint URL", show_apply_button=True, visible=False)
-            self._endpoint_row.connect("apply", lambda _r: self._save_model_fields())
-            self._model_exp.add_row(self._endpoint_row)
-
-            self._api_key_row = Adw.PasswordEntryRow(title="API Key", show_apply_button=True, visible=False)
-            self._api_key_badge = Gtk.Label(valign=Gtk.Align.CENTER)
-            self._api_key_badge.add_css_class("fogg-value-pill")
-            self._api_key_row.add_suffix(self._api_key_badge)
-            self._api_key_row.connect("apply", lambda _r: self._save_api_key())
-            self._model_exp.add_row(self._api_key_row)
-
-            self._test_model_row = Adw.ActionRow(title="Connection", subtitle="Verify routing with this provider")
-            tbtn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
-            tbtn.connect("clicked", lambda _b: self._test_model())
-            self._test_model_row.add_suffix(tbtn)
-            self._model_exp.add_row(self._test_model_row)
-
-            group.add(self._model_exp)
             return group
 
-        def _rebuild_keycaps(self) -> None:
-            child = self._keycaps_box.get_first_child()
-            while child is not None:
-                nxt = child.get_next_sibling()
-                self._keycaps_box.remove(child)
-                child = nxt
-            self._keycaps.clear()
-            if self.tracker.binding_ok:
-                for name in self.tracker.talk_key_parts:
-                    kc = Gtk.Label(label=name)
-                    kc.add_css_class("fogg-keycap")
-                    self._keycaps_box.append(kc)
-                    self._keycaps.append(kc)
+        def _sync_keys_strip(self) -> None:
+            self._talk_keycap.set_label(self.tracker.talk_key_label)
+            self._dict_keycap.set_label(self.tracker.dictate_key_label)
 
-        # -- Group 2: Set up with Fogg (actual Fogg voice usage!) --
+        def _build_tutorial_group(self) -> Adw.PreferencesGroup:
+            self._tut_group = Adw.PreferencesGroup(
+                title="Try it now",
+                description="Each step checks off automatically as you try it.",
+            )
+            self._step_widgets: dict[str, dict[str, Any]] = {}
+            self._scratch_entry: Gtk.Entry | None = None
 
-        def _build_voice_setup_group(self) -> Adw.PreferencesGroup:
-            self._voice_group = Adw.PreferencesGroup(title="Set up with Fogg")
-            self._setup_rows: dict[str, dict[str, Any]] = {}
-            for item in SETUP_ITEMS:
-                row = Adw.ActionRow(
-                    title=html.escape(item.title),
-                    subtitle=html.escape(self.tracker.prompt_for(item.id)),
-                )
-                glyph = self._make_glyph("◌", "pending")
-                row.add_prefix(glyph)
+            for step in TUTORIAL_STEPS:
+                if step.id == "dictate":
+                    box = Gtk.Box(
+                        orientation=Gtk.Orientation.VERTICAL,
+                        spacing=6,
+                        margin_top=10,
+                        margin_bottom=10,
+                        margin_start=12,
+                        margin_end=12,
+                    )
+                    top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    glyph = self._make_glyph("◌", "pending")
+                    top.append(glyph)
 
-                pill = Gtk.Label(label="", valign=Gtk.Align.CENTER)
-                pill.add_css_class("fogg-value-pill")
-                row.add_suffix(pill)
+                    meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+                    title_lbl = Gtk.Label(label=step.title, xalign=0)
+                    title_lbl.add_css_class("heading")
+                    sub_lbl = Gtk.Label(label=self.tracker.hint_for(step.id), xalign=0, wrap=True)
+                    sub_lbl.add_css_class("dim-label")
+                    sub_lbl.add_css_class("caption")
+                    meta.append(title_lbl)
+                    meta.append(sub_lbl)
+                    top.append(meta)
 
-                self._voice_group.add(row)
-                self._setup_rows[item.id] = {
-                    "row": row,
-                    "glyph": glyph,
-                    "pill": pill,
-                }
-            return self._voice_group
+                    pill = Gtk.Label(label=self.tracker.badge_for(step.id), valign=Gtk.Align.CENTER)
+                    pill.add_css_class("fogg-value-pill")
+                    top.append(pill)
+                    box.append(top)
 
-        def _sync_voice_setup_rows(self) -> None:
-            if self.tracker.binding_ok:
-                self._voice_group.set_description(
-                    f"Hold {self.tracker.talk_key_label} and speak — your settings update live."
-                )
+                    entry = Gtk.Entry(placeholder_text=f"Click here, hold {self.tracker.dictate_key_label}, and speak…")
+                    entry.add_css_class("fogg-scratch-entry")
+                    entry.connect("changed", self._on_scratch_changed)
+                    box.append(entry)
+                    self._scratch_entry = entry
+
+                    row = Adw.PreferencesRow(child=box, activatable=False)
+                    self._tut_group.add(row)
+                    self._step_widgets[step.id] = {
+                        "kind": "custom",
+                        "row": row,
+                        "sub_lbl": sub_lbl,
+                        "glyph": glyph,
+                        "pill": pill,
+                    }
+                else:
+                    row = Adw.ActionRow(
+                        title=html.escape(step.title),
+                        subtitle=html.escape(self.tracker.hint_for(step.id)),
+                    )
+                    glyph = self._make_glyph("◌", "pending")
+                    row.add_prefix(glyph)
+
+                    pill = Gtk.Label(label=self.tracker.badge_for(step.id), valign=Gtk.Align.CENTER)
+                    pill.add_css_class("fogg-value-pill")
+                    row.add_suffix(pill)
+
+                    self._tut_group.add(row)
+                    self._step_widgets[step.id] = {
+                        "kind": "action",
+                        "row": row,
+                        "glyph": glyph,
+                        "pill": pill,
+                    }
+            return self._tut_group
+
+        def _on_scratch_changed(self, entry: Gtk.Entry) -> None:
+            txt = (entry.get_text() or "").strip()
+            if len(txt) >= 2 and "dictate" not in self.tracker.done:
+                self.tracker.mark_dictated(f'Typed "{txt[:40]}"')
+                self._sync_tutorial_rows()
+                self._set_trace(f'✓ Dictated "{txt[:48]}"', "ok")
+
+        def _sync_tutorial_rows(self) -> None:
+            done_count = len(self.tracker.done)
+            total = len(TUTORIAL_STEPS)
+            if done_count >= total:
+                self._progress_lbl.set_label(f"All {total} tried ✓")
+                self._progress_lbl.add_css_class("fogg-pill-active")
             else:
-                self._voice_group.set_description("Bind your talk key above, then speak to Fogg to set it up.")
+                self._progress_lbl.set_label(f"{done_count} / {total} tried")
+                self._progress_lbl.remove_css_class("fogg-pill-active")
 
-            vs = self.fogg.voice_settings(self.cfg)
-            voice_on = bool(self.fogg.voice_enabled(self.cfg))
-            spk = self.fogg.voice_speaker_label(vs.get("speaker", "af_bella"))
-            spd = float(vs.get("speed", 1.25))
-            prov = self.fogg.provider_of(self.cfg)
-            ps = self.fogg.provider_settings(self.cfg, prov)
-            spec = self.fogg.provider_spec(prov)
-            music_lbl = self.fogg.music_player_label(self.fogg.music_player_of(self.cfg))
+            if self._scratch_entry is not None:
+                self._scratch_entry.set_placeholder_text(
+                    f"Click here, hold {self.tracker.dictate_key_label}, and speak…"
+                )
 
-            pills = {
-                "voice": f"{spk} · {spd:g}×" if voice_on else "Muted",
-                "model": f"{spec['short_label']} · {ps['model']}",
-                "music": music_lbl,
-                "wake": 'On · "Fogg"' if self.tracker.wake_active else "Off",
-            }
-            for item in SETUP_ITEMS:
-                info = self._setup_rows[item.id]
-                done_detail = self.tracker.done.get(item.id, "")
-                info["pill"].set_label(pills[item.id])
-                if done_detail or (item.id == "wake" and self.tracker.wake_active):
-                    info["pill"].add_css_class("fogg-pill-active")
-                else:
-                    info["pill"].remove_css_class("fogg-pill-active")
-
+            for step in TUTORIAL_STEPS:
+                w = self._step_widgets[step.id]
+                done_detail = self.tracker.done.get(step.id, "")
                 if done_detail:
-                    self._set_glyph(info["glyph"], "ok")
-                    info["row"].set_subtitle(html.escape(done_detail))
+                    self._set_glyph(w["glyph"], "ok")
+                    w["pill"].set_label("Done")
+                    w["pill"].add_css_class("fogg-pill-active")
+                    if w["kind"] == "action":
+                        w["row"].set_subtitle(html.escape(done_detail))
+                    else:
+                        w["sub_lbl"].set_label(done_detail)
                 else:
-                    self._set_glyph(info["glyph"], "pending")
-                    info["row"].set_subtitle(html.escape(self.tracker.prompt_for(item.id)))
+                    self._set_glyph(w["glyph"], "pending")
+                    w["pill"].set_label(self.tracker.badge_for(step.id))
+                    w["pill"].remove_css_class("fogg-pill-active")
+                    hint = self.tracker.hint_for(step.id)
+                    if w["kind"] == "action":
+                        w["row"].set_subtitle(html.escape(hint))
+                    else:
+                        w["sub_lbl"].set_label(hint)
 
         # -- Footer --
 
@@ -721,492 +967,91 @@ def run_app(argv: list[str]) -> int:
             box.append(btns)
             return box
 
-        # -- Model inline controls --
+        # -- Fast readiness probe (controls the optional honest banner only) --
 
-        def _current_provider_ready(self) -> bool:
-            prov = self.fogg.provider_of(self.cfg)
-            if self._model_test_failed:
-                return False
-            if prov == "claude":
-                if "claude_logged_in" in self._readiness_info:
-                    return bool(self._readiness_info.get("claude_installed") and self._readiness_info.get("claude_logged_in"))
-                if "claude_installed" in self._readiness_info:
-                    return bool(self._readiness_info["claude_installed"])
-                return bool(shutil.which(self.fogg.claude_command(self.cfg)[0]))
-            ks = self.fogg.provider_key_status(self.cfg, prov)
-            return bool(ks["configured"] or not ks["needs_key"])
-
-        def _sync_model_ui(self, override_prov: str = "") -> None:
-            self._model_syncing = True
-            try:
-                prov = override_prov or self.fogg.provider_of(self.cfg)
-                spec = self.fogg.provider_spec(prov)
-                ps = self.fogg.provider_settings(self.cfg, prov)
-                ks = self.fogg.provider_key_status(self.cfg, prov)
-
-                p_idx = next((i for i, (_, pid) in enumerate(self._prov_opts) if pid == prov), 0)
-                if self._prov_row.get_selected() != p_idx:
-                    self._prov_row.set_selected(p_idx)
-
-                presets = list(spec["presets"]) + [("Custom…", "__custom__")]
-                self._preset_opts = presets
-                self._preset_row.set_model(Gtk.StringList.new([lbl for lbl, _ in presets]))
-                cur_m = ps["model"]
-                m_idx = next((i for i, (_, mid) in enumerate(presets) if mid == cur_m), len(presets) - 1)
-                self._preset_row.set_selected(m_idx)
-                is_custom = presets[m_idx][1] == "__custom__"
-                self._custom_model_row.set_visible(is_custom)
-                if not self._custom_model_row.has_focus():
-                    self._custom_model_row.set_text(cur_m)
-
-                show_ep = prov in ("local", "openai")
-                self._endpoint_row.set_visible(show_ep)
-                if show_ep and not self._endpoint_row.has_focus():
-                    self._endpoint_row.set_text(ps["endpoint"])
-
-                self._api_key_row.set_visible(prov != "claude")
-                if prov != "claude":
-                    self._api_key_row.set_title(f"{spec['short_label']} API Key")
-                    self._api_key_badge.set_text(
-                        f"Saved · {ks['masked']}" if ks["configured"] else ("Not set" if ks["needs_key"] else "Optional")
-                    )
-
-                claude_installed = bool(
-                    self._readiness_info["claude_installed"]
-                    if "claude_installed" in self._readiness_info
-                    else shutil.which(self.fogg.claude_command(self.cfg)[0])
-                )
-                claude_auth_known = "claude_logged_in" in self._readiness_info
-                claude_logged_in = bool(self._readiness_info.get("claude_logged_in", True))
-
-                if prov == "claude":
-                    ready = claude_installed and claude_logged_in and not self._model_test_failed
-                else:
-                    ready = (bool(ks["configured"] or not ks["needs_key"]) and not self._model_test_failed) if not override_prov else bool(ks["configured"] or not ks["needs_key"])
-
-                show_login = (prov == "claude" and claude_installed and claude_auth_known and not claude_logged_in)
-                self._claude_login_btn.set_visible(show_login)
-                self._claude_login_btn.set_sensitive(not self._claude_signing_in)
-                self._claude_login_btn.set_label("Signing in…" if self._claude_signing_in else "Sign in")
-
-                if prov == "claude" and not claude_auth_known and claude_installed:
-                    self._set_glyph(self._model_glyph, "pending")
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · Checking sign-in…"))
-                elif ready:
-                    self._set_glyph(self._model_glyph, "ok")
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · {cur_m}"))
-                elif prov == "claude" and not claude_installed:
-                    self._set_glyph(self._model_glyph, "warn")
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · CLI not found"))
-                elif prov == "claude" and not claude_logged_in:
-                    self._set_glyph(self._model_glyph, "warn")
-                    sub_txt = "Signing in…" if self._claude_signing_in else "Not signed in · sign in or choose another provider"
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · {sub_txt}"))
-                elif prov == "claude":
-                    self._set_glyph(self._model_glyph, "warn")
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · Connection failed"))
-                else:
-                    self._set_glyph(self._model_glyph, "warn")
-                    self._model_exp.set_subtitle(html.escape(f"{spec['label']} · Needs API key"))
-            finally:
-                self._model_syncing = False
-
-        def _selected_provider(self) -> str:
-            idx = self._prov_row.get_selected()
-            return self._prov_opts[idx][1] if 0 <= idx < len(self._prov_opts) else self.fogg.provider_of(self.cfg)
-
-        def _on_prov_changed(self, _row, _p) -> None:
-            if self._model_syncing:
-                return
-            prov = self._selected_provider()
-            self._model_test_failed = False
-            self._sync_model_ui(override_prov=prov)
-            self._save_model_fields()
-
-        def _on_preset_changed(self, _row, _p) -> None:
-            if self._model_syncing:
-                return
-            idx = self._preset_row.get_selected()
-            if 0 <= idx < len(self._preset_opts):
-                mid = self._preset_opts[idx][1]
-                is_custom = mid == "__custom__"
-                self._custom_model_row.set_visible(is_custom)
-                if is_custom:
-                    self._custom_model_row.grab_focus()
-                else:
-                    self._custom_model_row.set_text(mid)
-                    self._save_model_fields()
-
-        def _save_model_fields(self) -> None:
-            prov = self._selected_provider()
-            idx = self._preset_row.get_selected()
-            preset_mid = self._preset_opts[idx][1] if 0 <= idx < len(self._preset_opts) else "__custom__"
-            model_id = self._custom_model_row.get_text().strip() if preset_mid == "__custom__" else preset_mid
-            form: dict[str, Any] = {"provider": prov}
-            if model_id:
-                form["model_id"] = model_id
-            if prov in ("local", "openai") and self._endpoint_row.get_text().strip():
-                form["model_endpoint"] = self._endpoint_row.get_text().strip()
-            updates = collect_onboarding_updates(form)
-            try:
-                self.fogg.update_config(updates)
-                self.cfg = self.fogg.load_config()
-                self._sync_model_ui()
-                self._sync_voice_setup_rows()
-                self._show_saved("Saved ✓")
-            except Exception as e:
-                self._show_saved(f"Error: {e}")
-
-        def _save_api_key(self) -> None:
-            prov = self._selected_provider()
-            key = self._api_key_row.get_text().strip()
-            if not key or prov == "claude":
-                return
-            try:
-                self.fogg.set_provider_api_key(prov, key)
-                self._api_key_row.set_text("")
-                self._model_test_failed = False
-                self._sync_model_ui()
-                self._show_saved("API key saved ✓")
-            except Exception as e:
-                self._show_saved(f"Error: {e}")
-
-        def _test_model(self) -> None:
-            self._save_model_fields()
-            if self._api_key_row.get_visible() and self._api_key_row.get_text().strip():
-                self._save_api_key()
-            self._test_model_row.set_subtitle("Testing…")
-
+        def _refresh_status_async(self) -> None:
             def _worker() -> None:
-                try:
-                    r = subprocess.run([FOGG_BIN, "model", "test"], capture_output=True, text=True, timeout=25)
-                    lines = (r.stdout or r.stderr or "").strip().splitlines()
-                    msg = (lines[0] if lines else ("OK" if r.returncode == 0 else "Model test failed"))[:140]
-                    GLib.idle_add(self._on_model_test_done, r.returncode == 0, msg)
-                except Exception as e:
-                    GLib.idle_add(self._on_model_test_done, False, str(e)[:140])
+                snap = self.fogg.status_snapshot(self.cfg)
+                prov, _ = self.fogg.detect_ready_provider(self.cfg)
+                detected_talk = detect_hyprland_talk_key()
+                detected_dict = detect_hyprland_dictate_key()
+                GLib.idle_add(self._apply_status, snap, bool(prov), detected_talk, detected_dict)
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        def _on_model_test_done(self, ok: bool, line: str) -> bool:
-            self._model_test_failed = not ok
-            self._test_model_row.set_subtitle(html.escape(line))
-            self._sync_model_ui()
-            if ok:
-                self._show_saved("Model OK ✓")
-            return False
-
-        # -- Readiness & actions --
-
-        def _refresh_readiness_async(self) -> None:
-            def _worker() -> None:
-                info = self.fogg.system_readiness(self.cfg)
-                detected_key = detect_hyprland_talk_key()
-                bind_ok = (detected_key is not None) or check_hyprland_binding()
-                rows = summarize_readiness(info, overlay_unit=self.fogg.UNIT)
-                GLib.idle_add(self._populate_readiness, rows, info, bind_ok, detected_key)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-        def _populate_readiness(
+        def _apply_status(
             self,
-            rows: list[dict[str, Any]],
-            info: dict[str, Any],
-            bind_ok: bool,
-            detected_key: tuple[str, ...] | None,
+            snap: dict[str, Any],
+            model_ready: bool,
+            detected_talk: tuple[str, ...] | None,
+            detected_dict: tuple[str, ...] | None,
         ) -> bool:
-            self._readiness_info = info or {}
-            self._readiness_summary = list(rows)
+            if detected_talk:
+                self.tracker.set_talk_key(detected_talk)
+                self.tracker.binding_ok = True
+            if detected_dict:
+                self.tracker.set_dictate_key(detected_dict)
+                self.tracker.dictate_binding_ok = True
+            self.tracker.wake_active = bool(snap.get("wake_active"))
+            self._sync_keys_strip()
+            self._sync_tutorial_rows()
 
-            self.tracker.binding_ok = bool(bind_ok)
-            if detected_key:
-                self.tracker.set_talk_key(detected_key)
-            self._rebuild_keycaps()
-            self._set_glyph(self._key_glyph, "ok" if bind_ok else "warn")
-            if bind_ok:
-                sub = "Verified · hold to talk, tap to latch" if self.tracker.talk_key_verified else "Hold to talk, tap to latch"
+            setup_needed = bool(snap.get("setup_needed"))
+            missing = list(snap.get("setup_missing") or [])
+            if setup_needed:
+                self._banner_action_kind = "init"
+                self._banner_row.set_title("Finish 1-step setup")
+                self._banner_row.set_subtitle(
+                    html.escape(f"Missing: {', '.join(missing)}" if missing else "Speech recognition or talk key not configured yet")
+                )
+                self._banner_btn.set_label("Run fogg init")
+                self._banner_group.set_visible(True)
+            elif not model_ready:
+                self._banner_action_kind = "model"
+                self._banner_row.set_title("Connect an AI model")
+                self._banner_row.set_subtitle(
+                    html.escape(f"{self.tracker.dictate_key_label} dictation works now — connect Claude, an API key, or Ollama for {self.tracker.talk_key_label}")
+                )
+                self._banner_btn.set_label("Connect…")
+                self._banner_group.set_visible(True)
             else:
-                sub = f"Not bound in {self._bind_target_label}"
-            self._key_exp.set_subtitle(sub)
-            self._bind_btn.set_visible(not bind_ok)
+                self._banner_group.set_visible(False)
 
-            for old in self._svc_subrows:
-                self._svc_exp.remove(old)
-            self._svc_subrows.clear()
-            self._svc_row_widgets.clear()
-
-            req_failing = [r for r in rows if r["required"] and not r["ok"] and r["argv"]]
-            self.tracker.services_down = len(req_failing)
-            any_busy = bool(self._active_status)
-            self._fix_btn.set_visible(bool(req_failing))
-            if req_failing:
-                needs_install = any(r["action_label"] in ("Install", "Download") for r in req_failing)
-                self._fix_btn.set_label("Working…" if any_busy else ("Install & Start" if needs_install else "Start"))
-                self._fix_btn.set_sensitive(not any_busy)
-
-            ordered = sorted(rows, key=lambda r: (0 if (r["required"] and not r["ok"]) else (1 if not r["ok"] else 2)))
-            for row in ordered:
-                rid = row["id"]
-                title = row["title"]
-                ok = bool(row["ok"])
-                req = bool(row["required"])
-                argv = list(row["argv"])
-                action_lbl = str(row["action_label"] or "")
-                if ok:
-                    self._row_errors.pop(rid, None)
-
-                active_line = self._active_status.get(rid)
-                err_line = self._row_errors.get(rid) if not ok else ""
-                if active_line:
-                    detail = active_line
-                elif err_line:
-                    detail = f"Failed: {err_line}"
-                else:
-                    detail = row["detail"]
-
-                subrow = Adw.ActionRow(title=html.escape(title), subtitle=html.escape(detail))
-                if ok:
-                    badge_txt, badge_cls = "OK", "fogg-ok"
-                elif active_line:
-                    badge_txt, badge_cls = "Working", "fogg-warn"
-                elif err_line:
-                    badge_txt, badge_cls = "Error", "fogg-err"
-                elif not req:
-                    badge_txt, badge_cls = "Optional", "fogg-opt"
-                elif action_lbl in ("Install", "Download"):
-                    badge_txt, badge_cls = "Missing", "fogg-warn"
-                else:
-                    badge_txt, badge_cls = "Off", "fogg-warn"
-
-                badge = Gtk.Label(label=badge_txt, valign=Gtk.Align.CENTER)
-                badge.add_css_class(badge_cls)
-                subrow.add_suffix(badge)
-
-                btn: Gtk.Button | None = None
-                if not ok and argv:
-                    lbl = "Working…" if active_line else ("Retry" if err_line else (action_lbl or "Start"))
-                    btn = Gtk.Button(label=lbl, valign=Gtk.Align.CENTER)
-                    btn.set_sensitive(not active_line)
-                    if req and not active_line:
-                        btn.add_css_class("suggested-action")
-                    btn.connect("clicked", lambda _b, a=argv, t=title, i=rid: self._run_action_cmds([(a, t, i)]))
-                    subrow.add_suffix(btn)
-
-                self._svc_exp.add_row(subrow)
-                self._svc_subrows.append(subrow)
-                self._svc_row_widgets[rid] = (subrow, btn)
-
-            voice_row = next((r for r in rows if r["id"] == "voice"), None)
-            if not req_failing and info.get("wtype", True):
-                self._set_glyph(self._svc_glyph, "ok")
-                if voice_row and not voice_row["ok"]:
-                    self._svc_exp.set_subtitle("Ready · local voice optional")
-                else:
-                    self._svc_exp.set_subtitle("All running")
-                if (not self._initial_sync_done or self._collapse_svc_when_ok) and not any_busy:
-                    self._svc_exp.set_expanded(False)
-                    self._collapse_svc_when_ok = False
-            elif req_failing:
-                self._set_glyph(self._svc_glyph, "warn")
-                if len(req_failing) == 1 and req_failing[0]["id"] == "stt":
-                    self._svc_exp.set_subtitle(
-                        "Speech recognition needs install"
-                        if req_failing[0]["action_label"] in ("Install", "Download")
-                        else "Speech recognition stopped"
-                    )
-                else:
-                    n = len(req_failing)
-                    needs_inst = any(r["action_label"] in ("Install", "Download") for r in req_failing)
-                    self._svc_exp.set_subtitle(
-                        f"{n} {'service needs' if n == 1 else 'services need'} setup"
-                        if needs_inst
-                        else f"{n} {'service' if n == 1 else 'services'} stopped"
-                    )
-                if not self._initial_sync_done:
-                    self._svc_exp.set_expanded(True)
-            else:
-                self._set_glyph(self._svc_glyph, "warn")
-                self._svc_exp.set_subtitle("Missing wtype")
-
-            self.tracker.wake_active = bool(info.get("wake_active"))
-            self._sync_model_ui()
-            if not self._initial_sync_done:
-                self._initial_sync_done = True
-                if not self._current_provider_ready():
-                    self._model_exp.set_expanded(True)
-
-            self._sync_voice_setup_rows()
+            self._sync_voice_install_progress(snap)
             self._write_ipc_state()
             return False
 
-        def _update_row_progress(self, row_id: str, text: str) -> bool:
-            self._active_status[row_id] = text
-            pair = self._svc_row_widgets.get(row_id)
-            if pair is not None:
-                subrow, btn = pair
-                subrow.set_subtitle(html.escape(text))
-                if btn is not None:
-                    btn.set_sensitive(False)
-                    btn.set_label("Working…")
-            self._set_trace(text, "live")
-            return False
-
-        def _run_fix_all(self) -> None:
-            tasks = [
-                (list(r["argv"]), str(r["title"]), str(r["id"]))
-                for r in self._readiness_summary
-                if r["required"] and not r["ok"] and r["argv"]
-            ]
-            if not tasks:
+        def _sync_voice_install_progress(self, snap: dict[str, Any] | None = None) -> None:
+            if isinstance(snap, dict) and "voice_installing" in snap:
+                active = bool(snap.get("voice_installing"))
+                pct = int(snap.get("voice_install_percent") or 0)
+                label = str(snap.get("voice_install_label") or "")
+                detail = str(snap.get("voice_install_detail") or "")
+            else:
+                vp = self.fogg.read_voice_install_progress()
+                active = bool(vp.get("active"))
+                pct = int(vp.get("percent") or 0)
+                label = str(vp.get("label") or "")
+                detail = str(vp.get("detail") or "")
+            self._voice_bg_group.set_visible(active)
+            if not active:
                 return
-            self._collapse_svc_when_ok = True
-            self._run_action_cmds(tasks)
+            pct = max(2, min(99, pct))
+            self._voice_bg_title.set_label(label or "Installing local Kokoro voice…")
+            self._voice_bg_pct.set_label(f"{pct}%")
+            self._voice_bg_bar.set_fraction(pct / 100.0)
+            self._voice_bg_sub.set_label(
+                detail or "Live captions already work — spoken replies turn on automatically."
+            )
 
-        def _run_action_cmds(self, tasks: list[tuple[list[str], str, str]]) -> None:
-            pending = [(argv, label, rid) for argv, label, rid in tasks if rid not in self._active_status]
-            if not pending:
-                return
-            for _argv, label, rid in pending:
-                self._row_errors.pop(rid, None)
-                self._update_row_progress(rid, f"Starting {label}…")
-            self._fix_btn.set_sensitive(False)
-
-            def _worker() -> None:
-                failures: list[tuple[str, str, str]] = []
-                for argv, label, rid in pending:
-                    last_line = ""
-                    rc = 1
-                    try:
-                        proc = subprocess.Popen(
-                            argv,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                            text=True,
-                            bufsize=1,
-                        )
-                        assert proc.stdout is not None
-                        for raw in proc.stdout:
-                            line = raw.strip()
-                            if not line:
-                                continue
-                            last_line = line[:160]
-                            GLib.idle_add(self._update_row_progress, rid, last_line)
-                        rc = proc.wait()
-                    except Exception as e:
-                        last_line = str(e)[:160]
-                        rc = 1
-                    finally:
-                        def _clear(r_id: str = rid, ok_flag: bool = (rc == 0), err_txt: str = last_line) -> bool:
-                            self._active_status.pop(r_id, None)
-                            if ok_flag:
-                                self._row_errors.pop(r_id, None)
-                            else:
-                                self._row_errors[r_id] = err_txt or f"Exited with code {rc}"
-                            return False
-                        GLib.idle_add(_clear)
-                    if rc != 0:
-                        failures.append((rid, label, last_line or f"Exited with code {rc}"))
-
-                def _finish() -> bool:
-                    if failures:
-                        _rid, label, err = failures[-1]
-                        self._collapse_svc_when_ok = False
-                        self._show_saved("Setup failed")
-                        self._set_trace(f"! {label}: {err}", "err")
-                    elif len(pending) == 1:
-                        self._show_saved(f"{pending[0][1]} ready ✓")
-                        self._set_trace(f"✓ {pending[0][1]} ready", "ok")
-                    else:
-                        self._show_saved("Services ready ✓")
-                        self._set_trace("✓ Required services ready", "ok")
-                    self._refresh_readiness_async()
-                    return False
-
-                GLib.idle_add(_finish)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-        def _run_claude_login(self) -> None:
-            if self._claude_signing_in:
-                return
-            self._claude_signing_in = True
-            self._sync_model_ui()
-            self._set_trace("Opening terminal for Claude sign-in…", "live")
-
-            def _worker() -> None:
-                err = ""
-                ok = False
-                try:
-                    r = subprocess.run(
-                        [FOGG_BIN, "model", "login"],
-                        capture_output=True,
-                        text=True,
-                    )
-                    ok = (r.returncode == 0)
-                    if not ok:
-                        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
-                        err = (lines[-1][:140] if lines else f"Exited with code {r.returncode}")
-                except Exception as e:
-                    err = str(e)[:140]
-
-                def _done() -> bool:
-                    self._claude_signing_in = False
-                    if ok:
-                        self._model_test_failed = False
-                        self._show_saved("Claude signed in ✓")
-                        self._set_trace("✓ Signed in to Claude", "ok")
-                    else:
-                        self._show_saved("Sign-in failed")
-                        self._set_trace(f"! Claude sign-in: {err}", "err")
-                    self._refresh_readiness_async()
-                    return False
-
-                GLib.idle_add(_done)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-        def _run_install_key(self) -> None:
-            def _worker() -> None:
-                try:
-                    self.fogg.ensure_plugin_integration()
-                except Exception:
-                    pass
-                try:
-                    res = install_hyprland_binding()
-                    if res.get("reload_error"):
-                        GLib.idle_add(self._show_saved, "Reload failed")
-                        GLib.idle_add(self._set_trace, f"! Talk key saved, but hyprctl reload failed: {res['reload_error']}", "err")
-                    else:
-                        msg = "Talk key already bound" if res.get("already_present") else "Talk key bound ✓"
-                        GLib.idle_add(self._show_saved, msg)
-                        GLib.idle_add(self._set_trace, f"✓ {msg}", "ok")
-                except Exception as e:
-                    GLib.idle_add(self._show_saved, "Bind failed")
-                    GLib.idle_add(self._set_trace, f"! Could not bind talk key: {e}", "err")
-                GLib.idle_add(self._refresh_readiness_async)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-        def _copy_text(self, text: str) -> None:
-            display = Gdk.Display.get_default()
-            if display is not None:
-                display.get_clipboard().set(text)
-                self._show_saved("Copied ✓")
+        def _on_banner_action(self, _btn) -> None:
+            if self._banner_action_kind == "init":
+                _launch_init_terminal(FOGG_BIN)
+                self._set_trace("Opened Fogg setup terminal…", "live")
+            else:
+                run_bg([FOGG_BIN, "settings", "--page", "model"])
 
         # -- Trace & badges --
-
-        def _show_saved(self, text: str = "Saved ✓") -> None:
-            if self._saved_fade_id:
-                GLib.source_remove(self._saved_fade_id)
-                self._saved_fade_id = 0
-            self._saved_lbl.set_label(text)
-            self._saved_lbl.set_opacity(1.0)
-            self._saved_fade_id = GLib.timeout_add(2000, self._fade_saved)
-
-        def _fade_saved(self) -> bool:
-            self._saved_fade_id = 0
-            self._saved_lbl.set_opacity(0.0)
-            return False
 
         def _set_trace(self, text: str, kind: str = "idle") -> None:
             self._trace_lbl.set_label(text)
@@ -1216,10 +1061,11 @@ def run_app(argv: list[str]) -> int:
                 self._trace_lbl.add_css_class(kind)
 
         def _set_idle_trace(self) -> None:
-            key = self.tracker.talk_key_label
-            self._set_trace(f'Tap {key} to latch · Double-tap to mute · Say "close setup" when done')
+            self._set_trace(
+                f'Click the Fogg icon in your bar anytime · Say "close tutorial" when done'
+            )
 
-        # -- 140 ms runtime poll (observes real Fogg usage live!) --
+        # -- 140 ms runtime poll --
 
         def _on_runtime_poll(self) -> bool:
             now = time.monotonic()
@@ -1228,6 +1074,7 @@ def run_app(argv: list[str]) -> int:
             self._poll_commands()
 
             rec = bool(f.read("recording"))
+            rec_kind = f.read("rec_kind") or ""
             awake = bool(f.read("awake"))
             followup = os.path.exists(f.path("followup"))
             stage = f.read("stage") or ""
@@ -1236,13 +1083,19 @@ def run_app(argv: list[str]) -> int:
             if followup:
                 self._last_followup_seen = now
 
-            for kc in self._keycaps:
-                if rec:
-                    kc.add_css_class("held")
-                else:
-                    kc.remove_css_class("held")
+            if rec and rec_kind == "dictate":
+                self._dict_keycap.add_css_class("held")
+                self._talk_keycap.remove_css_class("held")
+            elif rec:
+                self._talk_keycap.add_css_class("held")
+                self._dict_keycap.remove_css_class("held")
+            else:
+                self._talk_keycap.remove_css_class("held")
+                self._dict_keycap.remove_css_class("held")
 
-            if (rec or awake) and stage_heard:
+            if rec and rec_kind == "dictate":
+                self._set_trace("Dictating…", "live")
+            elif (rec or awake) and stage_heard:
                 self._set_trace(f'Listening… "{stage_heard}"', "live")
             elif rec or awake:
                 self._set_trace("Listening…", "live")
@@ -1261,24 +1114,19 @@ def run_app(argv: list[str]) -> int:
                     heard_part = f'Heard "{trace.heard}" → ' if trace.heard else ""
                     prefix = "✓ " if trace.status == "ok" else ("! " if trace.status == "err" else "")
                     self._set_trace(f"{prefix}{heard_part}{trace.action}", trace.status)
-                if res.get("model_error"):
-                    self._model_test_failed = True
-                    self._sync_model_ui()
-                    self._model_exp.set_expanded(True)
-                else:
-                    self.cfg = self.fogg.load_config()
-                    self._sync_model_ui()
-                    self._sync_voice_setup_rows()
-                    if self.tracker.talk_key_verified and self.tracker.binding_ok:
-                        self._key_exp.set_subtitle("Verified · hold to talk, tap to latch")
-                    if res.get("wake_changed") or res.get("refresh_readiness"):
-                        self._refresh_readiness_async()
+                self._sync_tutorial_rows()
+                if res.get("refresh_readiness"):
+                    self._refresh_status_async()
                 self._write_ipc_state()
 
             if self._prev_stage and not stage and not entries and not rec and not awake:
-                if (self._trace_lbl.get_label() or "").startswith(("Listening", "Thinking")):
+                if (self._trace_lbl.get_label() or "").startswith(("Listening", "Thinking", "Dictating")):
                     self._set_idle_trace()
             self._prev_stage = stage
+
+            if (now - self._last_voice_prog_at) >= 0.45:
+                self._last_voice_prog_at = now
+                self._sync_voice_install_progress()
 
             if (now - self._last_heartbeat_at) >= 2.0:
                 self._last_heartbeat_at = now
@@ -1291,12 +1139,10 @@ def run_app(argv: list[str]) -> int:
                 cmd = str(item.get("command") or "").strip().lower()
                 if cmd == "open":
                     self.present()
-                elif cmd == "fix":
-                    self._run_fix_all()
+                elif cmd in ("fix", "install_key"):
+                    _launch_init_terminal(FOGG_BIN)
                 elif cmd == "recheck":
-                    self._refresh_readiness_async()
-                elif cmd == "install_key":
-                    self._run_install_key()
+                    self._refresh_status_async()
                 elif cmd in ("close", "finish"):
                     self._finish_and_close()
             return False
@@ -1309,11 +1155,7 @@ def run_app(argv: list[str]) -> int:
 
         def _finish_and_close(self) -> None:
             try:
-                if self._api_key_row.get_visible() and self._api_key_row.get_text().strip():
-                    self._save_api_key()
-                if self._custom_model_row.get_visible() or self._endpoint_row.get_visible():
-                    self._save_model_fields()
-                self.fogg.mark_onboarding_completed({"mode": "gui", "setup": self.tracker.summary()})
+                self.fogg.mark_onboarding_completed({"mode": "tutorial", "tutorial": self.tracker.summary()})
             except Exception:
                 pass
             self.close()
@@ -1331,18 +1173,21 @@ def run_app(argv: list[str]) -> int:
             self.ipc.clear_state()
             return False
 
-    class FoggSetupApp(Adw.Application):
+    class FoggTutorialApp(Adw.Application):
         def __init__(self) -> None:
-            super().__init__(application_id="dev.fogg.Setup")
-            self._win: FoggSetupWindow | None = None
+            super().__init__(
+                application_id="dev.fogg.Setup",
+                flags=Gio.ApplicationFlags.NON_UNIQUE,
+            )
+            self._win: FoggTutorialWindow | None = None
 
         def do_activate(self) -> None:
             if self._win is None:
-                self._win = FoggSetupWindow(self)
+                self._win = FoggTutorialWindow(self)
                 self._win.connect("destroy", lambda _w: setattr(self, "_win", None))
             self._win.present()
 
-    return FoggSetupApp().run([argv[0]])
+    return FoggTutorialApp().run([argv[0]])
 
 
 def main() -> int:

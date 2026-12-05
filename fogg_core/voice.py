@@ -10,7 +10,7 @@ VOICE_UNIT = f"{_UNIT_PREFIX}voice.service"
 DEFAULT_VOICE_BACKEND = "kokoro"
 DEFAULT_VOICE_MODEL = "hexgrad/Kokoro-82M"
 DEFAULT_VOICE_SPEAKER = "af_bella"
-DEFAULT_VOICE_SPEED = 1.25
+DEFAULT_VOICE_SPEED = 1.1
 DEFAULT_VOICE_TRIM_SILENCE = True
 DEFAULT_VOICE_MAX_PAUSE_MS = 35.0
 
@@ -254,7 +254,7 @@ class VoiceStream:
     low-latency PipeWire player with orb motion, word highlighting, and barge-in."""
 
     def __init__(self, cfg, heard=None, dry=False, hold_audio=False, kind="answer", bug_id=None,
-                 show_overlay=True, on_level=None, on_progress=None):
+                 show_overlay=True, on_level=None, on_progress=None, extra_overlay=None, end_hold_ms=1500):
         import queue
         import threading
         self.cfg, self.heard, self.dry, self.hold_audio = cfg, heard, dry, bool(hold_audio)
@@ -263,6 +263,8 @@ class VoiceStream:
         self.show_overlay = bool(show_overlay)
         self.on_level = on_level
         self.on_progress = on_progress
+        self.extra_overlay = dict(extra_overlay) if isinstance(extra_overlay, dict) else {}
+        self.end_hold_ms = max(200, int(end_hold_ms or 1500))
         self._t0, self._began = time.monotonic(), now_ms()
         self._lock, self._conn_lock = threading.Lock(), threading.Lock()
         self._fetch_q, self._play_q = queue.Queue(), queue.Queue()
@@ -434,7 +436,11 @@ class VoiceStream:
         started_ui = barged = held_audio = False
         last_disp = ""
         cps = 15.0 * max(1.0, voice_settings(self.cfg)["speed"])
-        theirs = lambda: read_ms("down_at") >= self._began or voxtype_state() not in ("", "idle")
+        theirs = lambda: (
+            read_ms("down_at") >= self._began
+            or read_ms("dictate_down_at") >= self._began
+            or voxtype_state() not in ("", "idle")
+        )
 
         def kill_player():
             nonlocal proc, proc_fmt
@@ -483,7 +489,9 @@ class VoiceStream:
                     started_ui = True
                     self._facts["voice_ms"] = int((time.monotonic() - self._t0) * 1000)
                     last_disp = disp = self._display()
-                    msg = {"state": "speaking", "text": disp, "kind": "answer", "style": style_of(self.cfg), "said": 0, "hold": 30000}
+                    msg = {"state": "speaking", "text": disp, "kind": "answer", "style": style_of(self.cfg), "said": 0, "hold": max(30000, self.end_hold_ms)}
+                    if self.extra_overlay:
+                        msg.update(self.extra_overlay)
                     if self.heard:
                         msg["heard"] = self.heard
                     if self.bug_id:
@@ -707,7 +715,11 @@ class VoiceStream:
                             self.on_progress(self._said, disp)
                         except Exception:
                             pass
-                    end_msg = {"state": "speaking", "text": disp, "kind": "answer", "style": style_of(self.cfg), "said": self._said, "hold": 1500}
+                    end_msg = {"state": "speaking", "text": disp, "kind": "answer", "style": style_of(self.cfg), "said": self._said, "hold": self.end_hold_ms}
+                    if self.extra_overlay:
+                        for k, v in self.extra_overlay.items():
+                            if k != "progress":
+                                end_msg[k] = v
                     if self.heard:
                         end_msg["heard"] = self.heard
                     if self.bug_id:
@@ -770,13 +782,285 @@ def _has_nvidia_gpu():
         return False
 
 
+import contextvars as _voice_contextvars
+
+_VOICE_STEP_META = _voice_contextvars.ContextVar("_VOICE_STEP_META", default=None)
+
+
+def _voice_install_progress_path():
+    return os.path.join(RUN, "voice_install_progress.json")
+
+
+def _write_voice_install_progress(active, percent, stage="", label="", detail="", error=""):
+    """Persist structured Kokoro voice install progress atomically for UI & overlay readers."""
+    try:
+        pct = max(0, min(100, int(round(float(percent)))))
+    except (TypeError, ValueError):
+        pct = 0
+    now = int(time.time())
+    prev = _read_json(_voice_install_progress_path(), default={})
+    started = int(prev.get("started_at") or now) if (isinstance(prev, dict) and prev.get("active")) else now
+    payload = {
+        "active": bool(active),
+        "percent": pct,
+        "stage": str(stage or "").strip(),
+        "label": str(label or "").strip(),
+        "detail": str(detail or "").strip(),
+        "error": str(error or "").strip(),
+        "pid": os.getpid(),
+        "started_at": started,
+        "updated_at": now,
+    }
+    try:
+        _write_json_atomic(_voice_install_progress_path(), payload)
+    except OSError:
+        pass
+    return payload
+
+
+def read_voice_install_progress():
+    """Return normalized live Kokoro install progress dict (safe even when no install ran)."""
+    installing = bool(is_voice_installing())
+    raw = _read_json(_voice_install_progress_path(), default={})
+    data = raw if isinstance(raw, dict) else {}
+    if installing and data.get("active") is False and str(data.get("stage") or "").strip() in ("ready", "error"):
+        dpid = int(data.get("pid") or 0)
+        updated_at = int(data.get("updated_at") or 0)
+        if dpid > 0 and os.path.exists(f"/proc/{dpid}") and abs(int(time.time()) - updated_at) <= 30:
+            installing = False
+    if installing:
+        pct = int(data.get("percent") or 4)
+        pct = max(2, min(99, pct))
+        stage = str(data.get("stage") or "installing").strip() or "installing"
+        label = str(data.get("label") or "Installing local Kokoro voice…").strip() or "Installing local Kokoro voice…"
+        detail = str(data.get("detail") or "").strip()
+        return {
+            "active": True,
+            "percent": pct,
+            "stage": stage,
+            "label": label,
+            "detail": detail,
+            "error": "",
+        }
+    if data.get("active"):
+        # Stale active marker from an exited process.
+        _write_voice_install_progress(False, 0, stage="", label="", detail="", error=str(data.get("error") or ""))
+        return {"active": False, "percent": 0, "stage": "", "label": "", "detail": "", "error": str(data.get("error") or "")}
+    stage = str(data.get("stage") or "").strip()
+    pct = max(0, min(100, int(data.get("percent") or 0))) if stage == "ready" else 0
+    return {
+        "active": False,
+        "percent": pct,
+        "stage": stage,
+        "label": str(data.get("label") or "").strip(),
+        "detail": str(data.get("detail") or "").strip(),
+        "error": str(data.get("error") or "").strip(),
+    }
+
+
+_ANSI_ESCAPE_RE = None
+
+
+def _parse_install_progress_line(line):
+    """Extract (fraction 0..1 or None, compact detail) from uv/pip/venv output lines."""
+    import re
+    global _ANSI_ESCAPE_RE
+    if _ANSI_ESCAPE_RE is None:
+        _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+    clean = _ANSI_ESCAPE_RE.sub("", str(line or "")).replace("\r", " ")
+    clean = " ".join(clean.split()).strip()
+    if not clean:
+        return None, ""
+
+    unit_scale = {
+        "b": 1.0, "kb": 1e3, "kib": 1024.0,
+        "mb": 1e6, "mib": 1024.0 ** 2,
+        "gb": 1e9, "gib": 1024.0 ** 3,
+    }
+    m_bytes = re.search(
+        r"(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|GB|MB|KB|B)\s*/\s*(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|GB|MB|KB|B)",
+        clean,
+        re.IGNORECASE,
+    )
+    if m_bytes:
+        done_v, done_u, tot_v, tot_u = m_bytes.groups()
+        try:
+            done_b = float(done_v) * unit_scale[done_u.lower()]
+            tot_b = float(tot_v) * unit_scale[tot_u.lower()]
+            if tot_b > 0:
+                frac = max(0.0, min(1.0, done_b / tot_b))
+                m_pkg = re.match(r"^(?:Downloading\s+)?([A-Za-z0-9._-]+)", clean)
+                pkg = m_pkg.group(1) if (m_pkg and not m_pkg.group(1)[0].isdigit()) else ""
+                size_txt = f"{done_v} {done_u} / {tot_v} {tot_u}"
+                return frac, f"{pkg} ({size_txt})" if pkg else size_txt
+        except (ValueError, KeyError):
+            pass
+
+    m_pct = re.search(r"\b(\d{1,3})%", clean)
+    if m_pct:
+        pct_val = max(0, min(100, int(m_pct.group(1))))
+        m_pkg = re.search(r"(?:Downloading|Installing|Building|Unpacking)\s+([A-Za-z0-9._-]+)", clean, re.IGNORECASE)
+        detail = f"{m_pkg.group(0)}" if m_pkg else clean[:64]
+        return pct_val / 100.0, detail
+
+    m_cnt = re.search(r"\b(Downloading|Prepared|Installed|Downloading packages|Building)\s+(\d+)\s*/\s*(\d+)\b", clean, re.IGNORECASE)
+    if m_cnt:
+        verb, cur_n, tot_n = m_cnt.group(1), int(m_cnt.group(2)), int(m_cnt.group(3))
+        if tot_n > 0:
+            return max(0.0, min(1.0, cur_n / tot_n)), f"{verb} {cur_n}/{tot_n}"
+
+    low = clean.lower()
+    if low.startswith("resolved ") and "package" in low:
+        return 0.16, clean[:64]
+    if low.startswith("prepared ") and "package" in low:
+        return 0.82, clean[:64]
+    if low.startswith("installed ") and "package" in low:
+        return 0.96, clean[:64]
+    if low.startswith("downloading ") or low.startswith("collecting "):
+        return None, clean[:64]
+    if low.startswith("installing collected packages"):
+        return 0.86, "Installing packages…"
+    if low.startswith("using cpython") or low.startswith("creating virtual environment"):
+        return 0.45, clean[:64]
+    return None, ""
+
+
 def _run_install_step(argv, err_prefix):
+    import math
+    import select
     import subprocess
-    r = subprocess.run(argv, capture_output=True, text=True)
-    if r.returncode != 0:
-        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
-        detail = lines[-1][:180] if lines else f"exit {r.returncode}"
+    meta = _VOICE_STEP_META.get()
+    if not isinstance(meta, dict):
+        r = subprocess.run(argv, capture_output=True, text=True)
+        if r.returncode != 0:
+            lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+            detail = lines[-1][:180] if lines else f"exit {r.returncode}"
+            raise Problem(f"{err_prefix}: {detail}")
+        return
+
+    pct_start = float(meta.get("pct_start", 0))
+    pct_end = float(meta.get("pct_end", 100))
+    span = max(1.0, pct_end - pct_start)
+    stage = str(meta.get("stage") or "installing")
+    label = str(meta.get("label") or "Installing…")
+    expected_s = max(3.0, float(meta.get("expected_s", 25.0)))
+
+    best_pct = pct_start
+    last_detail = ""
+    last_write = 0.0
+    t0 = time.monotonic()
+
+    def _emit(pct_val, detail_txt="", force=False):
+        nonlocal best_pct, last_detail, last_write
+        pct_clamped = max(best_pct, min(pct_end, float(pct_val)))
+        det = detail_txt or last_detail
+        now_t = time.monotonic()
+        if force or int(pct_clamped) > int(best_pct) or det != last_detail or (now_t - last_write) >= 1.5:
+            best_pct = pct_clamped
+            last_detail = det
+            last_write = now_t
+            _write_voice_install_progress(True, pct_clamped, stage=stage, label=label, detail=det)
+
+    _emit(pct_start, "", force=True)
+
+    env = {**os.environ, "NO_COLOR": "1", "CLICOLOR": "0", "COLUMNS": "100", "UV_NO_PROGRESS": "0"}
+    master_fd = slave_fd = None
+    try:
+        import pty
+        master_fd, slave_fd = pty.openpty()
+    except Exception:
+        master_fd = slave_fd = None
+
+    tail_lines = []
+    buf = ""
+
+    def _consume_text(chunk_str):
+        nonlocal buf
+        buf += chunk_str.replace("\r", "\n")
+        parts = buf.split("\n")
+        buf = parts.pop()
+        for raw_ln in parts:
+            s = raw_ln.strip()
+            if not s:
+                continue
+            tail_lines.append(s)
+            if len(tail_lines) > 30:
+                del tail_lines[:-30]
+            frac, det = _parse_install_progress_line(s)
+            if frac is not None:
+                _emit(pct_start + span * frac, det)
+            elif det:
+                _emit(best_pct, det)
+
+    if master_fd is not None and slave_fd is not None:
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd, env=env,
+            )
+        finally:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        try:
+            while True:
+                ready, _, _ = select.select([master_fd], [], [], 0.35)
+                if ready:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        if proc.poll() is not None:
+                            break
+                    else:
+                        _consume_text(chunk.decode("utf-8", errors="replace"))
+                else:
+                    if proc.poll() is not None:
+                        break
+                    elapsed = time.monotonic() - t0
+                    creep = pct_start + span * 0.85 * (1.0 - math.exp(-elapsed / expected_s))
+                    _emit(creep, last_detail)
+            proc.wait()
+        finally:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+        if buf.strip():
+            _consume_text("\n")
+        rc = proc.returncode
+    else:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, env=env,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.35)
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if proc.poll() is not None:
+                        break
+                else:
+                    _consume_text(chunk.decode("utf-8", errors="replace"))
+            else:
+                if proc.poll() is not None:
+                    break
+                elapsed = time.monotonic() - t0
+                creep = pct_start + span * 0.85 * (1.0 - math.exp(-elapsed / expected_s))
+                _emit(creep, last_detail)
+        proc.wait()
+        if buf.strip():
+            _consume_text("\n")
+        rc = proc.returncode
+
+    if rc != 0:
+        detail = tail_lines[-1][:180] if tail_lines else f"exit {rc}"
         raise Problem(f"{err_prefix}: {detail}")
+    _emit(pct_end, last_detail, force=True)
 
 
 def install_voice(cfg, *, start=True):
@@ -788,46 +1072,88 @@ def install_voice(cfg, *, start=True):
     uv_bin = _find_uv_bin()
     has_cuda = _has_nvidia_gpu()
 
-    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
-    if not os.path.isfile(py_path):
-        if uv_bin:
-            print("Creating Python 3.12 voice runtime…", flush=True)
-            _run_install_step([uv_bin, "venv", "--python", "3.12", venv_dir], "Could not create voice venv")
+    def _run_stage(argv, err_prefix, *, stage, label, pct_start, pct_end, expected_s):
+        _write_voice_install_progress(True, pct_start, stage=stage, label=label)
+        tok = _VOICE_STEP_META.set({
+            "stage": stage,
+            "label": label,
+            "pct_start": pct_start,
+            "pct_end": pct_end,
+            "expected_s": expected_s,
+        })
+        try:
+            _run_install_step(argv, err_prefix)
+        finally:
+            _VOICE_STEP_META.reset(tok)
+
+    _write_voice_install_progress(True, 3, stage="starting", label="Preparing Kokoro voice runtime…")
+    try:
+        os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+        if not os.path.isfile(py_path):
+            if uv_bin:
+                print("Creating Python 3.12 voice runtime…", flush=True)
+                _run_stage(
+                    [uv_bin, "venv", "--python", "3.12", venv_dir],
+                    "Could not create voice venv",
+                    stage="venv", label="Creating Python 3.12 runtime…",
+                    pct_start=4, pct_end=12, expected_s=10.0,
+                )
+            else:
+                py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
+                print(f"Creating voice runtime with {os.path.basename(py_exe)}…", flush=True)
+                _run_stage(
+                    [py_exe, "-m", "venv", venv_dir],
+                    "Could not create voice venv",
+                    stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
+                    pct_start=4, pct_end=12, expected_s=10.0,
+                )
+
+        py_path = os.path.join(venv_dir, "bin", "python")
+        if not os.path.isfile(py_path):
+            raise Problem(f"Voice runtime python missing after venv creation: {py_path}")
+
+        def _pip_install(args, label, *, stage, pct_start, pct_end, expected_s):
+            print(f"Installing {label}…", flush=True)
+            if uv_bin:
+                cmd = [uv_bin, "pip", "install", "--python", py_path, *args]
+            else:
+                cmd = [py_path, "-m", "pip", "install", *args]
+            _run_stage(
+                cmd, f"Could not install {label}",
+                stage=stage, label=f"Installing {label}…",
+                pct_start=pct_start, pct_end=pct_end, expected_s=expected_s,
+            )
+
+        if has_cuda:
+            _pip_install(["torch"], "PyTorch (CUDA)", stage="torch", pct_start=12, pct_end=56, expected_s=45.0)
         else:
-            py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
-            print(f"Creating voice runtime with {os.path.basename(py_exe)}…", flush=True)
-            _run_install_step([py_exe, "-m", "venv", venv_dir], "Could not create voice venv")
+            _pip_install(
+                ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
+                "PyTorch (CPU)",
+                stage="torch", pct_start=12, pct_end=56, expected_s=22.0,
+            )
+        _pip_install(
+            [
+                "kokoro>=0.9.4",
+                "espeakng-loader",
+                "phonemizer-fork",
+                "numpy",
+                "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+            ],
+            "Kokoro-82M TTS",
+            stage="kokoro", pct_start=56, pct_end=84, expected_s=22.0,
+        )
 
-    py_path = os.path.join(venv_dir, "bin", "python")
-    if not os.path.isfile(py_path):
-        raise Problem(f"Voice runtime python missing after venv creation: {py_path}")
-
-    def _pip_install(args, label):
-        print(f"Installing {label}…", flush=True)
-        if uv_bin:
-            cmd = [uv_bin, "pip", "install", "--python", py_path, *args]
-        else:
-            cmd = [py_path, "-m", "pip", "install", *args]
-        _run_install_step(cmd, f"Could not install {label}")
-
-    if has_cuda:
-        _pip_install(["torch"], "PyTorch (CUDA)")
-    else:
-        _pip_install(["--index-url", "https://download.pytorch.org/whl/cpu", "torch"], "PyTorch (CPU)")
-    _pip_install(
-        [
-            "kokoro>=0.9.4",
-            "espeakng-loader",
-            "phonemizer-fork",
-            "numpy",
-            "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
-        ],
-        "Kokoro-82M TTS",
-    )
-
-    if start:
-        return cmd_voice(cfg, ["start"])
-    return 0
+        if start:
+            _write_voice_install_progress(True, 85, stage="start", label="Starting Kokoro voice server…")
+            rc = cmd_voice(cfg, ["start"])
+            _write_voice_install_progress(False, 100, stage="ready", label="Local Kokoro voice ready")
+            return rc
+        _write_voice_install_progress(False, 100, stage="ready", label="Local Kokoro voice installed")
+        return 0
+    except Exception as e:
+        _write_voice_install_progress(False, 0, stage="error", label="Kokoro voice install failed", error=str(e))
+        raise
 
 
 def _voice_server_argv(cfg):
@@ -905,14 +1231,27 @@ def cmd_voice(cfg, argv):
         print("Starting Kokoro voice server…", flush=True)
         started_t = time.monotonic()
         deadline = started_t + 120
+        track_prog = bool((_read_json(_voice_install_progress_path(), default={}) or {}).get("active"))
         while time.monotonic() < deadline:
             info = voice_health(cfg, timeout=1.0)
             if info and info.get("ready"):
+                if track_prog:
+                    _write_voice_install_progress(False, 100, stage="ready", label="Local Kokoro voice ready")
                 bk = info.get("backend") or vs["backend"]
                 print(f"Voice server ready: {bk} · {info.get('model')} (speaker: {info.get('speaker')}, {info.get('sample_rate')} Hz)")
                 return 0
             if info and info.get("status") == "error":
                 raise Problem(f"Voice server failed to start: {info.get('error')}")
+            if track_prog:
+                elapsed_s = time.monotonic() - started_t
+                if info and info.get("status") == "warming":
+                    _write_voice_install_progress(True, 96, stage="warming", label="Warming up Kokoro voice…")
+                elif info and info.get("status") == "loading":
+                    pct = min(95, 89 + int(elapsed_s / 3.0))
+                    _write_voice_install_progress(True, pct, stage="loading", label="Downloading & loading Kokoro model…")
+                else:
+                    pct = min(89, 85 + int(elapsed_s / 2.0))
+                    _write_voice_install_progress(True, pct, stage="start", label="Starting Kokoro voice server…")
             if info is None:
                 st = _svc_state(VOICE_UNIT)
                 if st == "failed" or (st == "inactive" and (time.monotonic() - started_t) > 2.0):

@@ -369,7 +369,9 @@ def detect_hyprland_hotkeys() -> dict[str, list[str]]:
         desc = str(b.get("description") or "").lower()
         arg = str(b.get("arg") or "").lower()
         chord = _format_hypr_chord(mod, key, int(b.get("keycode") or 0))
-        if ("fogg" in arg and ("down" in arg or "toggle" in arg)) or ("fogg" in desc and "released" not in desc):
+        if ("fogg" in arg and "dictate" not in arg and ("down" in arg or "toggle" in arg)) or (
+            "fogg" in desc and "released" not in desc and "dictat" not in desc
+        ):
             _add("talk", chord)
         elif key.lower() == "xf86audiomicmute" or ("mute microphone" in desc):
             _add("mute_mic", chord)
@@ -377,5 +379,5 @@ def detect_hyprland_hotkeys() -> dict[str, list[str]]:
             _add("mute_audio", chord)
         elif desc == "audio" and (mod & 64):
             _add("audio_panel", chord)
-    found["talk"].sort(key=len)
+    found["talk"].sort(key=lambda s: (s.count("+"), len(s), s))
     return found

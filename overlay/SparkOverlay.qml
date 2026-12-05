@@ -63,6 +63,7 @@ Item {
     // Executable path injected by Service.qml when hosted inside omarchy-shell.
     property string foggBin: "fogg"
     signal tasksChanged(int count)
+    signal taskProgressChanged(int count, string label, string progress, int elapsedSec, string mode)
     // Ensure runDir exists and clear a stale socket first, and never bind one that a
     // live overlay still answers on: Quickshell's SocketServer deletes whatever is at
     // its path, which would leave that overlay frozen on what it was showing.
@@ -73,7 +74,11 @@ Item {
 
     property string phase: "idle"   // idle | listening | speaking | thinking | done | error
     property string caption: ""
+    property string fullCaption: "" // full untruncated text to copy when caption is display-trimmed
+    property string status: ""      // live sub-status while thinking (e.g. Transcribing…, Understanding…)
     property string kind: ""        // heard | command | action | answer | error
+    property double thinkingStartedAt: 0
+    property int thinkingElapsedSec: 0
     property bool quietNotice: false // true for quiet status notices (e.g. Cancelled, Heard nothing)
     property string said: ""        // what the user said, kept above the caption
     // Whose turn it is: "fogg", or "dictate" for words typed straight at the cursor.
@@ -137,6 +142,17 @@ Item {
     property bool hideDeferred: false
     property bool clearDeferred: false
 
+    // Live inline progress bar inside the bubble (e.g. background Kokoro voice install).
+    property bool progressVisible: false
+    property real progressValue: 0
+    property string progressLabel: ""
+    property bool progressDone: false
+
+    // Compact Skip / End controls beneath the orb during the interactive orb setup tour.
+    property bool tourActive: false
+    property string tourActionLabel: ""
+    property string tourActionCmd: ""
+
     // Look, sent by fogg from the [overlay] section of its config.
     property real orbSize: 180
     property real bottomGap: 56
@@ -177,6 +193,15 @@ Item {
              + '<font color="#878aa0">' + plain(t.slice(i)) + '</font>';
     }
 
+    function formatElapsed(sec) {
+        const s = Math.max(0, Math.floor(Number(sec) || 0));
+        if (s < 60)
+            return s + "s";
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return m + "m " + (r < 10 ? "0" : "") + r + "s";
+    }
+
     function formatCommand(t) {
         if (typeof t !== "string")
             return "";
@@ -185,6 +210,7 @@ Item {
             s = s.slice(9).trim();
         else if (s.startsWith("Terminal · "))
             s = s.slice(11).trim();
+        s = s.replace(/\s*\(\d+s\)$/, "").trim();
         return s;
     }
 
@@ -227,6 +253,46 @@ Item {
         Quickshell.execDetached(isDictate ? [bin, "dictate", "cancel"] : [bin, "cancel"]);
     }
 
+    function sendTourCmd(cmd) {
+        if (!cmd || cmd.length === 0)
+            return;
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "tutorial", "cmd", cmd]);
+    }
+
+    function applyProgress(p) {
+        if (!p || p === false || p.visible === false || p.done === true
+                || (typeof p.value === "number" && isFinite(p.value) && p.value >= 1)) {
+            progressVisible = false;
+            progressDone = false;
+            progressValue = 0;
+            progressLabel = "";
+            return;
+        }
+        if (typeof p === "object") {
+            progressVisible = true;
+            if (typeof p.value === "number" && isFinite(p.value))
+                progressValue = Math.max(0, Math.min(1, p.value));
+            if (typeof p.label === "string")
+                progressLabel = p.label;
+            progressDone = false;
+        }
+    }
+
+    function applyTour(t) {
+        if (!t || t === false || t.active === false) {
+            tourActive = false;
+            tourActionLabel = "";
+            tourActionCmd = "";
+            return;
+        }
+        if (typeof t === "object") {
+            tourActive = true;
+            tourActionLabel = typeof t.action_label === "string" ? t.action_label : "";
+            tourActionCmd = typeof t.action_cmd === "string" ? t.action_cmd : "";
+        }
+    }
+
     // Take the mode from a message. One that starts or moves a turn (`turn`)
     // sets the mode; one that only adds to it (partial, latched) leaves it.
     function adopt(m, turn) {
@@ -257,7 +323,14 @@ Item {
         confirm = false;
         latched = false;
         nativeLevels = false;
+        status = "";
+        thinkingStartedAt = 0;
+        thinkingElapsedSec = 0;
         bugId = "";
+        progressVisible = false;
+        tourActive = false;
+        tourActionLabel = "";
+        tourActionCmd = "";
         copiedFeedback = false;
         copiedTimer.stop();
         copyPulseAnim.stop();
@@ -281,8 +354,26 @@ Item {
         const close = Boolean(m.close);
         if (!m.state || m.state === "ping")
             return close;
+        if (m.state === "progress") {
+            applyProgress(m.progress !== undefined ? m.progress : m);
+            return close;
+        }
+        if (m.state === "tour") {
+            applyTour(m.tour !== undefined ? m.tour : m);
+            if (m.progress !== undefined)
+                applyProgress(m.progress);
+            return close;
+        }
         if (m.state === "tasks_changed") {
-            tasksChanged(typeof m.count === "number" ? m.count : 0);
+            const cnt = typeof m.count === "number" ? m.count : 0;
+            tasksChanged(cnt);
+            taskProgressChanged(
+                cnt,
+                typeof m.label === "string" ? m.label : "",
+                typeof m.progress === "string" ? m.progress : "",
+                typeof m.elapsed_s === "number" ? Math.max(0, Math.floor(m.elapsed_s)) : 0,
+                typeof m.mode === "string" ? m.mode : ""
+            );
             return close;
         }
         if (m.state === "partial") {
@@ -298,6 +389,7 @@ Item {
                 }
                 quietNotice = false;
                 caption = m.text;
+                fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
                 kind = m.text ? "heard" : "";
                 adopt(m, false);
             }
@@ -330,6 +422,7 @@ Item {
                 if (typeof m.heard === "string")
                     said = m.heard;
                 caption = m.text;
+                fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
                 kind = "answer";
                 if (phase === "idle" || phase === "listening" || phase === "done")
                     phase = "thinking";
@@ -347,8 +440,10 @@ Item {
             } else {
                 feed(m.rms);
             }
-            if (typeof m.text === "string" && phase === "speaking")
+            if (typeof m.text === "string" && phase === "speaking") {
                 caption = m.text;
+                fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
+            }
             if (typeof m.said === "number" && phase === "speaking")
                 spoken = m.said;
             return close;
@@ -392,6 +487,18 @@ Item {
             // comes up in its own look. Going idle keeps the mode for the fade.
             adopt(m, true);
             said = m.state !== "thinking" && typeof m.heard === "string" && m.heard !== (m.text || "") ? m.heard : "";
+            fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
+            if (m.progress !== undefined)
+                applyProgress(m.progress);
+            else if (m.state !== "speaking")
+                progressVisible = false;
+            if (m.tour !== undefined)
+                applyTour(m.tour);
+            else
+                applyTour(false);
+        } else {
+            progressVisible = false;
+            applyTour(false);
         }
         spoken = m.state === "speaking" && typeof m.said === "number" ? m.said : -1;
         switch (m.state) {
@@ -429,8 +536,13 @@ Item {
         case "thinking":
             caption = m.text || "";
             kind = m.kind || "heard";
+            status = typeof m.status === "string" ? m.status : "";
+            if (wasPhase !== "thinking" || thinkingStartedAt <= 0) {
+                thinkingStartedAt = Date.now();
+                thinkingElapsedSec = 0;
+            }
             phase = "thinking";
-            stuckTimer.interval = 3 * 60 * 1000;
+            stuckTimer.interval = 10 * 60 * 1000;
             stuckTimer.restart();
             break;
         case "done":
@@ -459,6 +571,11 @@ Item {
                 fadeOut = 0;
             }
             phase = "idle";
+        }
+        if (phase !== "thinking") {
+            status = "";
+            thinkingStartedAt = 0;
+            thinkingElapsedSec = 0;
         }
         if (phase !== "idle") {
             fadingOut = false;
@@ -549,6 +666,7 @@ Item {
                     root.clearDeferred = true;
                 } else {
                     root.caption = "";
+                    root.fullCaption = "";
                     root.said = "";
                 }
             }
@@ -572,6 +690,14 @@ Item {
         id: copiedTimer
         interval: 650
         onTriggered: root.copiedFeedback = false
+    }
+
+    Timer {
+        id: thinkingTimer
+        interval: 1000
+        repeat: true
+        running: root.phase === "thinking" && root.thinkingStartedAt > 0
+        onTriggered: root.thinkingElapsedSec = Math.max(0, Math.floor((Date.now() - root.thinkingStartedAt) / 1000))
     }
 
     Process {
@@ -635,10 +761,11 @@ Item {
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "fogg"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        // The transcription/command bubble and hands-free pill accept pointer input; the orb stays click-through.
+        // The transcription/command bubble and hands-free/tour pills accept pointer input; the orb stays click-through.
         mask: Region {
             item: bubble.interactive ? bubble : null
             Region { item: latchBar.interactive ? latchBar : null }
+            Region { item: tourBar.interactive ? tourBar : null }
         }
 
         FrameAnimation {
@@ -989,6 +1116,148 @@ Item {
             }
         }
 
+        // Compact interactive pill beneath the orb during the orb-guided setup tour.
+        Rectangle {
+            id: tourBar
+
+            readonly property bool wanted: root.tourActive && !latchBar.wanted && !root.isDictate
+                                           && (root.phase === "speaking" || root.phase === "done")
+                                           && win.visible
+            readonly property bool interactive: wanted && visible
+            readonly property bool hasAction: root.tourActionLabel.length > 0 && root.tourActionCmd.length > 0
+
+            x: Math.round((parent.width - width) / 2)
+            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
+            width: tourRow.width + 20
+            height: tourRow.height + 10
+            radius: Math.min(height / 2, 13)
+            color: Qt.rgba(0.042, 0.048, 0.078, 0.90)
+            border.width: 1
+            border.color: endTourMouse.containsMouse ? Qt.rgba(1, 0.55, 0.45, 0.48)
+                        : (actionTourMouse.containsMouse || skipTourMouse.containsMouse)
+                          ? Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.48)
+                        : Qt.rgba(1, 1, 1, 0.20)
+            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
+            visible: opacity > 0.004
+            z: 7
+
+            Behavior on opacity {
+                enabled: !root.fadingOut
+                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+            }
+            Behavior on border.color {
+                ColorAnimation { duration: 140 }
+            }
+
+            Row {
+                id: tourRow
+
+                anchors.centerIn: parent
+                spacing: 10
+
+                Item {
+                    id: actionTourItem
+                    visible: tourBar.hasAction
+                    width: visible ? actionTourLbl.implicitWidth : 0
+                    height: Math.max(actionTourLbl.implicitHeight, 16)
+
+                    Text {
+                        id: actionTourLbl
+                        anchors.centerIn: parent
+                        text: root.tourActionLabel
+                        color: actionTourMouse.containsMouse ? "#ffffff" : spark.c1
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                        font.bold: true
+
+                        Behavior on color { ColorAnimation { duration: 110 } }
+                    }
+
+                    MouseArea {
+                        id: actionTourMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        enabled: tourBar.interactive && tourBar.hasAction
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.sendTourCmd(root.tourActionCmd)
+                    }
+                }
+
+                Rectangle {
+                    visible: tourBar.hasAction
+                    width: 1
+                    height: 11
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.rgba(1, 1, 1, 0.18)
+                }
+
+                Item {
+                    id: skipTourItem
+                    width: skipTourLbl.implicitWidth
+                    height: Math.max(skipTourLbl.implicitHeight, 16)
+
+                    Text {
+                        id: skipTourLbl
+                        anchors.centerIn: parent
+                        text: "Skip"
+                        color: skipTourMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.78)
+                        font.family: "monospace"
+                        font.pixelSize: 11
+
+                        Behavior on color { ColorAnimation { duration: 110 } }
+                    }
+
+                    MouseArea {
+                        id: skipTourMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        enabled: tourBar.interactive
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.sendTourCmd("skip")
+                    }
+                }
+
+                Rectangle {
+                    width: 1
+                    height: 11
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.rgba(1, 1, 1, 0.18)
+                }
+
+                Item {
+                    id: endTourItem
+                    width: endTourLbl.implicitWidth
+                    height: Math.max(endTourLbl.implicitHeight, 16)
+
+                    Text {
+                        id: endTourLbl
+                        anchors.centerIn: parent
+                        text: "End setup"
+                        color: endTourMouse.containsMouse ? "#ffb4a6" : Qt.rgba(1, 1, 1, 0.56)
+                        font.family: "monospace"
+                        font.pixelSize: 11
+
+                        Behavior on color { ColorAnimation { duration: 110 } }
+                    }
+
+                    MouseArea {
+                        id: endTourMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        enabled: tourBar.interactive
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.sendTourCmd("close")
+                    }
+                }
+            }
+        }
+
         // Passive muted indicator beneath the orb whenever Fogg's spoken voice is muted.
         Rectangle {
             id: voiceMuteLabel
@@ -999,7 +1268,7 @@ Item {
                                                   || root.caption === "Voice off")
             // Dictation never speaks, so there is no voice to call muted.
             readonly property bool wanted: root.voiceMuted && !muteToast && !root.isDictate
-                                           && !latchBar.wanted && root.phase !== "idle" && win.visible
+                                           && !latchBar.wanted && !tourBar.wanted && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
             y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
@@ -1042,75 +1311,17 @@ Item {
             }
         }
 
-        // Dictation's mark beneath the orb: a blinking caret and label. It stays
-        // through the fade, as the mode does, and gives its place to the hands-free pill.
-        Rectangle {
-            id: dictatePill
-
-            readonly property bool wanted: root.isDictate && !latchBar.wanted && win.visible
-
-            x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
-            width: dictateRow.width + 20
-            height: dictateRow.height + 8
-            radius: Math.min(height / 2, 12)
-            color: Qt.rgba(0.045, 0.050, 0.066, 0.86)
-            border.width: 1
-            border.color: Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.30)
-            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
-            visible: opacity > 0.004
-            z: 6
-
-            Behavior on opacity {
-                enabled: !root.fadingOut
-                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
-            }
-
-            Row {
-                id: dictateRow
-
-                anchors.centerIn: parent
-                spacing: 7
-
-                // A caret, blinking while it waits for words.
-                Rectangle {
-                    width: 2
-                    height: 11
-                    radius: 1
-                    color: "#ffffff"
-                    anchors.verticalCenter: parent.verticalCenter
-
-                    SequentialAnimation on opacity {
-                        running: dictatePill.visible && root.phase === "listening"
-                        loops: Animation.Infinite
-                        alwaysRunToEnd: true
-                        NumberAnimation { to: 0.25; duration: 520; easing.type: Easing.InOutSine }
-                        NumberAnimation { to: 1; duration: 520; easing.type: Easing.InOutSine }
-                    }
-                }
-
-                Text {
-                    text: "Dictate"
-                    color: root.ice
-                    font.family: "monospace"
-                    font.pixelSize: 11
-                    font.bold: true
-                    font.letterSpacing: 0.6
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-            }
-        }
-
         Rectangle {
             id: bubble
 
             // Dictated words on their way to the cursor: upright and bright, with a
             // caret after them, where fogg's own hearing is dim and slanted.
-            readonly property bool writing: root.isDictate && root.kind === "heard"
+            readonly property bool writing: root.isDictate && root.phase === "listening" && root.kind === "heard"
+            readonly property bool showThinkingStatus: root.phase === "thinking" && !root.runningCommand && !root.isDictate
             readonly property string displayCaption: root.isCommand ? root.commandDisplayText : root.caption
             readonly property bool hasSpeech: root.isCommand
                                               ? root.commandDisplayText.length > 0
-                                              : (root.caption.length > 0 || root.said.length > 0)
+                                              : ((root.caption.length > 0 || root.said.length > 0) || showThinkingStatus || root.progressVisible)
             readonly property bool wanted: hasSpeech && root.phase !== "idle"
             readonly property bool fadeShowing: root.fadingOut
                                                 && hasSpeech
@@ -1119,7 +1330,9 @@ Item {
             // otherwise fall back to the user's words shown above it.
             readonly property bool captionCopyable: displayCaption.length > 0
                 && (root.kind === "answer" || root.kind === "heard" || root.isCommand || root.phase === "error")
-            readonly property string copyTarget: captionCopyable ? displayCaption : root.said
+            readonly property string copyTarget: captionCopyable
+                ? (root.fullCaption.length > 0 ? root.fullCaption : displayCaption)
+                : root.said
             readonly property bool canCopy: root.phase !== "idle" && copyTarget.length > 0
             readonly property bool canCopySaid: root.said.length > 0 && !root.isCommand && root.phase !== "idle"
             readonly property bool canReportBug: root.bugId.length > 0 && root.phase !== "idle"
@@ -1132,7 +1345,9 @@ Item {
             x: (parent.width - width) / 2
             y: parent.height - root.bottomGap - root.orbSize - 26 - height
             width: Math.max(captionRow.visible ? captionRow.width : 0,
-                            saidLine.visible ? saidLine.width : 0) + 36
+                            saidLine.visible ? saidLine.width : 0,
+                            thinkingStatusRow.visible ? thinkingStatusRow.width : 0,
+                            progressBox.visible ? progressBox.width : 0) + 36
             height: lines.height + 20
             radius: Math.min(height / 2, 20)
             color: root.runningCommand
@@ -1238,6 +1453,25 @@ Item {
                     spacing: root.runningCommand ? 8 : 12
                     visible: bubble.displayCaption.length > 0
 
+                    Rectangle {
+                        id: commandPulseDot
+
+                        visible: root.runningCommand && root.phase === "thinking"
+                        width: 6
+                        height: 6
+                        radius: 3
+                        y: Math.max(0, Math.round((Math.round(label.font.pixelSize * label.lineHeight) - height) / 2))
+                        color: "#44ff88"
+
+                        SequentialAnimation on opacity {
+                            running: commandPulseDot.visible && win.visible
+                            loops: Animation.Infinite
+                            alwaysRunToEnd: true
+                            NumberAnimation { to: 0.30; duration: 650; easing.type: Easing.InOutSine }
+                            NumberAnimation { to: 1.0; duration: 650; easing.type: Easing.InOutSine }
+                        }
+                    }
+
                     Text {
                         id: commandPrefix
 
@@ -1253,7 +1487,10 @@ Item {
                     Item {
                         id: captionBox
 
-                        readonly property real maxWidth: win.textWidth - (commandPrefix.visible ? Math.ceil(commandPrefix.implicitWidth) + captionRow.spacing : 0)
+                        readonly property real maxWidth: win.textWidth
+                            - (commandPulseDot.visible ? commandPulseDot.width + captionRow.spacing : 0)
+                            - (commandPrefix.visible ? Math.ceil(commandPrefix.implicitWidth) + captionRow.spacing : 0)
+                            - (commandElapsedLbl.visible ? Math.ceil(commandElapsedLbl.implicitWidth) + captionRow.spacing : 0)
                         width: Math.min(Math.ceil(label.implicitWidth) + (label.useEdit ? 6 : 0), maxWidth)
                         height: label.useEdit ? captionFlick.height : label.height
                         readonly property real actionBtnH: reportBtn.visible ? reportBtn.height : 0
@@ -1360,18 +1597,37 @@ Item {
                                             lastX = pressX;
                                             lastY = pressY;
                                         } else {
+                                            const dragThreshold = 10;
                                             const moved = Math.hypot(lastX - pressX, lastY - pressY);
                                             Qt.callLater(() => {
-                                                if (selectableEdit.selectedText.length > 0)
+                                                if (moved < dragThreshold) {
+                                                    if (selectableEdit.selectedText.length > 0)
+                                                        selectableEdit.deselect();
+                                                    if (bubble.canCopy)
+                                                        root.copyText(bubble.copyTarget);
+                                                } else if (selectableEdit.selectedText.length > 0) {
                                                     root.copyText(selectableEdit.selectedText);
-                                                else if (moved < 8 && bubble.canCopy)
+                                                } else if (bubble.canCopy) {
                                                     root.copyText(bubble.copyTarget);
+                                                }
                                             });
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    Text {
+                        id: commandElapsedLbl
+
+                        visible: root.runningCommand && root.phase === "thinking" && root.thinkingElapsedSec >= 1
+                        text: root.formatElapsed(root.thinkingElapsedSec)
+                        color: Qt.rgba(0.55, 1.0, 0.72, 0.65)
+                        font.family: "monospace"
+                        font.pixelSize: 12
+                        height: Math.round(label.font.pixelSize * label.lineHeight)
+                        verticalAlignment: Text.AlignVCenter
                     }
 
                     Rectangle {
@@ -1408,6 +1664,106 @@ Item {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.openBugReport()
                         }
+                    }
+                }
+
+                // Live inline progress bar (e.g. background Kokoro voice installation).
+                Column {
+                    id: progressBox
+
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: root.progressVisible && root.phase !== "idle" && !root.isDictate
+                    width: Math.min(win.textWidth - 16, Math.max(320, captionRow.visible ? captionRow.width : 360))
+                    spacing: 5
+                    topPadding: captionRow.visible ? 4 : 0
+
+                    Item {
+                        width: parent.width
+                        height: Math.max(progressLabelTxt.implicitHeight, progressPctTxt.implicitHeight)
+
+                        Text {
+                            id: progressLabelTxt
+                            anchors.left: parent.left
+                            anchors.right: progressPctTxt.left
+                            anchors.rightMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.progressLabel.length > 0 ? root.progressLabel : "Installing local Kokoro voice…"
+                            color: root.progressDone ? "#9dffbd" : Qt.rgba(0.84, 0.94, 1.0, 0.80)
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                        }
+
+                        Text {
+                            id: progressPctTxt
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Math.round(root.progressValue * 100) + "%"
+                            color: root.progressDone ? "#44ff88" : spark.c1
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: 5
+                        radius: 2.5
+                        color: Qt.rgba(1, 1, 1, 0.14)
+                        clip: true
+
+                        Rectangle {
+                            height: parent.height
+                            radius: parent.radius
+                            width: root.progressValue > 0 ? Math.max(6, parent.width * root.progressValue) : 0
+                            color: root.progressDone ? "#44ff88" : spark.c1
+
+                            Behavior on width {
+                                NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on color {
+                                ColorAnimation { duration: 180 }
+                            }
+                        }
+                    }
+                }
+
+                // Live activity status while transcribing/understanding so a phrase never looks frozen.
+                Row {
+                    id: thinkingStatusRow
+
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 7
+                    visible: bubble.showThinkingStatus
+
+                    Rectangle {
+                        id: thinkingPulseDot
+
+                        width: 6
+                        height: 6
+                        radius: 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: spark.c1
+
+                        SequentialAnimation on opacity {
+                            running: thinkingStatusRow.visible && win.visible
+                            loops: Animation.Infinite
+                            alwaysRunToEnd: true
+                            NumberAnimation { to: 0.30; duration: 650; easing.type: Easing.InOutSine }
+                            NumberAnimation { to: 1.0; duration: 650; easing.type: Easing.InOutSine }
+                        }
+                    }
+
+                    Text {
+                        id: thinkingStatusText
+
+                        text: (root.status.length > 0 ? root.status : "Thinking…")
+                              + (root.thinkingElapsedSec >= 1 ? " · " + root.formatElapsed(root.thinkingElapsedSec) : "")
+                        color: Qt.rgba(0.84, 0.94, 1.0, 0.82)
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                        anchors.verticalCenter: parent.verticalCenter
                     }
                 }
             }

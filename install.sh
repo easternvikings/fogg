@@ -1,31 +1,38 @@
 #!/bin/bash
-# Put fogg CLI, desktop entries, and optional standalone services in place for this user.
-# Safe to run again; never overwrites your existing config or ~/.config/omarchy/shell.json.
+# Install Fogg for Omarchy / Hyprland — works both as a one-command remote installer:
+#   curl -fsSL https://raw.githubusercontent.com/easternvikings/fogg/master/install.sh | bash
+# and from a local checkout:
+#   ./install.sh [--standalone] [--no-init] [--yes]
 #
-#   ~/.local/bin/fogg                             -> this folder's fogg
-#   ~/.config/fogg/config.toml                    your copy of config.toml (kept if it exists)
-#   ~/.local/share/applications/fogg-*.desktop    launcher entries for Settings & Setup Wizard
-#
-# When installed as an Omarchy shell plugin (`omarchy plugin add ... --enable`),
-# omarchy-shell hosts the spark overlay and bar widget directly, so separate
-# fogg-overlay.service / fogg-tray.service units are not enabled unless you pass --standalone.
+# Safe to run again; never overwrites your existing ~/.config/fogg/config.toml
+# or ~/.config/omarchy/shell.json.
 #
 # Options:
 #   --standalone            also install & enable fogg-overlay.service and fogg-tray.service
-#
-# On Arch / Omarchy, prefer `bin/install` to install Fogg as an immutable system package
-# under /usr/lib/fogg (keeping dev checkouts auto-sandboxed).
-# It does not touch your Hyprland keybindings or Omarchy shell config. See README.md.
+#   --no-init               skip interactive `fogg init` (STT, keys, AI model, tutorial)
+#   --yes, -y               accept default-Yes prompts automatically
+#   --no-tutorial           do not open the interactive Tutorial at the end
+#   --no-voice              skip background Kokoro local voice install
+#   --skip-keys             skip binding Right Alt / Left Alt in Hyprland
 
 set -euo pipefail
-here=$(dirname "$(readlink -f "$0")")
 
+REPO_URL="${FOGG_REPO_URL:-https://github.com/easternvikings/fogg}"
 STANDALONE=0
+NO_INIT=0
+INIT_ARGS=()
+PASSTHRU_ARGS=()
+
 for arg in "$@"; do
   case "$arg" in
-    --standalone) STANDALONE=1 ;;
+    --standalone) STANDALONE=1; PASSTHRU_ARGS+=("$arg") ;;
+    --no-init) NO_INIT=1; PASSTHRU_ARGS+=("$arg") ;;
+    --yes|-y|--no-tutorial|--no-voice|--skip-keys)
+      INIT_ARGS+=("$arg")
+      PASSTHRU_ARGS+=("$arg")
+      ;;
     -h|--help)
-      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "Usage: install.sh [--standalone] [--no-init] [--yes] [--no-tutorial] [--no-voice] [--skip-keys]"
       exit 0
       ;;
     *)
@@ -35,46 +42,125 @@ for arg in "$@"; do
   esac
 done
 
-for cmd in wtype python3; do
-  command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd" >&2; exit 1; }
-done
+# Detect whether we are running from a local Fogg checkout or piped via curl | bash.
+here=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+fi
+
+if [[ -z "$here" || ! -f "$here/fogg" || ! -f "$here/manifest.json" ]]; then
+  echo "==> Installing Fogg from $REPO_URL"
+  if command -v omarchy >/dev/null 2>&1 && (( ! STANDALONE )); then
+    plugin_dir="$HOME/.config/omarchy/plugins/suns.fogg"
+    if [[ -L "$plugin_dir" && ! -e "$plugin_dir" ]]; then
+      rm -f "$plugin_dir"
+    fi
+    # Free overlay.sock and drop duplicate tray icon before omarchy-shell loads suns.fogg.
+    systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
+    if [[ -d "$plugin_dir/.git" ]]; then
+      echo "==> Updating existing Omarchy plugin (suns.fogg)"
+      omarchy plugin update suns.fogg --yes || true
+      omarchy plugin enable suns.fogg >/dev/null 2>&1 || true
+    elif [[ -e "$plugin_dir" ]]; then
+      omarchy plugin enable suns.fogg >/dev/null 2>&1 || true
+    else
+      omarchy plugin add "$REPO_URL" --enable --yes
+    fi
+    target_dir="$plugin_dir"
+  else
+    command -v git >/dev/null 2>&1 || { echo "Missing required command: git" >&2; exit 1; }
+    target_dir="$HOME/.local/share/fogg"
+    if [[ -d "$target_dir/.git" ]]; then
+      git -C "$target_dir" pull --ff-only || true
+    else
+      mkdir -p "$(dirname "$target_dir")"
+      git clone -- "$REPO_URL" "$target_dir"
+    fi
+    PASSTHRU_ARGS+=("--standalone")
+  fi
+
+  if [[ ! -t 0 && -r /dev/tty ]]; then
+    exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}" </dev/tty
+  else
+    exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}"
+  fi
+fi
+
+command -v python3 >/dev/null || { echo "Missing required command: python3" >&2; exit 1; }
+if ! command -v wtype >/dev/null 2>&1; then
+  echo "==> Installing missing dependency: wtype"
+  if command -v omarchy-pkg-add >/dev/null 2>&1; then
+    omarchy-pkg-add wtype || true
+  elif command -v pacman >/dev/null 2>&1; then
+    sudo pacman -S --needed --noconfirm wtype || true
+  fi
+  command -v wtype >/dev/null || { echo "Missing required command: wtype (install with: sudo pacman -S wtype)" >&2; exit 1; }
+fi
 
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.config/fogg/routes.d ~/.config/systemd/user
-ln -sfn "$here/fogg" ~/.local/bin/fogg
+
+if [[ ! -f /usr/bin/fogg ]]; then
+  ln -sfn "$here/fogg" ~/.local/bin/fogg
+fi
+FOGG_RUN="$here/fogg"
+[[ -f /usr/bin/fogg ]] && FOGG_RUN="/usr/bin/fogg"
+
 rm -f ~/.local/share/icons/hicolor/scalable/apps/fogg-muted-symbolic.svg
 for icon in "$here"/assets/icons/fogg*-symbolic.svg; do
   [[ -f "$icon" ]] && ln -sfn "$icon" ~/.local/share/icons/hicolor/scalable/apps/"$(basename "$icon")"
 done
 
-cat > ~/.local/share/applications/fogg-settings.desktop <<EOF
+if [[ ! -f /usr/share/applications/fogg-settings.desktop ]]; then
+  cat > ~/.local/share/applications/fogg-settings.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=Fogg Settings
 GenericName=Voice Layer Settings
 Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety
-Exec=$here/fogg settings
+Exec=$FOGG_RUN settings
 Icon=audio-input-microphone
 Categories=Settings;AudioVideo;
 Terminal=false
+StartupWMClass=dev.fogg.Settings
 EOF
+fi
 
-cat > ~/.local/share/applications/fogg-setup.desktop <<EOF
+if [[ ! -f /usr/share/applications/fogg-tutorial.desktop ]]; then
+  cat > ~/.local/share/applications/fogg-tutorial.desktop <<EOF
 [Desktop Entry]
 Type=Application
-Name=Fogg Setup Wizard
-GenericName=Voice Layer Onboarding
-Comment=First-run setup wizard for Fogg
-Exec=$here/fogg setup
-Icon=preferences-system
+Name=Fogg Tutorial
+GenericName=Voice Layer Quickstart
+Comment=Interactive quickstart guide for Fogg
+Exec=$FOGG_RUN tutorial
+Icon=audio-input-microphone
 Categories=Settings;AudioVideo;
 Terminal=false
+StartupWMClass=dev.fogg.Setup
 EOF
+fi
+rm -f ~/.local/share/applications/fogg-setup.desktop
 
 if [[ -e ~/.config/fogg/config.toml ]]; then
   echo "Kept your config: ~/.config/fogg/config.toml"
 else
   cp "$here/config.toml" ~/.config/fogg/config.toml
   echo "Wrote ~/.config/fogg/config.toml"
+fi
+
+if (( ! STANDALONE )) && command -v omarchy >/dev/null 2>&1; then
+  plugin_link="$HOME/.config/omarchy/plugins/suns.fogg"
+  plugin_src="$here"
+  [[ -f /usr/lib/fogg/manifest.json ]] && plugin_src="/usr/lib/fogg"
+  if [[ -L "$plugin_link" && ! -e "$plugin_link" ]]; then
+    rm -f "$plugin_link"
+  fi
+  if [[ ! -e "$plugin_link" && ! -L "$plugin_link" ]]; then
+    mkdir -p "$(dirname "$plugin_link")"
+    ln -sfn "$plugin_src" "$plugin_link"
+  fi
+  systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
+  omarchy plugin enable suns.fogg >/dev/null 2>&1 || true
 fi
 
 OMARCHY_PLUGIN_ACTIVE=0
@@ -96,7 +182,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=$here/fogg overlay
+ExecStart=$FOGG_RUN overlay
 Restart=on-failure
 RestartSec=2
 
@@ -111,7 +197,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=$here/fogg tray run
+ExecStart=$FOGG_RUN tray run
 Restart=on-failure
 RestartSec=2
 
@@ -126,20 +212,27 @@ EOF
   for _ in $(seq 30); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.1; done
   sleep 0.3
 else
+  STOPPED_STANDALONE_OV=0
+  if systemctl --user is-active --quiet fogg-overlay.service 2>/dev/null; then
+    STOPPED_STANDALONE_OV=1
+  fi
+  systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
+  if (( STOPPED_STANDALONE_OV )) && command -v omarchy-restart-shell >/dev/null 2>&1; then
+    omarchy-restart-shell >/dev/null 2>&1 || true
+  fi
+  for _ in $(seq 20); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.15; done
   echo "Omarchy plugin suns.fogg is active — omarchy-shell hosts the spark overlay and bar widget."
 fi
 
-echo
-~/.local/bin/fogg check || true
-
-echo
-if ! command -v t3 >/dev/null 2>&1 && ! command -v t3code >/dev/null 2>&1; then
-  echo "Recommended companion: T3 Code (https://t3.codes)"
-  echo "  Pairs with Fogg for background voice self-upgrades in organized threads"
-  echo "  (without it, upgrades fall back to opening a coding agent in your terminal)."
-  if command -v omarchy-pkg-add >/dev/null 2>&1; then
-    echo "  Install on Omarchy: omarchy-pkg-add t3code-bin"
+if (( ! NO_INIT )); then
+  if [[ ! -t 0 && -r /dev/tty ]]; then
+    "$FOGG_RUN" init "${INIT_ARGS[@]}" </dev/tty
+  else
+    "$FOGG_RUN" init "${INIT_ARGS[@]}"
   fi
+else
   echo
+  "$FOGG_RUN" check || true
+  echo
+  echo "Tip: run 'fogg init' to finish setup, or 'fogg tutorial' to start the orb voice tour anytime."
 fi
-echo "Tip: run 'fogg setup' for the guided first-run wizard, or 'fogg settings' anytime."

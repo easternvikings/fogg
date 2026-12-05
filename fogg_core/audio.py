@@ -1829,6 +1829,18 @@ def subtitles_display_text(text, max_chars=280):
     return "… " + tail.lstrip()
 
 
+def partial_overlay_msg(text, max_chars=280, *, mode=None):
+    """Build a 'partial' overlay message with display-trimmed text and full_text when truncated."""
+    full = " ".join((text or "").split())
+    shown = subtitles_display_text(full, max_chars)
+    msg = {"state": "partial", "text": shown}
+    if full and full != shown:
+        msg["full_text"] = full
+    if mode == "dictate":
+        msg["mode"] = "dictate"
+    return msg
+
+
 def _pcm_rms(chunk):
     """Normalized 0..1 RMS level of 16-bit signed mono PCM bytes."""
     import array
@@ -1965,12 +1977,10 @@ class LiveSubtitles:
                     if text:
                         self.last_text, self._last_inferred_total = text, snap_total
                 if spark is not None and self._emit_gate.is_set() and self.last_text:
-                    shown = subtitles_display_text(self.last_text, max_chars)
-                    if shown != last_sent:
-                        last_sent = shown
-                        msg = {"state": "partial", "text": shown}
-                        if self.mode == "dictate":
-                            msg["mode"] = "dictate"
+                    msg = partial_overlay_msg(self.last_text, max_chars, mode=self.mode)
+                    sent_key = (msg["text"], msg.get("full_text", ""))
+                    if sent_key != last_sent:
+                        last_sent = sent_key
                         spark.send(msg)
                 wait_s = 0.02 if (self.last_text and not self._emit_gate.is_set()) else max(0.02, interval_s - (time.monotonic() - t0))
                 self._stop.wait(wait_s)

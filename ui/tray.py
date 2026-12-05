@@ -24,7 +24,7 @@ from ui import (  # noqa: E402
 )
 
 ICONS_DIR = os.path.join(HERE, "assets", "icons")
-SPEED_PRESETS = (0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+SPEED_PRESETS = (0.75, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)
 
 SNI_IFACE = "org.kde.StatusNotifierItem"
 SNI_PATH = "/StatusNotifierItem"
@@ -239,7 +239,7 @@ def build_menu_spec(state: dict) -> list[dict]:
     voice_on = bool(state.get("voice_on", True))
     subtitles_on = bool(state.get("subtitles_on", True))
     wake_on = bool(state.get("wake_on", False))
-    speed = float(state.get("speed", 1.25))
+    speed = float(state.get("speed", 1.1))
     raw_replies = state.get("recent_replies") or ()
     replies = [
         (r.get("text") if isinstance(r, dict) else str(r)).strip()
@@ -251,7 +251,7 @@ def build_menu_spec(state: dict) -> list[dict]:
         {
             "id": idx,
             "action": f"speed:{preset:.2f}",
-            "label": f"{preset:g}x" + (" (default)" if abs(preset - 1.25) < 0.01 else ""),
+            "label": f"{preset:g}x" + (" (default)" if abs(preset - 1.1) < 0.01 else ""),
             "toggle-type": "checkmark",
             "toggle-state": 1 if abs(speed - preset) < 0.03 else 0,
         }
@@ -311,7 +311,7 @@ def build_menu_spec(state: dict) -> list[dict]:
 
 
 def format_tooltip(state: dict) -> tuple[str, str]:
-    voice = f"On · {float(state.get('speed', 1.25)):g}x" if state.get("voice_on") else "Muted"
+    voice = f"On · {float(state.get('speed', 1.1)):g}x" if state.get("voice_on") else "Muted"
     subs = "On" if state.get("subtitles_on") else "Off"
     wake = " · Wake: On" if state.get("wake_on") else ""
     ntasks = len(state.get("running_tasks") or ())
@@ -377,7 +377,7 @@ class FoggTrayDaemon:
             cfg = self.fogg.load_config()
         except Exception:
             cfg = {}
-        vs = self.fogg.voice_settings(cfg) if cfg else {"speed": 1.25}
+        vs = self.fogg.voice_settings(cfg) if cfg else {"speed": 1.1}
         overlay_cfg = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
         colors = tuple(overlay_cfg.get("colors") or ("#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"))
         tray_icon = normalize_tray_icon(overlay_cfg.get("tray_icon", "monochrome"))
@@ -405,7 +405,7 @@ class FoggTrayDaemon:
             "voice_on": bool(self.fogg.voice_enabled(cfg)) if cfg else True,
             "subtitles_on": bool(self.fogg.subtitles_enabled(cfg)) if cfg else True,
             "wake_on": service_active(self.fogg.WAKE_UNIT),
-            "speed": float(vs.get("speed", 1.25)),
+            "speed": float(vs.get("speed", 1.1)),
             "colors": colors,
             "tray_icon": tray_icon,
             "theme_fg": theme_fg,

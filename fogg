@@ -49,8 +49,9 @@
     fogg tray [run|start|stop|restart|status]
                         run or manage the persistent top-bar system tray icon
     fogg settings       open the graphical settings window
-    fogg setup [--cli] [--reset]
-                        run the first-run onboarding setup wizard
+    fogg init [--yes]   one-step terminal setup (STT, keys, AI model, background voice)
+    fogg tutorial       start the interactive orb voice setup tour (alias: fogg setup; --window for GTK view)
+    fogg setup          alias for `fogg tutorial`
     fogg vocab [list|add|remove|replace|unreplace|test]
                         manage custom vocabulary for names and app names
     fogg config path|get SECTION.KEY|set SECTION.KEY VALUE|sync|reset

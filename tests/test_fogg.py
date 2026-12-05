@@ -62,6 +62,8 @@ def load_fogg_module():
     mod.SOCK = os.path.join(mod.RUN, "overlay.sock")
     mod.LOG = os.path.join(mod.STATE_DIR, "log.jsonl")
     mod.VOXTYPE_STATE = os.path.join(sandbox_runtime, "voxtype", "state")
+    mod.HYPR_BINDINGS_LUA = os.path.join(_TEST_SANDBOX.name, "hypr", "bindings.lua")
+    mod.HYPR_BINDINGS_CONF = os.path.join(_TEST_SANDBOX.name, "hypr", "bindings.conf")
     return mod
 
 
@@ -2420,7 +2422,7 @@ class TestVoiceSupport(unittest.TestCase):
             repo_cfg = tomllib.load(f)
         vs = fogg.voice_settings(repo_cfg)
         self.assertEqual(vs["backend"], "kokoro")
-        self.assertAlmostEqual(vs["speed"], 1.25, places=2)
+        self.assertAlmostEqual(vs["speed"], 1.1, places=2)
         self.assertTrue(vs["trim_silence"])
         self.assertAlmostEqual(vs["max_pause_ms"], 35.0, places=1)
         ss = fogg.subtitles_settings(repo_cfg)
@@ -2431,7 +2433,7 @@ class TestVoiceSupport(unittest.TestCase):
         self.assertEqual(hdrs, {
             "Content-Type": "text/plain; charset=utf-8",
             "X-Voice-Speaker": "af_bella",
-            "X-Voice-Speed": "1.25",
+            "X-Voice-Speed": "1.1",
             "X-Voice-Trim-Silence": "1",
             "X-Voice-Max-Pause-Ms": "35",
             "X-Voice-Preempt": "1",
@@ -2573,7 +2575,7 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
         self.assertEqual(argv[2:], [
             "--host", "127.0.0.1", "--port", "8177",
             "--model", "hexgrad/Kokoro-82M", "--speaker", "af_bella",
-            "--speed", "1.25", "--max-pause-ms", "35", "--trim-silence", "--device", "cuda",
+            "--speed", "1.1", "--max-pause-ms", "35", "--trim-silence", "--device", "cuda",
         ])
 
         # Settings UI exposes English Kokoro voices in (label, voice_id) pairs.
@@ -3535,6 +3537,14 @@ class TestLiveSubtitles(unittest.TestCase):
         self.assertTrue(trimmed.startswith("… "))
         self.assertTrue(trimmed.endswith("twelve"))
         self.assertLessEqual(len(trimmed), 28)
+
+        short_msg = fogg.partial_overlay_msg("  hello   world  ", 40)
+        self.assertEqual(short_msg, {"state": "partial", "text": "hello world"})
+        long_msg = fogg.partial_overlay_msg(long_text, 28, mode="dictate")
+        self.assertEqual(long_msg["state"], "partial")
+        self.assertEqual(long_msg["text"], trimmed)
+        self.assertEqual(long_msg["full_text"], long_text)
+        self.assertEqual(long_msg["mode"], "dictate")
 
     def test_subtitles_endpoint_prefers_configured_then_wake(self):
         cfg = {"subtitles": {"url": "http://127.0.0.1:8179/inference"}}
@@ -8785,6 +8795,10 @@ class TestCopyFoggReplies(unittest.TestCase):
         self.assertIn("wl-copy", qml)
         self.assertIn("hideDeferred", qml)
         self.assertIn("id: editPointer", qml)
+        self.assertIn("property string fullCaption", qml)
+        self.assertIn("m.full_text", qml)
+        self.assertIn("if (moved < dragThreshold)", qml)
+        self.assertLess(qml.index("if (moved < dragThreshold)"), qml.index("else if (selectableEdit.selectedText.length > 0)"))
 
         with open(os.path.join(HERE, "config.toml"), "rb") as f:
             import tomllib
@@ -9513,7 +9527,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertTrue(os.path.islink(bin_link))
         self.assertEqual(os.path.realpath(bin_link), os.path.realpath(fake_fogg))
         self.assertTrue(os.path.isfile(os.path.join(fake_home, ".config", "fogg", "config.toml")))
-        self.assertTrue(os.path.isfile(os.path.join(fake_home, ".local", "share", "applications", "fogg-setup.desktop")))
+        self.assertTrue(os.path.isfile(os.path.join(fake_home, ".local", "share", "applications", "fogg-tutorial.desktop")))
 
         # Second call is a clean no-op.
         self.assertFalse(fogg.ensure_plugin_integration(
@@ -9563,64 +9577,821 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             m_cli.assert_not_called()
             self.assertFalse(os.path.exists(os.path.join(st_dir, "setup_prompted")))
 
-        # `maybe_autolaunch_first_run_setup` spawns detached setup on a fresh GUI install,
-        # skips in dev sandbox or headless, and stays silent when already bound or prompted.
-        import subprocess
-        fake_ui = os.path.join(plugin_dir, "ui")
-        os.makedirs(fake_ui, exist_ok=True)
-        open(os.path.join(fake_ui, "onboarding.py"), "w", encoding="utf-8").close()
+        # `notify_setup_needed_once` sends a single immediate desktop notification on a fresh
+        # unprovisioned GUI install (never popping a delayed GTK wizard), and skips dev/headless/ready.
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "IS_DEV_SANDBOX", True), \
              mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False), \
-             mock.patch("subprocess.Popen") as m_popen:
-            self.assertFalse(fogg.maybe_autolaunch_first_run_setup({"onboarding_completed": False}, here=plugin_dir))
-            m_popen.assert_not_called()
+             mock.patch.object(fogg, "_notify_desktop", return_value=True) as m_notify:
+            self.assertFalse(fogg.notify_setup_needed_once({"setup_needed": True, "setup_missing": ["Talk key"]}))
+            m_notify.assert_not_called()
 
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "IS_DEV_SANDBOX", False), \
              mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "", "DISPLAY": ""}, clear=False), \
-             mock.patch("subprocess.Popen") as m_popen:
-            self.assertFalse(fogg.maybe_autolaunch_first_run_setup({"onboarding_completed": False}, here=plugin_dir))
-            m_popen.assert_not_called()
-            self.assertFalse(os.path.exists(os.path.join(st_dir, "setup_prompted")))
+             mock.patch.object(fogg, "_notify_desktop", return_value=True) as m_notify:
+            self.assertFalse(fogg.notify_setup_needed_once({"setup_needed": True, "setup_missing": ["Talk key"]}))
+            m_notify.assert_not_called()
 
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "IS_DEV_SANDBOX", False), \
              mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False), \
-             mock.patch("subprocess.Popen") as m_popen:
-            launched = fogg.maybe_autolaunch_first_run_setup(
-                {"onboarding_completed": False, "activation_keys": []},
-                here=plugin_dir,
-            )
-            self.assertTrue(launched)
-            m_popen.assert_called_once()
-            args, kwargs = m_popen.call_args
-            self.assertEqual(args[0], [os.path.realpath(fake_fogg), "setup", "--first-run"])
-            self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
-            self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
-            self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
-            self.assertTrue(kwargs.get("start_new_session"))
-            self.assertTrue(kwargs.get("close_fds"))
+             mock.patch.object(fogg, "_notify_desktop", return_value=True) as m_notify:
+            self.assertFalse(fogg.notify_setup_needed_once({"setup_needed": False, "setup_missing": []}))
+            m_notify.assert_not_called()
+            self.assertTrue(fogg.notify_setup_needed_once({
+                "setup_needed": True,
+                "setup_missing": ["Speech recognition", "Talk key"],
+            }))
+            m_notify.assert_called_once()
+            self.assertIn("fogg init", m_notify.call_args[0][1])
+            # Second call is suppressed by setup_notified marker.
+            self.assertFalse(fogg.notify_setup_needed_once({"setup_needed": True, "setup_missing": ["Talk key"]}))
+            self.assertEqual(m_notify.call_count, 1)
 
-            # Already-bound users get setup_prompted marked without launching the wizard.
-            m_popen.reset_mock()
-            self.assertFalse(fogg.maybe_autolaunch_first_run_setup(
-                {"onboarding_completed": False, "activation_keys": ["Right Alt"]},
-                here=plugin_dir,
-            ))
-            m_popen.assert_not_called()
-            self.assertTrue(os.path.isfile(os.path.join(st_dir, "setup_prompted")))
-
-        # Service.qml resolves its own plugin directory immediately and defers initial status check
-        # so manifest injection never races with Component.onCompleted.
+        # Service.qml & BarWidget.qml & manifest.json: no silent auto-popup, no keepLoaded stale cache,
+        # honest Setup needed state, 1-click Finish setup, and Tutorial launcher.
         with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
             svc_qml = fh.read()
         self.assertIn('Qt.resolvedUrl("fogg")', svc_qml)
         self.assertIn("Qt.callLater(root.refreshStatus)", svc_qml)
         self.assertIn("onFoggBinChanged:", svc_qml)
+        self.assertNotIn('setup", "--first-run"', svc_qml)
+        self.assertIn("function runInit()", svc_qml)
+        self.assertIn("function openTutorial()", svc_qml)
+
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        self.assertIn('if (setupNeeded) return "Setup needed"', bar_qml)
+        self.assertIn("Finish 1-step setup", bar_qml)
+        self.assertIn('title: "Tutorial"', bar_qml)
+
+        with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertNotIn("keepLoaded", manifest)
+
+    def test_fogg_init_fenced_bindings_provider_autodetect_and_tutorial_tracker(self):
+        from ui import onboarding as ui_onb
+        from ui import onboarding_wizard as ow
+
+        # 1. Fenced Lua & conf bindings install cleanly and remove cleanly without touching user lines.
+        lua_f = os.path.join(self.tmp.name, "bindings.lua")
+        with open(lua_f, "w", encoding="utf-8") as fh:
+            fh.write('-- user line\no.bind("SUPER + X", "Custom", "echo hi")\n')
+        res = ui_onb.install_hyprland_binding(lua_f, reload_hypr=False)
+        self.assertTrue(res["installed"])
+        with open(lua_f, encoding="utf-8") as fh:
+            after_add = fh.read()
+        self.assertIn(ui_onb.FOGG_LUA_MARKER_START, after_add)
+        self.assertIn(ui_onb.FOGG_LUA_MARKER_END, after_add)
+        self.assertIn("SUPER + X", after_add)
+
+        rem = ui_onb.remove_hyprland_binding(lua_f, reload_hypr=False)
+        self.assertTrue(rem["removed"])
+        with open(lua_f, encoding="utf-8") as fh:
+            after_rem = fh.read()
+        self.assertNotIn(ui_onb.FOGG_LUA_MARKER_START, after_rem)
+        self.assertNotIn("Alt_R", after_rem)
+        self.assertIn("SUPER + X", after_rem)
+
+        # 2. detect_ready_provider auto-detects env API key when Claude is not signed in.
+        cfg = {"model": {"provider": "claude", "gemini": {"api_key_env": "GEMINI_API_KEY"}}}
+        with mock.patch.object(fogg, "claude_auth_status", return_value={"installed": False, "logged_in": False}), \
+             mock.patch.object(fogg, "_local_endpoint_reachable", return_value=False), \
+             mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-gem-key-1234"}, clear=False):
+            prov, detail = fogg.detect_ready_provider(cfg)
+        self.assertEqual(prov, "gemini")
+        self.assertIn("Gemini", detail)
+
+        # 3. `fogg init` runs STT, confirms Right/Left Alt with default-Yes, auto-detects model,
+        # starts background Kokoro voice, marks onboarding done, and opens Tutorial.
+        st_dir = os.path.join(self.tmp.name, "state-init")
+        run_dir = os.path.join(self.tmp.name, "run-init")
+        os.makedirs(st_dir)
+        os.makedirs(run_dir)
+        prompts = []
+        outputs = []
+        answers = iter(["", ""])  # Enter = default Yes for keys, Enter = default Yes for background voice
+
+        def fake_input(prompt):
+            prompts.append(prompt)
+            return next(answers, "")
+
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value={"model": {"provider": "claude"}, "subtitles": {"model": "auto", "gpu": False}, "voice": {"url": "http://127.0.0.1:8177/stream"}}), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "install_stt", return_value=0) as m_stt, \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=False), \
+             mock.patch.object(ui_onb, "install_hyprland_binding", return_value={"installed": True, "path": lua_f, "reload_error": ""}) as m_bind, \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code (claude.ai)")), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "voice_runtime_installed", return_value=False), \
+             mock.patch.object(fogg, "start_background_voice_install", return_value=True) as m_bgv, \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True) as m_notif, \
+             mock.patch.object(fogg, "spawn") as m_spawn, \
+             mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False):
+            rc = fogg.cmd_init({}, [], input_fn=fake_input, output_fn=outputs.append)
+
+        self.assertEqual(rc, 0)
+        m_stt.assert_called_once()
+        m_bind.assert_called_once()
+        m_bgv.assert_called_once()
+        m_notif.assert_called_once()
+        m_spawn.assert_called_once()
+        self.assertEqual(m_spawn.call_args[0][0][-1], "tutorial")
+        self.assertTrue(any("Right Alt" in p and "[Y/n]" in p for p in prompts))
+        self.assertTrue(any("Kokoro" in p and "[Y/n]" in p for p in prompts))
+
+        # Declining keybinding ("n") does NOT touch Hyprland config and prints manual snippet.
+        declined_out = []
+        declined_ans = iter(["n", "n"])
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value={"model": {"provider": "claude"}, "subtitles": {"model": "auto", "gpu": False}, "voice": {"url": "http://127.0.0.1:8177/stream"}}), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=False), \
+             mock.patch.object(ui_onb, "install_hyprland_binding") as m_bind_no, \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "voice_runtime_installed", return_value=False), \
+             mock.patch.object(fogg, "start_background_voice_install") as m_bgv_no, \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc2 = fogg.cmd_init({}, ["--no-tutorial"], input_fn=lambda _p: next(declined_ans, "n"), output_fn=declined_out.append)
+        self.assertEqual(rc2, 0)
+        m_bind_no.assert_not_called()
+        m_bgv_no.assert_not_called()
+        self.assertTrue(any("Skipped keybinding" in ln for ln in declined_out))
+
+        # 4. status_snapshot accurately reports setup_needed / setup_missing / stt_ready / voice_installing.
+        with mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
+             mock.patch.object(fogg, "is_voice_installing", return_value=True):
+            snap_missing = fogg.status_snapshot({})
+        self.assertFalse(snap_missing["stt_ready"])
+        self.assertTrue(snap_missing["setup_needed"])
+        self.assertEqual(snap_missing["setup_missing"], ["Speech recognition", "Talk key"])
+        self.assertTrue(snap_missing["voice_installing"])
+
+        # 5. TutorialTracker observes talk, control, dictation (from log.jsonl), mute, and customize live.
+        tt = ow.TutorialTracker()
+        self.assertEqual(ow.TUTORIAL_STEP_IDS, ("talk", "control", "dictate", "mute", "customize"))
+        self.assertEqual(ow.match_wizard_command("open tutorial"), ("open", ""))
+        self.assertEqual(ow.match_wizard_command("fogg, close tutorial"), ("close", ""))
+
+        r1 = tt.feed(ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [{"route": "answer", "args": {"text": "10:30"}}]}))
+        self.assertIn("talk", r1["completed"])
+
+        r2 = tt.feed(ow.normalize_entry({"heard": "turn volume up", "via": "key", "did": [{"route": "volume", "args": {"change": "up"}}]}))
+        self.assertIn("control", r2["completed"])
+
+        r3 = tt.feed(ow.normalize_entry({"mode": "dictate", "via": "dictate", "words": 5, "chars": 28, "output": "type"}))
+        self.assertIn("dictate", r3["completed"])
+
+        self.assertEqual(tt.mark_mute_toggled(True), ["mute"])
+
+        r5 = tt.feed(ow.normalize_entry({"heard": "speak faster", "via": "key", "did": [{"route": "voice", "args": {"speed": "faster"}}]}))
+        self.assertIn("customize", r5["completed"])
+        self.assertEqual(tt.summary()["completed_count"], 5)
+
+    def test_smooth_reinstall_init_and_check_contracts(self):
+        from ui import onboarding as ui_onb
+
+        st_dir = os.path.join(self.tmp.name, "state-smooth")
+        run_dir = os.path.join(self.tmp.name, "run-smooth")
+        os.makedirs(st_dir)
+        os.makedirs(run_dir)
+        fake_model = os.path.join(self.tmp.name, "ggml-base.en.bin")
+        open(fake_model, "wb").close()
+        base_cfg = {
+            "model": {"provider": "claude"},
+            "subtitles": {"enabled": True, "model": fake_model, "gpu": False},
+            "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+        }
+
+        # 1. `fogg init` starts/installs native fogg-stt even when voxtype is installed,
+        # and does not re-prompt when Kokoro is already installing in the background.
+        out1 = []
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True) as m_ov, \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value=base_cfg), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "install_stt", return_value=0) as m_stt, \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "is_voice_installing", return_value=True), \
+             mock.patch.object(fogg, "start_background_voice_install") as m_bgv, \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc = fogg.cmd_init(base_cfg, ["--no-tutorial"], input_fn=lambda _p: "n", output_fn=out1.append)
+        self.assertEqual(rc, 0)
+        m_ov.assert_called_once()
+        m_stt.assert_called_once()
+        m_bgv.assert_not_called()
+        self.assertTrue(any("installing in the background" in ln for ln in out1))
+
+        # 2. If install_stt fails while voxtype is available, `fogg init` degrades gracefully.
+        out2 = []
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value=base_cfg), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
+             mock.patch.object(fogg, "install_stt", side_effect=fogg.Problem("offline")), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}), \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc2 = fogg.cmd_init(base_cfg, ["--no-tutorial"], input_fn=lambda _p: "n", output_fn=out2.append)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(any("voxtype: idle" in ln for ln in out2))
+
+        # 3. `fogg init --ensure-services` starts already-installed STT & voice runtimes non-interactively.
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
+             mock.patch.object(fogg, "cmd_subtitles", return_value=0) as m_sub_start, \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "is_voice_installing", return_value=False), \
+             mock.patch.object(fogg, "voice_runtime_installed", return_value=True), \
+             mock.patch.object(fogg, "cmd_voice", return_value=0) as m_voice_start:
+            rc3 = fogg.cmd_init(base_cfg, ["--ensure-services"])
+        self.assertEqual(rc3, 0)
+        m_sub_start.assert_called_once_with(base_cfg, ["start"])
+        m_voice_start.assert_called_once_with(base_cfg, ["start"])
+
+        # 4. `fogg check` treats background Kokoro install and inactive AEC (when wake is off) as ok.
+        check_cfg = {
+            "_path": os.path.join(self.tmp.name, "config.toml"),
+            "route": [{"name": "answer", "action": "answer"}],
+            "model": {"provider": "local", "local": {"endpoint": "http://127.0.0.1:11434/v1", "model": "qwen"}},
+            "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+            "subtitles": {"enabled": True, "model": fake_model},
+            "vision": {"enabled": False},
+            "self_improve": {"enabled": False},
+        }
+        fake_client = mock.Mock(provider="local")
+        fake_client.check.return_value = (True, "local model", "")
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), \
+             mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch("shutil.which", return_value="/usr/bin/wtype"), \
+             mock.patch.object(fogg, "model_client", return_value=fake_client), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "is_voice_installing", return_value=True), \
+             mock.patch.object(fogg, "aec_status", return_value={"aec_active": False, "stereo_ref": False}), \
+             mock.patch.object(fogg, "_svc_active", return_value=False):
+            chk_rc = fogg.cmd_check(check_cfg)
+        self.assertEqual(chk_rc, 0, buf.getvalue())
+        self.assertIn("installing Kokoro in background", buf.getvalue())
+        self.assertIn("PipeWire echo cancellation (optional", buf.getvalue())
+
+        # 5. Installer scripts auto-enable suns.fogg, support --no-init / --ensure-services, and install wtype.
+        with open(os.path.join(HERE, "bin", "install"), encoding="utf-8") as fh:
+            bin_inst = fh.read()
+        self.assertIn("PLUGIN_FRESHLY_ENABLED", bin_inst)
+        self.assertIn("omarchy plugin enable suns.fogg", bin_inst)
+        self.assertIn("fogg init --ensure-services", bin_inst)
+        self.assertIn("--no-init", bin_inst)
+        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
+            user_inst = fh.read()
+        self.assertIn("omarchy-pkg-add wtype", user_inst)
+        self.assertIn("omarchy plugin enable suns.fogg", user_inst)
+
+    def test_orb_tour_live_kokoro_progress_and_default_alt_key_priority(self):
+        from ui import onboarding as ui_onb
+        from ui import onboarding_wizard as ow
+        from ui import orb_tour as ui_tour
+
+        # 1. Key detection prefers Right Alt (Fogg) and Left Alt (dictation) even when
+        #    complex multi-modifier chords appear earlier in `hyprctl binds -j`.
+        mixed_binds = json.dumps([
+            {"modmask": 76, "key": "SPACE", "release": False, "dispatcher": "__lua", "arg": "261",
+             "description": "Fogg: dictation (tap: latch, hold: push-to-talk)"},
+            {"modmask": 77, "key": "SPACE", "release": False, "dispatcher": "__lua", "arg": "265",
+             "description": "Fogg: speak to the computer (tap: latch, hold: push-to-talk)"},
+            {"modmask": 8, "key": "Alt_R", "release": False, "dispatcher": "__lua", "arg": "371",
+             "description": "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)"},
+            {"modmask": 8, "key": "Alt_L", "release": False, "dispatcher": "__lua", "arg": "373",
+             "description": "Fogg: Left Alt dictation (tap: latch, hold: push-to-talk)"},
+        ])
+        with mock.patch("shutil.which", return_value="/usr/bin/hyprctl"), \
+             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout=mixed_binds)):
+            self.assertEqual(ui_onb.detect_hyprland_talk_key(), ("Right Alt",))
+            self.assertEqual(ui_onb.detect_hyprland_dictate_key(), ("Left Alt",))
+            self.assertEqual(fogg.detect_activation_keys()[0], "Right Alt")
+            self.assertEqual(fogg.detect_dictation_keys()[0], "Left Alt")
+
+        # 2. Kokoro install progress line parser & live progress persistence/snapshot.
+        frac1, det1 = fogg._parse_install_progress_line("\x1b[32mDownloading torch 425.0 MiB / 850.0 MiB\x1b[0m")
+        self.assertAlmostEqual(frac1, 0.5, places=2)
+        self.assertIn("425.0 MiB / 850.0 MiB", det1)
+        frac2, det2 = fogg._parse_install_progress_line("Prepared 12/24 packages")
+        self.assertAlmostEqual(frac2, 0.5, places=2)
+        self.assertIn("12/24", det2)
+        frac3, _ = fogg._parse_install_progress_line("Resolved 42 packages in 1.2s")
+        self.assertGreater(frac3, 0.0)
+        frac4, det4 = fogg._parse_install_progress_line("Downloading kokoro 64%")
+        self.assertAlmostEqual(frac4, 0.64, places=2)
+        self.assertIn("kokoro", det4)
+
+        run_dir = os.path.join(self.tmp.name, "run-prog")
+        os.makedirs(run_dir)
+        with mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=["Left Alt"]):
+            fogg._write_voice_install_progress(
+                True, 38, stage="torch", label="Installing PyTorch (CUDA)…", detail="torch (320 / 850 MiB)",
+            )
+            vp = fogg.read_voice_install_progress()
+            self.assertTrue(vp["active"])
+            self.assertEqual(vp["percent"], 38)
+            self.assertEqual(vp["stage"], "torch")
+            snap = fogg.status_snapshot({})
+            self.assertTrue(snap["voice_installing"])
+            self.assertEqual(snap["voice_install_percent"], 38)
+            self.assertIn("PyTorch", snap["voice_install_label"])
+            self.assertIn("320 / 850 MiB", snap["voice_install_detail"])
+
+        # 3. OrbTourGuide state machine: full 5-step flow, latched turn, mute prompt, skip, and no-model adaptation.
+        g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True)
+        self.assertEqual(g.current_step_id, "talk")
+        self.assertIn("Right Alt", g.current_prompt())
+        self.assertEqual(g.current_header(), "Setup 1/5 · Talk to Fogg")
+
+        r1 = g.feed_turn(ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [{"route": "answer", "args": {"text": "10:30"}}]}))
+        self.assertTrue(r1["advanced"])
+        self.assertEqual(g.current_step_id, "control")
+
+        # Latched turn satisfies step 2 even if routed as answer.
+        r2 = g.feed_turn(ow.normalize_entry({"heard": "hello", "via": "key", "latched": True, "did": [{"route": "answer", "args": {"text": "Hi"}}]}))
+        self.assertTrue(r2["advanced"])
+        self.assertEqual(g.current_step_id, "dictate")
+        self.assertIn("Left Alt", g.current_prompt())
+
+        r3 = g.feed_turn(ow.normalize_entry({"mode": "dictate", "via": "dictate", "words": 4, "output": "type"}))
+        self.assertTrue(r3["advanced"])
+        self.assertEqual(g.current_step_id, "mute")
+
+        r4 = g.feed_mute_toggle(True)
+        self.assertTrue(r4["advanced"])
+        self.assertEqual(g.current_step_id, "customize")
+        self.assertIn("Voice muted", g.current_prompt(voice_muted=True))
+
+        r5 = g.feed_turn(ow.normalize_entry({"heard": "speak faster", "via": "key", "did": [{"route": "voice", "args": {"speed": "faster"}}]}))
+        self.assertTrue(r5["advanced"])
+        self.assertTrue(r5["finished"])
+
+        # No-model tour adapts cleanly and exposes Connect model button.
+        g_nomod = ow.OrbTourGuide(model_ready=False)
+        self.assertEqual(g_nomod.current_step_id, "dictate")
+        self.assertEqual(g_nomod.current_tour_meta()["action_cmd"], "connect_model")
+        self.assertTrue(g_nomod.skip())
+        self.assertEqual(g_nomod.current_step_id, "connect_model")
+        self.assertFalse(g_nomod.skip())
+        self.assertTrue(g_nomod.finished)
+
+        # Tour-active voice commands match skip/repeat/done only when tour_active=True.
+        self.assertEqual(ow.match_wizard_command("skip", tour_active=True), ("skip", ""))
+        self.assertEqual(ow.match_wizard_command("fogg, next step", tour_active=True), ("skip", ""))
+        self.assertEqual(ow.match_wizard_command("repeat", tour_active=True), ("repeat", ""))
+        self.assertEqual(ow.match_wizard_command("stop tutorial", tour_active=True), ("close", ""))
+        self.assertIsNone(ow.match_wizard_command("next track", tour_active=True))
+
+        # 4. Tour speech yields immediately on press/tap without triggering deactivate/barge-dismiss.
+        with mock.patch.object(fogg, "speaking_now", return_value=True), \
+             mock.patch.object(fogg, "speaking_kind", return_value="tour"), \
+             mock.patch.object(fogg, "read", return_value=""), \
+             mock.patch.object(fogg, "load_pending_confirmation", return_value=None):
+            self.assertFalse(fogg._barge_hold_eligible_locked("idle", False, True, cfg={}))
+            self.assertFalse(fogg._fogg_is_active_locked("idle", False, True, cfg={}))
+
+        # 5. Live orb tour end-to-end with mocked overlay, live Kokoro progress bar, skip & close IPC.
+        tour_run = os.path.join(self.tmp.name, "run-tour")
+        tour_state = os.path.join(self.tmp.name, "state-tour")
+        os.makedirs(tour_run)
+        os.makedirs(tour_state)
+        tour_log = os.path.join(tour_state, "log.jsonl")
+        sent_msgs = []
+        ipc_ctl = ow.WizardIPC(tour_run)
+
+        def fake_overlay(state, **fields):
+            sent_msgs.append({"state": state, **{k: v for k, v in fields.items() if v is not None}})
+            return True
+
+        def fake_overlay_send(msg):
+            sent_msgs.append(dict(msg))
+            return True
+
+        def driver():
+            for _ in range(40):
+                if ipc_ctl.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.12)
+            ipc_ctl.append_command("skip", "", source="voice")
+            time.sleep(0.20)
+            ipc_ctl.append_command("close", "", source="voice")
+
+        drv = threading.Thread(target=driver, daemon=True)
+        drv.start()
+        with mock.patch.object(fogg, "RUN", tour_run), \
+             mock.patch.object(fogg, "STATE_DIR", tour_state), \
+             mock.patch.object(fogg, "LOG", tour_log), \
+             mock.patch.object(fogg, "overlay", side_effect=fake_overlay), \
+             mock.patch.object(fogg, "overlay_send", side_effect=fake_overlay_send), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": False}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", return_value={
+                 "active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": "",
+             }), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
+            rc = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
+        drv.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.isfile(os.path.join(tour_state, "onboarding.json")))
+        speaking_msgs = [m for m in sent_msgs if m.get("state") == "speaking"]
+        self.assertGreaterEqual(len(speaking_msgs), 2)
+        self.assertIn("Right Alt", speaking_msgs[0].get("text", ""))
+        self.assertEqual(speaking_msgs[0].get("tour", {}).get("step"), "talk")
+        self.assertTrue(speaking_msgs[0].get("progress", {}).get("visible"))
+        self.assertAlmostEqual(speaking_msgs[0].get("progress", {}).get("value"), 0.45, places=2)
+        self.assertEqual(speaking_msgs[1].get("tour", {}).get("step"), "control")
+
+        # 6. `cmd_tutorial` defaults to orb tour (not GTK window) when GUI is available.
+        with mock.patch.object(fogg, "RUN", tour_run), \
+             mock.patch.object(fogg, "STATE_DIR", tour_state), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False), \
+             mock.patch.object(ui_tour, "run_orb_tour", return_value=0) as m_orb:
+            rc_tut = fogg.cmd_tutorial({}, ["--foreground"])
+        self.assertEqual(rc_tut, 0)
+        m_orb.assert_called_once()
+
+        # 7. QML contracts: SparkOverlay has progress bar + tour controls; BarWidget & Service expose Kokoro progress.
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            ov_qml = fh.read()
+        self.assertIn('m.state === "progress"', ov_qml)
+        self.assertIn('m.state === "tour"', ov_qml)
+        self.assertIn("id: progressBox", ov_qml)
+        self.assertIn("id: tourBar", ov_qml)
+
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        self.assertIn("property int voiceInstallPercent", svc_qml)
+        self.assertIn("data.voice_install_percent", svc_qml)
+
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        self.assertIn("id: voiceInstallCard", bar_qml)
+        self.assertIn("voiceInstallPercent", bar_qml)
+
+        # 8. Unified terminal orb banner, progress bar, primary key resolution, and aligned init data.
+        banner_plain = fogg.render_orb_banner(color=False, version="0.1.0")
+        self.assertIn("F O G G", banner_plain)
+        self.assertIn("✦", banner_plain)
+        self.assertNotIn("\x1b[", banner_plain)
+        banner_color = fogg.render_orb_banner(color=True)
+        self.assertIn("\x1b[", banner_color)
+        self.assertIn("42%", fogg._render_progress_bar(42, color=False))
+        self.assertEqual(
+            fogg._format_model_summary({"model": {"provider": "claude", "claude": {"model": "opus"}}}, "claude", "Claude Code (claude.ai)"),
+            "Claude Code · opus (claude.ai)",
+        )
+        with mock.patch.object(fogg, "detect_activation_keys", return_value=["Super+Ctrl+Alt+Shift+Space", "Right Alt"]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=["Super+Ctrl+Alt+Space", "Left Alt"]):
+            rk = fogg.resolve_primary_keys()
+        self.assertEqual(rk["talk"], "Right Alt")
+        self.assertEqual(rk["dictate"], "Left Alt")
+        self.assertEqual(rk["talk_parts"], ("Right Alt",))
+        self.assertEqual(rk["dictate_parts"], ("Left Alt",))
+
+    def test_orb_tour_hides_kokoro_progress_bar_on_completion(self):
+        import array
+        import http.server
+        from ui import onboarding_wizard as ow
+        from ui import orb_tour as ui_tour
+
+        # 1. Payload formatter hides the bar as soon as Kokoro finishes (never lingers at 100%).
+        in_prog = ui_tour._format_voice_progress_payload({
+            "active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": "",
+        })
+        self.assertTrue(in_prog["visible"])
+        self.assertAlmostEqual(in_prog["value"], 0.45, places=2)
+        self.assertFalse(in_prog["done"])
+        for finished in (
+            {"active": False, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready"},
+            {"active": True, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready"},
+            {"active": True, "percent": 99, "stage": "ready", "label": "Local Kokoro voice ready"},
+            {"active": True, "percent": 100, "stage": "kokoro", "label": "Installing Kokoro…"},
+            {"active": False, "percent": 0, "stage": "error", "error": "failed"},
+            None,
+        ):
+            self.assertEqual(ui_tour._format_voice_progress_payload(finished), {"visible": False})
+
+        # 2. Teardown race: live installer pid just wrote ready/100% before exiting.
+        race_run = os.path.join(self.tmp.name, "run-race")
+        os.makedirs(race_run)
+        with mock.patch.object(fogg, "RUN", race_run), \
+             mock.patch.object(fogg, "is_voice_installing", return_value=True):
+            fogg._write_voice_install_progress(False, 100, stage="ready", label="Local Kokoro voice ready")
+            vp_done = fogg.read_voice_install_progress()
+        self.assertFalse(vp_done["active"])
+        self.assertEqual(vp_done["stage"], "ready")
+        self.assertEqual(vp_done["percent"], 100)
+
+        # 3. End-to-end orb tour: Kokoro transitions from 45% installing -> 100% ready;
+        #    progress bar disappears immediately and never lingers under the onboarding prompt.
+        tour_run = os.path.join(self.tmp.name, "run-tour-done")
+        tour_state = os.path.join(self.tmp.name, "state-tour-done")
+        os.makedirs(tour_run)
+        os.makedirs(tour_state)
+        tour_log = os.path.join(tour_state, "log.jsonl")
+        sent_msgs = []
+        ipc_ctl = ow.WizardIPC(tour_run)
+        prog_state = {
+            "val": {"active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": ""},
+            "ready": False,
+        }
+
+        def fake_overlay(state, **fields):
+            sent_msgs.append({"state": state, **{k: v for k, v in fields.items() if v is not None}})
+            return True
+
+        def fake_overlay_send(msg):
+            sent_msgs.append(dict(msg))
+            return True
+
+        def driver():
+            for _ in range(40):
+                if ipc_ctl.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.20)
+            prog_state["val"] = {"active": False, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready", "detail": ""}
+            prog_state["ready"] = True
+            time.sleep(0.95)
+            ipc_ctl.append_command("close", "", source="cancel")
+
+        drv = threading.Thread(target=driver, daemon=True)
+        drv.start()
+        with mock.patch.object(fogg, "RUN", tour_run), \
+             mock.patch.object(fogg, "STATE_DIR", tour_state), \
+             mock.patch.object(fogg, "LOG", tour_log), \
+             mock.patch.object(fogg, "overlay", side_effect=fake_overlay), \
+             mock.patch.object(fogg, "overlay_send", side_effect=fake_overlay_send), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", side_effect=lambda: dict(prog_state["val"])), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", side_effect=lambda _f, _c: prog_state["ready"]), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
+            rc = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
+        drv.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+        # Initial prompt showed the live 45% progress bar.
+        speaking_msgs = [m for m in sent_msgs if m.get("state") == "speaking"]
+        self.assertGreaterEqual(len(speaking_msgs), 2)
+        self.assertTrue(speaking_msgs[0].get("progress", {}).get("visible"))
+        # Once Kokoro finished, progress was explicitly hidden and never shown at 100% / done.
+        hide_msgs = [m for m in sent_msgs if m.get("state") == "progress" and m.get("progress") == {"visible": False}]
+        self.assertTrue(hide_msgs, f"expected immediate progress hide message, got {sent_msgs}")
+        ready_speaking = [m for m in speaking_msgs if "My local voice is ready!" in m.get("text", "")]
+        self.assertTrue(ready_speaking, f"expected ready prompt after Kokoro install, got {speaking_msgs}")
+        self.assertEqual(ready_speaking[-1].get("progress"), {"visible": False})
+        for m in sent_msgs:
+            p = m.get("progress")
+            if isinstance(p, dict) and p.get("visible"):
+                self.assertFalse(p.get("done"), f"progress bar should never linger with done=True: {m}")
+                self.assertLess(float(p.get("value", 0)), 1.0, f"progress bar should never linger at 100%: {m}")
+
+        # 4. VoiceStream end_msg must not re-send stale `progress` from extra_overlay (which would
+        #    resurrect a progress bar that was hidden while Fogg was speaking).
+        rate = 24000
+        pcm = array.array("h", [3000] * int(rate * 0.08)).tobytes()
+
+        class TinyTTS(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a):
+                pass
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", f"audio/pcm; rate={rate}; channels=1; format=s16le")
+                self.send_header("Content-Length", str(len(pcm)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(pcm)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TinyTTS)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        spark_msgs = []
+
+        class FakeSpark:
+            def send(self, m):
+                spark_msgs.append(dict(m))
+                return True
+            def close(self):
+                pass
+
+        try:
+            with mock.patch.object(fogg, "Spark", FakeSpark):
+                vs = fogg.VoiceStream(
+                    {"voice": {"enabled": True, "url": f"http://127.0.0.1:{port}/stream"}},
+                    heard="Setup 1/5 · Talk to Fogg",
+                    dry=True,
+                    kind="tour",
+                    extra_overlay={
+                        "tour": {"active": True, "step": "talk"},
+                        "progress": {"visible": True, "value": 0.5, "label": "Installing…", "done": False},
+                    },
+                )
+                vs.push("Hello there.", "Hello there.")
+                vs.finish("Hello there.")
+                vs.wait()
+            spk_msgs = [m for m in spark_msgs if m.get("state") == "speaking"]
+            self.assertGreaterEqual(len(spk_msgs), 2)
+            self.assertIn("progress", spk_msgs[0])
+            self.assertEqual(spk_msgs[-1].get("tour"), {"active": True, "step": "talk"})
+            self.assertNotIn("progress", spk_msgs[-1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. SparkOverlay.qml hides progressBox on done === true or value >= 1.
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            ov_qml = fh.read()
+        self.assertIn("p.done === true", ov_qml)
+        self.assertIn("p.value >= 1", ov_qml)
+
+    def test_broken_hyprland_bindings_detection_repair_and_installer_resilience(self):
+        from ui import onboarding as ui_onb
+
+        # 1. Generated Lua snippet auto-resolves fogg via PATH / /usr/bin/fogg / ~/.local/bin/fogg.
+        lua_snip = ui_onb.hyprland_lua_binding_snippet()
+        self.assertIn('o.cmd_present("fogg")', lua_snip)
+        self.assertIn("/usr/bin/fogg", lua_snip)
+        self.assertIn("/.local/bin/fogg", lua_snip)
+
+        # 2. Detect missing hardcoded binary in bindings.lua while ignoring comments.
+        missing_bin = os.path.join(self.tmp.name, "no-such-dir", "fogg")
+        real_bin = os.path.join(self.tmp.name, "real-fogg")
+        with open(real_bin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(real_bin, 0o755)
+
+        lua_path = os.path.join(self.tmp.name, "user-bindings.lua")
+        with open(lua_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '-- local fogg = "/nonexistent/commented/fogg"\n'
+                f'  local fogg = "{missing_bin}"\n'
+                '  o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key", fogg .. " down", "released", fogg .. " up")\n'
+            )
+        broken = fogg.diagnose_hyprland_fogg_bindings(lua_path=lua_path)
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0]["line"], 2)
+        self.assertEqual(broken[0]["target"], missing_bin)
+        self.assertEqual(broken[0]["var"], "fogg")
+        self.assertFalse(broken[0]["in_fenced_block"])
+
+        # 3. Repair replaces the broken user line with the resilient Lua expression (preserving indent)
+        #    and leaves surrounding lines intact; after repair, diagnose reports healthy when fogg is on PATH.
+        rep = ui_onb.repair_broken_hyprland_binding(broken, reload_hypr=False)
+        self.assertTrue(rep["repaired"])
+        with open(lua_path, encoding="utf-8") as fh:
+            repaired_lua = fh.read()
+        self.assertIn('  local fogg = (o.cmd_present and o.cmd_present("fogg"))', repaired_lua)
+        self.assertIn('-- local fogg = "/nonexistent/commented/fogg"', repaired_lua)
+        self.assertIn('fogg .. " down"', repaired_lua)
+        with mock.patch("shutil.which", side_effect=lambda c: real_bin if c == "fogg" else None):
+            self.assertEqual(fogg.diagnose_hyprland_fogg_bindings(lua_path=lua_path), [])
+
+        # 4. Detect & repair broken bindings.conf entries too.
+        conf_path = os.path.join(self.tmp.name, "user-bindings.conf")
+        with open(conf_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "# bindi = ALT, Alt_R, exec, /ignored/fogg down\n"
+                f"bindi  = ALT, Alt_R, exec, {missing_bin} down\n"
+                f"bindri = ALT, Alt_R, exec, {missing_bin} up\n"
+            )
+        broken_conf = fogg.diagnose_hyprland_fogg_bindings(conf_path=conf_path)
+        self.assertEqual(len(broken_conf), 1)
+        self.assertEqual(broken_conf[0]["target"], missing_bin)
+        self.assertEqual(broken_conf[0]["dialect"], "conf")
+
+        # 5. status_snapshot flags setup_needed=True when talk key points to a missing binary
+        #    (so `fogg setup` / orb tour won't tell users to press a dead Right Alt key).
+        with open(lua_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f'local fogg = "{missing_bin}"\n'
+                'o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key", fogg .. " down", "rel", fogg .. " up")\n'
+            )
+        with mock.patch.object(fogg, "HYPR_BINDINGS_LUA", lua_path), \
+             mock.patch.object(fogg, "_svc_active", return_value=True), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=["Left Alt"]):
+            snap = fogg.status_snapshot({})
+        self.assertTrue(snap["setup_needed"])
+        self.assertEqual(len(snap["broken_key_bindings"]), 1)
+        self.assertTrue(any(missing_bin in m for m in snap["setup_missing"]))
+
+        # 6. `fogg check` fails with actionable fix when Hyprland talk key points to a missing binary.
+        fake_model = os.path.join(self.tmp.name, "ggml-base.en.bin")
+        open(fake_model, "wb").close()
+        chk_cfg = {
+            "_path": os.path.join(self.tmp.name, "config.toml"),
+            "route": [{"name": "answer", "action": "answer"}],
+            "model": {"provider": "local", "local": {"endpoint": "http://127.0.0.1:11434/v1", "model": "qwen"}},
+            "voice": {"enabled": False},
+            "subtitles": {"enabled": True, "model": fake_model},
+            "vision": {"enabled": False},
+            "self_improve": {"enabled": False},
+        }
+        fake_client = mock.Mock(provider="local")
+        fake_client.check.return_value = (True, "local model", "")
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), \
+             mock.patch.object(fogg, "HYPR_BINDINGS_LUA", lua_path), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/wtype"), \
+             mock.patch.object(fogg, "model_client", return_value=fake_client), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "aec_status", return_value={"aec_active": False, "stereo_ref": False}), \
+             mock.patch.object(fogg, "_svc_active", return_value=False):
+            chk_rc = fogg.cmd_check(chk_cfg)
+        self.assertEqual(chk_rc, 1)
+        self.assertIn("FAIL Hyprland talk key", buf.getvalue())
+        self.assertIn(missing_bin, buf.getvalue())
+
+        # 7. `fogg init` detects broken binding and prompts to repair instead of skipping.
+        init_out = []
+        init_prompts = []
+
+        def fake_in(p):
+            init_prompts.append(p)
+            return ""
+
+        with mock.patch.object(fogg, "HYPR_BINDINGS_LUA", lua_path), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value=chk_cfg), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=["Left Alt"]), \
+             mock.patch.object(ui_onb, "repair_broken_hyprland_binding", return_value={"repaired": True, "paths": [lua_path], "reloaded": True, "reload_error": ""}) as m_rep, \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc_init = fogg.cmd_init(chk_cfg, ["--no-tutorial", "--no-voice"], input_fn=fake_in, output_fn=init_out.append)
+        self.assertEqual(rc_init, 0)
+        m_rep.assert_called_once()
+        self.assertTrue(any("auto-resolve fogg" in p for p in init_prompts))
+
+        # 8. install.sh uses canonical easternvikings URL and stops standalone units when Omarchy plugin is active.
+        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
+            inst = fh.read()
+        self.assertIn("https://github.com/easternvikings/fogg", inst)
+        self.assertNotIn("Eastern-Vikings", inst)
+        self.assertIn("systemctl --user disable --now fogg-overlay.service fogg-tray.service", inst)
 
 class TestOmarchyPluginReadiness(unittest.TestCase):
     """Verify Omarchy marketplace packaging, modular file limits, and status CLI."""
@@ -9986,6 +10757,10 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         self.assertIn("pkgname=fogg", pb)
         self.assertIn("/usr/lib/fogg", pb)
         self.assertIn("/usr/bin/fogg", pb)
+        with open(install_bin, encoding="utf-8") as fh:
+            inst = fh.read()
+        self.assertIn("qml_fingerprint", inst)
+        self.assertIn("omarchy-restart-shell", inst)
 
 
 class TestHarnessMissingTaskRegression(unittest.TestCase):
@@ -12377,6 +13152,8 @@ class TestDictationMode(unittest.TestCase):
         done = [m for m in self.server.messages if m.get("state") == "done"]
         self.assertTrue(done)
         self.assertEqual(done[-1].get("mode"), "dictate")
+        self.assertEqual(done[-1].get("kind"), "heard")
+        self.assertEqual(done[-1].get("full_text"), "secret password one two")
         self.assertNotIn("lang", done[-1])
 
         # Verify privacy: raw dictated words must not appear anywhere in log.jsonl.
@@ -12557,7 +13334,7 @@ class TestDictationMode(unittest.TestCase):
         self.assertIn("rgb = mix(rgb, ICE * grey, dictate);", frag)
         self.assertEqual(frag.count("dictate"), 2)
         self.assertIn('property real dictate: root.isDictate ? 1 : 0', ov_qml)
-        self.assertIn('id: dictatePill', ov_qml)
+        self.assertNotIn('id: dictatePill', ov_qml)
         self.assertIn('? [bin, "dictate", "toggle"] : [bin, "toggle"]', ov_qml)
         self.assertIn('? [bin, "dictate", "cancel"] : [bin, "cancel"]', ov_qml)
         self.assertIn('running: root.phase === "listening" && !root.isDictate', ov_qml)
@@ -12873,6 +13650,131 @@ class VoxTypeSuppressionTests(unittest.TestCase):
         self.assertIn("property bool nativeLevels: false", qml)
         self.assertIn("nativeLevels = Boolean(m.native_levels || m.followup);", qml)
         self.assertIn('running: root.phase === "listening" && !root.isDictate && !root.nativeLevels', qml)
+
+
+class TestLiveWorkVisibility(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fogg-live-work-")
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.cfg_dir = os.path.join(self.tmp.name, "cfg")
+        for d in (self.run_dir, self.state_dir, self.cfg_dir):
+            os.makedirs(d, exist_ok=True)
+        self.patcher = mock.patch.multiple(
+            fogg,
+            RUN=self.run_dir,
+            STATE_DIR=self.state_dir,
+            CONFIG_DIR=self.cfg_dir,
+            SOCK=os.path.join(self.run_dir, "overlay.sock"),
+        )
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.tmp.cleanup()
+
+    def test_iter_stream_json_on_wait_fires_during_continuous_events(self):
+        import subprocess
+        import sys
+        # Continuous stream events every 40ms must NOT starve on_wait heartbeats.
+        script = (
+            "import json, time\n"
+            "for i in range(10):\n"
+            "    print(json.dumps({'type': 'tick', 'i': i}), flush=True)\n"
+            "    time.sleep(0.04)\n"
+        )
+        waits = []
+        proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            events = list(fogg._iter_stream_json(
+                proc, timeout=3.0, idle_timeout=1.0, poll_s=0.05,
+                on_wait=lambda tot, idle: waits.append((tot, idle)),
+                wait_interval_s=0.1,
+            ))
+            self.assertEqual(len(events), 10)
+            self.assertGreaterEqual(len(waits), 2)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+    def test_harness_live_phases_bash_summary_and_active_timeouts(self):
+        import sys
+        self.assertEqual(
+            fogg._format_tool_progress("Bash", {"command": 'cd /tmp; S="ssh -p 2222 a@127.0.0.1"; $S uname -a'}),
+            "Running command over SSH…",
+        )
+        self.assertEqual(
+            fogg._format_tool_progress("Bash", {"command": "sleep 20; echo done"}),
+            "Waiting 20s…",
+        )
+        self.assertEqual(
+            fogg._format_tool_progress("Bash", {"command": "cd ~/Work/fogg && timeout 10 git status --short"}),
+            "Running: git status --short",
+        )
+        self.assertEqual(fogg._harness_claude_timeouts(120), (90.0, 600.0))
+        self.assertEqual(fogg._harness_claude_timeouts(15), (15.0, 15.0))
+        self.assertIn("description", fogg.HARNESS_BASE_PROMPT)
+
+        # Multi-phase Claude stream emits thinking, tool_use, analyzing result, and next-step thinking.
+        fake_claude = (
+            "import json\n"
+            "print(json.dumps({'type':'system','subtype':'init','session_id':'sid-live'}), flush=True)\n"
+            "print(json.dumps({'type':'stream_event','event':{'type':'content_block_start','content_block':{'type':'thinking'}}}), flush=True)\n"
+            "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Bash','input':{'command':'ls','description':'Inspecting VM'}}]}}), flush=True)\n"
+            "print(json.dumps({'type':'user','message':{'role':'user','content':[{'type':'tool_result','content':'ok'}]}}), flush=True)\n"
+            "print(json.dumps({'type':'stream_event','event':{'type':'content_block_start','content_block':{'type':'thinking'}}}), flush=True)\n"
+            "print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'All set.','session_id':'sid-live','num_turns':2}), flush=True)\n"
+        )
+        cfg = {
+            "model": {"provider": "claude", "claude": {"command": [sys.executable, "-c", fake_claude]}},
+            "harness": {"enabled": True, "cwd": self.tmp.name, "timeout_s": 15, "session_ttl_s": 600},
+            "voice": {"enabled": False},
+        }
+        prog = []
+        res = fogg.harness_run(cfg, "check vm", on_progress=prog.append)
+        self.assertEqual(res["answer"], "All set.")
+        self.assertEqual(prog, ["Thinking…", "Inspecting VM", "Analyzing result…", "Thinking next step…"])
+
+    def test_task_notify_ui_includes_live_progress_and_qml_wires_live_status(self):
+        sent = []
+        active = {
+            "id": "t1234567",
+            "label": "Reinstall Fogg on VM",
+            "progress": "Inspecting VM SSH access",
+            "started_at": time.time() - 15,
+            "mode": "background",
+        }
+        with mock.patch.object(fogg, "overlay_send", side_effect=lambda m: sent.append(m) or True):
+            fogg._task_notify_ui(1, active=active)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["state"], "tasks_changed")
+        self.assertEqual(sent[0]["count"], 1)
+        self.assertEqual(sent[0]["label"], "Reinstall Fogg on VM")
+        self.assertEqual(sent[0]["progress"], "Inspecting VM SSH access")
+        self.assertGreaterEqual(sent[0]["elapsed_s"], 14)
+
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            overlay_qml = fh.read()
+        self.assertIn("id: thinkingTimer", overlay_qml)
+        self.assertIn("id: thinkingStatusRow", overlay_qml)
+        self.assertIn("id: commandElapsedLbl", overlay_qml)
+        self.assertIn("signal taskProgressChanged", overlay_qml)
+
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            service_qml = fh.read()
+        self.assertIn("onTaskProgressChanged:", service_qml)
+        self.assertIn("property string activeTaskProgress:", service_qml)
+
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        self.assertIn("readonly property bool isWorking:", bar_qml)
+        self.assertIn("readonly property string liveWorkStep:", bar_qml)
+
+        with open(os.path.join(HERE, "bin", "install"), encoding="utf-8") as fh:
+            install_sh = fh.read()
+        self.assertIn("OMARCHY_SHELL_HOSTING", install_sh)
+        self.assertIn("omarchy-shell hosts the overlay", install_sh)
 
 
 if __name__ == "__main__":

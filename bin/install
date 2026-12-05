@@ -9,6 +9,7 @@
 #   --build-only          verify & build the Arch package without installing
 #   --skip-tests          skip offline unit tests (syntax check still runs)
 #   --no-restart          install package without restarting active user services
+#   --no-init             skip interactive `fogg init` on fresh/post-purge installs
 #   --pkg-out DIR         copy the built .pkg.tar.* archive into DIR
 #   --sudo-pass-file FILE read sudo password from FILE via `sudo -S -p ''`
 
@@ -18,6 +19,7 @@ REPO_ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
 BUILD_ONLY=0
 SKIP_TESTS=0
 NO_RESTART=0
+NO_INIT=0
 PKG_OUT=""
 SUDO_PASS_FILE=""
 
@@ -26,10 +28,11 @@ while [[ $# -gt 0 ]]; do
     --build-only) BUILD_ONLY=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
+    --no-init) NO_INIT=1; shift ;;
     --pkg-out) PKG_OUT="${2:-}"; shift 2 ;;
     --sudo-pass-file) SUDO_PASS_FILE="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -47,62 +50,134 @@ run_sudo() {
   fi
 }
 
-echo "==> Checking Python syntax"
+USE_COLOR=0
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  USE_COLOR=1
+fi
+ui_ok() {
+  if (( USE_COLOR )); then
+    printf '  \033[1;38;2;68;255;136m✓\033[0m  %s\n' "$1"
+  else
+    printf '  ✓  %s\n' "$1"
+  fi
+}
+ui_step() {
+  if (( USE_COLOR )); then
+    printf '  \033[1;38;2;47;213;255m→\033[0m  %s\n' "$1"
+  else
+    printf '  →  %s\n' "$1"
+  fi
+}
+ui_note() {
+  if (( USE_COLOR )); then
+    printf '  \033[2m•  %s\033[0m\n' "$1"
+  else
+    printf '  •  %s\n' "$1"
+  fi
+}
+
+"$REPO_ROOT/fogg" init --banner 2>/dev/null || true
+
+TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/fogg-pkgbuild.XXXXXX")"
+trap 'rm -rf "$TMP_BUILD"' EXIT
+
 python3 -m py_compile \
   "$REPO_ROOT/fogg" \
   "$REPO_ROOT/providers.py" \
   "$REPO_ROOT"/fogg_core/*.py \
   "$REPO_ROOT"/ui/*.py \
   "$REPO_ROOT"/voice/*.py
+ui_ok "Python syntax verified"
 
 if command -v omarchy >/dev/null 2>&1; then
-  echo "==> Validating Omarchy plugin manifest"
-  omarchy plugin validate "$REPO_ROOT"
+  if ! omarchy plugin validate "$REPO_ROOT" >"$TMP_BUILD/validate.log" 2>&1; then
+    cat "$TMP_BUILD/validate.log" >&2
+    exit 1
+  fi
+  ui_ok "Omarchy plugin manifest valid"
 fi
 
 if (( ! SKIP_TESTS )); then
-  echo "==> Running offline unit tests"
-  (cd "$REPO_ROOT" && python3 -m unittest discover -s tests)
+  ui_step "Running offline unit tests…"
+  t_start=$SECONDS
+  if ! (cd "$REPO_ROOT" && python3 -W ignore::ResourceWarning -m unittest discover -s tests >"$TMP_BUILD/tests.log" 2>&1); then
+    cat "$TMP_BUILD/tests.log" >&2
+    exit 1
+  fi
+  t_elapsed=$((SECONDS - t_start))
+  test_summary="$(grep -E '^Ran [0-9]+ tests?' "$TMP_BUILD/tests.log" | tail -n 1 || true)"
+  if (( USE_COLOR )); then
+    printf '\033[1A\033[2K'
+  fi
+  if [[ -n "$test_summary" ]]; then
+    ui_ok "${test_summary} · OK"
+  else
+    ui_ok "Offline unit tests passed (${t_elapsed}s)"
+  fi
 fi
-
-TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/fogg-pkgbuild.XXXXXX")"
-trap 'rm -rf "$TMP_BUILD"' EXIT
 
 cp "$REPO_ROOT/pkgbuild/PKGBUILD" "$TMP_BUILD/PKGBUILD"
 
-echo "==> Building Arch package"
-(
+ui_step "Building Arch package…"
+if ! (
   cd "$TMP_BUILD"
   FOGG_SRC_DIR="$REPO_ROOT" PKGDEST="$TMP_BUILD" BUILDDIR="$TMP_BUILD/build" \
-    makepkg -fc --noconfirm
-)
+    makepkg -fc --noconfirm >"$TMP_BUILD/makepkg.log" 2>&1
+); then
+  cat "$TMP_BUILD/makepkg.log" >&2
+  exit 1
+fi
 
 PKG_FILE="$(find "$TMP_BUILD" -maxdepth 1 -type f -name 'fogg-*.pkg.tar.*' ! -name '*.sig' | head -n 1)"
 if [[ -z "$PKG_FILE" || ! -f "$PKG_FILE" ]]; then
   echo "ERROR: Built package not found in $TMP_BUILD" >&2
   exit 1
 fi
+if (( USE_COLOR )); then
+  printf '\033[1A\033[2K'
+fi
+ui_ok "Built $(basename "$PKG_FILE")"
 
 if [[ -n "$PKG_OUT" ]]; then
   mkdir -p "$PKG_OUT"
   cp "$PKG_FILE" "$PKG_OUT/"
-  echo "==> Saved package: $PKG_OUT/$(basename "$PKG_FILE")"
+  ui_ok "Saved package to $PKG_OUT/$(basename "$PKG_FILE")"
 fi
 
 if (( BUILD_ONLY )); then
-  echo "==> Build-only complete: $(basename "$PKG_FILE")"
+  echo
+  ui_ok "Build-only complete: $(basename "$PKG_FILE")"
   exit 0
 fi
 
-echo "==> Installing $(basename "$PKG_FILE") via pacman"
+qml_fingerprint() {
+  local dir="/usr/lib/fogg"
+  [[ -d "$dir" ]] || return 0
+  find "$dir" -maxdepth 2 \( -name '*.qml' -o -name '*.qsb' -o -name 'manifest.json' \) -type f 2>/dev/null \
+    | LC_ALL=C sort \
+    | xargs -r sha256sum 2>/dev/null \
+    | sha256sum | awk '{print $1}'
+}
+
+QML_FP_BEFORE="$(qml_fingerprint)"
+
+ui_step "Installing $(basename "$PKG_FILE") via pacman…"
 run_sudo pacman -U --noconfirm "$PKG_FILE"
 
+QML_FP_AFTER="$(qml_fingerprint)"
+
 if command -v omarchy >/dev/null 2>&1; then
-  omarchy plugin validate /usr/lib/fogg
+  if ! omarchy plugin validate /usr/lib/fogg >"$TMP_BUILD/validate-prod.log" 2>&1; then
+    cat "$TMP_BUILD/validate-prod.log" >&2
+    exit 1
+  fi
 fi
 
-echo "==> Syncing user config & desktop integration"
-/usr/bin/fogg config sync || true
+sync_out="$(/usr/bin/fogg config sync 2>/dev/null || true)"
+ui_ok "Installed Fogg $(cat /usr/lib/fogg/VERSION) to /usr/lib/fogg"
+if [[ -n "$sync_out" ]]; then
+  ui_note "$sync_out"
+fi
 
 # Clean stale ~/.local/bin/fogg symlink if it points to a dev checkout or old live worktree
 if [[ -L "$HOME/.local/bin/fogg" ]]; then
@@ -113,7 +188,7 @@ if [[ -L "$HOME/.local/bin/fogg" ]]; then
 fi
 
 # Clean redundant user desktop/icon files pointing to old live worktree (now provided in /usr/share)
-for dfile in "$HOME/.local/share/applications/fogg-settings.desktop" "$HOME/.local/share/applications/fogg-setup.desktop"; do
+for dfile in "$HOME/.local/share/applications/fogg-settings.desktop" "$HOME/.local/share/applications/fogg-setup.desktop" "$HOME/.local/share/applications/fogg-tutorial.desktop"; do
   if [[ -f "$dfile" ]] && grep -qE "(\.local/share/fogg/live|$REPO_ROOT)" "$dfile"; then
     rm -f "$dfile"
   fi
@@ -126,10 +201,20 @@ for icon in "$HOME"/.local/share/icons/hicolor/scalable/apps/fogg*-symbolic.svg;
   fi
 done
 
-# Point enabled Omarchy shell plugin symlink to immutable /usr/lib/fogg
+# Link and enable Omarchy shell plugin to immutable /usr/lib/fogg on fresh install,
+# or repoint an existing symlink on upgrade (preserving any explicit disable).
 PLUGIN_LINK="$HOME/.config/omarchy/plugins/suns.fogg"
+PLUGIN_FRESHLY_ENABLED=0
 if [[ -L "$PLUGIN_LINK" ]]; then
   ln -sfn /usr/lib/fogg "$PLUGIN_LINK"
+elif [[ ! -e "$PLUGIN_LINK" ]] && command -v omarchy >/dev/null 2>&1; then
+  systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
+  mkdir -p "$(dirname "$PLUGIN_LINK")"
+  ln -sfn /usr/lib/fogg "$PLUGIN_LINK"
+  if omarchy plugin enable suns.fogg >/dev/null 2>&1; then
+    PLUGIN_FRESHLY_ENABLED=1
+    ui_ok "Enabled Omarchy shell plugin (suns.fogg)"
+  fi
 fi
 
 # Sync PipeWire AEC config if user already uses it
@@ -168,19 +253,82 @@ if (( UNITS_CHANGED )); then
   systemctl --user daemon-reload
 fi
 
+ONBOARDING_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/fogg/onboarding.json"
+FRESH_INSTALL=0
+if (( PLUGIN_FRESHLY_ENABLED )) || [[ ! -f "$ONBOARDING_STATE" ]]; then
+  FRESH_INSTALL=1
+fi
+WILL_RUN_INIT=0
+if [[ ! -f "$ONBOARDING_STATE" ]] && (( ! NO_INIT )) && [[ -t 0 ]] && [[ -z "$SUDO_PASS_FILE" ]]; then
+  WILL_RUN_INIT=1
+fi
+
 if (( ! NO_RESTART )); then
+  OMARCHY_SHELL_HOSTING=0
+  STOPPED_OVERLAY=0
+  if [[ -e "$PLUGIN_LINK" ]] && command -v omarchy-shell >/dev/null 2>&1 \
+      && pgrep -u "$USER" -f 'quickshell.*omarchy/shell' >/dev/null 2>&1; then
+    OMARCHY_SHELL_HOSTING=1
+  fi
   for u in fogg-stt.service fogg-listen.service fogg-voice.service fogg-overlay.service fogg-tray.service; do
     if systemctl --user is-active --quiet "$u" 2>/dev/null; then
-      echo "==> Restarting $u"
-      systemctl --user restart "$u"
+      if [[ "$u" == "fogg-overlay.service" ]] && (( OMARCHY_SHELL_HOSTING )); then
+        ui_note "Stopping & disabling $u (omarchy-shell hosts the overlay)"
+        systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+        STOPPED_OVERLAY=1
+      elif [[ "$u" == "fogg-tray.service" ]] && (( OMARCHY_SHELL_HOSTING )); then
+        ui_note "Stopping & disabling $u (omarchy-shell hosts the bar widget)"
+        systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+      else
+        ui_step "Restarting $u"
+        systemctl --user restart "$u"
+      fi
+    elif [[ "$u" == "fogg-overlay.service" || "$u" == "fogg-tray.service" ]] && (( OMARCHY_SHELL_HOSTING )); then
+      systemctl --user disable "$u" >/dev/null 2>&1 || true
     fi
   done
-  if [[ -e "$PLUGIN_LINK" ]] && command -v omarchy-shell >/dev/null 2>&1; then
-    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  if (( FRESH_INSTALL )) && (( ! WILL_RUN_INIT )); then
+    # Bring already-installed local STT & Kokoro runtimes online automatically on non-interactive installs.
+    /usr/bin/fogg init --ensure-services || true
+  fi
+  if [[ -e "$PLUGIN_LINK" ]]; then
+    # omarchy-shell's rescanPlugins does not clear Qt's QML component cache, so
+    # restart the shell when QML/shader assets changed on an upgrade (or when taking over the socket).
+    if (( OMARCHY_SHELL_HOSTING )) && { { (( ! PLUGIN_FRESHLY_ENABLED )) && [[ -n "$QML_FP_BEFORE" ]] && [[ "$QML_FP_BEFORE" != "$QML_FP_AFTER" ]]; } || (( STOPPED_OVERLAY )); } \
+        && command -v omarchy-restart-shell >/dev/null 2>&1; then
+      ui_step "Reloading omarchy-shell with updated QML/shader assets…"
+      if ! omarchy-restart-shell >/dev/null 2>&1; then
+        ui_note "Could not restart omarchy-shell; falling back to rescanPlugins."
+        if command -v omarchy-shell >/dev/null 2>&1; then
+          omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+        fi
+      fi
+    elif (( ! PLUGIN_FRESHLY_ENABLED )) && command -v omarchy-shell >/dev/null 2>&1; then
+      omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+    fi
+    # Give omarchy-shell a moment to bind overlay.sock before running `fogg init` / `fogg check`.
+    if (( OMARCHY_SHELL_HOSTING || PLUGIN_FRESHLY_ENABLED )); then
+      for _ in $(seq 1 20); do
+        [[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock" ]] && break
+        sleep 0.15
+      done
+    fi
   fi
 fi
 
-echo
-/usr/bin/fogg check || true
-echo
-echo "Installed Fogg $(cat /usr/lib/fogg/VERSION) to /usr/lib/fogg."
+# Run interactive 1-step onboarding automatically on fresh/post-purge terminal installs.
+RAN_INIT=0
+if (( WILL_RUN_INIT )); then
+  /usr/bin/fogg init --no-banner || true
+  RAN_INIT=1
+fi
+
+if (( ! RAN_INIT )); then
+  echo
+  /usr/bin/fogg check || true
+  if [[ ! -f "$ONBOARDING_STATE" ]]; then
+    echo
+    ui_note "Run 'fogg init' to bind talk keys and start the interactive orb voice tour."
+  fi
+  echo
+fi

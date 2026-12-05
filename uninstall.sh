@@ -45,6 +45,31 @@ fi
 
 rm -f "$HOME/.local/share/applications/fogg-settings.desktop"
 rm -f "$HOME/.local/share/applications/fogg-setup.desktop"
+rm -f "$HOME/.local/share/applications/fogg-tutorial.desktop"
+
+# Cleanly remove Fogg's fenced Hyprland keybinding block if installed by `fogg init`.
+python3 - <<'PY' || true
+import os, re, shutil, subprocess
+removed = False
+for path, start, end in (
+    (os.path.expanduser("~/.config/hypr/bindings.lua"), "-- >>> fogg", "-- <<< fogg"),
+    (os.path.expanduser("~/.config/hypr/bindings.conf"), "# >>> fogg", "# <<< fogg"),
+):
+    if not os.path.isfile(path):
+        continue
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        orig = fh.read()
+    pat = re.compile(r"\n?" + re.escape(start) + r".*?" + re.escape(end) + r"\n?", re.DOTALL)
+    updated, count = pat.subn("\n", orig)
+    if count > 0:
+        updated = updated.strip("\n") + ("\n" if updated.strip() else "")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(updated)
+        removed = True
+        print(f"Removed Fogg keybindings from {path}.")
+if removed and shutil.which("hyprctl"):
+    subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+PY
 
 if (( REMOVE_PLUGIN )) && command -v omarchy >/dev/null 2>&1; then
   omarchy plugin remove suns.fogg || true

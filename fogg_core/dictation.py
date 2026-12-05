@@ -65,7 +65,7 @@ def detect_dictation_keys():
         chord = _format_hypr_activation_chord(int(b.get("modmask") or 0), b.get("key") or "", b.get("keycode") or 0)
         if chord and chord not in found:
             found.append(chord)
-    found.sort(key=lambda s: (len(s), s))
+    found.sort(key=lambda s: (0 if s == "Left Alt" else 1, s.count("+"), len(s), s))
     return found
 
 
@@ -207,7 +207,7 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
         except (OSError, subprocess.SubprocessError):
             overlay("error", mode="dictate", text="Could not copy to clipboard", hold=2400)
             return
-        overlay("done", mode="dictate", text=f"Copied · {shown}", hold=900)
+        overlay("done", mode="dictate", text=f"Copied · {shown}", full_text=heard, kind="heard", hold=900)
     else:
         try:
             type_text(cfg, out_text, target=target)
@@ -215,12 +215,12 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
             msg = str(e)
             if "copied to clipboard" in msg.lower():
                 output_used = "clipboard"
-                overlay("done", mode="dictate", text="Copied to clipboard", hold=1300)
+                overlay("done", mode="dictate", text="Copied to clipboard", full_text=heard, kind="heard", hold=1300)
             else:
                 overlay("error", mode="dictate", text=msg, hold=2600)
                 return
         else:
-            overlay("done", mode="dictate", text=shown, hold=750)
+            overlay("done", mode="dictate", text=shown, full_text=heard, kind="heard", hold=750)
 
     # Privacy: never log raw dictated text — only word/char counts and timing.
     log_event(

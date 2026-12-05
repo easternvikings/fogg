@@ -21,48 +21,47 @@ Fogg is its own voice layer: what you say is never typed into the focused window
   - **Window & hardware controls** (`windows`, `device`): focus/list/move/close Hyprland windows; switch audio outputs, mute mic, adjust brightness, toggle Do Not Disturb, or connect Bluetooth devices.
   - **Notes, timers & watchers** (`notes`, `timer`, `watch`): personal scratchpad notes, spoken countdown timers, and background process/port/file watchers that announce via `fogg announce`.
   - **Log inspection & voice harness** (`logs`, `harness`): inspect Steam/Proton, systemd journal, and Fogg logs, or run full multi-step computer tasks with live progress above the spark.
-- **Guided setup & native UI**: GTK4/Libadwaita onboarding wizard (`fogg setup`, with `--cli` fallback) and Settings window (`fogg settings`), all styled live from the active Omarchy theme.
+- **Zero-wizard setup & interactive orb voice tour**: one-command installer (`install.sh` / `fogg init`) sets up local Whisper STT, suggests Right/Left Alt bindings with default-Yes confirmation, auto-detects your AI model, kicks off Kokoro local voice in the background with a live progress bar, and rises the Fogg orb to walk you through Fogg interactively via voice & live transcriptions (`fogg tutorial`), alongside a full Settings window (`fogg settings`), all styled live from the active Omarchy theme.
 
 ## Installation
 
-### Option 1: Omarchy Plugin (Recommended)
+### Option 1: One-Command Omarchy Install (Recommended)
 
 ```bash
-omarchy plugin add https://github.com/sunsakis/fogg --enable
+curl -fsSL https://raw.githubusercontent.com/easternvikings/fogg/master/install.sh | bash
 ```
 
-Enabling `suns.fogg` mounts the spark overlay directly inside `omarchy-shell` and adds the **Fogg** widget to your bar.
+This adds and enables the `suns.fogg` Omarchy plugin, installs `whisper-cpp` + a hardware-matched Whisper model, starts `fogg-stt.service`, suggests binding **Right Alt** (Fogg) and **Left Alt** (plain dictation) with a default-Yes confirmation, auto-detects any signed-in Claude CLI / API key / local Ollama, optionally installs Kokoro voice replies in the background (captions work immediately), and opens the interactive **Fogg Tutorial**.
 
-To also link `~/.local/bin/fogg`, add desktop launcher entries, and run first-time setup (never overwrites existing user config, `~/.config/omarchy/shell.json`, or Hyprland bindings):
+### Option 2: Omarchy Plugin (Manual)
 
 ```bash
-~/.config/omarchy/plugins/suns.fogg/install.sh
-fogg setup
+omarchy plugin add https://github.com/easternvikings/fogg --enable
 ```
 
-### Option 2: Immutable Arch Package (Recommended for Developers)
+Enabling `suns.fogg` mounts the spark overlay directly inside `omarchy-shell` and adds the **Fogg** widget to your bar. Click **Set up** in the Fogg bar widget (or run `fogg init` in your terminal) to finish the 1-step STT + keybinding setup and open the Tutorial.
+
+### Option 3: Immutable Arch Package (Recommended for Developers)
 
 Build and install Fogg as an immutable system package in `/usr/lib/fogg` (with `/usr/bin/fogg` on `PATH`, precompiled bytecode, desktop entries, and default user systemd units):
 
 ```bash
 ./bin/install
-fogg setup
 ```
 
-`bin/install` runs syntax checks, `omarchy plugin validate`, and offline unit tests, builds `pkgbuild/PKGBUILD` via `makepkg`, installs it with `pacman -U`, syncs new config defaults, and restarts active `fogg-*.service` units.
+`bin/install` runs syntax checks, `omarchy plugin validate`, and offline unit tests, builds `pkgbuild/PKGBUILD` via `makepkg`, installs it with `pacman -U`, syncs config defaults, links & enables the `suns.fogg` Omarchy plugin on fresh installs, starts/restarts local services, and runs `fogg init` automatically on fresh interactive installs (pass `--no-init` to skip).
 
 Running `./fogg` directly from a git checkout automatically enables a **dev sandbox** (isolated runtime, config, state, and `fogg-dev-*.service` units) so testing never touches production `/usr/lib/fogg`, `~/.config/fogg/`, or live `fogg-*.service` units.
 
-### Option 3: User / Standalone Checkout
+### Option 4: User / Standalone Checkout
 
 From a local checkout of this repository, run:
 
 ```bash
 ./install.sh --standalone
-fogg setup
 ```
 
-`install.sh` links `~/.local/bin/fogg`, copies default `config.toml` to `~/.config/fogg/config.toml` only if missing, and installs `.desktop` launcher entries. Pass `--standalone` if running outside `omarchy-shell` to enable `fogg-overlay.service` and `fogg-tray.service`.
+`install.sh` links `~/.local/bin/fogg`, copies default `config.toml` to `~/.config/fogg/config.toml` only if missing, installs `.desktop` launcher entries, enables standalone `fogg-overlay.service` and `fogg-tray.service`, and runs `fogg init` (pass `--no-init` to skip).
 
 ### Keybinding
 
@@ -156,7 +155,8 @@ User settings live in `~/.config/fogg/config.toml` and reload fresh on every pre
 fogg down | up | toggle | cancel           # push-to-talk, tap-to-latch, or cancel turn
 fogg dictate down|up|toggle|cancel|output|status  # plain STT dictation at cursor
 fogg keys [status|active-press|double-tap|double-ms|tap-ms ...]
-fogg setup [--cli|--reset|--status|--first-run]  # first-run setup wizard
+fogg init [--yes] [--no-tutorial] [--no-voice] [--skip-keys]  # one-step terminal setup
+fogg tutorial [--window|--reset|--status]  # interactive orb voice tour (alias: fogg setup)
 fogg settings [--page NAME]                # GTK4/Adwaita settings window
 fogg check                                 # verify services, STT, TTS, and model
 fogg status [--json]                       # compact live status snapshot

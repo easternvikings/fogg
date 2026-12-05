@@ -33,6 +33,9 @@ Item {
 
   readonly property alias phase: sparkOverlay.phase
   readonly property alias caption: sparkOverlay.caption
+  readonly property alias kind: sparkOverlay.kind
+  readonly property alias status: sparkOverlay.status
+  readonly property alias thinkingElapsedSec: sparkOverlay.thinkingElapsedSec
   readonly property alias said: sparkOverlay.said
   readonly property alias followup: sparkOverlay.followup
   readonly property alias confirm: sparkOverlay.confirm
@@ -44,15 +47,21 @@ Item {
   property string wakeWord: "Fogg"
   property bool voiceEnabled: true
   property bool voiceActive: false
-  property real voiceSpeed: 1.25
+  property bool voiceInstalling: false
+  property int voiceInstallPercent: 0
+  property string voiceInstallLabel: ""
+  property string voiceInstallDetail: ""
+  property real voiceSpeed: 1.1
   property real voiceVolume: 1.0
   property string voiceName: "af_bella"
   property bool subtitlesEnabled: true
   property bool subtitlesActive: false
+  property bool sttReady: true
+  property bool setupNeeded: false
+  property var setupMissing: []
   property bool pauseOther: true
   property bool overlayLive: true
   property bool onboardingCompleted: true
-  property bool firstRunChecked: false
   property bool hasLastReply: false
   property string lastReply: ""
   property var recentReplies: []
@@ -73,6 +82,9 @@ Item {
   property int doubleMs: 400
   property var runningTasks: []
   property int runningTaskCount: 0
+  property string activeTaskLabel: ""
+  property string activeTaskProgress: ""
+  property int activeTaskElapsedSec: 0
 
   function refreshStatus() {
     if (statusProcess.running) return
@@ -192,6 +204,26 @@ Item {
       Quickshell.execDetached([root.foggBin, "settings"])
   }
 
+  function openTutorial() {
+    Quickshell.execDetached([root.foggBin, "tutorial"])
+  }
+
+  function runInit() {
+    Quickshell.execDetached([
+      "bash", "-c",
+      'bin="$1"; ' +
+      'if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then ' +
+      '  exec omarchy-launch-floating-terminal-with-presentation "$(printf %q "$bin") init"; ' +
+      'elif command -v xdg-terminal-exec >/dev/null 2>&1; then ' +
+      '  exec xdg-terminal-exec --app-id=org.omarchy.terminal --title="Fogg Setup" -e "$bin" init; ' +
+      'else ' +
+      '  exec foot -e "$bin" init; ' +
+      'fi',
+      "fogg-init",
+      root.foggBin
+    ])
+  }
+
   function openBugReport() {
     if (root.bugId !== "") {
       sparkOverlay.openBugReport()
@@ -215,8 +247,47 @@ Item {
         root.voiceEnabled = !voiceMuted
     }
     onTasksChanged: function(count) {
-      root.runningTaskCount = Math.max(0, Number(count) || 0)
-      delayedRefresh.restart()
+      var nextCount = Math.max(0, Number(count) || 0)
+      var countChanged = nextCount !== root.runningTaskCount || nextCount !== (root.runningTasks ? root.runningTasks.length : 0)
+      root.runningTaskCount = nextCount
+      if (nextCount === 0) {
+        root.runningTasks = []
+        root.activeTaskLabel = ""
+        root.activeTaskProgress = ""
+        root.activeTaskElapsedSec = 0
+      }
+      if (countChanged)
+        delayedRefresh.restart()
+    }
+    onTaskProgressChanged: function(count, label, progress, elapsedSec, mode) {
+      var nextCount = Math.max(0, Number(count) || 0)
+      if (nextCount <= 0) {
+        root.activeTaskLabel = ""
+        root.activeTaskProgress = ""
+        root.activeTaskElapsedSec = 0
+        return
+      }
+      if (label !== "") root.activeTaskLabel = label.slice(0, 80)
+      if (progress !== "") root.activeTaskProgress = progress.slice(0, 100)
+      root.activeTaskElapsedSec = Math.max(0, Number(elapsedSec) || 0)
+      if (root.runningTasks && root.runningTasks.length > 0 && progress !== "") {
+        var updated = []
+        for (var i = 0; i < root.runningTasks.length; i++) {
+          var item = root.runningTasks[i]
+          if (i === root.runningTasks.length - 1) {
+            updated.push({
+              id: item.id,
+              label: label !== "" ? label.slice(0, 80) : item.label,
+              progress: progress.slice(0, 100),
+              elapsed_s: Math.max(Number(elapsedSec) || 0, Number(item.elapsed_s) || 0),
+              mode: mode !== "" ? mode.slice(0, 16) : item.mode
+            })
+          } else {
+            updated.push(item)
+          }
+        }
+        root.runningTasks = updated
+      }
     }
   }
 
@@ -236,6 +307,11 @@ Item {
         root.wakeWord = String(data.wake_word || "Fogg").slice(0, 32)
         root.voiceEnabled = Boolean(data.voice_enabled)
         root.voiceActive = Boolean(data.voice_active)
+        root.voiceInstalling = Boolean(data.voice_installing)
+        const parsedVoicePct = parseInt(String(data.voice_install_percent), 10)
+        root.voiceInstallPercent = isFinite(parsedVoicePct) ? Math.max(0, Math.min(100, parsedVoicePct)) : 0
+        root.voiceInstallLabel = String(data.voice_install_label || "").slice(0, 80)
+        root.voiceInstallDetail = String(data.voice_install_detail || "").slice(0, 80)
         const parsedSpeed = Number(data.voice_speed)
         if (isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.5)
           root.voiceSpeed = parsedSpeed
@@ -245,13 +321,18 @@ Item {
         root.voiceName = String(data.voice_name || "af_bella").slice(0, 64)
         root.subtitlesEnabled = Boolean(data.subtitles_enabled)
         root.subtitlesActive = Boolean(data.subtitles_active)
+        root.sttReady = data.stt_ready !== undefined ? Boolean(data.stt_ready) : true
+        root.setupNeeded = Boolean(data.setup_needed)
+        const rawMissing = Array.isArray(data.setup_missing) ? data.setup_missing : []
+        const boundedMissing = []
+        for (var mi = 0; mi < rawMissing.length && boundedMissing.length < 6; mi++) {
+          const mitem = String(rawMissing[mi] || "").trim().slice(0, 48)
+          if (mitem.length > 0) boundedMissing.push(mitem)
+        }
+        root.setupMissing = boundedMissing
         root.pauseOther = data.pause_other !== undefined ? Boolean(data.pause_other) : true
         root.overlayLive = Boolean(data.overlay_live)
         root.onboardingCompleted = Boolean(data.onboarding_completed)
-        if (!root.onboardingCompleted && !root.firstRunChecked) {
-          root.firstRunChecked = true
-          Quickshell.execDetached([root.foggBin, "setup", "--first-run"])
-        }
         root.hasLastReply = Boolean(data.has_last_reply)
         root.lastReply = String(data.last_reply || "").slice(0, 160)
         const rawReplies = Array.isArray(data.recent_replies) ? data.recent_replies : []
@@ -336,6 +417,16 @@ Item {
         }
         root.runningTasks = boundedTasks
         root.runningTaskCount = boundedTasks.length
+        if (boundedTasks.length > 0) {
+          var topTask = boundedTasks[boundedTasks.length - 1]
+          root.activeTaskLabel = topTask.label
+          root.activeTaskProgress = topTask.progress
+          root.activeTaskElapsedSec = topTask.elapsed_s
+        } else {
+          root.activeTaskLabel = ""
+          root.activeTaskProgress = ""
+          root.activeTaskElapsedSec = 0
+        }
         root.statusLoaded = true
       } catch (e) {
         console.warn("suns.fogg: failed to parse status json:", e)
@@ -359,7 +450,7 @@ Item {
 
   Timer {
     id: pollTimer
-    interval: root.runningTaskCount > 0 ? 2000 : 15000
+    interval: (root.runningTaskCount > 0 || root.voiceInstalling) ? 2000 : 15000
     repeat: true
     running: true
     onTriggered: root.refreshStatus()

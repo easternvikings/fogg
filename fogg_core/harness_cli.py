@@ -8,6 +8,8 @@ control apps/windows/services, and chain multiple steps to complete open-ended t
 Rules:
 - Execute tools directly without preamble narration. Write text ONLY for your final spoken response to the user \
 (or a confirmation question before deleting files, notes, or data).
+- When running Bash commands, always set the tool's description field to a short plain-English status (3–6 words, e.g. \
+"Inspecting VM SSH access") because Fogg displays it live to the user while you work.
 - Silent completion for visible results: when you complete a task whose result is already visibly apparent on screen \
 (e.g. opening or focusing a window, app, note, file, or URL, closing/moving a window, switching workspaces, or typing \
 visible text), do NOT say "Done" or any confirmation — reply with ONLY `[SILENT]` so Fogg disappears quietly. \
@@ -149,14 +151,37 @@ def _harness_log_append(entry):
     _append_jsonl(harness_log_path(), entry)
 
 
+def _summarize_bash_command(raw_cmd):
+    """Turn an undescribed Bash command into a concise, readable progress line."""
+    import re
+    cmd = " ".join(str(raw_cmd or "").split())
+    if not cmd:
+        return "Running command…"
+    s = cmd
+    # Strip noisy leading shell setup boilerplate (cd, temp var assignments, timeout wrappers).
+    for _ in range(4):
+        prev = s
+        s = re.sub(r"^cd\s+\S+\s*(?:&&|;)\s*", "", s)
+        s = re.sub(r"^[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s*(?:&&|;|\s)\s*", "", s)
+        s = re.sub(r"^timeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+", "", s)
+        if s == prev:
+            break
+    s = s.strip() or cmd
+    m_sleep = re.match(r"^sleep\s+(\d+(?:\.\d+)?)\b", s)
+    if m_sleep:
+        return f"Waiting {m_sleep.group(1)}s…"
+    if s.startswith("ssh ") or s.startswith("$S "):
+        return "Running command over SSH…"
+    return f"Running: {s[:52]}…" if len(s) > 52 else f"Running: {s}"
+
+
 def _format_tool_progress(name, inp):
     """Short human-friendly status line for the spark while the harness uses a tool."""
     inp, low = (inp if isinstance(inp, dict) else {}), (name or "").lower()
     if low == "bash":
         if desc := str(inp.get("description") or "").strip():
             return desc[:64] + ("…" if len(desc) > 64 else "")
-        cmd = " ".join(str(inp.get("command") or "").split())
-        return (f"Running: {cmd[:52]}…" if len(cmd) > 52 else f"Running: {cmd}") if cmd else "Running command…"
+        return _summarize_bash_command(inp.get("command") or "")
     if low in ("read", "edit", "multiedit", "write"):
         verb = {"read": "Reading", "write": "Writing"}.get(low, "Editing")
         p = str(inp.get("file_path") or inp.get("path") or "").strip()
@@ -169,6 +194,13 @@ def _format_tool_progress(name, inp):
         return f"Searching web: {q[:45]}" if q else "Searching web…"
     if low == "webfetch":
         return "Fetching web page…"
+    if low in ("agent", "task"):
+        desc = str(inp.get("description") or "").strip()
+        return (desc[:64] + ("…" if len(desc) > 64 else "")) if desc else "Running subagent…"
+    if low == "toolsearch":
+        return "Loading tools…"
+    if low == "monitor":
+        return "Monitoring output…"
     if low == "inspect_logs":
         return _logs_status_label(str(inp.get("source") or "auto"), str(inp.get("query") or ""))
     if low == "see_screen":
@@ -337,8 +369,24 @@ def _harness_claude_env(timeout_s):
     return env
 
 
+def _harness_claude_timeouts(base_s):
+    """Return (idle_timeout_s, hard_timeout_s) for a Claude voice harness run.
+
+    Runs with `timeout_s < 30` keep a strict cap (`idle == hard == base_s`).
+    Normal runs (`>= 30s`, default 120s) fail fast when truly stalled (`idle_s`,
+    capped at 90s — safely above the 60s Bash tool cap), while giving actively
+    progressing multi-step runs up to `5 * base_s` (default 600s, capped at 1800s).
+    """
+    base_s = float(base_s)
+    if base_s >= 30.0:
+        idle_s = min(base_s, 90.0)
+        hard_s = min(1800.0, base_s * 5.0)
+        return idle_s, hard_s
+    return base_s, base_s
+
+
 def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=None, on_delta=None,
-                        on_tool_reset=None):
+                        on_tool_reset=None, state_out=None):
     hs = harness_settings(cfg)
     argv = claude_command(cfg) + [
         "--print", "--model", hs["model"], "--effort", hs["effort"],
@@ -358,17 +406,48 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
         argv += ["--resume", resume_id]
     argv.append(user_prompt)
 
-    st = {"session_id": resume_id, "tools": [], "last": "", "turns": 0,
-          "cur_prog": "", "prog_at": time.monotonic(), "hb_step": 0}
+    now0 = time.monotonic()
+    st = state_out if isinstance(state_out, dict) else {}
+    st.update({
+        "session_id": resume_id, "tools": [], "last": "", "turns": 0,
+        "step": 0, "cur_prog": "", "prog_at": now0, "hb_step": 0,
+        "pending_tool": "", "pending_tool_at": 0.0, "last_emitted": "",
+    })
+
+    def _emit_prog(msg, *, force=False):
+        if not on_progress or not msg:
+            return
+        if not force and msg == st["last_emitted"]:
+            return
+        st["last_emitted"] = msg
+        on_progress(msg)
+
+    def _set_phase_prog(msg):
+        if st["cur_prog"] != msg:
+            st["cur_prog"] = msg
+            st["prog_at"] = time.monotonic()
+            st["hb_step"] = 0
+            _emit_prog(msg)
 
     def _on_ev(ev):
         etype = ev.get("type")
-        if etype == "stream_event" and on_delta is not None:
+        if etype == "stream_event":
             sev = ev.get("event") or {}
-            if sev.get("type") == "content_block_delta":
+            sev_type = sev.get("type")
+            if sev_type == "content_block_start":
+                cb = sev.get("content_block") or {}
+                cb_type = cb.get("type")
+                if cb_type == "thinking":
+                    st["pending_tool"] = ""
+                    _set_phase_prog("Thinking next step…" if st["step"] > 0 else "Thinking…")
+                elif cb_type == "tool_use":
+                    st["pending_tool"] = str(cb.get("name") or "")
+                    st["pending_tool_at"] = time.monotonic()
+            elif sev_type == "content_block_delta" and on_delta is not None:
                 delta = sev.get("delta") or {}
                 if delta.get("type") == "text_delta" and delta.get("text"):
                     st["cur_prog"] = ""
+                    st["pending_tool"] = ""
                     st["hb_step"] = 0
                     on_delta(str(delta["text"]))
         elif etype == "system" and ev.get("session_id"):
@@ -380,16 +459,25 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
                 if b.get("type") == "tool_use":
                     if on_tool_reset is not None:
                         on_tool_reset()
+                    st["pending_tool"] = ""
+                    st["step"] += 1
                     tname = str(b.get("name") or "")
                     prog = _format_tool_progress(tname, b.get("input") or {})
                     st["tools"].append(f"{tname}: {prog}" if tname else prog)
                     st["cur_prog"] = prog
                     st["prog_at"] = time.monotonic()
                     st["hb_step"] = 0
-                    if on_progress:
-                        on_progress(prog)
+                    _emit_prog(prog, force=True)
                 elif b.get("type") == "text" and b.get("text"):
                     st["last"] = str(b["text"])
+        elif etype == "user":
+            blocks = (ev.get("message") or {}).get("content") or []
+            has_tool_res = ev.get("tool_use_result") is not None or any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks
+            )
+            if has_tool_res:
+                st["pending_tool"] = ""
+                _set_phase_prog("Analyzing result…")
         elif etype == "result":
             if ev.get("session_id"):
                 st["session_id"] = str(ev["session_id"])
@@ -407,27 +495,30 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
     def _on_wait(total_s, idle_elapsed):
         if not on_progress:
             return
+        now = time.monotonic()
+        if st["pending_tool"] and (now - st["pending_tool_at"]) >= 1.5:
+            prep = f"Preparing {st['pending_tool']}…"
+            if st["cur_prog"] != prep:
+                st["cur_prog"] = prep
+                st["prog_at"] = st["pending_tool_at"]
+                st["hb_step"] = 0
+                _emit_prog(prep)
         if st["cur_prog"]:
-            elapsed = int(time.monotonic() - st["prog_at"])
-            if elapsed >= 8:
-                step = elapsed // 5
+            elapsed = int(now - st["prog_at"])
+            if elapsed >= 4:
+                step = elapsed // 3
                 if step > st["hb_step"]:
                     st["hb_step"] = step
-                    on_progress(f"{st['cur_prog']} ({elapsed}s)")
-        elif idle_elapsed >= 10:
-            elapsed = int(idle_elapsed)
-            step = elapsed // 5
+                    _emit_prog(f"{st['cur_prog']} ({elapsed}s)", force=True)
+        elif total_s >= 4:
+            elapsed = int(total_s)
+            step = elapsed // 3
             if step > st["hb_step"]:
                 st["hb_step"] = step
-                on_progress(f"Working on it… ({elapsed}s)")
+                _emit_prog(f"Working on it… ({elapsed}s)", force=True)
 
     base_s = hs["timeout_s"]
-    if base_s >= 30:
-        idle_s = min(base_s, 75.0)
-        hard_s = base_s + min(60.0, base_s * 0.5)
-    else:
-        idle_s = base_s
-        hard_s = base_s
+    idle_s, hard_s = _harness_claude_timeouts(base_s)
 
     res = _run_claude_stream(argv, cwd=hs["cwd"], log_name="harness.stderr.log", timeout_s=hard_s,
                              stop=stop, timeout_label="Voice harness", on_event=_on_ev,
@@ -632,36 +723,48 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
     delta_cb = gate.feed if gate is not None else None
     tool_reset_cb = gate.reset_buffered if gate is not None else None
 
+    run_state = {}
     try:
         if hs["provider"] == "claude":
             try:
                 res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
                                           on_progress=on_progress, on_delta=delta_cb,
-                                          on_tool_reset=tool_reset_cb)
+                                          on_tool_reset=tool_reset_cb, state_out=run_state)
             except RuntimeError:
                 if resume_id:
                     # Saved session may have been purged or belong to another dir: retry fresh once.
                     _harness_clear_session()
                     if gate is not None:
                         gate.reset_buffered()
+                    run_state.clear()
                     res = _harness_run_claude(cfg, user_prompt, resume_id="", stop=stop,
                                               on_progress=on_progress, on_delta=delta_cb,
-                                              on_tool_reset=tool_reset_cb)
+                                              on_tool_reset=tool_reset_cb, state_out=run_state)
                 else:
                     raise
         else:
             res = _harness_run_openai(cfg, user_prompt, stop=stop, on_progress=on_progress,
                                       on_delta=delta_cb, confirmed=confirmed)
     except TalkedOn:
+        sid = str(run_state.get("session_id") or "")
+        if save_session and sid and hs["session_ttl_s"] > 0:
+            _harness_save_session(sid, hs["cwd"], prev_turns=saved.get("turns") or 0)
         _harness_log_append({
             "ok": False, "interrupted": True, "task": task, "heard": heard,
+            **({"tools": run_state["tools"]} if run_state.get("tools") else {}),
+            **({"session_id": sid} if sid else {}),
             "duration_ms": int((time.monotonic() - t0) * 1000),
         })
         raise
     except Exception as e:
+        sid = str(run_state.get("session_id") or "")
+        if isinstance(e, TimeoutError) and save_session and sid and hs["session_ttl_s"] > 0:
+            _harness_save_session(sid, hs["cwd"], prev_turns=saved.get("turns") or 0)
         _harness_log_append({
             "ok": False, "task": task, "heard": heard,
             "error": f"{type(e).__name__}: {e}"[:240],
+            **({"tools": run_state["tools"]} if run_state.get("tools") else {}),
+            **({"session_id": sid} if sid else {}),
             "duration_ms": int((time.monotonic() - t0) * 1000),
         })
         msg = str(e)
@@ -704,7 +807,13 @@ def cmd_harness(cfg, argv):
         saved = _harness_load_session(cfg)
         print(f"Voice harness: {'on' if hs['enabled'] else 'off'} "
               f"(provider={hs['provider']}, model={hs['model']}, mode={hs['permission_mode']}, cwd={hs['cwd']})")
-        print(f"Tools: {hs['tools']}  |  confirm_destructive={hs['confirm_destructive']}  |  timeout={int(hs['timeout_s'])}s")
+        idle_s, hard_s = _harness_claude_timeouts(hs["timeout_s"])
+        timeout_desc = (
+            f"{int(hs['timeout_s'])}s (idle {int(idle_s)}s / active max {int(hard_s)}s)"
+            if hs["provider"] == "claude" and hard_s > hs["timeout_s"]
+            else f"{int(hs['timeout_s'])}s"
+        )
+        print(f"Tools: {hs['tools']}  |  confirm_destructive={hs['confirm_destructive']}  |  timeout={timeout_desc}")
         if saved.get("session_id"):
             print(f"Active session: {saved['session_id']} (turns={saved.get('turns', 1)}, updated={saved.get('updated_str', '-')})")
         else:
@@ -833,11 +942,24 @@ def running_tasks_context():
     return "Running background tasks:\n" + "\n".join(lines) + "\n"
 
 
-def _task_notify_ui(count=None):
+def _task_notify_ui(count=None, *, active=None):
     try:
-        if count is None:
-            count = len(tasks_list())
-        overlay_send({"state": "tasks_changed", "count": int(count)})
+        items = None
+        if count is None or (count > 0 and active is None):
+            items = tasks_list()
+            if count is None:
+                count = len(items)
+        msg = {"state": "tasks_changed", "count": int(count)}
+        top = active
+        if top is None and items:
+            top = items[-1]
+        if isinstance(top, dict) and int(count) > 0:
+            now_t = time.time()
+            msg["label"] = str(top.get("label") or top.get("task") or "Task")[:80]
+            msg["progress"] = str(top.get("progress") or "Working on it…")[:100]
+            msg["elapsed_s"] = max(0, int(now_t - float(top.get("started_at") or now_t)))
+            msg["mode"] = str(top.get("mode") or "background")[:16]
+        overlay_send(msg)
     except Exception:
         pass
 
@@ -1009,6 +1131,7 @@ def _cmd_task_daemon(cfg, task_id):
         if s != last_prog_save[1] or (now_t - last_prog_save[0]) >= 0.4:
             last_prog_save[0], last_prog_save[1] = now_t, s
             _task_update(task_id, progress=s[:100])
+            _task_notify_ui()
         if _task_get_mode(task_id) == "foreground":
             _task_emit(ev_path, {"type": "progress", "text": s})
 
@@ -1577,11 +1700,13 @@ def setup_wizard_ipc():
 
 
 def _match_live_wizard_fast_path(cfg, heard, window=None):
-    """If the Setup window is alive, fast-match explicit setup window commands."""
+    """If the orb tour or Setup window is alive, fast-match explicit tour/setup commands."""
     try:
         ipc = setup_wizard_ipc()
         if not ipc.is_alive():
             return None
+        st = ipc.read_state() or {}
+        tour_active = str(st.get("mode") or "") == "orb_tour"
         wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
         cls = str((window or {}).get("class") or "").strip().lower()
         wizard_focused = (cls == "dev.fogg.setup") if window else True
@@ -1589,13 +1714,14 @@ def _match_live_wizard_fast_path(cfg, heard, window=None):
             heard,
             wake_words,
             wizard_focused=wizard_focused,
+            tour_active=tour_active,
         )
     except Exception:
         return None
 
 
 def setup_wizard_run(cfg, command="", target="", dry=False, source="voice", window=None):
-    """Launch or control Fogg's Setup window."""
+    """Launch or control Fogg's interactive orb setup tour (or Setup window)."""
     cmd = str(command or "open").strip().lower()
     if cmd == "finish":
         cmd = "close"
@@ -1677,11 +1803,11 @@ def ensure_plugin_integration(*, here=None, home=None, plugins_root=None, system
             "Categories=Settings;AudioVideo;\nTerminal=false\nStartupWMClass=dev.fogg.Settings\n",
         ),
         (
-            "fogg-setup.desktop",
-            "[Desktop Entry]\nType=Application\nName=Fogg Setup\n"
-            "GenericName=Voice Layer Setup\n"
-            "Comment=Set up Fogg voice layer\n"
-            f"Exec={bin_link} setup\nIcon=preferences-system\n"
+            "fogg-tutorial.desktop",
+            "[Desktop Entry]\nType=Application\nName=Fogg Tutorial\n"
+            "GenericName=Voice Layer Quickstart\n"
+            "Comment=Interactive quickstart guide for Fogg\n"
+            f"Exec={bin_link} tutorial\nIcon=audio-input-microphone\n"
             "Categories=Settings;AudioVideo;\nTerminal=false\nStartupWMClass=dev.fogg.Setup\n",
         ),
     )
@@ -1693,59 +1819,791 @@ def ensure_plugin_integration(*, here=None, home=None, plugins_root=None, system
                 with open(dpath, "w", encoding="utf-8") as fh:
                     fh.write(body)
                 changed = True
+        legacy_setup = os.path.join(apps_dir, "fogg-setup.desktop")
+        if os.path.isfile(legacy_setup):
+            try:
+                os.unlink(legacy_setup)
+            except OSError:
+                pass
     except OSError:
         pass
     return changed
 
 
-def maybe_autolaunch_first_run_setup(snap=None, *, here=None, allow_dev=False):
-    """Detached fallback that launches `fogg setup --first-run` once on a fresh
-    install in a live GUI session, even if omarchy-shell is still running a
-    cached Service.qml component from before a plugin reinstall."""
-    if IS_DEV_SANDBOX and not allow_dev:
-        return False
+def _notify_desktop(title, body="", *, timeout_ms=9000):
+    """Best-effort desktop notification via Omarchy's themed notifier or notify-send."""
+    import shutil
+    import subprocess
     if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
         return False
-    if isinstance(snap, dict) and snap.get("onboarding_completed"):
+    try:
+        if shutil.which("omarchy-notification-send"):
+            cmd = ["omarchy-notification-send", str(title)]
+            if body:
+                cmd.append(str(body))
+            cmd.extend(["-t", str(int(timeout_ms))])
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True,
+            )
+            return True
+        if shutil.which("notify-send"):
+            cmd = ["notify-send", "-a", "Fogg", "-t", str(int(timeout_ms)), str(title)]
+            if body:
+                cmd.append(str(body))
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True,
+            )
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _local_endpoint_reachable(endpoint, *, timeout=0.35):
+    """Fast TCP probe to see whether a local OpenAI-compatible server (e.g. Ollama) is listening."""
+    import urllib.parse
+    try:
+        u = urllib.parse.urlparse(str(endpoint or ""))
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if u.scheme == "https" else 80)
+        return _tcp_open(host, port, timeout=timeout)
+    except Exception:
         return False
-    prompted_path = os.path.join(STATE_DIR, "setup_prompted")
-    if onboarding_completed() or os.path.exists(prompted_path) or setup_wizard_ipc().is_alive():
-        return False
-    if isinstance(snap, dict) and snap.get("activation_keys"):
+
+
+def detect_ready_provider(cfg):
+    """Auto-detect an already-working LLM provider with zero user interaction.
+
+    Checks the configured provider first, then signed-in Claude CLI, configured/env
+    API keys (Anthropic, Gemini, OpenAI, OpenRouter), and a reachable local server.
+    Returns `(provider_id, detail)` or `(None, "")`.
+    """
+    cur = provider_of(cfg)
+
+    def _check(pid):
+        if pid == "claude":
+            st = claude_auth_status(cfg)
+            if st.get("installed") and st.get("logged_in"):
+                method = st.get("auth_method") or "signed in"
+                return f"Claude Code ({method})"
+            return ""
+        if pid == "local":
+            ep = provider_settings(cfg, "local").get("endpoint") or "http://127.0.0.1:11434/v1"
+            if _local_endpoint_reachable(ep):
+                return f"local server ({ep})"
+            return ""
+        ks = provider_key_status(cfg, pid)
+        if ks.get("configured"):
+            spec = provider_spec(pid)
+            src = ks.get("source") or "saved key"
+            return f"{spec['short_label']} ({src})"
+        return ""
+
+    cur_detail = _check(cur)
+    if cur_detail:
+        return cur, cur_detail
+
+    for pid in ("claude", "anthropic", "gemini", "openai", "openrouter", "local"):
+        if pid == cur:
+            continue
+        detail = _check(pid)
+        if detail:
+            return pid, detail
+    return None, ""
+
+
+VOICE_INSTALL_UNIT = "fogg-voice-install.service"
+
+
+def _voice_install_marker_path():
+    return os.path.join(RUN, "voice_installing")
+
+
+def is_voice_installing():
+    """Return True if a background or foreground Kokoro voice installation is currently in progress."""
+    if _svc_active(VOICE_INSTALL_UNIT):
+        return True
+    data = _read_json(_voice_install_marker_path(), default={})
+    pid = int(data.get("pid") or 0) if isinstance(data, dict) else 0
+    if pid > 0 and os.path.exists(f"/proc/{pid}"):
+        return True
+    if os.path.exists(_voice_install_marker_path()):
         try:
-            os.makedirs(STATE_DIR, exist_ok=True)
-            fd = os.open(prompted_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            os.close(fd)
+            os.unlink(_voice_install_marker_path())
         except OSError:
             pass
-        return False
+    prog = _read_json(_voice_install_progress_path(), default={})
+    if isinstance(prog, dict) and prog.get("active"):
+        ppid = int(prog.get("pid") or 0)
+        if ppid > 0 and os.path.exists(f"/proc/{ppid}"):
+            return True
+    return False
+
+
+def start_background_voice_install(*, here=None):
+    """Launch `fogg voice install` detached so live captions work immediately while Kokoro installs."""
+    import shutil
+    import subprocess
+    if is_voice_installing():
+        return True
     base = os.path.realpath(here or HERE)
-    fogg_bin = os.path.join(base, "fogg")
-    onboarding_script = os.path.join(base, "ui", "onboarding.py")
-    if not (os.path.isfile(fogg_bin) and os.path.isfile(onboarding_script)):
-        return False
+    fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(base, "fogg")
+    if not os.path.isfile(fogg_bin):
+        fogg_bin = os.path.join(base, "fogg")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    log_path = os.path.join(STATE_DIR, "voice-install.log")
+    if not IS_DEV_SANDBOX and shutil.which("systemd-run"):
+        try:
+            r = subprocess.run(
+                [
+                    "systemd-run", "--user",
+                    f"--unit={VOICE_INSTALL_UNIT}",
+                    "--collect",
+                    "--description=Fogg: install local Kokoro voice",
+                    fogg_bin, "voice", "install",
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if r.returncode == 0:
+                _write_voice_install_progress(True, 2, stage="starting", label="Starting local Kokoro voice install…")
+                return True
+        except Exception:
+            pass
     try:
-        import subprocess
-        subprocess.Popen(
-            [fogg_bin, "setup", "--first-run"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
+        log_fh = open(log_path, "ab")
+        proc = subprocess.Popen(
+            [fogg_bin, "voice", "install"],
+            stdin=subprocess.DEVNULL, stdout=log_fh, stderr=log_fh,
+            start_new_session=True, close_fds=True,
         )
+        log_fh.close()
+        _write_json_atomic(_voice_install_marker_path(), {"pid": proc.pid, "started_at": int(time.time())})
+        _write_voice_install_progress(True, 2, stage="starting", label="Starting local Kokoro voice install…")
         return True
     except OSError:
         return False
 
 
-def cmd_setup(cfg, argv):
-    """fogg setup [--cli] [--reset] [--status] [--first-run] | cmd CMD:
-    launch or control Fogg's Setup window."""
+def notify_setup_needed_once(snap=None, *, allow_dev=False):
+    """Send one immediate desktop notification when Fogg plugin was added without `fogg init`."""
+    if IS_DEV_SANDBOX and not allow_dev:
+        return False
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+    if isinstance(snap, dict) and not snap.get("setup_needed"):
+        return False
+    marker = os.path.join(STATE_DIR, "setup_notified")
+    if onboarding_completed() or os.path.exists(marker):
+        return False
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+    except FileExistsError:
+        return False
+    except OSError:
+        pass
+    missing = (snap.get("setup_missing") if isinstance(snap, dict) else None) or []
+    detail = "Click the Fogg icon in your bar or run: fogg init"
+    if missing:
+        detail = f"Needs {', '.join(missing).lower()} · click Fogg in your bar or run: fogg init"
+    return _notify_desktop("Fogg added — finish 1-step setup", detail, timeout_ms=10000)
+
+
+def maybe_autolaunch_first_run_setup(snap=None, *, here=None, allow_dev=False):
+    """Legacy entrypoint retained for compatibility: notifies immediately instead of popping a slow GTK wizard."""
+    return notify_setup_needed_once(snap, allow_dev=allow_dev)
+
+
+def _interactive_confirm(prompt, *, default_yes=True, assume_yes=False, input_fn=None, output_fn=print):
+    """Default-Yes interactive confirmation styled with Omarchy's `gum` when available."""
+    import shutil
+    import subprocess
+    if assume_yes:
+        return True
+    use_gum = (
+        input_fn is None
+        and shutil.which("gum")
+        and sys.stdin is not None and sys.stdin.isatty()
+        and sys.stdout is not None and sys.stdout.isatty()
+    )
+    if use_gum:
+        cmd = ["gum", "confirm", f"--default={'yes' if default_yes else 'no'}", str(prompt)]
+        r = subprocess.run(cmd)
+        return r.returncode == 0
+    if input_fn is None and (sys.stdin is None or not sys.stdin.isatty()):
+        return default_yes
+    reader = input_fn or input
+    suffix = " [Y/n]: " if default_yes else " [y/N]: "
+    try:
+        ans = str(reader(f"{prompt}{suffix}")).strip().lower()
+    except EOFError:
+        return default_yes
+    if not ans:
+        return default_yes
+    return ans in ("y", "yes")
+
+
+def _interactive_choose(header, options, *, input_fn=None, output_fn=print):
+    """Pick one option using `gum choose` on TTY or a numbered fallback."""
+    import shutil
+    import subprocess
+    if not options:
+        return ""
+    use_gum = (
+        input_fn is None
+        and shutil.which("gum")
+        and sys.stdin is not None and sys.stdin.isatty()
+        and sys.stdout is not None and sys.stdout.isatty()
+    )
+    if use_gum:
+        r = subprocess.run(
+            ["gum", "choose", "--header", str(header), *options],
+            capture_output=True, text=True,
+        )
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
+    if input_fn is None and (sys.stdin is None or not sys.stdin.isatty()):
+        return options[-1]
+    output_fn(f"\n{header}")
+    for idx, opt in enumerate(options, 1):
+        output_fn(f"  {idx}) {opt}")
+    reader = input_fn or input
+    try:
+        raw = str(reader(f"Choose [1-{len(options)}] (default {len(options)}): ")).strip()
+    except EOFError:
+        return options[-1]
+    if raw.isdigit():
+        i = int(raw)
+        if 1 <= i <= len(options):
+            return options[i - 1]
+    return options[-1]
+
+
+def _prompt_secret_line(prompt, *, input_fn=None):
+    import getpass
+    if input_fn is not None:
+        try:
+            return str(input_fn(f"{prompt}: ")).strip()
+        except EOFError:
+            return ""
+    try:
+        return getpass.getpass(f"{prompt}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
+def _prompt_model_setup(cfg, *, input_fn=None, output_fn=print):
+    """Inline single-step model setup shown only when no working LLM provider was auto-detected."""
+    import shutil
+    choices = [
+        "Sign in to Claude Code (recommended)",
+        "Enter an API key (Gemini / OpenAI / Anthropic / OpenRouter)",
+        "Use a local server (Ollama / llama.cpp)",
+        "Skip for now (Left Alt dictation works right away)",
+    ]
+    pick = _interactive_choose("Connect an AI model for Right Alt voice commands:", choices, input_fn=input_fn, output_fn=output_fn)
+    if not pick or pick.startswith("Skip"):
+        output_fn("• Skipped AI model — Left Alt dictation works right now; connect a model anytime in `fogg settings --page model`.")
+        return False
+
+    if pick.startswith("Sign in to Claude"):
+        cmd = claude_command(cfg)[0]
+        if not shutil.which(os.path.expanduser(cmd)):
+            output_fn("Installing claude-code…")
+            try:
+                _install_arch_package("claude-code", title="Install Claude Code")
+            except Problem as e:
+                output_fn(f"! Could not install claude-code: {e}")
+                return False
+        try:
+            claude_login(cfg)
+            update_config({("model", "provider"): "claude"})
+            return True
+        except Problem as e:
+            output_fn(f"! Claude sign-in incomplete: {e}")
+            return False
+
+    if pick.startswith("Enter an API key"):
+        prov_choices = [
+            "Google Gemini (gemini-2.5-flash)",
+            "OpenAI (gpt-4.1-mini)",
+            "Anthropic API (claude-opus-4-5)",
+            "OpenRouter (200+ models)",
+        ]
+        prov_map = {
+            prov_choices[0]: "gemini",
+            prov_choices[1]: "openai",
+            prov_choices[2]: "anthropic",
+            prov_choices[3]: "openrouter",
+        }
+        p_pick = _interactive_choose("Which API provider?", prov_choices, input_fn=input_fn, output_fn=output_fn)
+        prov = prov_map.get(p_pick)
+        if not prov:
+            return False
+        spec = provider_spec(prov)
+        key = _prompt_secret_line(f"Paste {spec['short_label']} API key", input_fn=input_fn)
+        if not key:
+            output_fn("• No key entered — skipped.")
+            return False
+        set_provider_api_key(prov, key)
+        update_config({("model", "provider"): prov})
+        output_fn(f"✓ Saved {spec['short_label']} API key and switched provider to {spec['short_label']}.")
+        return True
+
+    if pick.startswith("Use a local server"):
+        ps = provider_settings(cfg, "local")
+        reader = input_fn or input
+        try:
+            ep = str(reader(f"Local endpoint URL [{ps['endpoint']}]: ")).strip() or ps["endpoint"]
+            mod = str(reader(f"Model name [{ps['model']}]: ")).strip() or ps["model"]
+        except EOFError:
+            ep, mod = ps["endpoint"], ps["model"]
+        update_config({
+            ("model", "provider"): "local",
+            ("model.local", "endpoint"): ep,
+            ("model.local", "model"): mod,
+        })
+        output_fn(f"✓ Configured local provider ({mod} @ {ep}).")
+        return True
+
+    return False
+
+
+def _term_use_color(output_fn=print):
+    return (
+        output_fn is print
+        and sys.stdout is not None
+        and sys.stdout.isatty()
+        and not os.environ.get("NO_COLOR")
+    )
+
+
+def _fg_rgb(r, g, b, text, *, bold=False, color=True):
+    if not color:
+        return text
+    prefix = f"\x1b[1;38;2;{r};{g};{b}m" if bold else f"\x1b[38;2;{r};{g};{b}m"
+    return f"{prefix}{text}\x1b[0m"
+
+
+def _dim_txt(text, *, color=True):
+    return f"\x1b[2m{text}\x1b[0m" if color else text
+
+
+def _bold_txt(text, *, color=True):
+    return f"\x1b[1m{text}\x1b[0m" if color else text
+
+
+def render_orb_banner(*, color=True, subtitle="Voice layer for Omarchy & Hyprland", version=""):
+    """Render Fogg's luminous 5-line Spark orb ASCII/Unicode art with optional 24-bit palette."""
+    # Gradient stops matching config.toml [overlay].colors: cyan -> violet -> magenta -> amber + white core.
+    # Each orb row is exactly 17 single-width cells wide for crisp alignment in any monospace terminal.
+    c_cyan = (47, 213, 255)
+    c_viol = (122, 92, 255)
+    c_mag = (255, 77, 157)
+    c_amb = (255, 179, 71)
+    c_wht = (255, 255, 255)
+    c_soft = (158, 224, 255)
+
+    def _c(rgb, s, bold=False):
+        return _fg_rgb(*rgb, s, bold=bold, color=color)
+
+    orb_rows = [
+        f"   {_c(c_cyan, '·')}  {_c(c_cyan, '░')}{_c(c_viol, '▒')}{_c(c_soft, '▓')}{_c(c_viol, '▒')}{_c(c_mag, '░')}  {_c(c_mag, '·')}   ",
+        f" {_c(c_cyan, '·')} {_c(c_cyan, '░')}{_c(c_cyan, '▒')}{_c(c_viol, '▓')}{_c(c_viol, '▓')}{_c(c_soft, '█')}{_c(c_wht, '█', True)}{_c(c_soft, '█')}{_c(c_mag, '▓')}{_c(c_mag, '▓')}{_c(c_amb, '▒')}{_c(c_amb, '░')} {_c(c_amb, '·')} ",
+        f"{_c(c_cyan, '✦', True)} {_c(c_cyan, '▒')}{_c(c_viol, '▓')}{_c(c_viol, '▓')}{_c(c_soft, '█')}{_c(c_wht, '█', True)}{_c(c_wht, '█', True)}{_c(c_wht, '✦', True)}{_c(c_wht, '█', True)}{_c(c_wht, '█', True)}{_c(c_mag, '█')}{_c(c_mag, '▓')}{_c(c_amb, '▓')}{_c(c_amb, '▒')} {_c(c_amb, '✦', True)}",
+        f" {_c(c_viol, '·')} {_c(c_viol, '░')}{_c(c_viol, '▒')}{_c(c_mag, '▓')}{_c(c_mag, '▓')}{_c(c_mag, '█')}{_c(c_wht, '█', True)}{_c(c_amb, '█')}{_c(c_amb, '▓')}{_c(c_amb, '▓')}{_c(c_amb, '▒')}{_c(c_amb, '░')} {_c(c_mag, '·')} ",
+        f"   {_c(c_viol, '·')}  {_c(c_viol, '░')}{_c(c_mag, '▒')}{_c(c_amb, '▓')}{_c(c_mag, '▒')}{_c(c_amb, '░')}  {_c(c_amb, '·')}   ",
+    ]
+    ver_tag = f"  {_dim_txt(version, color=color)}" if version else ""
+    title_line = _c(c_wht, "F O G G", bold=True) + ver_tag
+    sub_line = _dim_txt(subtitle, color=color)
+    sep_line = _c(c_cyan, "───") + _c(c_viol, "───") + _c(c_mag, "───") + _c(c_amb, "───")
+
+    right = [
+        "",
+        title_line,
+        sub_line,
+        sep_line,
+        "",
+    ]
+    lines = [""]
+    for orb, rtxt in zip(orb_rows, right):
+        lines.append(f"  {orb}    {rtxt}" if rtxt else f"  {orb}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_progress_bar(percent, *, width=12, color=True):
+    """Compact inline Unicode progress bar for terminal setup status."""
+    pct = max(0, min(100, int(round(float(percent or 0)))))
+    filled = int(round(width * pct / 100.0))
+    if pct > 0 and filled == 0:
+        filled = 1
+    empty = max(0, width - filled)
+    bar_fill = _fg_rgb(47, 213, 255, "█" * filled, color=color) if filled else ""
+    bar_empty = _dim_txt("░" * empty, color=color) if empty else ""
+    pct_txt = _fg_rgb(47, 213, 255, f"{pct}%", bold=True, color=color)
+    return f"[{bar_fill}{bar_empty}] {pct_txt}"
+
+
+def _format_init_row(glyph, label, detail="", *, kind="ok", color=True):
+    glyph_colors = {
+        "ok": (68, 255, 136),
+        "live": (47, 213, 255),
+        "warn": (255, 179, 71),
+        "muted": (150, 158, 180),
+    }
+    rgb = glyph_colors.get(kind, (68, 255, 136))
+    g_str = _fg_rgb(*rgb, glyph, bold=(kind in ("ok", "live", "warn")), color=color)
+    lbl_pad = f"{label:<22}"
+    lbl_str = _bold_txt(lbl_pad, color=color) if kind in ("ok", "live") else lbl_pad
+    return f"  {g_str}  {lbl_str}  {detail}" if detail else f"  {g_str}  {label}"
+
+
+def _overlay_host_label():
+    plugin_link = os.path.expanduser("~/.config/omarchy/plugins/suns.fogg")
+    if os.path.lexists(plugin_link) and not IS_DEV_SANDBOX:
+        return "Omarchy plugin · suns.fogg"
+    return "standalone"
+
+
+def _format_model_summary(cfg, prov, detail):
+    """Unify provider + active model display across terminal init and bar widget."""
+    mod = str(provider_default_model(cfg, prov) or "").strip()
+    det = str(detail or "").strip()
+    if mod and mod.lower() not in det.lower():
+        if "(" in det and det.endswith(")"):
+            head, tail = det.split("(", 1)
+            return f"{head.strip()} · {mod} ({tail}"
+        return f"{det} · {mod}" if det else mod
+    return det or model_client(cfg).describe()
+
+
+def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
+    """Ensure the spark overlay is running (via Omarchy plugin suns.fogg or standalone unit)."""
+    import shutil
+    import subprocess
+    if overlay_send({"state": "ping"}):
+        return True
+    if IS_DEV_SANDBOX and not allow_dev:
+        return False
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+
+    if shutil.which("omarchy"):
+        plugin_dir = os.path.expanduser("~/.config/omarchy/plugins")
+        plugin_link = os.path.join(plugin_dir, "suns.fogg")
+        src = "/usr/lib/fogg" if os.path.isfile("/usr/lib/fogg/manifest.json") else HERE
+        if os.path.isfile(os.path.join(src, "manifest.json")):
+            if not os.path.lexists(plugin_link):
+                try:
+                    os.makedirs(plugin_dir, exist_ok=True)
+                    os.symlink(src, plugin_link)
+                except OSError:
+                    pass
+            elif os.path.islink(plugin_link) and os.path.isfile("/usr/lib/fogg/manifest.json"):
+                if os.path.realpath(plugin_link) != os.path.realpath("/usr/lib/fogg"):
+                    try:
+                        tmp = f"{plugin_link}.tmp.{os.getpid()}"
+                        os.symlink("/usr/lib/fogg", tmp)
+                        os.replace(tmp, plugin_link)
+                    except OSError:
+                        pass
+            if os.path.lexists(plugin_link):
+                try:
+                    subprocess.run(
+                        ["omarchy", "plugin", "enable", "suns.fogg"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                deadline = time.monotonic() + 3.5
+                while time.monotonic() < deadline:
+                    if overlay_send({"state": "ping"}):
+                        return True
+                    time.sleep(0.15)
+                return True
+
+    if os.path.isfile(_unit_path(UNIT)) or os.path.isfile(f"/usr/lib/systemd/user/{UNIT}"):
+        r = _systemctl("enable", "--now", UNIT)
+        if r.returncode == 0:
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if overlay_send({"state": "ping"}):
+                    return True
+                time.sleep(0.15)
+    return False
+
+
+def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
+    """fogg init [--yes] [--no-tutorial] [--no-voice] [--skip-keys] [--no-banner] [--banner] [--model-only] [--notify-if-needed] [--ensure-services]:
+    Zero-wizard, one-shot terminal setup for Fogg on Omarchy/Hyprland."""
+    import shutil
+    if "--banner" in argv:
+        ver = ""
+        ver_file = os.path.join(HERE, "VERSION")
+        if os.path.isfile(ver_file):
+            try:
+                with open(ver_file, encoding="utf-8") as vf:
+                    ver = vf.read().strip()
+            except OSError:
+                pass
+        output_fn(render_orb_banner(color=_term_use_color(output_fn), version=ver))
+        return 0
+
+    if "--notify-if-needed" in argv:
+        snap = status_snapshot(cfg)
+        notify_setup_needed_once(snap)
+        return 0
+
+    if "--ensure-services" in argv:
+        # Non-interactive helper: bring already-installed local STT & Kokoro runtimes online.
+        if subtitles_enabled(cfg) and not subtitles_endpoint(cfg):
+            ss_pre = subtitles_settings(cfg)
+            if shutil.which("whisper-server") and os.path.exists(ss_pre["model"]):
+                try:
+                    cmd_subtitles(cfg, ["start"])
+                except Problem as e:
+                    output_fn(f"Note: could not start fogg-stt.service: {e}")
+        if voice_enabled(cfg):
+            vs = voice_settings(cfg)
+            v_health = voice_health(cfg, timeout=0.6) if vs.get("url") else None
+            if not (v_health and v_health.get("ready")) and not is_voice_installing() and voice_runtime_installed(cfg):
+                try:
+                    cmd_voice(cfg, ["start"])
+                except Problem as e:
+                    output_fn(f"Note: could not start fogg-voice.service: {e}")
+        return 0
+
+    assume_yes = ("--yes" in argv) or ("-y" in argv)
+    no_tutorial = "--no-tutorial" in argv
+    no_voice = "--no-voice" in argv
+    skip_keys = "--skip-keys" in argv
+    no_banner = "--no-banner" in argv
+    model_only = "--model-only" in argv
+    color = _term_use_color(output_fn)
+
+    if model_only:
+        _prompt_model_setup(cfg, input_fn=input_fn, output_fn=output_fn)
+        return 0
+
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from ui import onboarding as ui_onb
+
+    if not no_banner:
+        output_fn(render_orb_banner(color=color))
+    else:
+        output_fn("")
+    output_fn("  " + _bold_txt("Setup", color=color))
+
+    # 1. Ensure CLI symlink, default config, launchers, and spark overlay are active.
+    ensure_plugin_integration()
+    user_config_path(create=True)
+    cfg = load_config()
+    ov_ready = _ensure_overlay_ready(output_fn=output_fn)
+    if ov_ready:
+        output_fn(_format_init_row("✓", "Spark overlay", f"active ({_overlay_host_label()})", kind="ok", color=color))
+    elif os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        output_fn(_format_init_row("•", "Spark overlay", "starts automatically on first press", kind="muted", color=color))
+
+    # 2. Local speech recognition (whisper-cpp + hardware-matched model + fogg-stt.service).
+    # Even when voxtype is present, start/install native fogg-stt so live subtitles and
+    # low-latency Left Alt dictation work out of the box (falling back to voxtype on error).
+    stt_ep = subtitles_endpoint(cfg)
+    vox = voxtype_state()
+    if stt_ep:
+        ss = subtitles_settings(cfg)
+        output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
+    elif subtitles_enabled(cfg) or not vox:
+        ss_pre = subtitles_settings(cfg)
+        already_cached = bool(shutil.which("whisper-server")) and os.path.exists(ss_pre["model"])
+        output_fn(_format_init_row(
+            "→", "Speech recognition",
+            "starting local whisper-server (fogg-stt)…" if already_cached else "installing whisper-cpp + model…",
+            kind="live", color=color,
+        ))
+        try:
+            install_stt(cfg, start=True)
+            ss = subtitles_settings(cfg)
+            output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
+        except Problem as e:
+            if vox:
+                output_fn(_format_init_row("✓", "Speech recognition", f"voxtype: {vox} (live subtitles skipped: {e})", kind="ok", color=color))
+            else:
+                raise
+    else:
+        output_fn(_format_init_row("✓", "Speech recognition", f"voxtype: {vox}", kind="ok", color=color))
+
+    # 3. Hyprland talk & dictation keys (default: Right Alt = Fogg, Left Alt = dictation).
+    keys_info = resolve_primary_keys()
+    broken_binds = diagnose_hyprland_fogg_bindings()
+    bound_already = bool(keys_info["talk_bound"]) or ui_onb.check_hyprland_binding()
+    use_lua = os.path.isfile(ui_onb.HYPR_BINDINGS_LUA_PATH)
+    bind_file_label = "~/.config/hypr/bindings.lua" if use_lua else "~/.config/hypr/bindings.conf"
+    if broken_binds:
+        b0 = broken_binds[0]
+        short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
+        if all(b.get("in_fenced_block") for b in broken_binds):
+            rep = ui_onb.repair_broken_hyprland_binding(broken_binds)
+            if rep.get("reload_error"):
+                output_fn(_format_init_row("!", "Hyprland keys", f"updated {short_f}, reload failed: {rep['reload_error']}", kind="warn", color=color))
+            else:
+                keys_info = resolve_primary_keys()
+                output_fn(_format_init_row("✓", "Hyprland keys", f"repaired stale path ({b0['target']}) in {short_f}", kind="ok", color=color))
+        elif skip_keys:
+            output_fn(_format_init_row("!", "Hyprland keys", f"{short_f}:{b0['line']} points to missing {b0['target']}", kind="warn", color=color))
+        else:
+            output_fn("")
+            output_fn(_format_init_row("!", "Hyprland keys", f"{short_f}:{b0['line']} points to missing {b0['target']} (keys won't fire)", kind="warn", color=color))
+            if _interactive_confirm(
+                f"Update {os.path.basename(short_f)}:{b0['line']} to auto-resolve fogg and reload Hyprland?",
+                default_yes=True,
+                assume_yes=assume_yes,
+                input_fn=input_fn,
+                output_fn=output_fn,
+            ):
+                rep = ui_onb.repair_broken_hyprland_binding(broken_binds)
+                if rep.get("reload_error"):
+                    output_fn(_format_init_row("!", "Hyprland keys", f"updated {short_f}, reload failed: {rep['reload_error']}", kind="warn", color=color))
+                else:
+                    keys_info = resolve_primary_keys()
+                    k_detail = f"{keys_info['talk']} (talk) · {keys_info['dictate']} (dictation)" if keys_info["dictate_bound"] else f"{keys_info['talk']} (talk)"
+                    output_fn(_format_init_row("✓", "Hyprland keys", f"{k_detail} (repaired {short_f})", kind="ok", color=color))
+            else:
+                output_fn(_format_init_row("!", "Hyprland keys", f"Fix {short_f}:{b0['line']} (replace {b0['target']} with \"fogg\") and run `hyprctl reload`", kind="warn", color=color))
+    elif bound_already:
+        k_detail = f"{keys_info['talk']} (talk) · {keys_info['dictate']} (dictation)" if keys_info["dictate_bound"] else f"{keys_info['talk']} (talk)"
+        output_fn(_format_init_row("✓", "Hyprland keys", k_detail, kind="ok", color=color))
+    elif skip_keys:
+        output_fn(_format_init_row("•", "Hyprland keys", f"skipped ({bind_file_label})", kind="muted", color=color))
+    else:
+        output_fn("")
+        output_fn(f"  Suggested Hyprland keys ({bind_file_label}):")
+        output_fn(f"    {_bold_txt('Right Alt', color=color)}  →  Fogg voice assistant (hold to talk · tap to latch · 2× mute)")
+        output_fn(f"    {_bold_txt('Left Alt', color=color)}   →  Plain dictation at cursor (hold or tap · 0 AI)")
+        if _interactive_confirm(
+            f"Bind Right Alt (Fogg) and Left Alt (Dictation) in {os.path.basename(bind_file_label)}?",
+            default_yes=True,
+            assume_yes=assume_yes,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        ):
+            res = ui_onb.install_hyprland_binding()
+            if res.get("reload_error"):
+                output_fn(_format_init_row("!", "Hyprland keys", f"saved to {res['path']}, reload failed: {res['reload_error']}", kind="warn", color=color))
+            else:
+                output_fn(_format_init_row("✓", "Hyprland keys", f"Right Alt (talk) · Left Alt (dictation) in {bind_file_label}", kind="ok", color=color))
+                keys_info = resolve_primary_keys()
+        else:
+            output_fn(_format_init_row("•", "Hyprland keys", "Skipped keybinding — add your own snippet anytime:", kind="muted", color=color))
+            snip = ui_onb.hyprland_lua_binding_snippet() if use_lua else ui_onb.hyprland_binding_snippet()
+            for ln in snip.strip().splitlines():
+                output_fn(f"      {ln}")
+
+    # 4. Auto-detect an already-working AI model provider (zero prompts if any works).
+    prov, detail = detect_ready_provider(cfg)
+    if prov:
+        if prov != provider_of(cfg):
+            update_config({("model", "provider"): prov})
+            cfg = load_config()
+        output_fn(_format_init_row("✓", "AI model", _format_model_summary(cfg, prov, detail), kind="ok", color=color))
+    elif assume_yes:
+        output_fn(_format_init_row("•", "AI model", f"not connected yet — {keys_info['dictate']} dictation works now (`fogg settings --page model`)", kind="muted", color=color))
+    else:
+        _prompt_model_setup(cfg, input_fn=input_fn, output_fn=output_fn)
+        cfg = load_config()
+
+    # 5. Local spoken voice (Kokoro-82M) — non-blocking background install with live progress bar.
+    vs = voice_settings(cfg)
+    v_health = voice_health(cfg, timeout=0.6) if vs.get("url") else None
+    voice_bg_active = False
+    if v_health and v_health.get("ready"):
+        spk_lbl = voice_speaker_label(v_health.get("speaker") or vs.get("speaker"))
+        output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"ready · {spk_lbl}", kind="ok", color=color))
+    elif is_voice_installing():
+        voice_bg_active = True
+        vp = read_voice_install_progress()
+        bar = _render_progress_bar(vp.get("percent") or 4, color=color)
+        output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))
+    elif voice_runtime_installed(cfg):
+        try:
+            cmd_voice(cfg, ["start"])
+            spk_lbl = voice_speaker_label(vs.get("speaker"))
+            output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"ready · {spk_lbl}", kind="ok", color=color))
+        except Problem as e:
+            output_fn(_format_init_row("•", "Local voice (Kokoro)", f"stopped ({e}) — live captions active", kind="muted", color=color))
+    elif not no_voice:
+        if _interactive_confirm(
+            "Install local Kokoro spoken voice in the background? (live captions work right away)",
+            default_yes=True,
+            assume_yes=assume_yes,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        ):
+            if start_background_voice_install():
+                voice_bg_active = True
+                vp = read_voice_install_progress()
+                bar = _render_progress_bar(vp.get("percent") or 2, color=color)
+                output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))
+            else:
+                output_fn(_format_init_row("•", "Local voice (Kokoro)", "run `fogg voice install` anytime for spoken replies", kind="muted", color=color))
+        else:
+            output_fn(_format_init_row("•", "Local voice (Kokoro)", "skipped — live captions work now (`fogg voice install` anytime)", kind="muted", color=color))
+
+    # 6. Mark initialized, notify, print unified Controls matching the orb tour, and launch the orb tour.
+    talk_key = keys_info["talk"]
+    dict_key = keys_info["dictate"]
+    mark_onboarding_completed({"mode": "init"})
+    try:
+        os.unlink(os.path.join(STATE_DIR, "setup_notified"))
+    except OSError:
+        pass
+    _notify_desktop("Fogg is ready", f"Hold {talk_key} to talk · Hold {dict_key} to dictate", timeout_ms=8000)
+
+    def _ctrl_line(chord, desc):
+        padded = f"{chord:<18}"
+        return f"  {_fg_rgb(47, 213, 255, padded, bold=True, color=color)}  {desc}"
+
+    output_fn("")
+    output_fn("  " + _bold_txt("Controls", color=color))
+    output_fn(_ctrl_line(f"Hold {talk_key}", "Talk to Fogg (ask anything, control desktop, see screen)"))
+    output_fn(_ctrl_line(f"Tap {talk_key}", "Hands-free latch (tap again to send)"))
+    output_fn(_ctrl_line(f"2× {talk_key}", "Mute / unmute spoken voice"))
+    output_fn(_ctrl_line(f"Hold {dict_key}", "Plain dictation straight at cursor (private, 0 AI)"))
+    output_fn(_ctrl_line("Fogg bar icon", "Switch models, voice speed, wake word, or Settings"))
+
+    has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    if not no_tutorial and has_gui:
+        fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(HERE, "fogg")
+        if os.path.isfile(os.path.join(HERE, "ui", "orb_tour.py")) or os.path.isfile(os.path.join(HERE, "ui", "onboarding.py")):
+            spark_star = _fg_rgb(47, 213, 255, "✦", bold=True, color=color)
+            output_fn("")
+            output_fn(f"  {spark_star} " + _bold_txt("Look down — the Fogg orb is rising to walk you through setup by voice.", color=color))
+            tail = (
+                "Live Kokoro install progress appears on the orb · say \"skip\" or \"stop tutorial\" anytime."
+                if voice_bg_active
+                else "Say \"skip\" or \"stop tutorial\" anytime, or click End setup under the orb."
+            )
+            output_fn(f"    {_dim_txt(tail, color=color)}")
+            spawn([fogg_bin, "tutorial"])
+    output_fn("")
+    return 0
+
+
+def cmd_tutorial(cfg, argv):
+    """fogg tutorial [--window] [--cli] [--foreground] [--reset] [--status] | cmd CMD:
+    start or control Fogg's interactive orb-guided voice setup tour."""
     ensure_plugin_integration()
     if argv and argv[0] == "cmd":
         if len(argv) < 2:
-            print("Usage: fogg setup cmd <command> [target...]", file=sys.stderr)
+            print("Usage: fogg tutorial cmd <command> [target...]", file=sys.stderr)
             return 1
         cmd = argv[1].strip().lower()
         tgt = " ".join(argv[2:]).strip()
@@ -1759,17 +2617,17 @@ def cmd_setup(cfg, argv):
         done = onboarding_completed()
         ipc = setup_wizard_ipc()
         live = "running" if ipc.is_alive() else "closed"
-        print(f"Onboarding: {'completed' if done else 'pending'} ({onboarding_state_path()}) · wizard {live}")
+        print(f"Onboarding: {'completed' if done else 'pending'} ({onboarding_state_path()}) · tutorial {live}")
         return 0
     if "--reset" in argv:
         reset_onboarding()
-        for fname in ("setup_progress.json", "first_light.json", "setup_prompted"):
+        for fname in ("setup_progress.json", "first_light.json", "setup_prompted", "setup_notified"):
             try:
                 os.unlink(os.path.join(STATE_DIR, fname))
             except OSError:
                 pass
         if len(argv) == 1:
-            print("Reset onboarding state. Run `fogg setup` to launch setup again.")
+            print("Reset onboarding state. Run `fogg init` or `fogg tutorial` to start again.")
             return 0
     first_run = "--first-run" in argv
     prompted_path = os.path.join(STATE_DIR, "setup_prompted")
@@ -1780,14 +2638,7 @@ def cmd_setup(cfg, argv):
         if "--cli" not in argv:
             if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
                 return 0
-            onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
-            if not os.path.isfile(onboarding_script):
-                return 0
-            try:
-                import gi
-                gi.require_version("Gtk", "4.0")
-                gi.require_version("Adw", "1")
-            except Exception:
+            if not (os.path.isfile(os.path.join(HERE, "ui", "orb_tour.py")) or os.path.isfile(os.path.join(HERE, "ui", "onboarding.py"))):
                 return 0
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
@@ -1800,25 +2651,67 @@ def cmd_setup(cfg, argv):
         if detect_activation_keys():
             return 0
     want_cli = "--cli" in argv or (not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"))
+    want_window = "--window" in argv
+    want_fg = "--foreground" in argv
     if not want_cli:
-        onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
-        if os.path.isfile(onboarding_script):
-            try:
-                import gi
-                gi.require_version("Gtk", "4.0")
-                gi.require_version("Adw", "1")
-                os.execv(sys.executable, [sys.executable, onboarding_script, *argv])
-            except Exception:
+        if want_window:
+            onboarding_script = os.path.join(HERE, "ui", "onboarding.py")
+            if os.path.isfile(onboarding_script):
+                try:
+                    import gi
+                    gi.require_version("Gtk", "4.0")
+                    gi.require_version("Adw", "1")
+                    pass_args = [a for a in argv if a != "--window"]
+                    os.execv(sys.executable, [sys.executable, onboarding_script, *pass_args])
+                except Exception:
+                    if first_run:
+                        try:
+                            os.unlink(prompted_path)
+                        except OSError:
+                            pass
+                        return 1
+                    pass
+        else:
+            orb_script = os.path.join(HERE, "ui", "orb_tour.py")
+            if os.path.isfile(orb_script):
+                ipc = setup_wizard_ipc()
+                if ipc.is_alive():
+                    st = ipc.read_state() or {}
+                    ipc.append_command("repeat" if st.get("mode") == "orb_tour" else "open", "", source="cli")
+                    return 0
+                is_tty = bool(sys.stdout is not None and sys.stdout.isatty())
+                if is_tty and not want_fg:
+                    fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(HERE, "fogg")
+                    spawn([fogg_bin, "tutorial", "--foreground"])
+                    broken_binds = diagnose_hyprland_fogg_bindings()
+                    if broken_binds:
+                        b0 = broken_binds[0]
+                        short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
+                        print(f"Note: {short_f}:{b0['line']} points to missing {b0['target']} — run `fogg init` to repair your talk key.")
+                    print('Fogg orb tour started — follow the orb on screen (say "stop tutorial" or click End setup anytime).')
+                    return 0
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                from ui import orb_tour as ui_orb_tour
+                self_mod = sys.modules.get(__name__)
+                rc = ui_orb_tour.run_orb_tour(fogg_mod=self_mod if hasattr(self_mod, "overlay_send") else None)
+                if rc != 2:
+                    return rc
                 if first_run:
                     try:
                         os.unlink(prompted_path)
                     except OSError:
                         pass
                     return 1
-                pass
     if first_run and "--cli" not in argv:
         return 0
     return run_onboarding_cli(cfg)
+
+
+def cmd_setup(cfg, argv):
+    """fogg setup [--cli] [--reset] [--status] | cmd CMD:
+    alias for `fogg tutorial` (use `fogg init` for one-step terminal provisioning)."""
+    return cmd_tutorial(cfg, argv)
 
 
 def cmd_vocab(cfg, argv):
@@ -2048,7 +2941,7 @@ def cmd_model(cfg, argv):
 
 # ------------------------------------------------------------ bug reports --
 
-BUG_REPORT_REPO_URL = "https://github.com/sunsakis/fogg"
+BUG_REPORT_REPO_URL = "https://github.com/easternvikings/fogg"
 
 
 def bug_reports_path():
@@ -2703,17 +3596,38 @@ def status_snapshot(cfg):
     open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
     raw_wake = str(wake_cfg.get("word") or (wake_cfg.get("words") or ["Fogg"])[0] or "Fogg").strip() or "Fogg"
     wake_word_display = "Fogg" if raw_wake.lower() == "fogg" else raw_wake
+    stt_active = _svc_active(STT_UNIT)
+    stt_ready = bool(stt_active or subtitles_endpoint(cfg) or voxtype_state())
+    broken_binds = diagnose_hyprland_fogg_bindings()
+    setup_missing = []
+    if not stt_ready:
+        setup_missing.append("Speech recognition")
+    if broken_binds:
+        b0 = broken_binds[0]
+        setup_missing.append(f"Talk key ({b0['target']} missing in {os.path.basename(b0['file'])})")
+    elif not act_keys:
+        setup_missing.append("Talk key")
+    voice_prog = read_voice_install_progress()
     return {
         "wake_active": _svc_active(WAKE_UNIT),
         "wake_word": wake_word_display,
         "voice_enabled": voice_enabled(cfg),
         "voice_active": _svc_active(VOICE_UNIT),
-        "voice_speed": float(vs.get("speed", 1.25)),
+        "voice_installing": bool(voice_prog.get("active")),
+        "voice_install_percent": int(voice_prog.get("percent") or 0),
+        "voice_install_stage": str(voice_prog.get("stage") or ""),
+        "voice_install_label": str(voice_prog.get("label") or ""),
+        "voice_install_detail": str(voice_prog.get("detail") or ""),
+        "voice_speed": float(vs.get("speed", DEFAULT_VOICE_SPEED)),
         "voice_volume": float(vs.get("volume", 1.0)),
         "voice_name": str(vs.get("speaker") or "").strip(),
         "voice_speakers": [dict(s) for s in VOICE_SPEAKER_CATALOG],
         "subtitles_enabled": subtitles_enabled(cfg),
-        "subtitles_active": _svc_active(STT_UNIT),
+        "subtitles_active": stt_active,
+        "stt_ready": stt_ready,
+        "setup_needed": bool(setup_missing),
+        "setup_missing": setup_missing,
+        "broken_key_bindings": broken_binds,
         "pause_other": bool(audio_cfg.get("pause_other", True)),
         "overlay_live": overlay_send({"state": "ping"}),
         "onboarding_completed": onboarding_completed(),
@@ -2774,7 +3688,7 @@ def cmd_status(cfg, argv):
     snap = status_snapshot(cfg)
     if "--json" in argv:
         print(json.dumps(snap), flush=True)
-        maybe_autolaunch_first_run_setup(snap)
+        notify_setup_needed_once(snap)
         return 0
     env_label = f"dev sandbox ({snap['install_dir']} · config {snap['config_dir']})" if snap["is_dev_sandbox"] else f"prod ({snap['install_dir']})"
     print(f"environment: {env_label}")
@@ -2869,6 +3783,8 @@ def main(argv):
         "audio": cmd_audio,
         "config": cmd_config,
         "model": cmd_model,
+        "init": cmd_init,
+        "tutorial": cmd_tutorial,
         "setup": cmd_setup,
         "vocab": cmd_vocab,
         "say": cmd_say,

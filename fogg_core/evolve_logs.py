@@ -2073,7 +2073,7 @@ def _needs_builtin_route_refresh(name, dst_route, src_route):
     elif name == "setup_wizard" and dst_route.get("action") == "setup_wizard":
         cmd_arg = args.get("command") if isinstance(args.get("command"), dict) else {}
         cmd_map = cmd_arg.get("map") if isinstance(cmd_arg.get("map"), dict) else {}
-        if "goto" in cmd_map or "next" in cmd_map:
+        if "goto" in cmd_map or "next" in cmd_map or "skip" not in cmd_map:
             return True
     elif name == "dictation" and dst_route.get("action") == "dictation":
         op_arg = args.get("op") if isinstance(args.get("op"), dict) else {}

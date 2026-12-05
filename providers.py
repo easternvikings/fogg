@@ -1372,7 +1372,7 @@ class OpenAICompatAdapter(BaseAdapter):
         if key:
             headers["Authorization"] = f"Bearer {key}"
         if self.provider_id == "openrouter":
-            headers["HTTP-Referer"] = "https://github.com/omarchy/fogg"
+            headers["HTTP-Referer"] = "https://github.com/easternvikings/fogg"
             headers["X-Title"] = "Fogg"
         return headers
 

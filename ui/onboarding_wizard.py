@@ -82,6 +82,7 @@ ROUTE_LABELS: dict[str, str] = {
     "voice": "voice",
     "model": "model",
     "setup_wizard": "setup",
+    "dictate": "dictated",
     "bug_report": "bug report",
     "type": "type",
     "terminal": "terminal",
@@ -112,6 +113,7 @@ class Turn:
     ignored: bool
     error: str = ""
     model_ms: int | None = None
+    latched: bool = False
 
 
 def pretty_did_label(did: tuple[dict[str, Any], ...] | list[dict[str, Any]]) -> str:
@@ -145,6 +147,24 @@ def normalize_entry(entry: dict[str, Any], *, followup_seen_recently: bool = Fal
     """Normalize a raw JSON entry from `log.jsonl` into a Turn."""
     if not isinstance(entry, dict):
         return Turn("", "key", (), (), False, "", False, True)
+
+    if str(entry.get("mode") or "").strip().lower() == "dictate" or str(entry.get("via") or "").strip().lower() == "dictate":
+        words = int(entry.get("words") or 0)
+        out_mode = str(entry.get("output") or "type").strip().lower()
+        detail = f"{words} {'word' if words == 1 else 'words'}" if words > 0 else out_mode
+        return Turn(
+            heard="",
+            via="dictate",
+            routes=("dictate",),
+            did=({"route": "dictate", "args": {"mode": detail}},),
+            ok=True,
+            answer="",
+            fast=True,
+            ignored=False,
+            error="",
+            model_ms=None,
+        )
+
     heard = str(entry.get("heard") or "").strip()
     raw_did = entry.get("did")
     did_list = [d for d in raw_did if isinstance(d, dict)] if isinstance(raw_did, list) else []
@@ -195,6 +215,7 @@ def normalize_entry(entry: dict[str, Any], *, followup_seen_recently: bool = Fal
         ignored=ignored,
         error=error,
         model_ms=model_ms,
+        latched=bool(entry.get("latched")),
     )
 
 
@@ -285,6 +306,10 @@ _ALWAYS_SETUP_CMDS: dict[str, tuple[str, str]] = {
     "open setup": ("open", ""),
     "open setup wizard": ("open", ""),
     "open the setup wizard": ("open", ""),
+    "open tutorial": ("open", ""),
+    "open the tutorial": ("open", ""),
+    "start tutorial": ("open", ""),
+    "start the tutorial": ("open", ""),
     "run setup": ("open", ""),
     "open wizard": ("open", ""),
     "start services": ("fix", ""),
@@ -296,10 +321,21 @@ _ALWAYS_SETUP_CMDS: dict[str, tuple[str, str]] = {
     "install the talk key": ("install_key", ""),
     "finish setup": ("close", ""),
     "close setup": ("close", ""),
+    "stop setup": ("close", ""),
+    "end setup": ("close", ""),
     "close setup wizard": ("close", ""),
     "close the setup wizard": ("close", ""),
     "close wizard": ("close", ""),
     "close the wizard": ("close", ""),
+    "close tutorial": ("close", ""),
+    "close the tutorial": ("close", ""),
+    "stop tutorial": ("close", ""),
+    "stop the tutorial": ("close", ""),
+    "end tutorial": ("close", ""),
+    "end the tutorial": ("close", ""),
+    "exit tutorial": ("close", ""),
+    "quit tutorial": ("close", ""),
+    "finish tutorial": ("close", ""),
 }
 
 # Short bare commands accepted only while the Setup window itself is focused.
@@ -310,6 +346,29 @@ _FOCUSED_SETUP_CMDS: dict[str, tuple[str, str]] = {
     "im done": ("close", ""),
     "close": ("close", ""),
     "recheck": ("recheck", ""),
+}
+
+# Short bare voice commands accepted while the interactive orb setup tour is active.
+_TOUR_ACTIVE_CMDS: dict[str, tuple[str, str]] = {
+    "skip": ("skip", ""),
+    "skip step": ("skip", ""),
+    "skip this": ("skip", ""),
+    "skip this step": ("skip", ""),
+    "next": ("skip", ""),
+    "next step": ("skip", ""),
+    "repeat": ("repeat", ""),
+    "repeat that": ("repeat", ""),
+    "say that again": ("repeat", ""),
+    "what was that": ("repeat", ""),
+    "done": ("close", ""),
+    "finish": ("close", ""),
+    "i'm done": ("close", ""),
+    "im done": ("close", ""),
+    "that's all": ("close", ""),
+    "thats all": ("close", ""),
+    "close": ("close", ""),
+    "stop": ("close", ""),
+    "cancel": ("close", ""),
 }
 
 
@@ -334,8 +393,9 @@ def match_wizard_command(
     wake_words: tuple[str, ...] | list[str] = ("fogg", "fog"),
     *,
     wizard_focused: bool = True,
+    tour_active: bool = False,
 ) -> tuple[str, str] | None:
-    """Fast-path matcher for explicit Setup window lifecycle commands only."""
+    """Fast-path matcher for explicit Setup/Tour lifecycle commands only."""
     cleaned = _strip_wake_and_politeness(heard, wake_words)
     if not cleaned:
         return None
@@ -343,6 +403,8 @@ def match_wizard_command(
         return None
     if cleaned in _ALWAYS_SETUP_CMDS:
         return _ALWAYS_SETUP_CMDS[cleaned]
+    if tour_active and cleaned in _TOUR_ACTIVE_CMDS:
+        return _TOUR_ACTIVE_CMDS[cleaned]
     if wizard_focused and cleaned in _FOCUSED_SETUP_CMDS:
         return _FOCUSED_SETUP_CMDS[cleaned]
     return None
@@ -519,4 +581,440 @@ class SetupTracker:
             "wake_changed": wake_changed,
             "refresh_readiness": refresh_readiness,
             "talk_key_verified": self.talk_key_verified,
+        }
+
+
+# ----------------------------------------------------------- tutorial tracker --
+
+
+@dataclasses.dataclass(frozen=True)
+class TutorialStep:
+    id: str
+    title: str
+    hint: str
+    badge: str = ""
+
+
+TUTORIAL_STEPS: tuple[TutorialStep, ...] = (
+    TutorialStep(
+        id="talk",
+        title="Ask Fogg anything",
+        hint='Hold {talk} and say: "What time is it?"',
+        badge="Hold {talk}",
+    ),
+    TutorialStep(
+        id="control",
+        title="Control your desktop or screen",
+        hint='Tap {talk} once (hands-free), say "What\'s on my screen?" or "Turn volume up", tap again to send',
+        badge="Tap {talk}",
+    ),
+    TutorialStep(
+        id="dictate",
+        title="Dictate straight at the cursor",
+        hint="Click the box below, hold {dictate}, and speak — typed live with zero AI",
+        badge="Hold {dictate}",
+    ),
+    TutorialStep(
+        id="mute",
+        title="Quick-mute spoken voice",
+        hint="Double-tap {talk} to mute or unmute Fogg's voice replies",
+        badge="2× {talk}",
+    ),
+    TutorialStep(
+        id="customize",
+        title="Customize Fogg by voice",
+        hint='Say "speak faster", "use Michael\'s voice", or "turn on the wake word"',
+        badge="Voice",
+    ),
+)
+
+TUTORIAL_STEP_IDS: tuple[str, ...] = tuple(s.id for s in TUTORIAL_STEPS)
+TUTORIAL_STEP_BY_ID: dict[str, TutorialStep] = {s.id: s for s in TUTORIAL_STEPS}
+
+_CONTROL_ROUTES: frozenset[str] = frozenset({
+    "vision", "volume", "media", "windows", "window", "workspace",
+    "device", "open_app", "open_url", "web_search", "web_answer",
+    "nightlight", "clipboard", "timer", "reminder", "notes",
+    "watch", "logs", "harness", "screenshot",
+})
+
+_CUSTOMIZE_ROUTES: frozenset[str] = frozenset({
+    "voice", "model", "music_player", "wake_word",
+    "followup_window", "caption_bubble", "barge_in", "activation_key", "dictation",
+})
+
+
+class TutorialTracker:
+    """Observes real Fogg voice & dictation turns for the interactive Try-It-Now Tutorial."""
+
+    def __init__(self) -> None:
+        self.talk_key_parts: tuple[str, ...] = ("Right Alt",)
+        self.dictate_key_parts: tuple[str, ...] = ("Left Alt",)
+        self.binding_ok: bool = False
+        self.dictate_binding_ok: bool = False
+        self.wake_active: bool = False
+        self.done: dict[str, str] = {}
+
+    def set_talk_key(self, parts: tuple[str, ...] | list[str]) -> None:
+        cleaned = tuple(str(p).strip() for p in parts if str(p).strip())
+        if cleaned:
+            self.talk_key_parts = cleaned
+
+    def set_dictate_key(self, parts: tuple[str, ...] | list[str]) -> None:
+        cleaned = tuple(str(p).strip() for p in parts if str(p).strip())
+        if cleaned:
+            self.dictate_key_parts = cleaned
+
+    @property
+    def talk_key_label(self) -> str:
+        return "+".join(self.talk_key_parts)
+
+    @property
+    def dictate_key_label(self) -> str:
+        return "+".join(self.dictate_key_parts)
+
+    def format_text(self, template: str) -> str:
+        return template.format(talk=self.talk_key_label, dictate=self.dictate_key_label)
+
+    def hint_for(self, step_id: str) -> str:
+        return self.format_text(TUTORIAL_STEP_BY_ID[step_id].hint)
+
+    def badge_for(self, step_id: str) -> str:
+        return self.format_text(TUTORIAL_STEP_BY_ID[step_id].badge)
+
+    def mark_dictated(self, detail: str = "Dictated at cursor") -> list[str]:
+        if "dictate" not in self.done:
+            self.done["dictate"] = detail
+            return ["dictate"]
+        self.done["dictate"] = detail
+        return []
+
+    def mark_mute_toggled(self, muted: bool) -> list[str]:
+        detail = "Voice muted ✓" if muted else "Voice unmuted ✓"
+        is_new = "mute" not in self.done
+        self.done["mute"] = detail
+        return ["mute"] if is_new else []
+
+    def state_snapshot(self) -> dict[str, Any]:
+        return {
+            "mode": "tutorial",
+            "done": sorted(self.done.keys()),
+            "total": len(TUTORIAL_STEPS),
+            "wake_active": self.wake_active,
+        }
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "done": sorted(self.done.keys()),
+            "completed_count": len(self.done),
+            "total": len(TUTORIAL_STEPS),
+        }
+
+    def feed(self, turn: Turn) -> dict[str, Any]:
+        """Process one normalized Turn from `log.jsonl` and return UI update hints."""
+        if turn.ignored:
+            return {}
+
+        if not turn.ok:
+            err_msg = turn.error or "No route matched"
+            return {
+                "trace": Trace(turn.heard, err_msg, "err", turn.model_ms),
+                "model_error": bool(turn.heard),
+                "completed": [],
+                "refresh_readiness": False,
+            }
+
+        completed: list[str] = []
+        refresh_readiness = False
+
+        def _mark(step_id: str, detail_txt: str) -> None:
+            self.done[step_id] = detail_txt
+            if step_id not in completed:
+                completed.append(step_id)
+
+        if turn.via == "dictate" or "dictate" in turn.routes:
+            action_lbl = pretty_did_label(turn.did)
+            _mark("dictate", f"✓ {action_lbl}")
+            return {
+                "trace": Trace("", action_lbl, "ok", None),
+                "model_error": False,
+                "completed": completed,
+                "refresh_readiness": False,
+            }
+
+        action_lbl = pretty_did_label(turn.did)
+        lat_str = f" · {turn.model_ms / 1000.0:.1f}s" if (turn.model_ms and turn.model_ms > 0) else ""
+        detail = f'Heard "{turn.heard}"{lat_str}' if turn.heard else action_lbl
+
+        if turn.heard:
+            _mark("talk", detail)
+
+        for d in turn.did:
+            route = str(d.get("route") or "").strip()
+            args = d.get("args") if isinstance(d.get("args"), dict) else {}
+            if route in _CONTROL_ROUTES:
+                _mark("control", f"{action_lbl}{lat_str}")
+            if route in _CUSTOMIZE_ROUTES:
+                _mark("customize", detail)
+            if route == "voice" and str(args.get("state") or "").strip().lower() in ("off", "on", "mute", "unmute", "toggle"):
+                _mark("mute", f"{action_lbl}{lat_str}")
+            if route == "wake_word":
+                refresh_readiness = True
+                st = str(args.get("state") or "").strip().lower()
+                if st == "on":
+                    self.wake_active = True
+                elif st == "off":
+                    self.wake_active = False
+            elif route == "audio_enhance":
+                refresh_readiness = True
+
+        if turn.via in ("wake", "follow"):
+            self.wake_active = True
+            _mark("customize", detail)
+
+        return {
+            "trace": Trace(turn.heard, action_lbl, "ok", turn.model_ms),
+            "model_error": False,
+            "completed": completed,
+            "refresh_readiness": refresh_readiness,
+        }
+
+
+# ----------------------------------------------------------- orb voice tour --
+
+
+@dataclasses.dataclass(frozen=True)
+class OrbTourStep:
+    id: str
+    title: str
+    prompt: str
+    muted_prompt: str = ""
+    action_label: str = ""
+    action_cmd: str = ""
+
+
+ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
+    OrbTourStep(
+        id="talk",
+        title="Talk to Fogg",
+        prompt='Hi, I\'m Fogg! Hold {talk} and ask me anything — try: "What time is it?"',
+    ),
+    OrbTourStep(
+        id="control",
+        title="Hands-free & desktop",
+        prompt='Nice! Tap {talk} once to talk hands-free, then tap again to send. Try asking "What\'s on my screen?" or "Turn volume up".',
+    ),
+    OrbTourStep(
+        id="dictate",
+        title="Plain dictation",
+        prompt="Great. For fast private dictation straight at your cursor with zero AI, hold {dictate} and say a few words.",
+    ),
+    OrbTourStep(
+        id="mute",
+        title="Quick-mute",
+        prompt="Got it! Double-tap {talk} anytime to mute or unmute my voice. Give it a quick double-tap now.",
+    ),
+    OrbTourStep(
+        id="customize",
+        title="Customize by voice",
+        prompt='Last one! You can configure me by voice — try saying "speak faster", "use Michael\'s voice", or "turn on the wake word".',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "speak faster" or "turn on the wake word".',
+    ),
+)
+
+ORB_TOUR_STEPS_NO_MODEL: tuple[OrbTourStep, ...] = (
+    OrbTourStep(
+        id="dictate",
+        title="Plain dictation",
+        prompt="Hi, I'm Fogg! {dictate} dictation works right now with zero AI — hold {dictate} and say a few words.",
+        action_label="Connect model",
+        action_cmd="connect_model",
+    ),
+    OrbTourStep(
+        id="connect_model",
+        title="Connect AI model",
+        prompt="Nice! Connect Claude, an API key, or Ollama anytime to unlock {talk} voice commands — click Connect model below, or click End setup when ready.",
+        action_label="Connect model",
+        action_cmd="connect_model",
+    ),
+)
+
+
+class OrbTourGuide:
+    """Pure state machine for Fogg's interactive orb-guided voice walkthrough."""
+
+    def __init__(
+        self,
+        *,
+        talk_key: tuple[str, ...] | list[str] = ("Right Alt",),
+        dictate_key: tuple[str, ...] | list[str] = ("Left Alt",),
+        model_ready: bool = True,
+        setup_needed: bool = False,
+        setup_missing: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        self.tracker = TutorialTracker()
+        self.tracker.set_talk_key(talk_key)
+        self.tracker.set_dictate_key(dictate_key)
+        self.model_ready = bool(model_ready)
+        self.setup_needed = bool(setup_needed)
+        self.setup_missing = tuple(str(x).strip() for x in setup_missing if str(x).strip())
+
+        if self.setup_needed:
+            missing_txt = ", ".join(self.setup_missing).lower() if self.setup_missing else "speech recognition and talk keys"
+            self.steps: tuple[OrbTourStep, ...] = (
+                OrbTourStep(
+                    id="setup_needed",
+                    title="Finish setup",
+                    prompt=f"Hi, I'm Fogg! Finish quick setup for {missing_txt} — click Run setup below or run fogg init.",
+                    action_label="Run setup",
+                    action_cmd="run_init",
+                ),
+            )
+        elif not self.model_ready:
+            self.steps = ORB_TOUR_STEPS_NO_MODEL
+        else:
+            self.steps = ORB_TOUR_STEPS_FULL
+
+        self.step_ids: tuple[str, ...] = tuple(s.id for s in self.steps)
+        self.index: int = 0
+        self.skipped: set[str] = set()
+        self.finished: bool = False
+
+    @property
+    def current_step(self) -> OrbTourStep | None:
+        if self.finished or self.index < 0 or self.index >= len(self.steps):
+            return None
+        return self.steps[self.index]
+
+    @property
+    def current_step_id(self) -> str | None:
+        s = self.current_step
+        return s.id if s is not None else None
+
+    def current_header(self) -> str:
+        s = self.current_step
+        if s is None:
+            return "Fogg Setup · Complete"
+        if len(self.steps) <= 1:
+            return f"Fogg Setup · {s.title}"
+        return f"Setup {self.index + 1}/{len(self.steps)} · {s.title}"
+
+    def current_prompt(self, *, voice_muted: bool = False) -> str:
+        s = self.current_step
+        if s is None:
+            return self.farewell_text(completed=True)
+        tpl = s.muted_prompt if (voice_muted and s.muted_prompt) else s.prompt
+        return self.tracker.format_text(tpl)
+
+    def farewell_text(self, *, completed: bool = True) -> str:
+        if completed:
+            return self.tracker.format_text(
+                "You're all set! Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+            )
+        return self.tracker.format_text(
+            "All set! Hold {talk} to talk or {dictate} to dictate anytime."
+        )
+
+    def current_tour_meta(self) -> dict[str, Any]:
+        s = self.current_step
+        if s is None:
+            return {"active": False}
+        return {
+            "active": True,
+            "step": s.id,
+            "index": self.index + 1,
+            "total": len(self.steps),
+            "action_label": s.action_label,
+            "action_cmd": s.action_cmd,
+        }
+
+    def _advance_past_completed(self) -> bool:
+        """Advance to the next step not already completed/skipped. Returns True if a step remains."""
+        while self.index < len(self.steps):
+            sid = self.steps[self.index].id
+            if sid in self.tracker.done or sid in self.skipped:
+                self.index += 1
+            else:
+                return True
+        self.finished = True
+        return False
+
+    def skip(self) -> bool:
+        """Skip the current step and advance. Returns True if another step remains."""
+        cur = self.current_step_id
+        if cur is not None:
+            self.skipped.add(cur)
+        self.index += 1
+        return self._advance_past_completed()
+
+    def feed_turn(self, turn: Turn) -> dict[str, Any]:
+        """Observe one real Fogg/dictation Turn and advance if the current step was satisfied."""
+        if self.finished or turn.ignored:
+            return {"advanced": False, "finished": self.finished, "matched_current": False, "completed": [], "ok": False}
+
+        cur = self.current_step_id
+        res = self.tracker.feed(turn)
+        if not res:
+            return {"advanced": False, "finished": self.finished, "matched_current": False, "completed": [], "ok": False}
+
+        completed = list(res.get("completed") or [])
+        if turn.ok and cur == "control" and (turn.latched or "control" in completed) and "control" not in self.tracker.done:
+            detail = f'Latched "{turn.heard}"' if turn.heard else "Hands-free latched"
+            self.tracker.done["control"] = detail
+            if "control" not in completed:
+                completed.append("control")
+
+        matched_current = bool(cur and cur in self.tracker.done)
+        advanced = False
+        if matched_current:
+            prev_idx = self.index
+            self._advance_past_completed()
+            advanced = (self.index != prev_idx) or self.finished
+
+        return {
+            "advanced": advanced,
+            "finished": self.finished,
+            "matched_current": matched_current,
+            "completed": completed,
+            "ok": bool(turn.ok),
+        }
+
+    def feed_mute_toggle(self, muted: bool) -> dict[str, Any]:
+        """Observe a live voice mute/unmute toggle (e.g. double-tap Right Alt)."""
+        if self.finished:
+            return {"advanced": False, "finished": True, "matched_current": False, "completed": []}
+        cur = self.current_step_id
+        completed = self.tracker.mark_mute_toggled(muted)
+        matched_current = cur == "mute"
+        advanced = False
+        if matched_current:
+            prev_idx = self.index
+            self._advance_past_completed()
+            advanced = (self.index != prev_idx) or self.finished
+        return {
+            "advanced": advanced,
+            "finished": self.finished,
+            "matched_current": matched_current,
+            "completed": completed,
+        }
+
+    def state_snapshot(self) -> dict[str, Any]:
+        return {
+            "mode": "orb_tour",
+            "step": self.current_step_id or "done",
+            "index": min(self.index + 1, len(self.steps)),
+            "total": len(self.steps),
+            "done": sorted(self.tracker.done.keys()),
+            "skipped": sorted(self.skipped),
+            "talk_key": self.tracker.talk_key_label,
+            "dictate_key": self.tracker.dictate_key_label,
+        }
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "mode": "orb_tour",
+            "done": sorted(self.tracker.done.keys()),
+            "skipped": sorted(self.skipped),
+            "completed_count": len(self.tracker.done),
+            "total": len(self.steps),
         }

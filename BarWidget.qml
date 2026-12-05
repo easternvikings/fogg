@@ -13,17 +13,29 @@ BarWidget {
 
   readonly property var foggService: bar && bar.shell ? bar.shell.serviceFor("suns.fogg") : null
   readonly property string phase: foggService ? foggService.phase : "idle"
+  readonly property string overlayCaption: foggService && foggService.caption ? String(foggService.caption) : ""
+  readonly property string overlayKind: foggService && foggService.kind ? String(foggService.kind) : ""
+  readonly property string thinkingStatus: foggService && foggService.status ? String(foggService.status) : ""
+  readonly property int thinkingElapsedSec: foggService ? Number(foggService.thinkingElapsedSec) || 0 : 0
   readonly property bool isActivePhase: phase === "listening" || phase === "thinking" || phase === "speaking"
   readonly property bool isListening: phase === "listening"
+  readonly property bool isWorking: phase === "thinking" || runningTaskCount > 0
   readonly property bool isError: phase === "error"
   readonly property bool wakeActive: foggService ? foggService.wakeActive : false
   readonly property string wakeWord: foggService && foggService.wakeWord ? foggService.wakeWord : "Fogg"
   readonly property bool voiceEnabled: foggService ? foggService.voiceEnabled : true
   readonly property bool voiceActive: foggService ? foggService.voiceActive : false
-  readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.25
+  readonly property bool voiceInstalling: foggService ? foggService.voiceInstalling : false
+  readonly property int voiceInstallPercent: foggService ? Number(foggService.voiceInstallPercent) || 0 : 0
+  readonly property string voiceInstallLabel: foggService && foggService.voiceInstallLabel ? String(foggService.voiceInstallLabel) : ""
+  readonly property string voiceInstallDetail: foggService && foggService.voiceInstallDetail ? String(foggService.voiceInstallDetail) : ""
+  readonly property real voiceSpeed: foggService ? foggService.voiceSpeed : 1.1
   readonly property real voiceVolume: foggService ? foggService.voiceVolume : 1.0
   readonly property bool subtitlesEnabled: foggService ? foggService.subtitlesEnabled : true
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
+  readonly property bool sttReady: foggService ? foggService.sttReady : true
+  readonly property bool setupNeeded: foggService ? foggService.setupNeeded : false
+  readonly property var setupMissing: foggService && foggService.setupMissing ? foggService.setupMissing : []
   readonly property bool pauseOther: foggService ? foggService.pauseOther : true
   readonly property bool overlayLive: foggService ? foggService.overlayLive : true
   readonly property bool hasLastReply: foggService ? foggService.hasLastReply : false
@@ -54,8 +66,11 @@ BarWidget {
   readonly property int doubleMs: foggService ? foggService.doubleMs : 400
   readonly property var runningTasks: foggService && foggService.runningTasks ? foggService.runningTasks : []
   readonly property int runningTaskCount: foggService ? foggService.runningTaskCount : 0
+  readonly property string activeTaskLabel: foggService && foggService.activeTaskLabel ? String(foggService.activeTaskLabel) : ""
+  readonly property string activeTaskProgress: foggService && foggService.activeTaskProgress ? String(foggService.activeTaskProgress) : ""
+  readonly property int activeTaskElapsedSec: foggService ? Number(foggService.activeTaskElapsedSec) || 0 : 0
 
-  readonly property var speedPresets: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+  readonly property var speedPresets: [0.75, 1.0, 1.1, 1.25, 1.5, 2.0]
   readonly property var activePressOptions: [
     { id: "deactivate", label: "Deactivate Fogg", detail: "Toggle off" },
     { id: "interrupt", label: "Interrupt & listen", detail: "Barge in" }
@@ -94,21 +109,40 @@ BarWidget {
 
   readonly property color iconColor: {
     if (isError) return urgentColor
-    if (isActivePhase) return Commons.Color.accent
+    if (isActivePhase || runningTaskCount > 0) return Commons.Color.accent
     return baseForeground
   }
 
   readonly property color stateAccent: {
     if (isError) return urgentColor
-    if (isActivePhase || wakeActive) return Commons.Color.accent
+    if (isActivePhase || runningTaskCount > 0 || wakeActive) return Commons.Color.accent
     return popupForeground
+  }
+
+  readonly property string liveWorkStep: {
+    if (phase === "thinking" && overlayKind === "command" && overlayCaption !== "")
+      return overlayCaption.replace(/^Running:\s*/, "").replace(/\s*\(\d+s\)$/, "")
+    if (activeTaskProgress !== "")
+      return activeTaskProgress.replace(/^Running:\s*/, "").replace(/\s*\(\d+s\)$/, "")
+    if (phase === "thinking" && thinkingStatus !== "")
+      return thinkingStatus
+    return ""
   }
 
   readonly property string statusText: {
     if (phase === "listening") return "Listening now"
-    if (phase === "thinking") return "Thinking…"
+    if (phase === "thinking") {
+      if (liveWorkStep !== "") return liveWorkStep.length > 44 ? liveWorkStep.slice(0, 43) + "…" : liveWorkStep
+      return "Thinking…"
+    }
     if (phase === "speaking") return "Speaking"
     if (phase === "error") return "Error"
+    if (runningTaskCount > 0) {
+      if (liveWorkStep !== "") return "Working · " + (liveWorkStep.length > 36 ? liveWorkStep.slice(0, 35) + "…" : liveWorkStep)
+      return runningTaskCount === 1 ? "Working · 1 task" : ("Working · " + runningTaskCount + " tasks")
+    }
+    if (setupNeeded) return "Setup needed"
+    if (voiceInstalling) return voiceInstallPercent > 0 ? ("Installing voice · " + voiceInstallPercent + "%") : "Installing voice…"
     if (!voiceEnabled && wakeActive) return "Wake on · Voice muted"
     if (!voiceEnabled) return "Voice muted"
     return wakeActive ? "Hands-free · Ready" : "Ready · Push to talk"
@@ -119,7 +153,13 @@ BarWidget {
 
   readonly property string tooltipText: {
     var tip = "Fogg · " + statusText
-    if (modelLabel !== "") tip += " (" + modelLabel + ")"
+    var el = phase === "thinking" ? thinkingElapsedSec : activeTaskElapsedSec
+    if ((phase === "thinking" || runningTaskCount > 0) && el > 0)
+      tip += " (" + el + "s)"
+    else if (modelLabel !== "")
+      tip += " (" + modelLabel + ")"
+    if (runningTaskCount > 0 && activeTaskLabel !== "")
+      tip += "\n" + activeTaskLabel
     return tip
   }
 
@@ -172,7 +212,7 @@ BarWidget {
 
   function formatSpeed(val) {
     var n = Number(val)
-    if (!isFinite(n)) return "1.25×"
+    if (!isFinite(n)) return "1.1×"
     var s = String(Math.round(n * 100) / 100)
     return s + "×"
   }
@@ -317,6 +357,21 @@ BarWidget {
     else root.runFallback(["settings"])
   }
 
+  function triggerOpenTutorial() {
+    root.close()
+    if (root.foggService) root.foggService.openTutorial()
+    else root.runFallback(["tutorial"])
+  }
+
+  function triggerRunInit() {
+    root.close()
+    if (root.foggService) root.foggService.runInit()
+    else Quickshell.execDetached([
+      "bash", "-c",
+      'if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then exec omarchy-launch-floating-terminal-with-presentation "fogg init"; else exec xdg-terminal-exec -e fogg init; fi'
+    ])
+  }
+
   function triggerOpenBugReport() {
     root.close()
     if (root.foggService) root.foggService.openBugReport()
@@ -355,6 +410,7 @@ BarWidget {
 
     // Main view
     rows.push([{ kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
+    if (setupNeeded) rows.push([{ kind: "setup", id: "init" }])
     if (modelLabel !== "") rows.push([{ kind: "model", id: "model" }])
     rows.push([{ kind: "keys", id: "keys" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
@@ -368,7 +424,7 @@ BarWidget {
     if (bugId !== "") rows.push([{ kind: "bug", id: "bug" }])
     for (var r = 0; r < recentReplies.length; r++)
       rows.push([{ kind: "reply", id: String(r), index: r }])
-    rows.push([{ kind: "footer", id: "settings" }])
+    rows.push([{ kind: "footer", id: "tutorial" }, { kind: "footer", id: "settings" }])
     return rows
   }
 
@@ -434,6 +490,8 @@ BarWidget {
     } else if (t.kind === "hero") {
       if (t.id === "speak") triggerSpeak()
       else if (t.id === "mute") triggerToggleVoice()
+    } else if (t.kind === "setup") {
+      triggerRunInit()
     } else if (t.kind === "model") {
       enterModelView()
     } else if (t.kind === "keys") {
@@ -452,7 +510,8 @@ BarWidget {
     } else if (t.kind === "reply") {
       triggerCopyReply(t.index)
     } else if (t.kind === "footer") {
-      if (t.id === "settings") triggerOpenSettings("")
+      if (t.id === "tutorial") triggerOpenTutorial()
+      else if (t.id === "settings") triggerOpenSettings("")
     }
   }
 
@@ -527,11 +586,11 @@ BarWidget {
           }
 
           SequentialAnimation on opacity {
-            running: root.isListening && !Style.reduceMotion
+            running: (root.isListening || root.isWorking) && !Style.reduceMotion
             loops: Animation.Infinite
             onRunningChanged: if (!running) logoTint.opacity = 1.0
-            NumberAnimation { from: 1.0; to: 0.45; duration: Style.duration(550); easing.type: Easing.InOutQuad }
-            NumberAnimation { from: 0.45; to: 1.0; duration: Style.duration(550); easing.type: Easing.InOutQuad }
+            NumberAnimation { from: 1.0; to: 0.45; duration: Style.duration(root.isListening ? 550 : 900); easing.type: Easing.InOutQuad }
+            NumberAnimation { from: 0.45; to: 1.0; duration: Style.duration(root.isListening ? 550 : 900); easing.type: Easing.InOutQuad }
           }
         }
 
@@ -758,7 +817,7 @@ BarWidget {
                 height: Style.space(7)
                 radius: height / 2
                 anchors.verticalCenter: parent.verticalCenter
-                color: root.isError
+                color: (root.isError || root.setupNeeded)
                   ? root.urgentColor
                   : (root.isActivePhase || root.wakeActive ? Commons.Color.accent : root.alpha(root.popupForeground, 0.3))
 
@@ -770,11 +829,191 @@ BarWidget {
               textFormat: Text.PlainText
               width: parent.width
               text: root.statusText.toUpperCase()
-              color: root.isError ? root.urgentColor : (root.isActivePhase ? Commons.Color.accent : root.dimForeground)
+              color: (root.isError || root.setupNeeded) ? root.urgentColor : (root.isActivePhase ? Commons.Color.accent : root.dimForeground)
               font.family: root.widgetFontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
               font.letterSpacing: 1.1
+              elide: Text.ElideRight
+            }
+          }
+        }
+
+        // ---------- 1-click Finish Setup banner (shown only when STT or Talk key is missing) ----------
+        CursorSurface {
+          id: setupBanner
+          visible: root.setupNeeded
+          width: parent.width
+          implicitHeight: setupBannerRow.implicitHeight + Style.space(18)
+          hasCursor: root.hasKey("setup", "init")
+          foreground: root.popupForeground
+          accent: Commons.Color.accent
+          color: hasCursor
+            ? root.alpha(Commons.Color.accent, 0.24)
+            : root.alpha(Commons.Color.accent, 0.14)
+          border.width: 1
+          border.color: root.alpha(Commons.Color.accent, hasCursor ? 0.85 : 0.45)
+
+          MouseArea {
+            id: setupBannerMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onEntered: root.pointAt("setup", "init")
+            onClicked: root.triggerRunInit()
+          }
+
+          PanelToolTip {
+            visible: setupBannerMouse.containsMouse
+            text: "Install speech recognition, bind keys, and launch the Fogg Tutorial"
+            fontFamily: root.widgetFontFamily
+          }
+
+          Item {
+            id: setupBannerRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(11)
+            anchors.rightMargin: Style.space(11)
+            implicitHeight: Math.max(setupBannerMeta.implicitHeight, setupBannerPill.height)
+
+            Column {
+              id: setupBannerMeta
+              anchors.left: parent.left
+              anchors.right: setupBannerPill.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "Finish 1-step setup"
+                color: root.popupForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.setupMissing.length > 0
+                  ? ("Needs " + root.setupMissing.join(" · "))
+                  : "Speech recognition & talk key"
+                color: root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Math.max(10, Style.font.caption)
+                elide: Text.ElideRight
+              }
+            }
+
+            Rectangle {
+              id: setupBannerPill
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              width: setupBannerPillLbl.implicitWidth + Style.space(16)
+              height: Style.space(26)
+              radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+              color: Commons.Color.accent
+
+              Text {
+                id: setupBannerPillLbl
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "Set up"
+                color: Commons.Color.background
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+          }
+        }
+
+        // ---------- Live Kokoro voice installation progress bar ----------
+        Rectangle {
+          id: voiceInstallCard
+          visible: root.voiceInstalling
+          width: parent.width
+          implicitHeight: voiceInstallCol.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius > 0 ? Math.min(Style.space(10), Style.cornerRadius) : 0
+          color: root.alpha(Commons.Color.accent, 0.10)
+          border.width: 1
+          border.color: root.alpha(Commons.Color.accent, 0.30)
+
+          Column {
+            id: voiceInstallCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(11)
+            anchors.rightMargin: Style.space(11)
+            spacing: Style.space(6)
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(voiceInstallTitle.implicitHeight, voiceInstallPct.implicitHeight)
+
+              Text {
+                id: voiceInstallTitle
+                anchors.left: parent.left
+                anchors.right: voiceInstallPct.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: root.voiceInstallLabel !== "" ? root.voiceInstallLabel : "Installing local Kokoro voice…"
+                color: root.popupForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: voiceInstallPct
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: Math.max(0, Math.min(100, root.voiceInstallPercent)) + "%"
+                color: Commons.Color.accent
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+
+            Rectangle {
+              width: parent.width
+              height: Style.space(5)
+              radius: height / 2
+              color: root.alpha(root.popupForeground, 0.14)
+              clip: true
+
+              Rectangle {
+                height: parent.height
+                radius: parent.radius
+                width: root.voiceInstallPercent > 0
+                  ? Math.max(Style.space(6), parent.width * Math.max(0, Math.min(100, root.voiceInstallPercent)) / 100.0)
+                  : 0
+                color: Commons.Color.accent
+
+                Behavior on width {
+                  NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic }
+                }
+              }
+            }
+
+            Text {
+              visible: root.voiceInstallDetail !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.voiceInstallDetail
+              color: root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Math.max(10, Style.font.caption - 1)
               elide: Text.ElideRight
             }
           }
@@ -1045,10 +1284,14 @@ BarWidget {
               width: controlGrid.tileWidth
               glyph: root.voiceEnabled ? "󰕾" : "󰖁"
               title: "Voice replies"
-              subtitle: root.voiceEnabled ? ("On · " + root.formatSpeed(root.voiceSpeed)) : "Muted"
+              subtitle: root.voiceInstalling
+                ? (root.voiceInstallPercent > 0 ? ("Installing · " + root.voiceInstallPercent + "%") : "Installing…")
+                : (root.voiceEnabled ? ("On · " + root.formatSpeed(root.voiceSpeed)) : "Muted")
               active: root.voiceEnabled
               hasCursor: root.hasKey("tile", "voice")
-              tooltipText: root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)"
+              tooltipText: root.voiceInstalling
+                ? ("Installing local Kokoro voice (" + root.voiceInstallPercent + "%) — live captions work now")
+                : (root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)")
               onHovered: root.pointAt("tile", "voice")
               onClicked: root.triggerToggleVoice()
             }
@@ -1440,19 +1683,36 @@ BarWidget {
           }
         }
 
-        // ---------- Footer quick-action tile ----------
+        // ---------- Footer quick-action tiles ----------
         PanelSeparator {
           foreground: root.popupForeground
         }
 
-        FooterTile {
+        Row {
+          id: footerRow
           width: parent.width
-          glyph: "󰒓"
-          title: "Settings"
-          tooltip: "Open full Fogg Settings"
-          hasCursor: root.hasKey("footer", "settings")
-          onHovered: root.pointAt("footer", "settings")
-          onClicked: root.triggerOpenSettings("")
+          spacing: Style.space(8)
+          readonly property real halfWidth: (width - spacing) / 2
+
+          FooterTile {
+            width: footerRow.halfWidth
+            glyph: "󰋖"
+            title: "Tutorial"
+            tooltip: "Start interactive voice setup tour on the Fogg orb"
+            hasCursor: root.hasKey("footer", "tutorial")
+            onHovered: root.pointAt("footer", "tutorial")
+            onClicked: root.triggerOpenTutorial()
+          }
+
+          FooterTile {
+            width: footerRow.halfWidth
+            glyph: "󰒓"
+            title: "Settings"
+            tooltip: "Open full Fogg Settings"
+            hasCursor: root.hasKey("footer", "settings")
+            onHovered: root.pointAt("footer", "settings")
+            onClicked: root.triggerOpenSettings("")
+          }
         }
       }
 
