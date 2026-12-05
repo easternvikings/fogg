@@ -122,6 +122,7 @@ SETTING_RULES = {
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
+        ("speech", "reply_listen"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
@@ -166,6 +167,7 @@ SETTING_RULES = {
     ("keys", "active_press"): ("active_press", None, None, None),
     ("keys", "double_tap_action"): ("double_tap_action", None, None, None),
     ("speech", "timeout_s"): ("int", 5, 600, None),
+    ("speech", "reply_window_s"): ("int", 1, 60, None),
     ("safety", "confirm_timeout_s"): ("int", 5, 180, None),
     ("typing", "delay_ms"): ("int", 0, 200, None),
     ("conversation", "memory_s"): ("int", 0, 86400, None),
@@ -1396,13 +1398,15 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
 
 
 def speech_settings(cfg):
-    """Streaming STT and reply streaming settings from [speech]."""
+    """Streaming STT, reply streaming, and answer-reply listening settings from [speech]."""
     s = cfg.get("speech", {}) if isinstance(cfg, dict) else {}
     return {
         "timeout_s": max(5, int(s.get("timeout_s", 60))),
         "stream": bool(s.get("stream", True)),
         "stream_replies": bool(s.get("stream_replies", True)),
         "stream_clauses": bool(s.get("stream_clauses", True)),
+        "reply_listen": bool(s.get("reply_listen", True)),
+        "reply_window_s": max(1, min(60, int(round(float(s.get("reply_window_s", 6)))))),
     }
 
 
@@ -3118,7 +3122,7 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             result["label"] = "Okay · call me by name"
     elif action == "voice":
         result.update(voice_run(cfg, state=val("state"), speed=val("speed"),
-                                speaker=val("speaker"), dry=dry))
+                                speaker=val("speaker"), pause=val("pause"), dry=dry))
     elif action == "activation_key":
         result.update(activation_key_run(cfg, op=val("op"), value=val("value"), dry=dry))
     elif action == "dictation":
@@ -3205,7 +3209,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     heard = apply_vocabulary(cfg, heard)
     said_line = (heard if o.get("show_heard", True) else "") or None
     if not dry and not read("recording"):
-        overlay("thinking", text=heard if o.get("show_heard", True) else "", status="Understanding…")
+        overlay("thinking", text=heard if o.get("show_heard", True) else "")
 
     calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
     confirm_pending, confirm_timeout_s = False, 0
@@ -3685,7 +3689,7 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 return
             show_draft = (preheard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
             if not read("recording"):
-                overlay("thinking", text=show_draft or None, status="Understanding…")
+                overlay("thinking", text=show_draft or None)
             window = focused_window()
             t0 = time.monotonic()
             used_stream_stt = False
@@ -3771,22 +3775,13 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 remove("again")
             if session:
                 _clear_interrupt(session)
-            if event is not None and not event.get("backgrounded") and not read("recording") and listener_alive():
-                fo = followup_outcome(cfg, event)
-                stay_active = os.path.exists(path("stay"))
-                win_s, _, _ = followup_window_s(cfg, fo, staying=stay_active)
-                is_confirm = bool(fo.get("confirm"))
-                expect_reply = bool(fo.get("expect_reply"))
-                has_media = audio_will_resume_mpris(cfg) or other_audio_playing(cfg)
-                if is_confirm or (win_s > 0 and expect_reply and has_media and audio_settings(cfg)["followup_pause"]):
-                    lpid = read("listening")
-                    audio_hold(cfg, "fogg-wake", pid=int(lpid) if lpid.isdigit() else 0)
-                    keep_for_followup = True
+            followup_holder = _prepare_followup_audio_hold(cfg, event)
+            keep_for_followup = bool(followup_holder)
             will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
             audio_release(cfg, "fogg-turn")
         if event is not None and not event.get("backgrounded") and not read("recording"):
-            if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and keep_for_followup:
-                audio_release(cfg, "fogg-wake")
+            if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
+                audio_release(cfg, followup_holder)
 
 
 def worker_alive(session):
@@ -4293,20 +4288,61 @@ def _parse_voice_speed(raw, current_speed):
     raise Problem(f"Couldn't understand voice speed {raw!r}. Try faster, slower, or a number like 1.5.")
 
 
-def voice_run(cfg, state="", speed="", speaker="", dry=False):
-    """Voice route handler: mute/unmute, speed, speaker, list, or status."""
+def _parse_voice_pause(raw, current_pause_ms):
+    """Parse spoken pause ('longer', 'shorter', 'natural', 'default', '120ms', '0.15s', 'untrimmed')
+    into (max_pause_ms: int, trim_silence: bool)."""
+    import re
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    cur = max(0, min(1000, int(round(float(DEFAULT_VOICE_MAX_PAUSE_MS if current_pause_ms is None else current_pause_ms)))))
+    if s in (
+        "longer", "more", "increase", "up", "wider", "slower",
+        "longer pause", "longer pauses", "more pause", "more pauses",
+        "bigger pause", "bigger pauses", "bit longer", "a bit longer",
+    ):
+        return min(500, cur + 40), True
+    if s in (
+        "shorter", "less", "decrease", "down", "tighter", "faster",
+        "shorter pause", "shorter pauses", "less pause", "less pauses",
+        "smaller pause", "smaller pauses", "bit shorter", "a bit shorter",
+    ):
+        return max(0, cur - 35), True
+    if s in ("natural", "normal", "relaxed", "natural pause", "natural pauses"):
+        return 150, True
+    if s in ("snappy", "tight", "compact", "quick"):
+        return 35, True
+    if s in ("default", "reset"):
+        return int(round(DEFAULT_VOICE_MAX_PAUSE_MS)), True
+    if s in ("none", "zero", "off", "no pause", "no pauses"):
+        return 0, True
+    if s in ("untrimmed", "full", "no trim", "no trimming", "trim off", "disable trim", "disable trimming"):
+        return cur, False
+    m_sec = re.match(r"^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)$", s)
+    if m_sec:
+        return max(0, min(1000, int(round(float(m_sec.group(1)) * 1000.0)))), True
+    m_ms = re.match(r"^(\d+(?:\.\d+)?)\s*(?:ms|milli|millis|millisecond|milliseconds)?$", s)
+    if m_ms:
+        return max(0, min(1000, int(round(float(m_ms.group(1)))))), True
+    raise Problem(f"Couldn't understand voice pause {raw!r}. Try longer, shorter, natural, or a value like 120ms.")
+
+
+def voice_run(cfg, state="", speed="", speaker="", pause="", dry=False):
+    """Voice route handler: mute/unmute, speed, pause, speaker, list, or status."""
     st = str(state or "").strip().lower()
     sp_raw = str(speed or "").strip()
     spk_raw = str(speaker or "").strip()
+    pause_raw = str(pause or "").strip()
     vs = voice_settings(cfg)
 
     if st == "list":
         names = ", ".join(s["name"] for s in VOICE_SPEAKER_CATALOG)
         return _ans(f"Available voices: {names}.")
 
-    if sp_raw or spk_raw:
+    if sp_raw or spk_raw or pause_raw:
         new_speed = _parse_voice_speed(sp_raw, vs["speed"]) if sp_raw else None
         new_spk = _resolve_voice_speaker(spk_raw) if spk_raw else None
+        new_pause_info = _parse_voice_pause(pause_raw, vs["max_pause_ms"]) if pause_raw else None
         if spk_raw and new_spk is None:
             raise Problem(f"Unknown voice {spk_raw!r}. Try Bella, Michael, Emma, Heart, Sky, or George.")
         want_on = None
@@ -4315,6 +4351,9 @@ def voice_run(cfg, state="", speed="", speaker="", dry=False):
         elif st in ("off", "mute", "false", "disable"):
             want_on = False
 
+        new_pause_ms = new_pause_info[0] if new_pause_info is not None else None
+        new_trim = new_pause_info[1] if new_pause_info is not None else None
+
         if not dry:
             if want_on is not None:
                 set_voice_persisted(want_on, cfg)
@@ -4322,25 +4361,52 @@ def voice_run(cfg, state="", speed="", speaker="", dry=False):
                 new_speed = float(apply_setting("voice", "speed", new_speed))
                 if isinstance(cfg, dict):
                     cfg.setdefault("voice", {})["speed"] = new_speed
+            if new_pause_ms is not None:
+                new_pause_ms = int(apply_setting("voice", "max_pause_ms", new_pause_ms))
+                if isinstance(cfg, dict):
+                    cfg.setdefault("voice", {})["max_pause_ms"] = new_pause_ms
+            if new_trim is not None:
+                new_trim = bool(apply_setting("voice", "trim_silence", new_trim))
+                if isinstance(cfg, dict):
+                    cfg.setdefault("voice", {})["trim_silence"] = new_trim
             if new_spk is not None:
                 apply_setting("voice", "speaker", new_spk[0])
                 if isinstance(cfg, dict):
                     cfg.setdefault("voice", {})["speaker"] = new_spk[0]
 
         verb = "Would switch" if dry else "Switched"
-        verb_set = "Would set" if dry else "Voice speed set"
-        if new_spk and new_speed is not None:
-            msg = f"{verb} voice to {new_spk[1]} at {new_speed:g}x."
-        elif new_spk:
-            msg = f"{verb} voice to {new_spk[1]}."
+        verb_set = "Would set" if dry else "Voice"
+        pause_desc = (
+            "natural untrimmed pauses"
+            if (new_trim is False)
+            else (f"{new_pause_ms}ms pauses" if new_pause_ms is not None else "")
+        )
+        if new_spk:
+            parts = [f"{verb} voice to {new_spk[1]}"]
+            if new_speed is not None:
+                parts.append(f"at {new_speed:g}x")
+            if pause_desc:
+                parts.append(f"with {pause_desc}")
+            msg = " ".join(parts) + "."
+        elif new_speed is not None and pause_desc:
+            msg = (
+                f"Would set voice speed to {new_speed:g}x with {pause_desc}."
+                if dry
+                else f"Voice speed set to {new_speed:g}x, with {pause_desc}."
+            )
+        elif new_speed is not None:
+            msg = f"Voice speed set to {new_speed:g}x." if not dry else f"Would set voice speed to {new_speed:g}x."
+        elif new_trim is False:
+            msg = "Would turn off silence trimming for natural pauses." if dry else "Silence trimming turned off for natural pauses."
         else:
-            msg = f"{verb_set} to {new_speed:g}x." if not dry else f"Would set voice speed to {new_speed:g}x."
+            msg = f"Would set voice pauses to {new_pause_ms}ms." if dry else f"{verb_set} pauses set to {new_pause_ms}ms."
         return _ans(msg, voice_muted=not voice_enabled(cfg))
 
     if st in ("status", "check", "get"):
         cur = voice_enabled(cfg)
         if cur:
-            return _ans(f"Voice is on — {voice_speaker_label(vs['speaker'])} at {vs['speed']:g}x.", voice_muted=False)
+            pause_txt = f"{int(round(vs['max_pause_ms']))}ms pauses" if vs["trim_silence"] else "natural untrimmed pauses"
+            return _ans(f"Voice is on — {voice_speaker_label(vs['speaker'])} at {vs['speed']:g}x, {pause_txt}.", voice_muted=False)
         return _ans("Voice is muted.", voice_muted=True)
 
     eff_st = st or "on"
@@ -4501,7 +4567,7 @@ def _barge_hold_eligible_locked(state, ours, free, cfg=None):
         return False
     if read("awake"):
         return False
-    if read("followup") or read("stay") or read("followup_handoff.json"):
+    if read("followup") or read("stay") or read("followup_handoff.json") or read("reply_handoff.json"):
         return True
     return load_pending_confirmation(cfg) is not None
 
@@ -4512,16 +4578,17 @@ def _active_reply_context(cfg=None):
     words = speaking_words().strip()
     if words:
         return words
-    raw_ho = read("followup_handoff.json")
-    if raw_ho:
-        try:
-            ho = json.loads(raw_ho)
-            if isinstance(ho, dict):
-                txt = str(ho.get("text") or "").strip()
-                if txt:
-                    return txt
-        except (ValueError, TypeError):
-            pass
+    for ho_name in ("followup_handoff.json", "reply_handoff.json"):
+        raw_ho = read(ho_name)
+        if raw_ho:
+            try:
+                ho = json.loads(raw_ho)
+                if isinstance(ho, dict):
+                    txt = str(ho.get("text") or "").strip()
+                    if txt:
+                        return txt
+            except (ValueError, TypeError):
+                pass
     pending = load_pending_confirmation(cfg)
     if pending:
         prompt = str(pending.get("prompt") or "").strip()
@@ -4605,7 +4672,7 @@ def _fogg_is_active_locked(state, ours, free, cfg=None):
         return True
     if speaking_now() and speaking_kind() != "tour":
         return True
-    if read("awake") or read("followup") or read("stay") or read("followup_handoff.json"):
+    if read("awake") or read("followup") or read("stay") or read("followup_handoff.json") or read("reply_handoff.json"):
         return True
     if load_pending_confirmation() is not None:
         return True
@@ -4668,6 +4735,8 @@ def _deactivate_locked(now, ours, free, abort=False):
     remove("stay")
     remove("awake")
     remove("followup_handoff.json")
+    remove("reply_handoff.json")
+    remove("reply_listen")
     write("cancel_at", now)
 
 
@@ -4677,6 +4746,7 @@ def _deactivate_post(cfg):
     audio_release(cfg, "fogg-key")
     audio_release(cfg, "fogg-turn")
     audio_release(cfg, "fogg-wake")
+    audio_release(cfg, "fogg-reply")
     overlay("idle", reason="cancel")
 
 
@@ -4686,6 +4756,7 @@ def _run_double_tap_action(cfg, ks):
     audio_release(cfg, "fogg-key")
     audio_release(cfg, "fogg-turn")
     audio_release(cfg, "fogg-wake")
+    audio_release(cfg, "fogg-reply")
     act = ks["double_tap_action"]
     if act == "mute_voice":
         new_on = not voice_enabled(cfg)
@@ -4800,6 +4871,8 @@ def cmd_down(cfg):
             if not free or read("speaking") or was_speaking:
                 write("hush", "stop")
             remove("followup_handoff.json")
+            remove("reply_handoff.json")
+            remove("reply_listen")
             remove("followup")
             remove("stay")
             hold_audio_now = (not defer_audio) or audio_has_saved_state()
@@ -4842,6 +4915,8 @@ def cmd_down(cfg):
                 reply_ctx = _active_reply_context(cfg)
                 has_confirm = load_pending_confirmation(cfg) is not None
             remove("followup_handoff.json")
+            remove("reply_handoff.json")
+            remove("reply_listen")
             remove("followup")
             remove("stay")
             stage, _, whose = read("stage").partition(" ")
@@ -4987,6 +5062,8 @@ def cmd_toggle(cfg):
                 reply_ctx = _active_reply_context(cfg)
                 has_confirm = load_pending_confirmation(cfg) is not None
             remove("followup_handoff.json")
+            remove("reply_handoff.json")
+            remove("reply_listen")
             remove("followup")
             remove("stay")
             stage, _, whose = read("stage").partition(" ")
@@ -5131,7 +5208,7 @@ def cmd_worker(cfg, session):
                     if want_stream_stt:
                         draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
                         if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
-                            overlay("thinking", text=draft_preview or None, status="Transcribing…")
+                            overlay("thinking", text=draft_preview or None)
                         preheard = live.finalize()
                         draft = preheard
                         stream_confirmed_empty = bool(not preheard and getattr(live, "final_ok", False))

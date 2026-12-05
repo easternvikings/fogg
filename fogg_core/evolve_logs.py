@@ -1794,21 +1794,12 @@ def _announce_message(cfg, text, *, quiet=False, no_log=False, heard="(Fogg upgr
             event.update(spoken)
         if not no_log:
             log_event(**event)
-        if allow_followup and event is not None and not read("recording") and listener_alive():
-            fo = followup_outcome(cfg, event)
-            stay_active = os.path.exists(path("stay"))
-            win_s, _, _ = followup_window_s(cfg, fo, staying=stay_active)
-            is_confirm = bool(fo.get("confirm"))
-            expect_reply = bool(fo.get("expect_reply"))
-            has_media = audio_will_resume_mpris(cfg) or other_audio_playing(cfg)
-            if is_confirm or (win_s > 0 and expect_reply and has_media and audio_settings(cfg)["followup_pause"]):
-                lpid = read("listening")
-                audio_hold(cfg, "fogg-wake", pid=int(lpid) if lpid.isdigit() else 0)
-                keep_for_followup = True
+        followup_holder = _prepare_followup_audio_hold(cfg, event) if allow_followup else ""
+        keep_for_followup = bool(followup_holder)
         will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
     if allow_followup and event is not None and not read("recording"):
-        if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and keep_for_followup:
-            audio_release(cfg, "fogg-wake")
+        if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
+            audio_release(cfg, followup_holder)
     return 0
 
 
@@ -2065,7 +2056,7 @@ def _needs_builtin_route_refresh(name, dst_route, src_route):
     desc = str(dst_route.get("description") or "")
     args = dst_route.get("args") if isinstance(dst_route.get("args"), dict) else {}
     if name == "voice" and dst_route.get("action") == "voice":
-        if "speed" not in args and "speaker" not in args and "own spoken voice" in desc.lower():
+        if ("pause" not in args or ("speed" not in args and "speaker" not in args)) and "own spoken voice" in desc.lower():
             return True
     elif name == "wake_word" and dst_route.get("run") == src_route.get("run"):
         if "turn on the wake word" not in desc.lower() and "so that calling its name does nothing" in desc.lower():

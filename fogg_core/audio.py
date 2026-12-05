@@ -691,6 +691,9 @@ def _audio_prune(state):
         elif name == "fogg-wake":
             if (pid <= 0 and age > 120.0) or (not os.path.exists(path("stay")) and age > 600.0):
                 dead.append(name)
+        elif name == "fogg-reply":
+            if (pid <= 0 and age > 5.0) or (not read("followup") and age > 5.0) or age > 120.0:
+                dead.append(name)
         elif pid <= 0 and name != "manual" and age > 120.0:
             dead.append(name)
     for name in dead:
@@ -1777,10 +1780,11 @@ def _tcp_open(host, port, timeout=0.08):
 def subtitles_endpoint(cfg):
     """Return the URL for the warmest reachable local STT server, or None."""
     import urllib.parse
-    ss = subtitles_settings(cfg)
+    s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    sub_url = str(s.get("url") or "http://127.0.0.1:8179/inference").strip()
     candidates = []
-    if ss["url"]:
-        candidates.append(ss["url"])
+    if sub_url:
+        candidates.append(sub_url)
     wake_port = read("whisper_port")
     if wake_port.isdigit():
         candidates.append(f"http://127.0.0.1:{wake_port}/inference")

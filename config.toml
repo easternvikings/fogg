@@ -120,6 +120,8 @@ timeout_s = 60
 stream = true               # stream STT via warm local whisper-server (fallback: voxtype)
 stream_replies = true       # stream replies live above the spark
 stream_clauses = true       # flush long opening clauses to TTS early
+reply_listen = true         # keep the mic active automatically when Fogg asks a question or waits for confirmation
+reply_window_s = 6          # seconds the mic stays active while Fogg waits for your answer
 
 [dictation]
 enabled = true
@@ -251,7 +253,7 @@ speaker = "af_bella"
 speed = 1.1
 volume = 1.0               # Fogg's voice level, of the system volume, 0 to 1
 trim_silence = true
-max_pause_ms = 35
+max_pause_ms = 70
 timeout_s = 20
 # command = ["piper", "-m", "~/.local/share/fogg/voices/en_US-lessac-medium.onnx", "-f", "{wav}"]
 
@@ -500,13 +502,16 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Check or configure Fogg's own spoken voice: mute/unmute ('speak aloud', 'mute Fogg', 'stop talking' — note 'Fogg, mute' means speaker volume, not voice), speed ('speak faster/slower', 'speed 1.5'), speaker ('use Michael/Emma/Bella', 'list voices'), or status."
+description = "Check or configure Fogg's own spoken voice: mute/unmute ('speak aloud', 'mute Fogg', 'stop talking' — note 'Fogg, mute' means speaker volume, not voice), speed ('speak faster/slower', 'speed 1.5'), pause ('longer/shorter pauses', 'natural pauses', 'pause 120ms'), speaker ('use Michael/Emma/Bella', 'list voices'), or status."
 action = "voice"
 [route.args.state]
 map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status", list = "list" }
 optional = true
 [route.args.speed]
 description = "faster, slower, normal, default, or 0.5–2.5"
+optional = true
+[route.args.pause]
+description = "longer, shorter, natural, snappy, default, none/off, untrimmed, or ms like 120ms"
 optional = true
 [route.args.speaker]
 description = "voice name or ID (e.g. Bella, Michael, Emma, Heart, Sky, George)"

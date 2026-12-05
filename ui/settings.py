@@ -538,6 +538,8 @@ def run_app(argv: list[str]) -> int:
                 for part in section.split("."):
                     cur = cur.setdefault(part, {})
                 cur[key] = applied
+                if section == "speech" and key == "reply_window_s":
+                    self._sync_reply_listen_subtitle()
                 self._flash_saved(f"Saved · {section}.{key}")
             except Exception as e:
                 self._flash_saved(f"Error: {e}", is_error=True)
@@ -1341,7 +1343,7 @@ def run_app(argv: list[str]) -> int:
             exp = self._expander_row("Advanced", "Pacing, media playback, and TTS server", shortcut="Alt+A")
             self._add_rows(exp, [
                 ("switch", "Trim Silence", "Strip dead air and tighten long pauses", "voice", "trim_silence", True, {"shortcut": "Alt+1"}),
-                ("slider", "Max Internal Pause", "", "voice", "max_pause_ms", 35, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (35, "35"), (100, "100"), (250, "250 ms")], {"shortcut": "Alt+2"}),
+                ("slider", "Max Internal Pause", "", "voice", "max_pause_ms", 70, 0, 250, 5, lambda v: f"{int(v)} ms", True, [(0, "0"), (70, "70"), (140, "140"), (250, "250 ms")], {"shortcut": "Alt+2"}),
                 ("switch", "Verify Playback Audio", "Auto-fix muted sinks or wrong player after play commands", "audio", "verify_playback", True, {"shortcut": "Alt+3"}),
                 ("entry", "Ignored Players / Apps", "audio", "ignore", "", True, "Comma-separated", {"shortcut": "Alt+4"}),
                 ("spin", "TTS Request Timeout (s)", "", "voice", "timeout_s", 20, 5, 120, 1, {"shortcut": "Alt+5"}),
@@ -1438,6 +1440,15 @@ def run_app(argv: list[str]) -> int:
             self._wake_switch.connect("notify::active", self._on_wake_toggled)
             self._bind_shortcut("Alt+W", self._wake_switch)
             g_wake.add(self._wake_switch)
+            reply_s = max(1, int(round(float(self._get("speech", "reply_window_s", 6) or 6))))
+            self._reply_listen_row = self._switch_row(
+                "Listen for Answers",
+                f"Keep the mic active for {reply_s}s whenever Fogg asks a question or waits for confirmation",
+                "speech", "reply_listen", True,
+                shortcut="Alt+N",
+            )
+            g_wake.add(self._reply_listen_row)
+            self._external_reload_hooks.append(self._sync_reply_listen_subtitle)
             self._add_rows(g_wake, [
                 ("combo", "Voice Barge-In", "Speak over Fogg to interrupt", "wake", "barge_in", [
                     ("Auto (AEC mic or headphones)", "auto"),
@@ -1548,6 +1559,7 @@ def run_app(argv: list[str]) -> int:
                 ("entry", "Whisper Model Path", "subtitles", "model", "auto", False, "auto (GPU/CPU) or .bin path", {"shortcut": "Alt+Shift+2"}),
                 ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference", {"shortcut": "Alt+Shift+3"}),
                 ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5, {"shortcut": "Alt+Shift+5"}),
+                ("spin", "Answer Reply Window (s)", "Seconds the mic stays active while waiting for your answer", "speech", "reply_window_s", 6, 1, 60, 1, {"shortcut": "Alt+Shift+6"}),
             ])
             g_adv.add(exp_stt)
 
@@ -1566,6 +1578,16 @@ def run_app(argv: list[str]) -> int:
             g_adv.add(exp_wake)
             page.add(g_adv)
             return page
+
+        def _sync_reply_listen_subtitle(self) -> None:
+            if not hasattr(self, "_reply_listen_row"):
+                return
+            reply_s = max(1, int(round(float(self._get("speech", "reply_window_s", 6) or 6))))
+            self._reply_listen_row.set_subtitle(
+                GLib.markup_escape_text(
+                    f"Keep the mic active for {reply_s}s whenever Fogg asks a question or waits for confirmation"
+                )
+            )
 
         def _vocab_reps_summary(self) -> str:
             n = len(self._vocab_reps)

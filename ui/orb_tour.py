@@ -255,6 +255,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         model_ready=bool(prov),
         setup_needed=bool(snap.get("setup_needed")),
         setup_missing=list(snap.get("setup_missing") or []),
+        voice_ready=_voice_ready_fast(fogg, cfg),
     )
 
     log_tail = LogTail(fogg.LOG, start_at_end=True)
@@ -316,6 +317,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             model_ready=bool(new_prov),
             setup_needed=False,
             setup_missing=[],
+            voice_ready=_voice_ready_fast(fogg, cfg),
         )
         _write_state()
         return True
@@ -324,12 +326,19 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         return _format_voice_progress_payload(fogg.read_voice_install_progress())
 
     def _present_current(*, speak: bool = True, prefix: str = "") -> None:
-        nonlocal last_shown_at, last_prog_payload
+        nonlocal cfg, last_shown_at, last_prog_payload, last_voice_enabled
         cur_t = time.monotonic()
+        try:
+            cfg = fogg.load_config()
+            last_voice_enabled = bool(fogg.voice_enabled(cfg))
+        except Exception:
+            pass
         prog = _current_progress()
         last_prog_payload = prog
         prompt = guide.current_prompt(voice_muted=not last_voice_enabled)
         if prefix:
+            if prompt.startswith("Hi, I'm Fogg! "):
+                prompt = prompt[len("Hi, I'm Fogg! "):]
             prompt = f"{prefix} {prompt}"
         speaker.show_or_speak(
             cfg,
@@ -471,7 +480,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                     pending_finish_completed = True
                     pending_present = False
                     pending_not_before = now + read_delay
-                elif res.get("advanced"):
+                elif res.get("advanced") or res.get("speak_prompt"):
                     pending_present = True
                     pending_speak = True
                     pending_prefix = ""
@@ -506,6 +515,8 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 elif was_voice_installing:
                     was_voice_installing = False
                     if _voice_ready_fast(fogg, cfg):
+                        if guide.enable_voice_tuning():
+                            _write_state()
                         if not pending_present and not pending_finish and not speaker.is_speaking():
                             pending_present = True
                             pending_speak = True

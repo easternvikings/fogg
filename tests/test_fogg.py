@@ -2424,7 +2424,7 @@ class TestVoiceSupport(unittest.TestCase):
         self.assertEqual(vs["backend"], "kokoro")
         self.assertAlmostEqual(vs["speed"], 1.1, places=2)
         self.assertTrue(vs["trim_silence"])
-        self.assertAlmostEqual(vs["max_pause_ms"], 35.0, places=1)
+        self.assertAlmostEqual(vs["max_pause_ms"], 70.0, places=1)
         ss = fogg.subtitles_settings(repo_cfg)
         self.assertLessEqual(ss["interval_ms"], 75)
         self.assertLessEqual(ss["min_audio_ms"], 160)
@@ -2435,7 +2435,7 @@ class TestVoiceSupport(unittest.TestCase):
             "X-Voice-Speaker": "af_bella",
             "X-Voice-Speed": "1.1",
             "X-Voice-Trim-Silence": "1",
-            "X-Voice-Max-Pause-Ms": "35",
+            "X-Voice-Max-Pause-Ms": "70",
             "X-Voice-Preempt": "1",
         })
 
@@ -2575,7 +2575,7 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
         self.assertEqual(argv[2:], [
             "--host", "127.0.0.1", "--port", "8177",
             "--model", "hexgrad/Kokoro-82M", "--speaker", "af_bella",
-            "--speed", "1.1", "--max-pause-ms", "35", "--trim-silence", "--device", "cuda",
+            "--speed", "1.1", "--max-pause-ms", "70", "--trim-silence", "--device", "cuda",
         ])
 
         # Settings UI exposes English Kokoro voices in (label, voice_id) pairs.
@@ -8977,7 +8977,8 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         # Unexpected crash inside finish() is caught cleanly (never raises out of finish).
         fogg.write("recording", "9999")
         with mock.patch.object(fogg, "handle", side_effect=RuntimeError("unexpected finish boom")), \
-             mock.patch.object(fogg, "listener_alive", return_value=False):
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "can_reply_listen", return_value=False):
             fogg.finish(cfg, session="9999", preheard="crash finish")
         rep2 = fogg.latest_bug_report()
         self.assertEqual(rep2["kind"], "bug")
@@ -10260,6 +10261,171 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             ov_qml = fh.read()
         self.assertIn("p.done === true", ov_qml)
         self.assertIn("p.value >= 1", ov_qml)
+
+    def test_voice_pause_route_and_voice_first_onboarding(self):
+        import tomllib
+        from ui import onboarding_wizard as ow
+        from ui import orb_tour as ui_tour
+
+        # 1. Voice pause parser & voice_run live pause/speed updates + config sync route refresh.
+        self.assertEqual(fogg._parse_voice_pause("longer", 70), (110, True))
+        self.assertEqual(fogg._parse_voice_pause("shorter", 70), (35, True))
+        self.assertEqual(fogg._parse_voice_pause("natural", 70), (150, True))
+        self.assertEqual(fogg._parse_voice_pause("snappy", 70), (35, True))
+        self.assertEqual(fogg._parse_voice_pause("default", 180), (70, True))
+        self.assertEqual(fogg._parse_voice_pause("none", 70), (0, True))
+        self.assertEqual(fogg._parse_voice_pause("untrimmed", 70), (70, False))
+        self.assertEqual(fogg._parse_voice_pause("120ms", 70), (120, True))
+        self.assertEqual(fogg._parse_voice_pause("0.15s", 70), (150, True))
+        with self.assertRaises(fogg.Problem):
+            fogg._parse_voice_pause("banana", 70)
+
+        cfg_dir = os.path.join(self.tmp.name, "cfg-voice-pause")
+        os.makedirs(cfg_dir)
+        cfg_path = os.path.join(cfg_dir, "config.toml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                '[voice]\nenabled = true\nspeed = 1.1\ntrim_silence = true\nmax_pause_ms = 70\n\n'
+                '[[route]]\nname = "voice"\n'
+                'description = "Check or configure Fogg\'s own spoken voice: speed or speaker."\n'
+                'action = "voice"\n'
+                '[route.args.speed]\ndescription = "faster or slower"\noptional = true\n'
+                '[route.args.speaker]\ndescription = "voice name"\noptional = true\n'
+            )
+        with mock.patch.object(fogg, "CONFIG_DIR", cfg_dir), \
+             mock.patch.object(fogg, "STATE_DIR", cfg_dir):
+            # sync_config_defaults refreshes older `voice` route blocks missing `pause`.
+            changes = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), cfg_path)
+            self.assertIn("~route.voice", changes)
+            with open(cfg_path, "rb") as fh:
+                synced = tomllib.load(fh)
+            v_route = next(r for r in synced["route"] if r.get("name") == "voice")
+            self.assertIn("pause", v_route["args"])
+
+            # voice_run updates both speed & max_pause_ms in-place and on disk so headers reflect immediately.
+            live_cfg = {"voice": {"enabled": True, "speed": 1.1, "trim_silence": True, "max_pause_ms": 70, "speaker": "af_bella"}}
+            res = fogg.voice_run(live_cfg, speed="slower", pause="longer")
+            self.assertIn("0.95x", res["answer"])
+            self.assertIn("110ms pauses", res["answer"])
+            self.assertAlmostEqual(live_cfg["voice"]["speed"], 0.95, places=2)
+            self.assertEqual(live_cfg["voice"]["max_pause_ms"], 110)
+            hdrs = fogg.voice_headers(live_cfg)
+            self.assertEqual(hdrs["X-Voice-Speed"], "0.95")
+            self.assertEqual(hdrs["X-Voice-Max-Pause-Ms"], "110")
+
+            res_untrim = fogg.voice_run(live_cfg, pause="untrimmed")
+            self.assertFalse(live_cfg["voice"]["trim_silence"])
+            self.assertIn("natural pauses", res_untrim["answer"])
+            self.assertEqual(fogg.voice_headers(live_cfg)["X-Voice-Trim-Silence"], "0")
+
+            res_status = fogg.voice_run(live_cfg, state="status")
+            self.assertIn("natural untrimmed pauses", res_status["answer"])
+
+        # 2. OrbTourGuide starts directly on `voice_tune` when Kokoro is ready, lets the user
+        #    tweak pace & pause repeatedly without auto-advancing or consuming `customize`, and
+        #    advances cleanly when the user confirms ("sounds good" / skip).
+        g_vf = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True)
+        self.assertEqual(g_vf.current_step_id, "voice_tune")
+        self.assertEqual(g_vf.current_header(), "Setup 1/5 · Tune Fogg's voice")
+        self.assertIn("longer pauses", g_vf.current_prompt())
+        self.assertIn("sounds good", g_vf.current_prompt())
+
+        t1 = g_vf.feed_turn(ow.normalize_entry({
+            "heard": "speak slower and longer pauses", "via": "key",
+            "did": [{"route": "voice", "args": {"speed": "slower", "pause": "longer"}}],
+        }))
+        self.assertFalse(t1["advanced"])
+        self.assertTrue(t1["tuned"])
+        self.assertTrue(t1["speak_prompt"])
+        self.assertEqual(g_vf.current_step_id, "voice_tune")
+        self.assertIn("How does this pace and pause feel?", g_vf.current_prompt())
+        self.assertNotIn("customize", g_vf.tracker.done)
+
+        # Second tweak stays on voice_tune too.
+        t2 = g_vf.feed_turn(ow.normalize_entry({
+            "heard": "make pauses 120ms", "via": "key",
+            "did": [{"route": "voice", "args": {"pause": "120ms"}}],
+        }))
+        self.assertFalse(t2["advanced"])
+        self.assertTrue(t2["tuned"])
+        self.assertEqual(g_vf.current_step_id, "voice_tune")
+
+        # Confirming via fast-path ("sounds good" -> skip) marks voice_tune done and moves to control.
+        self.assertEqual(ow.match_wizard_command("sounds good", tour_active=True), ("skip", ""))
+        self.assertEqual(ow.match_wizard_command("perfect", tour_active=True), ("skip", ""))
+        self.assertIsNone(ow.match_wizard_command("sounds good", tour_active=False))
+        self.assertTrue(g_vf.skip())
+        self.assertIn("voice_tune", g_vf.tracker.done)
+        self.assertNotIn("voice_tune", g_vf.skipped)
+        self.assertEqual(g_vf.current_step_id, "control")
+
+        # Long confirmation phrase routed as answer also advances cleanly from voice_tune.
+        g_vf2 = ow.OrbTourGuide(model_ready=True, voice_ready=True)
+        t_conf = g_vf2.feed_turn(ow.normalize_entry({
+            "heard": "that sounds good let's move on now", "via": "key",
+            "did": [{"route": "answer", "args": {"text": "Great!"}}],
+        }))
+        self.assertTrue(t_conf["advanced"])
+        self.assertEqual(g_vf2.current_step_id, "control")
+
+        # 3. Mid-tour upgrade: captions-only starts on `talk`, upgrades to `voice_tune` when Kokoro
+        #    finishes before Step 1 completes, and does NOT yank back once past Step 1.
+        g_up = ow.OrbTourGuide(model_ready=True, voice_ready=False)
+        self.assertEqual(g_up.current_step_id, "talk")
+        self.assertTrue(g_up.enable_voice_tuning())
+        self.assertEqual(g_up.current_step_id, "voice_tune")
+
+        g_past = ow.OrbTourGuide(model_ready=True, voice_ready=False)
+        g_past.skip()
+        self.assertEqual(g_past.current_step_id, "control")
+        self.assertFalse(g_past.enable_voice_tuning())
+        self.assertEqual(g_past.current_step_id, "control")
+
+        # 4. End-to-end run_orb_tour starts directly on `voice_tune` when Kokoro is ready.
+        vf_run = os.path.join(self.tmp.name, "run-tour-vf")
+        vf_state = os.path.join(self.tmp.name, "state-tour-vf")
+        os.makedirs(vf_run)
+        os.makedirs(vf_state)
+        vf_log = os.path.join(vf_state, "log.jsonl")
+        vf_msgs = []
+        ipc_vf = ow.WizardIPC(vf_run)
+
+        def vf_driver():
+            for _ in range(40):
+                if ipc_vf.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.15)
+            ipc_vf.append_command("skip", "", source="voice")
+            time.sleep(0.18)
+            ipc_vf.append_command("close", "", source="cancel")
+
+        drv_vf = threading.Thread(target=vf_driver, daemon=True)
+        drv_vf.start()
+        with mock.patch.object(fogg, "RUN", vf_run), \
+             mock.patch.object(fogg, "STATE_DIR", vf_state), \
+             mock.patch.object(fogg, "LOG", vf_log), \
+             mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: vf_msgs.append({"state": st, **kw}) or True), \
+             mock.patch.object(fogg, "overlay_send", side_effect=lambda m: vf_msgs.append(dict(m)) or True), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": False}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": False, "percent": 100, "stage": "ready"}), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
+            rc_vf = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
+        drv_vf.join(timeout=2.0)
+        self.assertEqual(rc_vf, 0)
+        vf_spk = [m for m in vf_msgs if m.get("state") == "speaking"]
+        self.assertGreaterEqual(len(vf_spk), 2)
+        self.assertEqual(vf_spk[0].get("tour", {}).get("step"), "voice_tune")
+        self.assertIn("longer pauses", vf_spk[0].get("text", ""))
+        self.assertEqual(vf_spk[0].get("progress"), {"visible": False})
+        self.assertEqual(vf_spk[1].get("tour", {}).get("step"), "control")
 
     def test_broken_hyprland_bindings_detection_repair_and_installer_resilience(self):
         from ui import onboarding as ui_onb
@@ -13757,7 +13923,10 @@ class TestLiveWorkVisibility(unittest.TestCase):
         with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             overlay_qml = fh.read()
         self.assertIn("id: thinkingTimer", overlay_qml)
-        self.assertIn("id: thinkingStatusRow", overlay_qml)
+        self.assertNotIn("id: thinkingStatusRow", overlay_qml)
+        self.assertNotIn("showThinkingStatus", overlay_qml)
+        self.assertNotIn("Transcribing", overlay_qml)
+        self.assertNotIn("Understanding", overlay_qml)
         self.assertIn("id: commandElapsedLbl", overlay_qml)
         self.assertIn("signal taskProgressChanged", overlay_qml)
 
@@ -13765,16 +13934,614 @@ class TestLiveWorkVisibility(unittest.TestCase):
             service_qml = fh.read()
         self.assertIn("onTaskProgressChanged:", service_qml)
         self.assertIn("property string activeTaskProgress:", service_qml)
+        self.assertNotIn("sparkOverlay.status", service_qml)
 
         with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
             bar_qml = fh.read()
         self.assertIn("readonly property bool isWorking:", bar_qml)
         self.assertIn("readonly property string liveWorkStep:", bar_qml)
+        self.assertNotIn("thinkingStatus", bar_qml)
+
+        with open(os.path.join(HERE, "fogg_core", "core.py"), encoding="utf-8") as fh:
+            core_py = fh.read()
+        self.assertNotIn('status="Transcribing', core_py)
+        self.assertNotIn('status="Understanding', core_py)
 
         with open(os.path.join(HERE, "bin", "install"), encoding="utf-8") as fh:
             install_sh = fh.read()
         self.assertIn("OMARCHY_SHELL_HOSTING", install_sh)
         self.assertIn("omarchy-shell hosts the overlay", install_sh)
+
+
+class TestHelpLayout(unittest.TestCase):
+    def test_top_level_help_sections_alignment_and_width(self):
+        import re
+        plain = fogg.format_help(color=False)
+        colored = fogg.format_help(color=True)
+        self.assertEqual(plain, re.sub(r"\x1b\[[0-9;]*m", "", colored))
+        for heading in ("Usage:", "Core:", "Setup & Config:", "Voice & Services:",
+                        "Diagnostics:", "Skills & Agent:", "Overlay & Scripting:"):
+            self.assertIn(heading, plain)
+        for line in plain.splitlines():
+            self.assertLessEqual(len(line), 80, f"Help line exceeds 80 cols: {line!r}")
+
+    def test_help_covers_every_public_command_in_main(self):
+        import ast
+        with open(os.path.join(HERE, "fogg_core", "harness_cli.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        public_cmds = set()
+        for node in ast.walk(main_fn):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                if node.targets[0].id in ("no_cfg", "dispatch") and isinstance(node.value, ast.Dict):
+                    for k in node.value.keys:
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str) and not k.value.startswith("_"):
+                            public_cmds.add(k.value)
+        self.assertTrue(public_cmds)
+        missing = sorted(public_cmds - set(fogg._HELP_INDEX))
+        self.assertEqual(missing, [], f"Commands missing from HELP_SECTIONS: {missing}")
+
+    def test_main_help_subcommand_flags_and_aliases(self):
+        import contextlib
+        for argv in ([], ["-h"], ["--help"], ["help"], ["help", "--help"]):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fogg.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertIn("Usage:", buf.getvalue())
+            self.assertIn("Core:", buf.getvalue())
+
+        for argv, expected in (
+            (["help", "voice"], "fogg voice"),
+            (["voice", "--help"], "fogg voice"),
+            (["device", "-h"], "fogg device audio"),
+            (["help", "setup"], "fogg tutorial"),
+            (["help", "unmute"], "fogg mute"),
+            (["up", "--help"], "fogg down | up"),
+            (["show", "--help"], "--heard"),
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fogg.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertIn(expected, buf.getvalue())
+
+    def test_unknown_command_suggests_close_match_without_wall(self):
+        import contextlib
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = fogg.main(["help", "statsu"])
+        self.assertEqual(rc, 1)
+        out = err.getvalue()
+        self.assertIn("Unknown command: statsu", out)
+        self.assertIn("Did you mean: status?", out)
+        self.assertLessEqual(len(out.splitlines()), 4)
+
+
+class TestAnswerReplyWindow(unittest.TestCase):
+    @staticmethod
+    def _tone_frames(count, amp, freq_hz=440.0):
+        import math
+        import struct
+        out = bytearray()
+        total = count * fogg.FRAME
+        for i in range(total):
+            s = int(max(-32767, min(32767, amp * math.sin(2.0 * math.pi * freq_hz * i / fogg.RATE))))
+            out += struct.pack("<h", s)
+        return bytes(out)
+
+    @staticmethod
+    def _cfg(reply_listen=True, reply_window_s=6, converse_s=10, ask_s=10):
+        return {
+            "speech": {
+                "timeout_s": 60,
+                "stream": True,
+                "stream_replies": False,
+                "stream_clauses": False,
+                "reply_listen": reply_listen,
+                "reply_window_s": reply_window_s,
+            },
+            "wake": {
+                "words": ["fogg", "fog"],
+                "device": "@DEFAULT_SOURCE@",
+                "loudness": 2.0,
+                "min_level": 0.001,
+                "pause_s": 0.24,
+                "unfinished_s": 0.0,
+                "converse_s": converse_s,
+                "ask_s": ask_s,
+                "stay_s": 60,
+            },
+            "subtitles": {
+                "enabled": False,
+                "url": "http://127.0.0.1:8179/inference",
+                "hint": "Fogg.",
+                "interval_ms": 75,
+                "min_audio_ms": 160,
+                "max_chars": 280,
+                "timeout_s": 4.0,
+            },
+            "safety": {"confirm_destructive": True, "confirm_timeout_s": 30},
+            "audio": {"pause_other": True, "resume": True, "followup_pause": True},
+            "overlay": {"show_heard": True, "keep_caption": True, "done_ms": 1300},
+            "route": [
+                {"name": "answer", "action": "answer", "args": {"text": "text"}},
+                {"name": "harness", "action": "harness", "args": {"task": "task"}},
+                {"name": "ignore", "action": "none", "args": {}},
+            ],
+        }
+
+    def test_reply_listen_defaults_settings_and_ui_wiring(self):
+        import tomllib
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        self.assertIs(shipped["speech"]["reply_listen"], True)
+        self.assertEqual(shipped["speech"]["reply_window_s"], 6)
+
+        sp_default = fogg.speech_settings({})
+        self.assertIs(sp_default["reply_listen"], True)
+        self.assertEqual(sp_default["reply_window_s"], 6)
+
+        sp_off = fogg.speech_settings({"speech": {"reply_listen": False, "reply_window_s": 12}})
+        self.assertIs(sp_off["reply_listen"], False)
+        self.assertEqual(sp_off["reply_window_s"], 12)
+
+        self.assertIs(fogg.normalize_setting("speech", "reply_listen", "off"), False)
+        self.assertIs(fogg.normalize_setting("speech", "reply_listen", "on"), True)
+        self.assertEqual(fogg.normalize_setting("speech", "reply_window_s", 6), 6)
+        self.assertEqual(fogg.normalize_setting("speech", "reply_window_s", 0), 1)
+        self.assertEqual(fogg.normalize_setting("speech", "reply_window_s", 999), 60)
+
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            settings_py = fh.read()
+        self.assertIn("Listen for Answers", settings_py)
+        self.assertIn('"speech", "reply_listen"', settings_py)
+        self.assertIn("Answer Reply Window (s)", settings_py)
+        self.assertIn('"speech", "reply_window_s"', settings_py)
+
+    def test_answer_reply_window_classification_and_settings_toggle(self):
+        self.assertTrue(fogg._reply_asks_question("Which browser did you want?"))
+        self.assertTrue(fogg._reply_asks_question('Did you mean "Firefox"?'))
+        self.assertTrue(fogg._reply_asks_question('Did you say "yes?"'))
+        self.assertFalse(fogg._reply_asks_question("It's 5:30 PM."))
+        self.assertFalse(fogg._reply_asks_question("https://example.com?a=1"))
+        self.assertFalse(fogg._reply_asks_question("?"))
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6, converse_s=0, ask_s=0)
+        ev_stmt = {"heard": "time", "spoken": True, "did": [{"route": "answer", "args": {"text": "It is 5 PM."}}]}
+        ev_q = {"heard": "open it", "spoken": True, "did": [{"route": "answer", "args": {"text": "Which browser?"}}]}
+        ev_q_muted = {"heard": "open it", "spoken": False, "did": [{"route": "answer", "args": {"text": "Which browser?"}}]}
+        ev_conf = {
+            "heard": "close window", "spoken": True, "confirmation_pending": True, "confirm_timeout_s": 30,
+            "did": [{"route": "harness", "args": {"task": "close"}, "confirm_prompt": "Close Chromium? Say yes to confirm."}],
+        }
+
+        fo_stmt = fogg.followup_outcome(cfg, ev_stmt)
+        self.assertFalse(fo_stmt["awaiting_answer"])
+        self.assertEqual(fogg.answer_reply_window_s(cfg, fo_stmt)[0], 0.0)
+
+        fo_q = fogg.followup_outcome(cfg, ev_q)
+        self.assertTrue(fo_q["awaiting_answer"])
+        win_q, clear_q, lbl_q = fogg.answer_reply_window_s(cfg, fo_q)
+        self.assertEqual(win_q, 6.0)
+        self.assertEqual(clear_q, 0)
+        self.assertEqual(lbl_q, "Listening")
+
+        # Unspoken/muted question adds reading time before the 6s reply window runs out.
+        fo_qm = fogg.followup_outcome(cfg, ev_q_muted)
+        win_qm, _, _ = fogg.answer_reply_window_s(cfg, fo_qm)
+        self.assertGreater(win_qm, 6.0)
+
+        # Confirmation prompt gets the 6s active voice window.
+        fo_conf = fogg.followup_outcome(cfg, ev_conf)
+        self.assertTrue(fo_conf["awaiting_answer"])
+        self.assertTrue(fo_conf["confirm"])
+        win_c, clear_c, lbl_c = fogg.answer_reply_window_s(cfg, fo_conf)
+        self.assertEqual(win_c, 6.0)
+        self.assertEqual(clear_c, 0)
+        self.assertEqual(lbl_c, "Say yes to confirm")
+
+        # Even with wake converse_s=0 & ask_s=0, questions still get 6s while reply_listen is enabled.
+        self.assertEqual(fogg.followup_window_s(cfg, fo_stmt)[0], 0.0)
+        self.assertEqual(fogg.followup_window_s(cfg, fo_q)[0], 6.0)
+
+        # Disabling speech.reply_listen disables BOTH standalone answer windows and wake confirm/question boost.
+        cfg_off = self._cfg(reply_listen=False, reply_window_s=6, converse_s=0, ask_s=10)
+        self.assertEqual(fogg.answer_reply_window_s(cfg_off, fo_q)[0], 0.0)
+        self.assertEqual(fogg.answer_reply_window_s(cfg_off, fo_conf)[0], 0.0)
+        self.assertEqual(fogg.followup_window_s(cfg_off, fo_q)[0], 0.0)
+        self.assertEqual(fogg.followup_window_s(cfg_off, fo_conf)[0], 0.0)
+
+    def test_handoff_spawns_6s_reply_window_when_wake_off_and_skips_when_disabled(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        ev_stmt = {"heard": "hi", "spoken": True, "did": [{"route": "answer", "args": {"text": "Hello."}}]}
+        ev_q = {"heard": "open it", "spoken": True, "did": [{"route": "answer", "args": {"text": "Which browser?"}}]}
+        ev_conf = {
+            "heard": "close window", "spoken": True, "confirmation_pending": True, "confirm_timeout_s": 30,
+            "did": [{"route": "harness", "args": {"task": "close"}, "confirm_prompt": "Close Chromium? Say yes to confirm."}],
+        }
+
+        spawned = []
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "can_reply_listen", return_value=True), \
+             mock.patch.object(fogg, "spawn", side_effect=lambda argv, log=None: spawned.append((argv, log))):
+            # Statement does NOT spawn a reply window when wake is off.
+            self.assertFalse(fogg._handoff_followup_from_key(cfg, ev_stmt))
+            self.assertEqual(spawned, [])
+            self.assertEqual(overlay_srv.messages, [])
+
+            # Question reply spawns `fogg _reply` and arms the 6s follow-up overlay UI.
+            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_q))
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0][0][1], "_reply")
+            self.assertTrue(os.path.exists(os.path.join(run_dir, "reply_handoff.json")))
+            self.assertTrue(os.path.exists(os.path.join(run_dir, "followup")))
+            deadline = time.monotonic() + 2.0
+            while len(overlay_srv.messages) < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(overlay_srv.messages[-1]["state"], "listening")
+            self.assertTrue(overlay_srv.messages[-1]["followup"])
+            self.assertEqual(overlay_srv.messages[-1]["followup_ms"], 6000)
+            self.assertEqual(overlay_srv.messages[-1]["followup_total_ms"], 6000)
+            self.assertEqual(overlay_srv.messages[-1]["text"], "Which browser?")
+
+            # Confirmation prompt also spawns `fogg _reply` with confirm=True and 6s window.
+            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_conf))
+            self.assertEqual(len(spawned), 2)
+            deadline = time.monotonic() + 2.0
+            while len(overlay_srv.messages) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(overlay_srv.messages[-1]["confirm"])
+            self.assertEqual(overlay_srv.messages[-1]["followup_ms"], 6000)
+
+            # Disabling speech.reply_listen prevents spawning for both questions and confirmations.
+            cfg_off = self._cfg(reply_listen=False, reply_window_s=6)
+            self.assertFalse(fogg._handoff_followup_from_key(cfg_off, ev_q))
+            self.assertFalse(fogg._handoff_followup_from_key(cfg_off, ev_conf))
+            self.assertEqual(len(spawned), 2)
+
+    def test_cmd_reply_accepts_spoken_answer_and_chains_second_question(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        sid = "reply-1001"
+        audio_turn1 = self._tone_frames(10, 5) + self._tone_frames(12, 4500) + self._tone_frames(12, 5)
+        audio_turn2 = self._tone_frames(10, 5) + self._tone_frames(10, 4500) + self._tone_frames(12, 5)
+        streams = [io.BytesIO(audio_turn1), io.BytesIO(audio_turn2)]
+
+        class FakeProc:
+            def __init__(self, bio):
+                self.stdout = bio
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = 0
+
+            def kill(self):
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+        handled = []
+
+        def fake_whisper(*_a, **_kw):
+            return "Chromium" if len(handled) == 0 else "Yes"
+
+        def fake_handle(_cfg, heard, **kwargs):
+            handled.append((heard, kwargs.get("facts")))
+            if heard == "Chromium":
+                return {
+                    "heard": heard, "spoken": True, "confirmation_pending": True, "confirm_timeout_s": 30,
+                    "did": [{"route": "harness", "args": {"task": "close Chromium"},
+                             "confirm_prompt": "Close Chromium? Say yes to confirm."}],
+                }
+            return {
+                "heard": heard, "spoken": True,
+                "did": [{"route": "answer", "args": {"text": "Closed Chromium."}}],
+            }
+
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "ready_brain", return_value=None), \
+             mock.patch.object(fogg, "whisper_infer_url", side_effect=fake_whisper), \
+             mock.patch.object(fogg, "handle", side_effect=fake_handle), \
+             mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+             mock.patch.object(fogg, "audio_hold", return_value=True), \
+             mock.patch.object(fogg, "audio_release", return_value=True), \
+             mock.patch("subprocess.Popen", side_effect=lambda *a, **kw: FakeProc(streams.pop(0))):
+            fogg.write("reply_listen", sid)
+            fogg.write("followup", "6.00")
+            fogg.write("reply_handoff.json", json.dumps({
+                "session": sid, "window_s": 6.0, "total_s": 6.0, "clear_ms": 0,
+                "label": "Listening", "text": "Which browser?", "kind": "answer",
+                "heard": "close browser", "confirm": False, "spoken": True,
+                "keep_audio": False, "bug_id": "", "at": time.time(),
+            }))
+            rc = fogg.cmd_reply(cfg, sid)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual([h[0] for h in handled], ["Chromium", "Yes"])
+        self.assertEqual(handled[0][1], {"via": "reply"})
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "followup")))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "reply_listen")))
+        # Chained second window sent a confirmation follow-up message to the overlay.
+        conf_msgs = [m for m in overlay_srv.messages if m.get("state") == "listening" and m.get("confirm")]
+        self.assertEqual(len(conf_msgs), 1)
+        self.assertEqual(conf_msgs[0]["followup_ms"], 6000)
+
+    def test_cmd_reply_timeout_fades_out_clears_confirm_and_releases_audio(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        sid = "reply-2002"
+        # Steady quiet room frames exceeding a 0.45s window -> clean timeout.
+        quiet_audio = self._tone_frames(25, 4)
+
+        class FakeProc:
+            def __init__(self, bio):
+                self.stdout = bio
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = 0
+
+            def kill(self):
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+        releases = []
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "audio_hold", return_value=True), \
+             mock.patch.object(fogg, "audio_release", side_effect=lambda _c, h: releases.append(h)), \
+             mock.patch("subprocess.Popen", return_value=FakeProc(io.BytesIO(quiet_audio))):
+            fogg.save_pending_confirmation(
+                cfg, [("lock", {})], "lock screen", {},
+                {"prompt": "Lock computer? Say yes to confirm.", "summary": "lock", "reason": "lock"},
+            )
+            fogg.write("reply_listen", sid)
+            fogg.write("followup", "0.45")
+            fogg.write("reply_handoff.json", json.dumps({
+                "session": sid, "window_s": 0.45, "total_s": 0.45, "clear_ms": 0,
+                "label": "Say yes to confirm", "text": "Lock computer? Say yes to confirm.",
+                "kind": "answer", "heard": "lock screen", "confirm": True, "spoken": True,
+                "keep_audio": True, "bug_id": "", "at": time.time(),
+            }))
+            rc = fogg.cmd_reply(cfg, sid)
+            self.assertIsNone(fogg.load_pending_confirmation(cfg))
+
+        self.assertEqual(rc, 0)
+        self.assertIn("fogg-reply", releases)
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "followup")))
+        idle_msgs = [m for m in overlay_srv.messages if m.get("state") == "idle" and m.get("reason") == "timeout"]
+        self.assertEqual(len(idle_msgs), 1)
+
+    def test_cmd_reply_preempted_by_cancel_exits_without_sending_idle(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        sid = "reply-3003"
+        quiet_audio = self._tone_frames(120, 4)
+
+        class CancellingStream:
+            def __init__(self, data):
+                self._bio = io.BytesIO(data)
+                self._reads = 0
+
+            def read(self, n):
+                self._reads += 1
+                if self._reads == 6:
+                    fogg.write("cancel_at", fogg.now_ms() + 10)
+                return self._bio.read(n)
+
+            def close(self):
+                self._bio.close()
+
+        class FakeProc:
+            def __init__(self, stream):
+                self.stdout = stream
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = 0
+
+            def kill(self):
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "audio_release", return_value=True), \
+             mock.patch("subprocess.Popen", return_value=FakeProc(CancellingStream(quiet_audio))):
+            fogg.write("reply_listen", sid)
+            fogg.write("followup", "6.00")
+            fogg.write("reply_handoff.json", json.dumps({
+                "session": sid, "window_s": 6.0, "total_s": 6.0, "clear_ms": 0,
+                "label": "Listening", "text": "Which file?", "kind": "answer",
+                "heard": "open file", "confirm": False, "spoken": True,
+                "keep_audio": False, "bug_id": "", "at": time.time(),
+            }))
+            rc = fogg.cmd_reply(cfg, sid)
+
+        self.assertEqual(rc, 0)
+        idle_msgs = [m for m in overlay_srv.messages if m.get("state") == "idle"]
+        self.assertEqual(idle_msgs, [])
+
+    def test_cmd_reply_calibrates_steady_ambient_noise_without_false_trigger(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        sid = "reply-4004"
+        # Steady PC fan noise well above default min_level (0.001) -> should calibrate floor and time out cleanly.
+        fan_audio = self._tone_frames(25, 220, freq_hz=180.0)
+
+        class FakeProc:
+            def __init__(self, bio):
+                self.stdout = bio
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = 0
+
+            def kill(self):
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "handle", side_effect=AssertionError("steady fan noise must not trigger handle()")), \
+             mock.patch.object(fogg, "audio_release", return_value=True), \
+             mock.patch("subprocess.Popen", return_value=FakeProc(io.BytesIO(fan_audio))):
+            fogg.write("reply_listen", sid)
+            fogg.write("followup", "0.45")
+            fogg.write("reply_handoff.json", json.dumps({
+                "session": sid, "window_s": 0.45, "total_s": 0.45, "clear_ms": 0,
+                "label": "Listening", "text": "Which browser?", "kind": "answer",
+                "heard": "open it", "confirm": False, "spoken": True,
+                "keep_audio": False, "bug_id": "", "at": time.time(),
+            }))
+            rc = fogg.cmd_reply(cfg, sid)
+
+        self.assertEqual(rc, 0)
+        idle_msgs = [m for m in overlay_srv.messages if m.get("state") == "idle" and m.get("reason") == "timeout"]
+        self.assertEqual(len(idle_msgs), 1)
+
+    def test_finish_and_announce_arm_6s_reply_window_and_hold_paused_media(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run_dir, state_dir = os.path.join(tmp.name, "run"), os.path.join(tmp.name, "state")
+        os.makedirs(run_dir)
+        os.makedirs(state_dir)
+        sock_path = os.path.join(run_dir, "overlay.sock")
+        overlay_srv = FakeOverlayServer(sock_path)
+        self.addCleanup(overlay_srv.close)
+
+        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg["voice"] = {"enabled": False}
+        ev_q = {"heard": "open browser", "spoken": True,
+                "did": [{"route": "answer", "args": {"text": "Firefox or Chromium?"}}]}
+        order = []
+        spawned = []
+
+        def rec_hold(_cfg, holder, pid=0):
+            order.append(("hold", holder))
+            return True
+
+        def rec_release(_cfg, holder):
+            order.append(("release", holder))
+            return True
+
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "can_reply_listen", return_value=True), \
+             mock.patch.object(fogg, "focused_window", return_value={}), \
+             mock.patch.object(fogg, "handle", return_value=ev_q), \
+             mock.patch.object(fogg, "audio_will_resume_mpris", return_value=True), \
+             mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+             mock.patch.object(fogg, "audio_hold", side_effect=rec_hold), \
+             mock.patch.object(fogg, "audio_release", side_effect=rec_release), \
+             mock.patch.object(fogg, "spawn", side_effect=lambda argv, log=None: spawned.append(argv)):
+            fogg.finish(cfg, preheard="open browser")
+
+        # `fogg-reply` hold MUST be acquired before `fogg-turn` is released so media stays smoothly paused.
+        self.assertIn(("hold", "fogg-reply"), order)
+        self.assertLess(order.index(("hold", "fogg-reply")), order.index(("release", "fogg-turn")))
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][1], "_reply")
+        with open(os.path.join(run_dir, "reply_handoff.json"), encoding="utf-8") as fh:
+            ho = json.load(fh)
+        self.assertEqual(ho["window_s"], 6.0)
+        self.assertTrue(ho["keep_audio"])
+
+        # Async background announcement asking a question also spawns the 6s reply window; statements do not.
+        spawned.clear()
+        os.unlink(os.path.join(run_dir, "reply_handoff.json"))
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
+                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "can_reply_listen", return_value=True), \
+             mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+             mock.patch.object(fogg, "audio_will_resume_mpris", return_value=False), \
+             mock.patch.object(fogg, "audio_hold", return_value=True), \
+             mock.patch.object(fogg, "audio_release", return_value=True), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "spawn", side_effect=lambda argv, log=None: spawned.append(argv)):
+            fogg._announce_message(cfg, "Build finished.", quiet=True, allow_followup=True)
+            self.assertEqual(spawned, [])
+            fogg._announce_message(cfg, "Build failed — should I retry?", quiet=True, allow_followup=True)
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0][1], "_reply")
 
 
 if __name__ == "__main__":

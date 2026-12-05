@@ -15,7 +15,6 @@ BarWidget {
   readonly property string phase: foggService ? foggService.phase : "idle"
   readonly property string overlayCaption: foggService && foggService.caption ? String(foggService.caption) : ""
   readonly property string overlayKind: foggService && foggService.kind ? String(foggService.kind) : ""
-  readonly property string thinkingStatus: foggService && foggService.status ? String(foggService.status) : ""
   readonly property int thinkingElapsedSec: foggService ? Number(foggService.thinkingElapsedSec) || 0 : 0
   readonly property bool isActivePhase: phase === "listening" || phase === "thinking" || phase === "speaking"
   readonly property bool isListening: phase === "listening"
@@ -124,8 +123,6 @@ BarWidget {
       return overlayCaption.replace(/^Running:\s*/, "").replace(/\s*\(\d+s\)$/, "")
     if (activeTaskProgress !== "")
       return activeTaskProgress.replace(/^Running:\s*/, "").replace(/\s*\(\d+s\)$/, "")
-    if (phase === "thinking" && thinkingStatus !== "")
-      return thinkingStatus
     return ""
   }
 

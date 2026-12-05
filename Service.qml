@@ -34,7 +34,6 @@ Item {
   readonly property alias phase: sparkOverlay.phase
   readonly property alias caption: sparkOverlay.caption
   readonly property alias kind: sparkOverlay.kind
-  readonly property alias status: sparkOverlay.status
   readonly property alias thinkingElapsedSec: sparkOverlay.thinkingElapsedSec
   readonly property alias said: sparkOverlay.said
   readonly property alias followup: sparkOverlay.followup

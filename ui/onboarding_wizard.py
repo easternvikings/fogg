@@ -356,6 +356,18 @@ _TOUR_ACTIVE_CMDS: dict[str, tuple[str, str]] = {
     "skip this step": ("skip", ""),
     "next": ("skip", ""),
     "next step": ("skip", ""),
+    "continue": ("skip", ""),
+    "move on": ("skip", ""),
+    "sounds good": ("skip", ""),
+    "that sounds good": ("skip", ""),
+    "sounds great": ("skip", ""),
+    "looks good": ("skip", ""),
+    "that's good": ("skip", ""),
+    "thats good": ("skip", ""),
+    "all good": ("skip", ""),
+    "perfect": ("skip", ""),
+    "keep it": ("skip", ""),
+    "keep this": ("skip", ""),
     "repeat": ("repeat", ""),
     "repeat that": ("repeat", ""),
     "say that again": ("repeat", ""),
@@ -789,9 +801,18 @@ class OrbTourStep:
     title: str
     prompt: str
     muted_prompt: str = ""
+    tuned_prompt: str = ""
     action_label: str = ""
     action_cmd: str = ""
 
+
+ORB_TOUR_STEP_VOICE_TUNE = OrbTourStep(
+    id="voice_tune",
+    title="Tune Fogg's voice",
+    prompt='Hi, I\'m Fogg! First, let\'s dial in my voice — hold {talk} and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+    tuned_prompt='How does this pace and pause feel? Hold {talk} to tweak again, or say "sounds good" to continue.',
+    muted_prompt='Hi, I\'m Fogg! My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
+)
 
 ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
@@ -820,6 +841,34 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
         prompt='Last one! You can configure me by voice — try saying "speak faster", "use Michael\'s voice", or "turn on the wake word".',
         muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "speak faster" or "turn on the wake word".',
     ),
+)
+
+ORB_TOUR_STEPS_VOICE_FIRST: tuple[OrbTourStep, ...] = (
+    ORB_TOUR_STEP_VOICE_TUNE,
+    ORB_TOUR_STEPS_FULL[1],
+    ORB_TOUR_STEPS_FULL[2],
+    ORB_TOUR_STEPS_FULL[3],
+    OrbTourStep(
+        id="customize",
+        title="Voice & wake word",
+        prompt='Last one! You can switch speakers or toggle features by voice — try saying "use Michael\'s voice" or "turn on the wake word".',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "turn on the wake word" or "use Michael\'s voice".',
+    ),
+)
+
+_VOICE_TUNE_CONFIRM_PHRASES: tuple[str, ...] = (
+    "sounds good",
+    "sounds great",
+    "looks good",
+    "that's good",
+    "thats good",
+    "all good",
+    "perfect",
+    "keep it",
+    "keep this",
+    "let's continue",
+    "lets continue",
+    "move on",
 )
 
 ORB_TOUR_STEPS_NO_MODEL: tuple[OrbTourStep, ...] = (
@@ -851,6 +900,7 @@ class OrbTourGuide:
         model_ready: bool = True,
         setup_needed: bool = False,
         setup_missing: tuple[str, ...] | list[str] = (),
+        voice_ready: bool = False,
     ) -> None:
         self.tracker = TutorialTracker()
         self.tracker.set_talk_key(talk_key)
@@ -858,6 +908,8 @@ class OrbTourGuide:
         self.model_ready = bool(model_ready)
         self.setup_needed = bool(setup_needed)
         self.setup_missing = tuple(str(x).strip() for x in setup_missing if str(x).strip())
+        self.voice_ready = bool(voice_ready)
+        self.voice_tuned: bool = False
 
         if self.setup_needed:
             missing_txt = ", ".join(self.setup_missing).lower() if self.setup_missing else "speech recognition and talk keys"
@@ -872,6 +924,8 @@ class OrbTourGuide:
             )
         elif not self.model_ready:
             self.steps = ORB_TOUR_STEPS_NO_MODEL
+        elif self.voice_ready:
+            self.steps = ORB_TOUR_STEPS_VOICE_FIRST
         else:
             self.steps = ORB_TOUR_STEPS_FULL
 
@@ -879,6 +933,23 @@ class OrbTourGuide:
         self.index: int = 0
         self.skipped: set[str] = set()
         self.finished: bool = False
+
+    def enable_voice_tuning(self) -> bool:
+        """Upgrade Step 1 from `talk` to `voice_tune` when Kokoro finishes installing before Step 1 completes."""
+        self.voice_ready = True
+        if (
+            self.finished
+            or self.setup_needed
+            or not self.model_ready
+            or self.index != 0
+            or self.current_step_id != "talk"
+            or "talk" in self.tracker.done
+            or "talk" in self.skipped
+        ):
+            return False
+        self.steps = ORB_TOUR_STEPS_VOICE_FIRST
+        self.step_ids = tuple(s.id for s in self.steps)
+        return True
 
     @property
     def current_step(self) -> OrbTourStep | None:
@@ -903,7 +974,12 @@ class OrbTourGuide:
         s = self.current_step
         if s is None:
             return self.farewell_text(completed=True)
-        tpl = s.muted_prompt if (voice_muted and s.muted_prompt) else s.prompt
+        if voice_muted and s.muted_prompt:
+            tpl = s.muted_prompt
+        elif s.id == "voice_tune" and self.voice_tuned and s.tuned_prompt:
+            tpl = s.tuned_prompt
+        else:
+            tpl = s.prompt
         return self.tracker.format_text(tpl)
 
     def farewell_text(self, *, completed: bool = True) -> str:
@@ -940,9 +1016,11 @@ class OrbTourGuide:
         return False
 
     def skip(self) -> bool:
-        """Skip the current step and advance. Returns True if another step remains."""
+        """Skip the current step and advance (marks voice_tune done if already tuned). Returns True if another step remains."""
         cur = self.current_step_id
-        if cur is not None:
+        if cur == "voice_tune" and self.voice_tuned:
+            self.tracker.done["voice_tune"] = "Voice tuned ✓"
+        elif cur is not None:
             self.skipped.add(cur)
         self.index += 1
         return self._advance_past_completed()
@@ -950,14 +1028,53 @@ class OrbTourGuide:
     def feed_turn(self, turn: Turn) -> dict[str, Any]:
         """Observe one real Fogg/dictation Turn and advance if the current step was satisfied."""
         if self.finished or turn.ignored:
-            return {"advanced": False, "finished": self.finished, "matched_current": False, "completed": [], "ok": False}
+            return {
+                "advanced": False, "finished": self.finished, "matched_current": False,
+                "completed": [], "ok": False, "tuned": False, "speak_prompt": False,
+            }
 
         cur = self.current_step_id
+        prev_customize = "customize" in self.tracker.done
         res = self.tracker.feed(turn)
         if not res:
-            return {"advanced": False, "finished": self.finished, "matched_current": False, "completed": [], "ok": False}
+            return {
+                "advanced": False, "finished": self.finished, "matched_current": False,
+                "completed": [], "ok": False, "tuned": False, "speak_prompt": False,
+            }
 
         completed = list(res.get("completed") or [])
+
+        # On the voice_tune step, let the user tweak pace/pause/speaker repeatedly and hear
+        # the updated cadence after each tweak until they say "sounds good" / "next".
+        if cur == "voice_tune" and turn.ok:
+            voice_tweaked = False
+            for d in turn.did:
+                if str(d.get("route") or "").strip() == "voice":
+                    args = d.get("args") if isinstance(d.get("args"), dict) else {}
+                    if any(str(args.get(k) or "").strip() for k in ("speed", "pause", "speaker")):
+                        voice_tweaked = True
+                        break
+            if voice_tweaked:
+                self.voice_tuned = True
+                if not prev_customize:
+                    self.tracker.done.pop("customize", None)
+                    if "customize" in completed:
+                        completed.remove("customize")
+                return {
+                    "advanced": False,
+                    "finished": self.finished,
+                    "matched_current": True,
+                    "tuned": True,
+                    "speak_prompt": True,
+                    "completed": completed,
+                    "ok": True,
+                }
+            low_heard = (turn.heard or "").strip().lower()
+            if low_heard and any(p in low_heard for p in _VOICE_TUNE_CONFIRM_PHRASES):
+                self.tracker.done["voice_tune"] = "Voice tuned ✓" if self.voice_tuned else "Voice ready ✓"
+                if "voice_tune" not in completed:
+                    completed.append("voice_tune")
+
         if turn.ok and cur == "control" and (turn.latched or "control" in completed) and "control" not in self.tracker.done:
             detail = f'Latched "{turn.heard}"' if turn.heard else "Hands-free latched"
             self.tracker.done["control"] = detail
@@ -975,6 +1092,8 @@ class OrbTourGuide:
             "advanced": advanced,
             "finished": self.finished,
             "matched_current": matched_current,
+            "tuned": False,
+            "speak_prompt": advanced,
             "completed": completed,
             "ok": bool(turn.ok),
         }

@@ -75,7 +75,6 @@ Item {
     property string phase: "idle"   // idle | listening | speaking | thinking | done | error
     property string caption: ""
     property string fullCaption: "" // full untruncated text to copy when caption is display-trimmed
-    property string status: ""      // live sub-status while thinking (e.g. Transcribing…, Understanding…)
     property string kind: ""        // heard | command | action | answer | error
     property double thinkingStartedAt: 0
     property int thinkingElapsedSec: 0
@@ -323,7 +322,6 @@ Item {
         confirm = false;
         latched = false;
         nativeLevels = false;
-        status = "";
         thinkingStartedAt = 0;
         thinkingElapsedSec = 0;
         bugId = "";
@@ -536,7 +534,6 @@ Item {
         case "thinking":
             caption = m.text || "";
             kind = m.kind || "heard";
-            status = typeof m.status === "string" ? m.status : "";
             if (wasPhase !== "thinking" || thinkingStartedAt <= 0) {
                 thinkingStartedAt = Date.now();
                 thinkingElapsedSec = 0;
@@ -573,7 +570,6 @@ Item {
             phase = "idle";
         }
         if (phase !== "thinking") {
-            status = "";
             thinkingStartedAt = 0;
             thinkingElapsedSec = 0;
         }
@@ -1317,11 +1313,10 @@ Item {
             // Dictated words on their way to the cursor: upright and bright, with a
             // caret after them, where fogg's own hearing is dim and slanted.
             readonly property bool writing: root.isDictate && root.phase === "listening" && root.kind === "heard"
-            readonly property bool showThinkingStatus: root.phase === "thinking" && !root.runningCommand && !root.isDictate
             readonly property string displayCaption: root.isCommand ? root.commandDisplayText : root.caption
             readonly property bool hasSpeech: root.isCommand
                                               ? root.commandDisplayText.length > 0
-                                              : ((root.caption.length > 0 || root.said.length > 0) || showThinkingStatus || root.progressVisible)
+                                              : ((root.caption.length > 0 || root.said.length > 0) || root.progressVisible)
             readonly property bool wanted: hasSpeech && root.phase !== "idle"
             readonly property bool fadeShowing: root.fadingOut
                                                 && hasSpeech
@@ -1346,7 +1341,6 @@ Item {
             y: parent.height - root.bottomGap - root.orbSize - 26 - height
             width: Math.max(captionRow.visible ? captionRow.width : 0,
                             saidLine.visible ? saidLine.width : 0,
-                            thinkingStatusRow.visible ? thinkingStatusRow.width : 0,
                             progressBox.visible ? progressBox.width : 0) + 36
             height: lines.height + 20
             radius: Math.min(height / 2, 20)
@@ -1726,44 +1720,6 @@ Item {
                                 ColorAnimation { duration: 180 }
                             }
                         }
-                    }
-                }
-
-                // Live activity status while transcribing/understanding so a phrase never looks frozen.
-                Row {
-                    id: thinkingStatusRow
-
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    spacing: 7
-                    visible: bubble.showThinkingStatus
-
-                    Rectangle {
-                        id: thinkingPulseDot
-
-                        width: 6
-                        height: 6
-                        radius: 3
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: spark.c1
-
-                        SequentialAnimation on opacity {
-                            running: thinkingStatusRow.visible && win.visible
-                            loops: Animation.Infinite
-                            alwaysRunToEnd: true
-                            NumberAnimation { to: 0.30; duration: 650; easing.type: Easing.InOutSine }
-                            NumberAnimation { to: 1.0; duration: 650; easing.type: Easing.InOutSine }
-                        }
-                    }
-
-                    Text {
-                        id: thinkingStatusText
-
-                        text: (root.status.length > 0 ? root.status : "Thinking…")
-                              + (root.thinkingElapsedSec >= 1 ? " · " + root.formatElapsed(root.thinkingElapsedSec) : "")
-                        color: Qt.rgba(0.84, 0.94, 1.0, 0.82)
-                        font.family: "monospace"
-                        font.pixelSize: 11
-                        anchors.verticalCenter: parent.verticalCenter
                     }
                 }
             }

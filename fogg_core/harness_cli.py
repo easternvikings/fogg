@@ -3727,11 +3727,500 @@ def cmd_overlay():
     os.execvp("qs", ["qs", "-p", os.path.join(HERE, "overlay")])
 
 
+_HELP_COL_WIDTH = 13
+
+# (section_title, [(display, summary, usage_lines, notes, keys), ...])
+HELP_SECTIONS = (
+    (
+        "Core",
+        (
+            (
+                "down | up",
+                "Push-to-talk key down/up (tap to toggle, double-tap to mute)",
+                ("fogg down", "fogg up"),
+                "Bind both to your activation key (default: Right Alt). Pressing while active dismisses; double-tapping mutes or unmutes spoken voice.",
+                ("down", "up"),
+            ),
+            (
+                "toggle",
+                "Toggle listening on/off (double-tap to mute voice)",
+                ("fogg toggle",),
+                "",
+                ("toggle",),
+            ),
+            (
+                "cancel",
+                "Stop listening and drop any turn in flight",
+                ("fogg cancel",),
+                "",
+                ("cancel",),
+            ),
+            (
+                "dictate",
+                "Plain speech-to-text dictation at the cursor",
+                (
+                    "fogg dictate down | up | toggle | cancel",
+                    "fogg dictate output [type | clipboard]",
+                    "fogg dictate status",
+                ),
+                "Zero LLM calls; streams live captions and types or copies the transcript (default key: Left Alt).",
+                ("dictate",),
+            ),
+            (
+                "say",
+                "Act on text as if spoken (-n to dry-run)",
+                ("fogg say [-n] WORDS...",),
+                "Options:\n  -n, --dry-run   Show what would happen without acting",
+                ("say",),
+            ),
+            (
+                "do",
+                "Run a route directly without the model (-n to dry-run)",
+                ("fogg do [-n] ROUTE [NAME=VALUE...]",),
+                "Run `fogg routes` to list available routes. Pass -n to dry-run.",
+                ("do",),
+            ),
+        ),
+    ),
+    (
+        "Setup & Config",
+        (
+            (
+                "init",
+                "One-step terminal setup (STT, keys, model, voice)",
+                ("fogg init [--yes] [--no-tutorial] [--no-voice] [--skip-keys] [--model-only]",),
+                "",
+                ("init",),
+            ),
+            (
+                "tutorial",
+                "Interactive orb voice tour (alias: setup)",
+                ("fogg tutorial [--window | --cli | --reset | --status]",),
+                "Alias: fogg setup",
+                ("tutorial", "setup"),
+            ),
+            (
+                "settings",
+                "Open the graphical settings window",
+                ("fogg settings [--page NAME]",),
+                "",
+                ("settings",),
+            ),
+            (
+                "model",
+                "Switch LLM provider/model and manage API keys",
+                (
+                    "fogg model [status | list | test]",
+                    "fogg model use PROVIDER [MODEL]",
+                    "fogg model key status [PROVIDER] | set PROVIDER [KEY] | clear PROVIDER",
+                ),
+                "",
+                ("model",),
+            ),
+            (
+                "config",
+                "Read, set, sync, or reset config.toml",
+                (
+                    "fogg config path | sync | reset",
+                    "fogg config get SECTION.KEY",
+                    "fogg config set SECTION.KEY VALUE",
+                ),
+                "",
+                ("config",),
+            ),
+            (
+                "keys",
+                "Inspect or configure activation key behavior",
+                (
+                    "fogg keys [status]",
+                    "fogg keys active-press <deactivate | interrupt | toggle>",
+                    "fogg keys double-tap <mute_voice | command | off | toggle>",
+                    "fogg keys double-ms <ms> | tap-ms <ms>",
+                ),
+                "",
+                ("keys",),
+            ),
+            (
+                "vocab",
+                "Manage custom words and STT replacements",
+                (
+                    "fogg vocab [list | test TEXT...]",
+                    "fogg vocab add WORD... | remove WORD...",
+                    "fogg vocab replace MISHEARD CANONICAL | unreplace MISHEARD",
+                ),
+                "",
+                ("vocab",),
+            ),
+        ),
+    ),
+    (
+        "Voice & Services",
+        (
+            (
+                "wake",
+                "Hands-free wake word (on, off, status, heard)",
+                (
+                    "fogg wake on | off | status | heard",
+                    "fogg wake barge-in [on | off | auto | toggle | status]",
+                ),
+                "",
+                ("wake",),
+            ),
+            (
+                "voice",
+                "Spoken replies and local Kokoro TTS service",
+                (
+                    "fogg voice on | off | mute | unmute | toggle",
+                    "fogg voice install | start | stop | restart | status",
+                    "fogg voice test [-n] [TEXT...]",
+                ),
+                "",
+                ("voice",),
+            ),
+            (
+                "mute",
+                "Mute or unmute spoken voice (alias: unmute)",
+                ("fogg mute [on | off | toggle | status]",),
+                "Alias: fogg unmute (same as `fogg mute off`)",
+                ("mute", "unmute"),
+            ),
+            (
+                "subtitles",
+                "Live Whisper subtitles service",
+                ("fogg subtitles on | off | install | start | stop | restart | status",),
+                "",
+                ("subtitles",),
+            ),
+            (
+                "audio",
+                "MPRIS media pause/resume, default player, echo cancel",
+                (
+                    "fogg audio status | pause | resume | restore",
+                    "fogg audio music [status | list | set PLAYER]",
+                    "fogg audio aec [ARGS...] | verify [ARGS...]",
+                ),
+                "",
+                ("audio",),
+            ),
+            (
+                "listen",
+                "Run the wake-word listener in the foreground",
+                ("fogg listen [-v] [-n]",),
+                "Options:\n  -v   Print what was heard and how it was classified\n  -n   Dry run (act on nothing)",
+                ("listen",),
+            ),
+            (
+                "overlay",
+                "Run the standalone spark overlay",
+                ("fogg overlay",),
+                "",
+                ("overlay",),
+            ),
+            (
+                "tray",
+                "Run or manage the standalone system tray icon",
+                (
+                    "fogg tray [run | start | stop | restart | status]",
+                    "fogg tray icon [monochrome | color | toggle | status]",
+                ),
+                "",
+                ("tray",),
+            ),
+        ),
+    ),
+    (
+        "Diagnostics",
+        (
+            (
+                "status",
+                "Live status snapshot (--json)",
+                ("fogg status [--json]",),
+                "",
+                ("status",),
+            ),
+            (
+                "check",
+                "Verify STT, TTS, model, and keybindings",
+                ("fogg check",),
+                "",
+                ("check",),
+            ),
+            (
+                "routes",
+                "List configured speech routes",
+                ("fogg routes",),
+                "",
+                ("routes",),
+            ),
+            (
+                "log",
+                "Show recent heard phrases and where they went",
+                ("fogg log [N]",),
+                "",
+                ("log",),
+            ),
+            (
+                "bug",
+                "Inspect, copy, or file bug reports",
+                (
+                    "fogg bug [open [--bug ID] | list [N] | clear]",
+                    "fogg bug show [ID] | copy [ID] | t3 [ID] | github [ID]",
+                ),
+                "",
+                ("bug",),
+            ),
+        ),
+    ),
+    (
+        "Skills & Agent",
+        (
+            (
+                "harness",
+                "Run or inspect the general voice agent",
+                (
+                    "fogg harness status | reset | log",
+                    "fogg harness run [-n] [--new] TASK...",
+                ),
+                "",
+                ("harness",),
+            ),
+            (
+                "task",
+                "List, cancel, or configure background tasks",
+                (
+                    "fogg task list",
+                    "fogg task cancel [ID | NAME | all]",
+                    "fogg task mode [background | abort | toggle | status]",
+                ),
+                "",
+                ("task",),
+            ),
+            (
+                "vision",
+                "Capture focused window or screen and ask about it",
+                (
+                    "fogg vision status",
+                    "fogg vision capture [--scope window|screen|all] [--out PATH]",
+                    "fogg vision ask [--scope ...] [--copy | --type] [-n] QUESTION...",
+                ),
+                "",
+                ("vision",),
+            ),
+            (
+                "clipboard",
+                "Read, write, or transform clipboard/selection text",
+                (
+                    "fogg clipboard get [--primary] | set TEXT... | last [N] [--print]",
+                    "fogg clipboard ask [--primary] [--copy | --type] [-n] TASK...",
+                ),
+                "",
+                ("clipboard",),
+            ),
+            (
+                "copy",
+                "Copy Fogg's last reply (or Nth reply) to clipboard",
+                ("fogg copy [N | --list [N]] [--heard] [--print] [--quiet]",),
+                "",
+                ("copy",),
+            ),
+            (
+                "web",
+                "Fast spoken web or weather lookup",
+                ("fogg web [-n] [--weather [PLACE]] QUERY...",),
+                "",
+                ("web",),
+            ),
+            (
+                "windows",
+                "List, focus, move, or close Hyprland windows",
+                (
+                    "fogg windows list [QUERY] | focus QUERY | close [QUERY]",
+                    "fogg windows move WORKSPACE [QUERY]",
+                ),
+                "",
+                ("windows",),
+            ),
+            (
+                "device",
+                "Control audio output, mic, brightness, DND, Bluetooth",
+                (
+                    "fogg device audio [list | NAME]",
+                    "fogg device mic [on | off | toggle | status]",
+                    "fogg device brightness [up | down | N% | on | off | status]",
+                    "fogg device dnd [on | off | toggle | status | dismiss]",
+                    "fogg device bluetooth [list | on | off | connect NAME | disconnect NAME]",
+                ),
+                "",
+                ("device",),
+            ),
+            (
+                "notes",
+                "Personal quick notes and scratchpad",
+                ("fogg notes list [QUERY] | add [--tag TAG] TEXT... | delete [QUERY] | clear",),
+                "",
+                ("notes",),
+            ),
+            (
+                "timer",
+                "Spoken countdown timers",
+                ("fogg timer set DURATION [LABEL...] | status | cancel [LABEL | all]",),
+                "",
+                ("timer",),
+            ),
+            (
+                "watch",
+                "Watch a process, port, or file and announce when done",
+                (
+                    "fogg watch list | cancel [ID | NAME | all]",
+                    "fogg watch process TARGET | port PORT [--down]",
+                    "fogg watch file PATH [--exists | --stable | --gone]",
+                ),
+                "",
+                ("watch",),
+            ),
+            (
+                "logs",
+                "Inspect journalctl, Steam/Proton, or Fogg logs",
+                ("fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T] [--ask QUESTION]",),
+                "",
+                ("logs",),
+            ),
+            (
+                "evolve",
+                "Dev self-improvement mode (T3 Code & learned rules)",
+                (
+                    "fogg evolve on | off | status | rules | clear | thread | reset | log",
+                    "fogg evolve now [--new] [--terminal] [--logs] [--title TITLE] REQUEST...",
+                    "fogg evolve cancel [ID | all] | forget PATTERN | all",
+                ),
+                "",
+                ("evolve",),
+            ),
+        ),
+    ),
+    (
+        "Overlay & Scripting",
+        (
+            (
+                "show",
+                "Display text above the spark (--heard, --done, --error)",
+                ("fogg show [--heard | --done | --error] [--for SECONDS] TEXT...",),
+                "Options:\n  --heard         Show as heard speech with the thinking ring\n  --done          Show as a completed result\n  --error         Show as an error\n  --for SECONDS   How long the line stays visible",
+                ("show",),
+            ),
+            (
+                "hide",
+                "Dismiss the spark overlay",
+                ("fogg hide",),
+                "",
+                ("hide",),
+            ),
+            (
+                "speak",
+                "Play a WAV file through the spark with captions",
+                ("fogg speak [-n] WAV [TEXT...]",),
+                "Stops at once (exit 2) on talk-key press or wake-word barge-in. Pass -n for visual-only animation.",
+                ("speak",),
+            ),
+            (
+                "note",
+                "Set temporary context for follow-up replies",
+                ("fogg note [--for SECONDS] [TEXT...]",),
+                "Defaults to 600s; omit TEXT to clear active context.",
+                ("note",),
+            ),
+            (
+                "announce",
+                "Speak/show an async update once Fogg is idle",
+                ("fogg announce [--quiet] [--no-log] [--heard LABEL] TEXT...",),
+                "",
+                ("announce",),
+            ),
+        ),
+    ),
+)
+
+_HELP_INDEX = {
+    key: entry
+    for _section, entries in HELP_SECTIONS
+    for entry in entries
+    for key in entry[4]
+}
+
+
+def _help_cmd_txt(text, *, color=True):
+    return f"\x1b[36m{text}\x1b[0m" if color else text
+
+
+def format_help(cmd=None, *, color=False):
+    """Render top-level `fogg help` or focused `fogg help <command>` text."""
+    if cmd is not None:
+        entry = _HELP_INDEX.get(str(cmd).strip().lower())
+        if entry is None:
+            return None
+        display, summary, usage_lines, notes, _keys = entry
+        lines = [
+            f"{_bold_txt(f'fogg {display}', color=color)} — {summary}",
+            "",
+            _bold_txt("Usage:", color=color),
+            *(f"  {u}" for u in usage_lines),
+        ]
+        if notes:
+            lines.append("")
+            for nline in notes.splitlines():
+                if nline and not nline.startswith(" ") and nline.endswith(":"):
+                    lines.append(_bold_txt(nline, color=color))
+                else:
+                    lines.append(nline)
+        return "\n".join(lines)
+
+    lines = [
+        f"{_bold_txt('Fogg', color=color)} — voice layer for Omarchy & Hyprland",
+        "",
+        _bold_txt("Usage:", color=color),
+        "  fogg <command> [args...]",
+        "  fogg help <command>",
+    ]
+    for section, entries in HELP_SECTIONS:
+        lines.append("")
+        lines.append(_bold_txt(f"{section}:", color=color))
+        for display, summary, _usage, _notes, _keys in entries:
+            pad = " " * max(2, _HELP_COL_WIDTH - len(display))
+            lines.append(f"  {_help_cmd_txt(display, color=color)}{pad}{summary}")
+    lines.append("")
+    lines.append(_dim_txt("Run `fogg help <command>` or `fogg <command> --help` for full usage.", color=color))
+    return "\n".join(lines)
+
+
+def _print_unknown_command(cmd, *, err_fn=None):
+    import difflib
+    write_err = err_fn or (lambda msg: print(msg, file=sys.stderr))
+    write_err(f"Unknown command: {cmd}")
+    matches = difflib.get_close_matches(str(cmd).strip().lower(), sorted(_HELP_INDEX), n=1, cutoff=0.6)
+    if matches:
+        write_err(f"Did you mean: {matches[0]}?")
+    write_err("Run `fogg help` for available commands.")
+
+
+def cmd_help(argv, *, output_fn=print, err_fn=None):
+    color = _term_use_color(output_fn)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        output_fn(format_help(color=color))
+        return 0
+    txt = format_help(argv[0], color=color)
+    if txt is not None:
+        output_fn(txt)
+        return 0
+    _print_unknown_command(argv[0], err_fn=err_fn)
+    return 1
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
-        print(__doc__.strip())
-        return 0
+        return cmd_help(argv[1:] if argv and argv[0] == "help" else [])
     cmd, rest = argv[0], argv[1:]
+    if len(rest) == 1 and rest[0] in ("-h", "--help") and cmd in _HELP_INDEX:
+        return cmd_help([cmd])
     os.makedirs(RUN, mode=0o700, exist_ok=True)
     no_cfg = {
         "overlay": lambda _: cmd_overlay(),
@@ -3757,6 +4246,7 @@ def main(argv):
         "_worker": lambda c, r: cmd_worker(c, r[0] if r else ""),
         "dictate": cmd_dictate,
         "_dictate_worker": lambda c, r: cmd_dictate_worker(c, r[0] if r else ""),
+        "_reply": lambda c, r: cmd_reply(c, r[0] if r else ""),
         "listen": cmd_listen,
         "wake": lambda c, r: cmd_wake(r, c),
         "voice": cmd_voice,
@@ -3799,9 +4289,9 @@ def main(argv):
     }
     handler = dispatch.get(cmd)
     if handler is None:
-        print(f"Unknown command: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
+        _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_task", "show", "hide", "note", "status"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "note", "status"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)
