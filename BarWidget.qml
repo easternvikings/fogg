@@ -9,9 +9,9 @@ import qs.Commons as Commons
 
 BarWidget {
   id: root
-  moduleName: "suns.fogg"
+  moduleName: "easternvikings.fogg"
 
-  readonly property var foggService: bar && bar.shell ? bar.shell.serviceFor("suns.fogg") : null
+  readonly property var foggService: bar && bar.shell ? bar.shell.serviceFor("easternvikings.fogg") : null
   readonly property string phase: foggService ? foggService.phase : "idle"
   readonly property string overlayCaption: foggService && foggService.caption ? String(foggService.caption) : ""
   readonly property string overlayKind: foggService && foggService.kind ? String(foggService.kind) : ""

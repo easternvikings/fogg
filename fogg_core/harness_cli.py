@@ -2265,10 +2265,14 @@ def _format_init_row(glyph, label, detail="", *, kind="ok", color=True):
     return f"  {g_str}  {lbl_str}  {detail}" if detail else f"  {g_str}  {label}"
 
 
+OMARCHY_PLUGINS_DIR = os.path.expanduser("~/.config/omarchy/plugins")
+
+
 def _overlay_host_label():
-    plugin_link = os.path.expanduser("~/.config/omarchy/plugins/suns.fogg")
-    if os.path.lexists(plugin_link) and not IS_DEV_SANDBOX:
-        return "Omarchy plugin · suns.fogg"
+    for pid in ("easternvikings.fogg", "suns.fogg"):
+        plugin_link = os.path.join(OMARCHY_PLUGINS_DIR, pid)
+        if os.path.lexists(plugin_link) and not IS_DEV_SANDBOX:
+            return f"Omarchy plugin · {pid}"
     return "standalone"
 
 
@@ -2285,7 +2289,7 @@ def _format_model_summary(cfg, prov, detail):
 
 
 def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
-    """Ensure the spark overlay is running (via Omarchy plugin suns.fogg or standalone unit)."""
+    """Ensure the spark overlay is running (via Omarchy plugin easternvikings.fogg or standalone unit)."""
     import shutil
     import subprocess
     if overlay_send({"state": "ping"}):
@@ -2296,10 +2300,22 @@ def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
         return False
 
     if shutil.which("omarchy"):
-        plugin_dir = os.path.expanduser("~/.config/omarchy/plugins")
-        plugin_link = os.path.join(plugin_dir, "suns.fogg")
+        plugin_dir = OMARCHY_PLUGINS_DIR
+        plugin_link = os.path.join(plugin_dir, "easternvikings.fogg")
+        legacy_link = os.path.join(plugin_dir, "suns.fogg")
         src = "/usr/lib/fogg" if os.path.isfile("/usr/lib/fogg/manifest.json") else HERE
         if os.path.isfile(os.path.join(src, "manifest.json")):
+            if os.path.islink(legacy_link):
+                try:
+                    if shutil.which("omarchy-shell"):
+                        subprocess.run(
+                            ["omarchy-shell", "shell", "setPluginEnabled", "suns.fogg", "false"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=5,
+                        )
+                    os.unlink(legacy_link)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if not os.path.lexists(plugin_link):
                 try:
                     os.makedirs(plugin_dir, exist_ok=True)
@@ -2315,14 +2331,27 @@ def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
                     except OSError:
                         pass
             if os.path.lexists(plugin_link):
-                try:
-                    subprocess.run(
-                        ["omarchy", "plugin", "enable", "suns.fogg"],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=10,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
+                if shutil.which("omarchy-shell"):
+                    try:
+                        subprocess.run(
+                            ["omarchy-shell", "shell", "rescanPlugins"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=5,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                for _attempt in range(10):
+                    try:
+                        r = subprocess.run(
+                            ["omarchy", "plugin", "enable", "easternvikings.fogg"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
+                        if r.returncode == 0:
+                            break
+                    except (OSError, subprocess.TimeoutExpired):
+                        break
+                    time.sleep(0.1)
                 deadline = time.monotonic() + 3.5
                 while time.monotonic() < deadline:
                     if overlay_send({"state": "ping"}):
@@ -2532,7 +2561,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         vp = read_voice_install_progress()
         bar = _render_progress_bar(vp.get("percent") or 4, color=color)
         output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))
-    elif voice_runtime_installed(cfg):
+    elif not no_voice and voice_runtime_installed(cfg):
         try:
             cmd_voice(cfg, ["start"])
             spk_lbl = voice_speaker_label(vs.get("speaker"))

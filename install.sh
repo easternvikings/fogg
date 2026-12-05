@@ -51,18 +51,36 @@ fi
 if [[ -z "$here" || ! -f "$here/fogg" || ! -f "$here/manifest.json" ]]; then
   echo "==> Installing Fogg from $REPO_URL"
   if command -v omarchy >/dev/null 2>&1 && (( ! STANDALONE )); then
-    plugin_dir="$HOME/.config/omarchy/plugins/suns.fogg"
+    plugin_dir="$HOME/.config/omarchy/plugins/easternvikings.fogg"
+    legacy_dir="$HOME/.config/omarchy/plugins/suns.fogg"
     if [[ -L "$plugin_dir" && ! -e "$plugin_dir" ]]; then
       rm -f "$plugin_dir"
     fi
-    # Free overlay.sock and drop duplicate tray icon before omarchy-shell loads suns.fogg.
+    # Migrate legacy suns.fogg plugin directory/symlink if present.
+    if [[ -e "$legacy_dir" || -L "$legacy_dir" ]]; then
+      echo "==> Migrating legacy Omarchy plugin (suns.fogg -> easternvikings.fogg)"
+      if command -v omarchy-shell >/dev/null 2>&1; then
+        omarchy-shell shell setPluginEnabled suns.fogg false >/dev/null 2>&1 || true
+      fi
+      if [[ -L "$legacy_dir" ]]; then
+        rm -f "$legacy_dir"
+      elif [[ -d "$legacy_dir/.git" ]]; then
+        rm -rf "$legacy_dir"
+      else
+        omarchy plugin remove suns.fogg --yes >/dev/null 2>&1 || true
+      fi
+      if command -v omarchy-shell >/dev/null 2>&1; then
+        omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+      fi
+    fi
+    # Free overlay.sock and drop duplicate tray icon before omarchy-shell loads easternvikings.fogg.
     systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
     if [[ -d "$plugin_dir/.git" ]]; then
-      echo "==> Updating existing Omarchy plugin (suns.fogg)"
-      omarchy plugin update suns.fogg --yes || true
-      omarchy plugin enable suns.fogg >/dev/null 2>&1 || true
+      echo "==> Updating existing Omarchy plugin (easternvikings.fogg)"
+      omarchy plugin update easternvikings.fogg --yes || true
+      omarchy plugin enable easternvikings.fogg >/dev/null 2>&1 || true
     elif [[ -e "$plugin_dir" ]]; then
-      omarchy plugin enable suns.fogg >/dev/null 2>&1 || true
+      omarchy plugin enable easternvikings.fogg >/dev/null 2>&1 || true
     else
       omarchy plugin add "$REPO_URL" --enable --yes
     fi
@@ -76,13 +94,27 @@ if [[ -z "$here" || ! -f "$here/fogg" || ! -f "$here/manifest.json" ]]; then
       mkdir -p "$(dirname "$target_dir")"
       git clone -- "$REPO_URL" "$target_dir"
     fi
+    STANDALONE=1
     PASSTHRU_ARGS+=("--standalone")
   fi
 
-  if [[ ! -t 0 && -r /dev/tty ]]; then
-    exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}" </dev/tty
+  if [[ -x "$target_dir/install.sh" ]]; then
+    if [[ ! -t 0 && -r /dev/tty ]]; then
+      exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}" </dev/tty
+    else
+      exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}"
+    fi
+  elif [[ -f "$target_dir/install.sh" ]]; then
+    if [[ ! -t 0 && -r /dev/tty ]]; then
+      exec bash "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}" </dev/tty
+    else
+      exec bash "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}"
+    fi
+  elif [[ -f "$target_dir/fogg" && -f "$target_dir/manifest.json" ]]; then
+    here="$(readlink -f "$target_dir")"
   else
-    exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}"
+    echo "Install failed: $target_dir does not contain a valid Fogg checkout." >&2
+    exit 1
   fi
 fi
 
@@ -149,25 +181,45 @@ else
 fi
 
 if (( ! STANDALONE )) && command -v omarchy >/dev/null 2>&1; then
-  plugin_link="$HOME/.config/omarchy/plugins/suns.fogg"
+  plugin_link="$HOME/.config/omarchy/plugins/easternvikings.fogg"
+  legacy_link="$HOME/.config/omarchy/plugins/suns.fogg"
   plugin_src="$here"
   [[ -f /usr/lib/fogg/manifest.json ]] && plugin_src="/usr/lib/fogg"
   if [[ -L "$plugin_link" && ! -e "$plugin_link" ]]; then
     rm -f "$plugin_link"
   fi
+  if [[ -L "$legacy_link" ]] || { [[ -d "$legacy_link/.git" ]] && [[ "$(readlink -f "$legacy_link" 2>/dev/null || true)" != "$here" ]]; }; then
+    if command -v omarchy-shell >/dev/null 2>&1; then
+      omarchy-shell shell setPluginEnabled suns.fogg false >/dev/null 2>&1 || true
+    fi
+    if [[ -L "$legacy_link" ]]; then
+      rm -f "$legacy_link"
+    else
+      rm -rf "$legacy_link"
+    fi
+  fi
   if [[ ! -e "$plugin_link" && ! -L "$plugin_link" ]]; then
     mkdir -p "$(dirname "$plugin_link")"
     ln -sfn "$plugin_src" "$plugin_link"
   fi
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+    if command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+      for _ in $(seq 1 40); do
+        omarchy-plugin-list --json 2>/dev/null | jq -e 'any(.[]; .id == "easternvikings.fogg")' >/dev/null 2>&1 && break
+        sleep 0.05
+      done
+    fi
+  fi
   systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
-  omarchy plugin enable suns.fogg >/dev/null 2>&1 || true
+  omarchy plugin enable easternvikings.fogg >/dev/null 2>&1 || true
 fi
 
 OMARCHY_PLUGIN_ACTIVE=0
 if [[ "$here" == "$HOME/.config/omarchy/plugins/"* ]]; then
   OMARCHY_PLUGIN_ACTIVE=1
 elif command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-  if omarchy-plugin-list --json 2>/dev/null | jq -e 'any(.[]; .id == "suns.fogg" and .enabled == true)' >/dev/null 2>&1; then
+  if omarchy-plugin-list --json 2>/dev/null | jq -e 'any(.[]; .id == "easternvikings.fogg" and .enabled == true)' >/dev/null 2>&1; then
     OMARCHY_PLUGIN_ACTIVE=1
   fi
 fi
@@ -221,7 +273,7 @@ else
     omarchy-restart-shell >/dev/null 2>&1 || true
   fi
   for _ in $(seq 20); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.15; done
-  echo "Omarchy plugin suns.fogg is active — omarchy-shell hosts the spark overlay and bar widget."
+  echo "Omarchy plugin easternvikings.fogg is active — omarchy-shell hosts the spark overlay and bar widget."
 fi
 
 if (( ! NO_INIT )); then

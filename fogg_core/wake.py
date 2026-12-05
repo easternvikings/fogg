@@ -3198,7 +3198,7 @@ def cmd_check(cfg):
     line(
         overlay_send({"state": "ping"}),
         "overlay (the spark)",
-        f"omarchy plugin enable suns.fogg (or systemctl --user start {UNIT})",
+        f"omarchy plugin enable easternvikings.fogg (or systemctl --user start {UNIT})",
     )
     broken_binds = diagnose_hyprland_fogg_bindings()
     if broken_binds:

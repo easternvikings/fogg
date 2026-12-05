@@ -29,9 +29,11 @@ atexit.register(_TEST_SANDBOX.cleanup)
 # `qs` (in this process or in a daemon it starts) gets this do-nothing stub.
 _STUB_BIN = os.path.join(_TEST_SANDBOX.name, "bin")
 os.makedirs(_STUB_BIN)
-with open(os.path.join(_STUB_BIN, "qs"), "w", encoding="utf-8") as _stub:
-    _stub.write("#!/bin/sh\nexit 0\n")
-os.chmod(os.path.join(_STUB_BIN, "qs"), 0o755)
+for _stub_name in ("qs", "omarchy", "omarchy-shell"):
+    _stub_path = os.path.join(_STUB_BIN, _stub_name)
+    with open(_stub_path, "w", encoding="utf-8") as _stub:
+        _stub.write("#!/bin/sh\nexit 0\n")
+    os.chmod(_stub_path, 0o755)
 os.environ["PATH"] = _STUB_BIN + os.pathsep + os.environ.get("PATH", "")
 
 
@@ -63,6 +65,7 @@ def load_fogg_module():
     mod.LOG = os.path.join(mod.STATE_DIR, "log.jsonl")
     mod.VOXTYPE_STATE = os.path.join(sandbox_runtime, "voxtype", "state")
     mod.HYPR_BINDINGS_LUA = os.path.join(_TEST_SANDBOX.name, "hypr", "bindings.lua")
+    mod.OMARCHY_PLUGINS_DIR = os.path.join(_TEST_SANDBOX.name, "omarchy-plugins")
     mod.HYPR_BINDINGS_CONF = os.path.join(_TEST_SANDBOX.name, "hypr", "bindings.conf")
     return mod
 
@@ -9509,7 +9512,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
 
     def test_plugin_auto_integration_and_first_run_setup_once(self):
         fake_home = os.path.join(self.tmp.name, "home")
-        plugin_dir = os.path.join(fake_home, ".config", "omarchy", "plugins", "suns.fogg")
+        plugin_dir = os.path.join(fake_home, ".config", "omarchy", "plugins", "easternvikings.fogg")
         os.makedirs(plugin_dir, exist_ok=True)
         fake_fogg = os.path.join(plugin_dir, "fogg")
         with open(fake_fogg, "w", encoding="utf-8") as fh:
@@ -9684,6 +9687,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
              mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
              mock.patch.object(fogg, "load_config", return_value={"model": {"provider": "claude"}, "subtitles": {"model": "auto", "gpu": False}, "voice": {"url": "http://127.0.0.1:8177/stream"}}), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
@@ -9717,6 +9721,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
              mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
              mock.patch.object(fogg, "load_config", return_value={"model": {"provider": "claude"}, "subtitles": {"model": "auto", "gpu": False}, "voice": {"url": "http://127.0.0.1:8177/stream"}}), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
@@ -9872,17 +9877,18 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertIn("installing Kokoro in background", buf.getvalue())
         self.assertIn("PipeWire echo cancellation (optional", buf.getvalue())
 
-        # 5. Installer scripts auto-enable suns.fogg, support --no-init / --ensure-services, and install wtype.
+        # 5. Installer scripts auto-enable easternvikings.fogg, migrate legacy suns.fogg, support --no-init / --ensure-services, and install wtype.
         with open(os.path.join(HERE, "bin", "install"), encoding="utf-8") as fh:
             bin_inst = fh.read()
         self.assertIn("PLUGIN_FRESHLY_ENABLED", bin_inst)
-        self.assertIn("omarchy plugin enable suns.fogg", bin_inst)
+        self.assertIn("omarchy plugin enable easternvikings.fogg", bin_inst)
+        self.assertIn("PLUGIN_MIGRATED", bin_inst)
         self.assertIn("fogg init --ensure-services", bin_inst)
         self.assertIn("--no-init", bin_inst)
         with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
             user_inst = fh.read()
         self.assertIn("omarchy-pkg-add wtype", user_inst)
-        self.assertIn("omarchy plugin enable suns.fogg", user_inst)
+        self.assertIn("omarchy plugin enable easternvikings.fogg", user_inst)
 
     def test_orb_tour_live_kokoro_progress_and_default_alt_key_priority(self):
         from ui import onboarding as ui_onb
@@ -10546,6 +10552,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "detect_dictation_keys", return_value=["Left Alt"]), \
              mock.patch.object(ui_onb, "repair_broken_hyprland_binding", return_value={"repaired": True, "paths": [lua_path], "reloaded": True, "reload_error": ""}) as m_rep, \
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
              mock.patch.object(fogg, "_notify_desktop", return_value=True):
             rc_init = fogg.cmd_init(chk_cfg, ["--no-tutorial", "--no-voice"], input_fn=fake_in, output_fn=init_out.append)
         self.assertEqual(rc_init, 0)
@@ -10568,12 +10575,16 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         with open(manifest_path, encoding="utf-8") as fh:
             manifest = json.load(fh)
         self.assertEqual(manifest["schemaVersion"], 1)
-        self.assertEqual(manifest["id"], "suns.fogg")
+        self.assertEqual(manifest["id"], "easternvikings.fogg")
         self.assertEqual(manifest["author"], "Eastern Vikings")
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest["kinds"], ["service", "bar-widget"])
         self.assertEqual(manifest["entryPoints"]["service"], "Service.qml")
         self.assertEqual(manifest["entryPoints"]["barWidget"], "BarWidget.qml")
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bw = fh.read()
+        self.assertIn(f'moduleName: "{manifest["id"]}"', bw)
+        self.assertIn(f'serviceFor("{manifest["id"]}")', bw)
         self.assertIn(manifest["barWidget"]["defaultSection"], ("left", "centerBegin", "centerEnd", "tray", "right"))
         for ep in manifest["entryPoints"].values():
             self.assertTrue(os.path.isfile(os.path.join(HERE, ep)), ep)
@@ -10765,6 +10776,155 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             script = fh.read()
         self.assertNotIn("os.replace(tmp, p)", script)
         self.assertNotIn("omarchy.tray", script)
+
+    def test_piped_install_script_handles_packaged_plugin_without_install_sh(self):
+        import socket
+        import subprocess
+        with open(os.path.join(HERE, "pkgbuild", "PKGBUILD"), encoding="utf-8") as fh:
+            pb = fh.read()
+        self.assertIn('install -Dm755 "$src/install.sh" "$dest/install.sh"', pb)
+
+        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
+            script = fh.read()
+        with tempfile.TemporaryDirectory(prefix="fogg-inst-", dir="/tmp") as td:
+            home = os.path.join(td, "home")
+            pkg_dir = os.path.join(td, "pkg-fogg")
+            fake_bin = os.path.join(td, "bin")
+            run_dir = os.path.join(td, "run")
+            plugin_parent = os.path.join(home, ".config", "omarchy", "plugins")
+            os.makedirs(pkg_dir)
+            os.makedirs(fake_bin)
+            os.makedirs(os.path.join(run_dir, "fogg"))
+            os.makedirs(plugin_parent)
+            os.makedirs(os.path.join(home, ".config", "fogg"))
+            # Packaged install without install.sh (like older /usr/lib/fogg symlinked from plugins/easternvikings.fogg)
+            with open(os.path.join(pkg_dir, "fogg"), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(os.path.join(pkg_dir, "fogg"), 0o755)
+            with open(os.path.join(pkg_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"id":"easternvikings.fogg"}\n')
+            with open(os.path.join(pkg_dir, "config.toml"), "w", encoding="utf-8") as fh:
+                fh.write('[model]\nprovider = "local"\n')
+            with open(os.path.join(home, ".config", "fogg", "config.toml"), "w", encoding="utf-8") as fh:
+                fh.write('[model]\nprovider = "local"\n')
+            os.symlink(pkg_dir, os.path.join(plugin_parent, "easternvikings.fogg"))
+
+            for name, body in (
+                ("omarchy", "#!/bin/sh\nexit 0\n"),
+                ("omarchy-plugin-list", '#!/bin/sh\necho \'[{"id":"easternvikings.fogg","enabled":true}]\'\n'),
+                ("systemctl", "#!/bin/sh\nexit 1\n"),
+                ("wtype", "#!/bin/sh\nexit 0\n"),
+                ("jq", "#!/bin/sh\nexit 0\n"),
+            ):
+                p = os.path.join(fake_bin, name)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                os.chmod(p, 0o755)
+
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(os.path.join(run_dir, "fogg", "overlay.sock"))
+                env = {
+                    "HOME": home,
+                    "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+                    "XDG_RUNTIME_DIR": run_dir,
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                }
+                r = subprocess.run(
+                    ["bash", "-s", "--", "--no-init"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+            finally:
+                sock.close()
+
+            self.assertEqual(r.returncode, 0, f"stderr:\n{r.stderr}\nstdout:\n{r.stdout}")
+            self.assertNotIn("No such file or directory", r.stderr)
+            self.assertIn("Omarchy plugin easternvikings.fogg is active", r.stdout)
+
+    def test_install_sh_migrates_legacy_suns_fogg_to_easternvikings_fogg(self):
+        import socket
+        import subprocess
+        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
+            script = fh.read()
+        with tempfile.TemporaryDirectory(prefix="fogg-migrate-") as td:
+            home = os.path.join(td, "home")
+            pkg_dir = os.path.join(td, "pkg-fogg")
+            fake_bin = os.path.join(td, "bin")
+            run_dir = os.path.join(td, "run")
+            log_file = os.path.join(td, "calls.log")
+            plugin_parent = os.path.join(home, ".config", "omarchy", "plugins")
+            os.makedirs(pkg_dir)
+            os.makedirs(fake_bin)
+            os.makedirs(os.path.join(run_dir, "fogg"))
+            os.makedirs(plugin_parent)
+            os.makedirs(os.path.join(home, ".config", "fogg"))
+
+            with open(os.path.join(pkg_dir, "fogg"), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(os.path.join(pkg_dir, "fogg"), 0o755)
+            with open(os.path.join(pkg_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"id":"easternvikings.fogg"}\n')
+            with open(os.path.join(pkg_dir, "config.toml"), "w", encoding="utf-8") as fh:
+                fh.write('[model]\nprovider = "local"\n')
+            with open(os.path.join(home, ".config", "fogg", "config.toml"), "w", encoding="utf-8") as fh:
+                fh.write('[model]\nprovider = "local"\n')
+            legacy_link = os.path.join(plugin_parent, "suns.fogg")
+            os.symlink(pkg_dir, legacy_link)
+
+            omarchy_stub = (
+                "#!/bin/sh\n"
+                f'echo "omarchy $*" >> "{log_file}"\n'
+                'if [ "$1" = "plugin" ] && [ "$2" = "add" ]; then\n'
+                f'  ln -sfn "{pkg_dir}" "{os.path.join(plugin_parent, "easternvikings.fogg")}"\n'
+                "fi\n"
+                "exit 0\n"
+            )
+            shell_stub = f'#!/bin/sh\necho "omarchy-shell $*" >> "{log_file}"\nexit 0\n'
+            for name, body in (
+                ("omarchy", omarchy_stub),
+                ("omarchy-shell", shell_stub),
+                ("omarchy-plugin-list", '#!/bin/sh\necho \'[{"id":"easternvikings.fogg","enabled":true}]\'\n'),
+                ("systemctl", "#!/bin/sh\nexit 1\n"),
+                ("wtype", "#!/bin/sh\nexit 0\n"),
+                ("jq", "#!/bin/sh\nexit 0\n"),
+            ):
+                p = os.path.join(fake_bin, name)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                os.chmod(p, 0o755)
+
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(os.path.join(run_dir, "fogg", "overlay.sock"))
+                env = {
+                    "HOME": home,
+                    "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+                    "XDG_RUNTIME_DIR": run_dir,
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                }
+                r = subprocess.run(
+                    ["bash", "-s", "--", "--no-init"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+            finally:
+                sock.close()
+
+            self.assertEqual(r.returncode, 0, f"stderr:\n{r.stderr}\nstdout:\n{r.stdout}")
+            self.assertFalse(os.path.lexists(legacy_link))
+            self.assertTrue(os.path.lexists(os.path.join(plugin_parent, "easternvikings.fogg")))
+            with open(log_file, encoding="utf-8") as fh:
+                calls = fh.read()
+            self.assertIn("omarchy-shell shell setPluginEnabled suns.fogg false", calls)
+            self.assertIn("omarchy plugin add https://github.com/easternvikings/fogg --enable --yes", calls)
+            self.assertIn("Omarchy plugin easternvikings.fogg is active", r.stdout)
 
     def test_dev_auto_sandbox_and_prod_package_isolation(self):
         import subprocess
@@ -12604,7 +12764,7 @@ class BrandCapitalizationTests(unittest.TestCase):
 
         with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as fh:
             manifest = json.load(fh)
-        self.assertEqual(manifest["id"], "suns.fogg")
+        self.assertEqual(manifest["id"], "easternvikings.fogg")
         self.assertEqual(manifest["name"], "Fogg")
         self.assertEqual(manifest["barWidget"]["displayName"], "Fogg")
 
@@ -12653,7 +12813,7 @@ class BrandCapitalizationTests(unittest.TestCase):
                     '[self_improve]\nthread_title = "fogg · Self-Evolution"\n\n'
                     '[audio]\npause_other = false\n\n'
                     '[[route]]\nname = "voice"\n'
-                    'description = "Mute fogg or check fogg\'s voice (see `fogg voice status` or suns.fogg)."\n'
+                    'description = "Mute fogg or check fogg\'s voice (see `fogg voice status` or easternvikings.fogg)."\n'
                     'action = "voice"\n\n'
                     '[[route]]\nname = "ignore"\ndescription = "Do nothing."\naction = "none"\n'
                 )
@@ -12671,7 +12831,7 @@ class BrandCapitalizationTests(unittest.TestCase):
             voice_route = next(r for r in parsed["route"] if r["name"] == "voice")
             self.assertEqual(
                 voice_route["description"],
-                "Mute Fogg or check Fogg's voice (see `fogg voice status` or suns.fogg).",
+                "Mute Fogg or check Fogg's voice (see `fogg voice status` or easternvikings.fogg).",
             )
             # Idempotent on second sync
             self.assertEqual(fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_path), [])

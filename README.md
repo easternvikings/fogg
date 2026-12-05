@@ -2,13 +2,13 @@
 
 *by Eastern Vikings*
 
-A voice layer plugin for Omarchy / Hyprland (`suns.fogg`). Press your talk key or say **Fogg**, speak, and it responds with a spoken answer, launches apps, controls windows/hardware, inspects your screen or clipboard, looks up live web/weather info, runs background watchers or timers, inspects logs, or delegates multi-step tasks to a voice agent. While listening and speaking, a reactive Quickshell spark glows at the bottom of the screen with live subtitles and word-by-word captions, paired with a native Omarchy bar widget for live status and quick toggles.
+A voice layer plugin for Omarchy / Hyprland (`easternvikings.fogg`). Press your talk key or say **Fogg**, speak, and it responds with a spoken answer, launches apps, controls windows/hardware, inspects your screen or clipboard, looks up live web/weather info, runs background watchers or timers, inspects logs, or delegates multi-step tasks to a voice agent. While listening and speaking, a reactive Quickshell spark glows at the bottom of the screen with live subtitles and word-by-word captions, paired with a native Omarchy bar widget for live status and quick toggles.
 
 Fogg is its own voice layer: what you say is never typed into the focused window unless you ask it to type or draft text.
 
 ## Features
 
-- **Native Omarchy shell plugin (`suns.fogg`)**: hosts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell instance) plus a theme-aware `bar-widget` (horizontal & vertical bars) with live state indicators, model & activation key controls, quick toggles for wake word, voice replies, live subtitles, pause media, and Settings.
+- **Native Omarchy shell plugin (`easternvikings.fogg`)**: hosts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell instance) plus a theme-aware `bar-widget` (horizontal & vertical bars) with live state indicators, model & activation key controls, quick toggles for wake word, voice replies, live subtitles, pause media, and Settings.
 - **Streaming speech & replies**: warm local `whisper-server` (`fogg-stt.service`) for real-time live subtitles and low-latency push-to-talk finalization (with automatic `voxtype` fallback), plus live token streaming into captions and TTS.
 - **Local streaming voice**: Kokoro-82M TTS (`voice/server.py`, `fogg-voice.service`) with native neural speed, graceful text-only subtitle fallback on failure, PipeWire playback, orb animation, and voice/key barge-in.
 - **Hands-free wake word**: always-on listener (`fogg-listen.service`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`), follow-up listening window (`converse_s`), and `"Fogg, stay with me"` mode.
@@ -31,7 +31,7 @@ Fogg is its own voice layer: what you say is never typed into the focused window
 curl -fsSL https://raw.githubusercontent.com/easternvikings/fogg/master/install.sh | bash
 ```
 
-This adds and enables the `suns.fogg` Omarchy plugin, installs `whisper-cpp` + a hardware-matched Whisper model, starts `fogg-stt.service`, suggests binding **Right Alt** (Fogg) and **Left Alt** (plain dictation) with a default-Yes confirmation, auto-detects any signed-in Claude CLI / API key / local Ollama, optionally installs Kokoro voice replies in the background (captions work immediately), and opens the interactive **Fogg Tutorial**.
+This adds and enables the `easternvikings.fogg` Omarchy plugin, installs `whisper-cpp` + a hardware-matched Whisper model, starts `fogg-stt.service`, suggests binding **Right Alt** (Fogg) and **Left Alt** (plain dictation) with a default-Yes confirmation, auto-detects any signed-in Claude CLI / API key / local Ollama, optionally installs Kokoro voice replies in the background (captions work immediately), and opens the interactive **Fogg Tutorial**.
 
 ### Option 2: Omarchy Plugin (Manual)
 
@@ -39,7 +39,7 @@ This adds and enables the `suns.fogg` Omarchy plugin, installs `whisper-cpp` + a
 omarchy plugin add https://github.com/easternvikings/fogg --enable
 ```
 
-Enabling `suns.fogg` mounts the spark overlay directly inside `omarchy-shell` and adds the **Fogg** widget to your bar. Click **Set up** in the Fogg bar widget (or run `fogg init` in your terminal) to finish the 1-step STT + keybinding setup and open the Tutorial.
+Enabling `easternvikings.fogg` mounts the spark overlay directly inside `omarchy-shell` and adds the **Fogg** widget to your bar. Click **Set up** in the Fogg bar widget (or run `fogg init` in your terminal) to finish the 1-step STT + keybinding setup and open the Tutorial.
 
 ### Option 3: Immutable Arch Package (Recommended for Developers)
 
@@ -49,7 +49,7 @@ Build and install Fogg as an immutable system package in `/usr/lib/fogg` (with `
 ./bin/install
 ```
 
-`bin/install` runs syntax checks, `omarchy plugin validate`, and offline unit tests, builds `pkgbuild/PKGBUILD` via `makepkg`, installs it with `pacman -U`, syncs config defaults, links & enables the `suns.fogg` Omarchy plugin on fresh installs, starts/restarts local services, and runs `fogg init` automatically on fresh interactive installs (pass `--no-init` to skip).
+`bin/install` runs syntax checks, `omarchy plugin validate`, and offline unit tests, builds `pkgbuild/PKGBUILD` via `makepkg`, installs it with `pacman -U`, syncs config defaults, links & enables the `easternvikings.fogg` Omarchy plugin on fresh installs, starts/restarts local services, and runs `fogg init` automatically on fresh interactive installs (pass `--no-init` to skip).
 
 Running `./fogg` directly from a git checkout automatically enables a **dev sandbox** (isolated runtime, config, state, and `fogg-dev-*.service` units) so testing never touches production `/usr/lib/fogg`, `~/.config/fogg/`, or live `fogg-*.service` units.
 
@@ -115,7 +115,7 @@ No root privileges are required to install, enable, or use Fogg. All background 
 1. Remove the Omarchy shell plugin:
 
 ```bash
-omarchy plugin remove suns.fogg
+omarchy plugin remove easternvikings.fogg
 ```
 
 2. Stop and remove any optional Fogg user services, the `~/.local/bin/fogg` symlink, and desktop launcher entries:
@@ -198,7 +198,7 @@ fogg routes | log [N]                      # inspect routes or recent turns
 ## Layout
 
 ```text
-manifest.json        Omarchy shell plugin manifest (id: suns.fogg)
+manifest.json        Omarchy shell plugin manifest (id: easternvikings.fogg)
 Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
 preview.png          Marketplace preview screenshot
@@ -234,4 +234,4 @@ tests/eval [--provider P] [--model MODEL]  # live routing evaluation on tests/ph
 ## License
 
 Code and UI implementation are licensed under the [MIT License](LICENSE) © Eastern Vikings OÜ.  
-The **Fogg** name, `suns.fogg` identifier, and brand assets (`assets/icons/`, `preview.png`, `docs/`) are reserved — see [TRADEMARK.md](TRADEMARK.md).
+The **Fogg** name, `easternvikings.fogg` identifier, and brand assets (`assets/icons/`, `preview.png`, `docs/`) are reserved — see [TRADEMARK.md](TRADEMARK.md).

@@ -57,6 +57,7 @@ package() {
 
   # Core executable & top-level runtime files
   install -Dm755 "$src/fogg" "$dest/fogg"
+  install -Dm755 "$src/install.sh" "$dest/install.sh"
   install -Dm644 "$src/providers.py" "$dest/providers.py"
   install -Dm644 "$src/config.toml" "$dest/config.toml"
   install -Dm644 "$src/manifest.json" "$dest/manifest.json"

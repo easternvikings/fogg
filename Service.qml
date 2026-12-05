@@ -3,7 +3,7 @@ import Quickshell
 import Quickshell.Io
 import "overlay" as Overlay
 
-// Omarchy shell service entry point for suns.fogg.
+// Omarchy shell service entry point for easternvikings.fogg.
 // Hosts the reactive spark overlay directly inside omarchy-shell (no second
 // Quickshell instance) and shares live voice/service state with BarWidget.qml.
 Item {
@@ -428,7 +428,7 @@ Item {
         }
         root.statusLoaded = true
       } catch (e) {
-        console.warn("suns.fogg: failed to parse status json:", e)
+        console.warn("easternvikings.fogg: failed to parse status json:", e)
       }
     }
   }

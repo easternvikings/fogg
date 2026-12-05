@@ -1866,7 +1866,7 @@ def _extract_route_blocks(toml_text):
 
 def _capitalize_fogg_prose(text):
     """Capitalize standalone lowercase 'fogg' -> 'Fogg' in user-facing prose while preserving
-    paths (~/.config/fogg), IDs (suns.fogg, fogg-voice), and backticked CLI commands."""
+    paths (~/.config/fogg), IDs (easternvikings.fogg, fogg-voice), and backticked CLI commands."""
     import re
     pat = re.compile(
         r"`[^`]*`"

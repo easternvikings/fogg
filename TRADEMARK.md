@@ -2,7 +2,7 @@
 
 Fogg's source code—including its UI implementation, shaders, scripts, and configuration—is open source under the [MIT License](LICENSE).
 
-However, the **Fogg** name, the `suns.fogg` plugin identifier, and Fogg's brand assets (including logos, icons in `assets/icons/`, and promotional visuals such as `preview.png` and screenshots in `docs/`) are **not** licensed under MIT and remain the property of Eastern Vikings OÜ.
+However, the **Fogg** name, the `easternvikings.fogg` plugin identifier, and Fogg's brand assets (including logos, icons in `assets/icons/`, and promotional visuals such as `preview.png` and screenshots in `docs/`) are **not** licensed under MIT and remain the property of Eastern Vikings OÜ.
 
 ## What you can do freely
 
@@ -15,7 +15,7 @@ However, the **Fogg** name, the `suns.fogg` plugin identifier, and Fogg's brand 
 
 If you publish or distribute a **modified fork, derivative app, or commercial product** based on Fogg, please:
 
-1. Use a **distinct name** and **plugin/app identifier** (do not publish under the name "Fogg" or ID `suns.fogg`).
+1. Use a **distinct name** and **plugin/app identifier** (do not publish under the name "Fogg" or ID `easternvikings.fogg`).
 2. Replace the **Fogg icons and brand visuals** (`assets/icons/`, `preview.png`, etc.) with your own.
 3. Do not imply official endorsement or affiliation with the Fogg project.
 

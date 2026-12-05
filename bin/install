@@ -161,6 +161,32 @@ qml_fingerprint() {
 
 QML_FP_BEFORE="$(qml_fingerprint)"
 
+LEGACY_PLUGIN_IDS=(suns.fogg ev.fogg)
+LEGACY_PLUGIN_FOUND=0
+LEGACY_PLUGIN_ENABLED=0
+LEGACY_PLUGIN_SECTION=""
+SHELL_JSON="$HOME/.config/omarchy/shell.json"
+for legacy_id in "${LEGACY_PLUGIN_IDS[@]}"; do
+  legacy_path="$HOME/.config/omarchy/plugins/$legacy_id"
+  if [[ -e "$legacy_path" || -L "$legacy_path" ]]; then
+    LEGACY_PLUGIN_FOUND=1
+    if command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 \
+        && omarchy-plugin-list --json 2>/dev/null | jq -e --arg id "$legacy_id" 'any(.[]; .id == $id and .enabled == true)' >/dev/null 2>&1; then
+      LEGACY_PLUGIN_ENABLED=1
+    elif [[ -f "$SHELL_JSON" ]] && command -v jq >/dev/null 2>&1 \
+        && jq -e --arg id "$legacy_id" 'any(((.bar.layout // {} | to_entries[] | .value[]? | if type == "object" then .id else . end), (.plugins // [] | .[] | if type == "object" then .id else . end)); . == $id)' "$SHELL_JSON" >/dev/null 2>&1; then
+      LEGACY_PLUGIN_ENABLED=1
+    fi
+  fi
+  if [[ -z "$LEGACY_PLUGIN_SECTION" && -f "$SHELL_JSON" ]] && command -v jq >/dev/null 2>&1; then
+    sec="$(jq -r --arg id "$legacy_id" '(.bar.layout // {} | to_entries[] | select(any(.value[]?; (if type == "object" then .id else . end) == $id)) | .key) // empty' "$SHELL_JSON" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$sec" ]]; then
+      LEGACY_PLUGIN_SECTION="$sec"
+      LEGACY_PLUGIN_ENABLED=1
+    fi
+  fi
+done
+
 ui_step "Installing $(basename "$PKG_FILE") via pacman…"
 run_sudo pacman -U --noconfirm "$PKG_FILE"
 
@@ -202,18 +228,75 @@ for icon in "$HOME"/.local/share/icons/hicolor/scalable/apps/fogg*-symbolic.svg;
 done
 
 # Link and enable Omarchy shell plugin to immutable /usr/lib/fogg on fresh install,
-# or repoint an existing symlink on upgrade (preserving any explicit disable).
-PLUGIN_LINK="$HOME/.config/omarchy/plugins/suns.fogg"
+# migrate legacy suns.fogg -> easternvikings.fogg cleanly, or repoint an existing symlink on upgrade
+# (preserving any explicit disable).
+PLUGIN_LINK="$HOME/.config/omarchy/plugins/easternvikings.fogg"
 PLUGIN_FRESHLY_ENABLED=0
+PLUGIN_MIGRATED=0
+
+if (( LEGACY_PLUGIN_FOUND || LEGACY_PLUGIN_ENABLED )); then
+  for legacy_id in "${LEGACY_PLUGIN_IDS[@]}"; do
+    legacy_path="$HOME/.config/omarchy/plugins/$legacy_id"
+    if command -v omarchy-shell >/dev/null 2>&1; then
+      omarchy-shell shell setPluginEnabled "$legacy_id" false >/dev/null 2>&1 || true
+    fi
+    if [[ -L "$legacy_path" ]]; then
+      rm -f "$legacy_path"
+    elif [[ -d "$legacy_path/.git" ]]; then
+      rm -rf "$legacy_path"
+    elif [[ -e "$legacy_path" ]] && command -v omarchy >/dev/null 2>&1; then
+      omarchy plugin remove "$legacy_id" --yes >/dev/null 2>&1 || true
+    fi
+  done
+  PLUGIN_MIGRATED=1
+fi
+
+rescan_and_wait_plugin() {
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  fi
+  if command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    for _ in $(seq 1 40); do
+      if omarchy-plugin-list --json 2>/dev/null | jq -e 'any(.[]; .id == "easternvikings.fogg")' >/dev/null 2>&1; then
+        return 0
+      fi
+      sleep 0.05
+    done
+  fi
+}
+
 if [[ -L "$PLUGIN_LINK" ]]; then
   ln -sfn /usr/lib/fogg "$PLUGIN_LINK"
+  if (( PLUGIN_MIGRATED && LEGACY_PLUGIN_ENABLED )) && command -v omarchy >/dev/null 2>&1; then
+    rescan_and_wait_plugin
+    ENABLE_ARGS=()
+    if [[ "$LEGACY_PLUGIN_SECTION" =~ ^(left|centerBegin|centerEnd|tray|right)$ ]]; then
+      ENABLE_ARGS=(--section "$LEGACY_PLUGIN_SECTION")
+    fi
+    if omarchy plugin enable easternvikings.fogg ${ENABLE_ARGS[@]+"${ENABLE_ARGS[@]}"} >/dev/null 2>&1; then
+      ui_ok "Migrated Omarchy shell plugin (suns.fogg → easternvikings.fogg)"
+    fi
+  fi
 elif [[ ! -e "$PLUGIN_LINK" ]] && command -v omarchy >/dev/null 2>&1; then
   systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
   mkdir -p "$(dirname "$PLUGIN_LINK")"
   ln -sfn /usr/lib/fogg "$PLUGIN_LINK"
-  if omarchy plugin enable suns.fogg >/dev/null 2>&1; then
-    PLUGIN_FRESHLY_ENABLED=1
-    ui_ok "Enabled Omarchy shell plugin (suns.fogg)"
+  rescan_and_wait_plugin
+  if (( ! PLUGIN_MIGRATED || LEGACY_PLUGIN_ENABLED )); then
+    ENABLE_ARGS=()
+    if (( PLUGIN_MIGRATED )) && [[ "$LEGACY_PLUGIN_SECTION" =~ ^(left|centerBegin|centerEnd|tray|right)$ ]]; then
+      ENABLE_ARGS=(--section "$LEGACY_PLUGIN_SECTION")
+    fi
+    if omarchy plugin enable easternvikings.fogg ${ENABLE_ARGS[@]+"${ENABLE_ARGS[@]}"} >/dev/null 2>&1; then
+      if (( PLUGIN_MIGRATED )); then
+        ui_ok "Migrated Omarchy shell plugin (suns.fogg → easternvikings.fogg)"
+      else
+        PLUGIN_FRESHLY_ENABLED=1
+        ui_ok "Enabled Omarchy shell plugin (easternvikings.fogg)"
+      fi
+    fi
+  else
+    ui_ok "Migrated Omarchy shell plugin link (suns.fogg → easternvikings.fogg; kept disabled)"
   fi
 fi
 
@@ -294,7 +377,7 @@ if (( ! NO_RESTART )); then
   if [[ -e "$PLUGIN_LINK" ]]; then
     # omarchy-shell's rescanPlugins does not clear Qt's QML component cache, so
     # restart the shell when QML/shader assets changed on an upgrade (or when taking over the socket).
-    if (( OMARCHY_SHELL_HOSTING )) && { { (( ! PLUGIN_FRESHLY_ENABLED )) && [[ -n "$QML_FP_BEFORE" ]] && [[ "$QML_FP_BEFORE" != "$QML_FP_AFTER" ]]; } || (( STOPPED_OVERLAY )); } \
+    if (( OMARCHY_SHELL_HOSTING )) && { { (( ! PLUGIN_FRESHLY_ENABLED )) && [[ -n "$QML_FP_BEFORE" ]] && [[ "$QML_FP_BEFORE" != "$QML_FP_AFTER" ]]; } || (( STOPPED_OVERLAY )) || (( PLUGIN_MIGRATED )); } \
         && command -v omarchy-restart-shell >/dev/null 2>&1; then
       ui_step "Reloading omarchy-shell with updated QML/shader assets…"
       if ! omarchy-restart-shell >/dev/null 2>&1; then
