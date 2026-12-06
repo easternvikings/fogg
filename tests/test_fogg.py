@@ -10128,19 +10128,14 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             self.assertIn("PyTorch", snap["voice_install_label"])
             self.assertIn("320 / 850 MiB", snap["voice_install_detail"])
 
-        # 3. OrbTourGuide state machine: full 5-step flow, latched turn, mute prompt, skip, and no-model adaptation.
+        # 3. OrbTourGuide state machine: full 4-step flow, mute prompt, skip, and no-model adaptation.
         g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True)
         self.assertEqual(g.current_step_id, "talk")
         self.assertIn("Right Alt", g.current_prompt())
-        self.assertEqual(g.current_header(), "Setup 1/5 · Talk to Fogg")
+        self.assertEqual(g.current_header(), "Setup 1/4 · Talk to Fogg")
 
         r1 = g.feed_turn(ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [{"route": "answer", "args": {"text": "10:30"}}]}))
         self.assertTrue(r1["advanced"])
-        self.assertEqual(g.current_step_id, "control")
-
-        # Latched turn satisfies step 2 even if routed as answer.
-        r2 = g.feed_turn(ow.normalize_entry({"heard": "hello", "via": "key", "latched": True, "did": [{"route": "answer", "args": {"text": "Hi"}}]}))
-        self.assertTrue(r2["advanced"])
         self.assertEqual(g.current_step_id, "dictate")
         self.assertIn("Left Alt", g.current_prompt())
 
@@ -10167,7 +10162,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertNotIn("Michael", g.current_prompt(voice_muted=True))
 
         g_vf_prompt = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True)
-        for _ in range(4):
+        for _ in range(3):
             g_vf_prompt.skip()
         self.assertEqual(g_vf_prompt.current_step_id, "customize")
         self.assertIn("enable talkback", g_vf_prompt.current_prompt(voice_muted=False))
@@ -10260,7 +10255,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertAlmostEqual(speaking_msgs[0].get("progress", {}).get("value"), 0.45, places=2)
         self.assertIn("Right Alt", speaking_msgs[1].get("text", ""))
         self.assertEqual(speaking_msgs[1].get("tour", {}).get("step"), "talk")
-        self.assertEqual(speaking_msgs[2].get("tour", {}).get("step"), "control")
+        self.assertEqual(speaking_msgs[2].get("tour", {}).get("step"), "dictate")
 
         # 6. `cmd_tutorial` defaults to orb tour (not GTK window) when GUI is available.
         with mock.patch.object(fogg, "RUN", tour_run), \
@@ -10493,8 +10488,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(ow.OrbTourGuide(model_ready=True).current_step_id, "talk")
         self.assertEqual(ow.OrbTourGuide(setup_needed=True, soundcheck=True).current_step_id, "setup_needed")
         g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, soundcheck=True)
-        self.assertEqual(g.step_ids, ("soundcheck", "talk", "control", "dictate", "mute", "customize"))
-        self.assertEqual(g.current_header(), "Setup 1/6 · Soundcheck")
+        self.assertEqual(g.step_ids, ("soundcheck", "talk", "dictate", "mute", "customize"))
+        self.assertEqual(g.current_header(), "Setup 1/5 · Soundcheck")
         self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck.")
         self.assertEqual(g.current_prompt(voice_muted=True), "Prep your gear for a soundcheck.")
         self.assertEqual(g.current_tour_meta()["soundcheck"], idle_meta)
@@ -10523,7 +10518,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(g.current_step_id, "talk")
         self.assertIn("soundcheck", g.tracker.done)
         self.assertNotIn("soundcheck", g.current_tour_meta())
-        self.assertEqual(g.current_header(), "Setup 2/6 · Talk to Fogg")
+        self.assertEqual(g.current_header(), "Setup 2/5 · Talk to Fogg")
 
         # Either order works: speaker first leaves the arrow on the microphone.
         g_rev = ow.OrbTourGuide(model_ready=True, soundcheck=True)
@@ -10564,7 +10559,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         g_late.skip()
         g_late.skip()
         self.assertFalse(g_late.enable_voice_tuning())
-        self.assertEqual(g_late.current_step_id, "control")
+        self.assertEqual(g_late.current_step_id, "dictate")
 
         # Holding on a completed soundcheck while Kokoro finishes avoids flashing silent `talk`.
         g_hold = ow.OrbTourGuide(model_ready=True, soundcheck=True)
@@ -10604,7 +10599,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         g_hold_turn.set_gear("speaker", "ok", wait_for_voice=True)
         r_ht = g_hold_turn.feed_turn(turn)
         self.assertTrue(r_ht["advanced"])
-        self.assertEqual(g_hold_turn.current_step_id, "control")
+        self.assertEqual(g_hold_turn.current_step_id, "dictate")
 
         # 2. The soundcheck opens the tour only while the local voice is still on its way.
         installing = {"active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": ""}
@@ -10852,7 +10847,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(talk_msgs, [], sent_msgs)
         after = [m for m in sent_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "voice_tune"]
         self.assertTrue(after, sent_msgs)
-        self.assertIn("dial in my voice", after[0]["text"])
+        self.assertIn("Let's set me up", after[0]["text"])
         self.assertNotIn("My local voice is ready!", after[0]["text"])
         self.assertNotIn("soundcheck", after[0]["tour"])
         both_lit = next(m for m in sent_msgs
@@ -10956,17 +10951,14 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(ow.SOUNDCHECK_SPEAKER_PROMPT, "You are good.")
 
         all_steps = (*ow.ORB_TOUR_STEPS_FULL, *ow.ORB_TOUR_STEPS_VOICE_FIRST, *ow.ORB_TOUR_STEPS_NO_MODEL)
+        self.assertNotIn("control", {st.id for st in all_steps})
         for st in all_steps:
             self.assertFalse(st.prompt.startswith(("Nice!", "Great.", "Got it!")), f"unexpected filler in {st.id}: {st.prompt}")
             if st.id == "voice_tune":
                 self.assertEqual(
                     ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True).current_prompt(),
-                    'Hi, I\'m Fogg! First, let\'s dial in my voice — hold Right Alt and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+                    'Hi, I\'m Fogg. Let\'s set me up - hold Right Alt and say "speak slower", "longer pauses", or "sounds good" to continue. You can also ask "What\'s on the screen" and anything else you think of.',
                 )
-            if st.id == "control":
-                self.assertIn("What's on my screen?", st.prompt)
-                self.assertIn("What's using the most memory?", st.prompt)
-                self.assertNotIn("Turn volume up", st.prompt)
             if st.id == "mute":
                 self.assertTrue(st.prompt.startswith("You got it!"), st.prompt)
             if st.id == "customize":
@@ -11105,7 +11097,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         #    advances cleanly when the user confirms ("sounds good" / skip).
         g_vf = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True)
         self.assertEqual(g_vf.current_step_id, "voice_tune")
-        self.assertEqual(g_vf.current_header(), "Setup 1/5 · Tune Fogg's voice")
+        self.assertEqual(g_vf.current_header(), "Setup 1/4 · Tune Fogg's voice")
         self.assertIn("longer pauses", g_vf.current_prompt())
         self.assertIn("sounds good", g_vf.current_prompt())
 
@@ -11129,14 +11121,14 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertTrue(t2["tuned"])
         self.assertEqual(g_vf.current_step_id, "voice_tune")
 
-        # Confirming via fast-path ("sounds good" -> skip) marks voice_tune done and moves to control.
+        # Confirming via fast-path ("sounds good" -> skip) marks voice_tune done and moves to dictate.
         self.assertEqual(ow.match_wizard_command("sounds good", tour_active=True), ("skip", ""))
         self.assertEqual(ow.match_wizard_command("perfect", tour_active=True), ("skip", ""))
         self.assertIsNone(ow.match_wizard_command("sounds good", tour_active=False))
         self.assertTrue(g_vf.skip())
         self.assertIn("voice_tune", g_vf.tracker.done)
         self.assertNotIn("voice_tune", g_vf.skipped)
-        self.assertEqual(g_vf.current_step_id, "control")
+        self.assertEqual(g_vf.current_step_id, "dictate")
 
         # Long confirmation phrase routed as answer also advances cleanly from voice_tune.
         g_vf2 = ow.OrbTourGuide(model_ready=True, voice_ready=True)
@@ -11145,7 +11137,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             "did": [{"route": "answer", "args": {"text": "Great!"}}],
         }))
         self.assertTrue(t_conf["advanced"])
-        self.assertEqual(g_vf2.current_step_id, "control")
+        self.assertEqual(g_vf2.current_step_id, "dictate")
 
         # 3. Mid-tour upgrade: captions-only starts on `talk`, upgrades to `voice_tune` when Kokoro
         #    finishes before Step 1 completes, and does NOT yank back once past Step 1.
@@ -11156,9 +11148,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
 
         g_past = ow.OrbTourGuide(model_ready=True, voice_ready=False)
         g_past.skip()
-        self.assertEqual(g_past.current_step_id, "control")
+        self.assertEqual(g_past.current_step_id, "dictate")
         self.assertFalse(g_past.enable_voice_tuning())
-        self.assertEqual(g_past.current_step_id, "control")
+        self.assertEqual(g_past.current_step_id, "dictate")
 
         # 4. End-to-end run_orb_tour starts directly on `voice_tune` when Kokoro is ready.
         vf_run = os.path.join(self.tmp.name, "run-tour-vf")
@@ -11204,7 +11196,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(vf_spk[0].get("tour", {}).get("step"), "voice_tune")
         self.assertIn("longer pauses", vf_spk[0].get("text", ""))
         self.assertEqual(vf_spk[0].get("progress"), {"visible": False})
-        self.assertEqual(vf_spk[1].get("tour", {}).get("step"), "control")
+        self.assertEqual(vf_spk[1].get("tour", {}).get("step"), "dictate")
 
     def test_orb_tour_step1_voice_tune_advances_and_handles_busy_race(self):
         from ui import onboarding_wizard as ow
@@ -11261,9 +11253,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         }))
         self.assertTrue(r_vol["advanced"])
         self.assertTrue(r_vol["matched_current"])
-        self.assertEqual(g_cmd.current_step_id, "control")
+        self.assertEqual(g_cmd.current_step_id, "dictate")
         self.assertIn("voice_tune", g_cmd.tracker.done)
-        self.assertNotIn("control", g_cmd.tracker.done)
+        self.assertNotIn("dictate", g_cmd.tracker.done)
         self.assertNotIn("customize", g_cmd.tracker.done)
 
         # Longer confirmation advances via feed_turn, while negations & questions do NOT advance.
@@ -11286,7 +11278,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             "did": [{"route": "answer", "args": {"text": "Awesome!"}}],
         }))
         self.assertTrue(r_ok["advanced"])
-        self.assertEqual(g_pos.current_step_id, "control")
+        self.assertEqual(g_pos.current_step_id, "dictate")
 
         # 3. Live tour context in question(), STT hint in build_stt_hint(), and fast-path routing in handle().
         tour_run = os.path.join(self.tmp.name, "run-tour-ctx")
@@ -11309,7 +11301,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "STATE_DIR", cfg_dir), \
              mock.patch.object(fogg, "LOG", os.path.join(cfg_dir, "log.jsonl")):
             q_txt = fogg.question("Speaks lower.", {"class": "foot", "title": "fogg"})
-            self.assertIn("Active orb setup tour (step 1/5, id=voice_tune)", q_txt)
+            self.assertIn("Active orb setup tour (step 1/4, id=voice_tune)", q_txt)
             self.assertIn("Onboarding steps (Right Alt to talk, Left Alt to dictate):", q_txt)
             self.assertIn("[current] 1. Tune Fogg's voice", q_txt)
             self.assertIn("Mission #1 during setup:", q_txt)
@@ -11434,10 +11426,10 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         race_spk = [m for m in race_msgs if m.get("state") == "speaking"]
         self.assertGreaterEqual(len(race_spk), 2, f"expected Step 2 after stage cleared, got {race_spk}")
         self.assertEqual(race_spk[0].get("tour", {}).get("step"), "voice_tune")
-        self.assertEqual(race_spk[1].get("tour", {}).get("step"), "control")
+        self.assertEqual(race_spk[1].get("tour", {}).get("step"), "dictate")
 
-        # 6. Regression: Step 2 advances to Step 3 (`dictate`), then an intervening turn (e.g.
-        #    "What's on my screen?") finishes before Step 3's 1.4s delay elapses. Step 3 MUST
+        # 6. Regression: Step 1 (`voice_tune`) advances to Step 2 (`dictate`), then an intervening turn (e.g.
+        #    "What's on my screen?") finishes before Step 2's 1.4s delay elapses. Step 2 MUST
         #    still be spoken (`speak=True`), never downgraded to silent `speak=False`.
         s3_run = os.path.join(self.tmp.name, "run-tour-step3-speak")
         s3_state = os.path.join(self.tmp.name, "state-tour-step3-speak")
@@ -11464,20 +11456,16 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
                     break
                 time.sleep(0.03)
             time.sleep(0.15)
-            # Advance Step 1 (voice_tune) -> Step 2 (control).
-            ipc_s3.append_command("skip", "", source="voice")
-            time.sleep(0.25)
-            # Turn A: latched chat advances Step 2 -> Step 3 (`dictate`) and schedules speak=True after 1.4s.
+            # Turn A: confirmation advances Step 1 (`voice_tune`) -> Step 2 (`dictate`) and schedules speak=True after 1.4s.
             with open(s3_log, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
-                    "heard": "Okay, that's pretty cool.",
+                    "heard": "Yeah that sounds good",
                     "via": "key",
-                    "latched": True,
                     "spoken": True,
-                    "did": [{"route": "answer", "args": {"text": "Glad you like it!"}}],
+                    "did": [{"route": "answer", "args": {"text": "Great!"}}],
                 }) + "\n")
             time.sleep(0.30)
-            # Turn B arrives before Step 3 was presented (within the 1.4s delay) — does NOT match `dictate`.
+            # Turn B arrives before Step 2 was presented (within the 1.4s delay) — does NOT match `dictate`.
             with open(s3_log, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({
                     "heard": "What's on my screen?",
@@ -11486,7 +11474,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
                     "spoken": True,
                     "did": [{"route": "vision", "args": {"scope": "window"}, "answer": "T3 Code."}],
                 }) + "\n")
-            # Wait for Step 3 to be presented after Turn B's 1.4s read delay.
+            # Wait for Step 2 (`dictate`) to be presented after Turn B's 1.4s read delay.
             deadline = time.monotonic() + 3.5
             while time.monotonic() < deadline:
                 if any(c["step"] == "dictate" for c in speak_calls):
@@ -15954,7 +15942,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
 
         # 4. OrbTourGuide Quick-mute step handles voice mute command & already-muted entry cleanly.
         g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True)
-        for _ in range(3):
+        for _ in range(2):
             g.skip()
         self.assertEqual(g.current_step_id, "mute")
         # Voice command "mute Fogg" keeps step active and asks to unmute.

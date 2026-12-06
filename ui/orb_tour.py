@@ -567,8 +567,10 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         last_prog_payload = prog
         prompt = guide.current_prompt(voice_muted=not last_voice_enabled)
         if prefix:
-            if prompt.startswith("Hi, I'm Fogg! "):
-                prompt = prompt[len("Hi, I'm Fogg! "):]
+            for greeting in ("Hi, I'm Fogg! ", "Hi, I'm Fogg. "):
+                if prompt.startswith(greeting):
+                    prompt = prompt[len(greeting):]
+                    break
             prompt = f"{prefix} {prompt}"
         on_soundcheck = guide.current_step_id == "soundcheck"
         shown = False

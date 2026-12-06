@@ -992,7 +992,7 @@ ORB_TOUR_STEP_SOUNDCHECK = OrbTourStep(
 ORB_TOUR_STEP_VOICE_TUNE = OrbTourStep(
     id="voice_tune",
     title="Tune Fogg's voice",
-    prompt='Hi, I\'m Fogg! First, let\'s dial in my voice — hold {talk} and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+    prompt='Hi, I\'m Fogg. Let\'s set me up - hold {talk} and say "speak slower", "longer pauses", or "sounds good" to continue. You can also ask "What\'s on the screen" and anything else you think of.',
     tuned_prompt='How does this pace and pause feel? Hold {talk} to tweak again, or say "sounds good" to continue.',
     muted_prompt='Hi, I\'m Fogg! My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
 )
@@ -1002,11 +1002,6 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
         id="talk",
         title="Talk to Fogg",
         prompt='Hi, I\'m Fogg! Hold {talk} and ask me anything — try: "What time is it?"',
-    ),
-    OrbTourStep(
-        id="control",
-        title="Hands-free & desktop",
-        prompt='Tap {talk} once to talk hands-free, then tap again to send. Try asking "What\'s on my screen?" or "What\'s using the most memory?".',
     ),
     OrbTourStep(
         id="dictate",
@@ -1032,7 +1027,6 @@ ORB_TOUR_STEPS_VOICE_FIRST: tuple[OrbTourStep, ...] = (
     ORB_TOUR_STEP_VOICE_TUNE,
     ORB_TOUR_STEPS_FULL[1],
     ORB_TOUR_STEPS_FULL[2],
-    ORB_TOUR_STEPS_FULL[3],
     OrbTourStep(
         id="customize",
         title="Talkback",
@@ -1449,12 +1443,6 @@ class OrbTourGuide:
                             "completed": [],
                             "ok": True,
                         }
-
-        if turn.ok and cur == "control" and (turn.latched or "control" in completed) and "control" not in self.tracker.done:
-            detail = f'Latched "{turn.heard}"' if turn.heard else "Hands-free latched"
-            self.tracker.done["control"] = detail
-            if "control" not in completed:
-                completed.append("control")
 
         if turn.ok and cur == "customize":
             for d in turn.did:
