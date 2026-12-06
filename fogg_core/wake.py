@@ -164,6 +164,12 @@ def _barge_in_active(cfg, device, *, headphones=None):
     return s in ("true", "1", "yes", "on")
 
 
+def wake_enabled(cfg):
+    """Whether hands-free wake word listening is enabled in config (off by default)."""
+    w = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    return bool(w.get("enabled", False))
+
+
 def wake_settings(cfg):
     w = cfg.get("wake", {})
     base_model = next(
@@ -204,6 +210,7 @@ def wake_settings(cfg):
     default_min_level = 0.0003 if device == AEC_SOURCE else 0.001
     is_hp = output_is_headphones()
     return {
+        "enabled": wake_enabled(cfg),
         "words": words,
         "hint": hint,
         "url": str(w.get("url") or "").strip(),
@@ -3123,11 +3130,27 @@ def cmd_wake(argv, cfg=None):
             f"{os.path.join(HERE, 'fogg')} listen", restart_mode="always", restart_sec=3,
             after="graphical-session.target fogg-stt.service", err_label="the listener",
         )
+        try:
+            update_config({("wake", "enabled"): True})
+        except Exception:
+            pass
+        if isinstance(cfg, dict):
+            w_tbl = cfg.setdefault("wake", {})
+            if isinstance(w_tbl, dict):
+                w_tbl["enabled"] = True
         print('Listening for "Fogg". Stop with: fogg wake off')
     elif what == "off":
         if _systemctl("is-active", WAKE_UNIT).stdout.strip() == "active":
             overlay("done", text='No longer listening for "Fogg"', hold=1800)
         _systemctl("disable", "--now", WAKE_UNIT)
+        try:
+            update_config({("wake", "enabled"): False})
+        except Exception:
+            pass
+        if isinstance(cfg, dict):
+            w_tbl = cfg.setdefault("wake", {})
+            if isinstance(w_tbl, dict):
+                w_tbl["enabled"] = False
         print('No longer listening for "Fogg".')
     elif what == "heard":
         try:

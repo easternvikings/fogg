@@ -1210,9 +1210,17 @@ def run_app(argv: list[str]) -> int:
             self._flash_saved(f"Restored defaults{bak_note}", badge="Defaults restored ✓")
 
         def _restart_active_services(self) -> None:
-            units = [self.fogg.WAKE_UNIT, self.fogg.VOICE_UNIT, self.fogg.STT_UNIT]
+            want_wake = bool(self.fogg.wake_enabled(self.cfg)) if hasattr(self.fogg, "wake_enabled") else False
+            units = [self.fogg.VOICE_UNIT, self.fogg.STT_UNIT]
 
             def _worker():
+                if want_wake:
+                    if service_active(self.fogg.WAKE_UNIT):
+                        subprocess.run(["systemctl", "--user", "restart", self.fogg.WAKE_UNIT],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.run(["systemctl", "--user", "disable", "--now", self.fogg.WAKE_UNIT],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for unit in units:
                     if service_active(unit):
                         subprocess.run(["systemctl", "--user", "restart", unit],

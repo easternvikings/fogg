@@ -973,9 +973,9 @@ class OrbTourStep:
 
 # Shown first while the local voice is still downloading: a recorded line, and a
 # microphone and a speaker on the orb to click and test, one after the other.
-SOUNDCHECK_PROMPT = "Prep your gear for a soundcheck"
+SOUNDCHECK_PROMPT = "Prep your gear for a soundcheck."
 SOUNDCHECK_LISTENING_PROMPT = "Say something…"
-SOUNDCHECK_SPEAKER_PROMPT = "You are good"
+SOUNDCHECK_SPEAKER_PROMPT = "You are good."
 SOUNDCHECK_GEAR: tuple[str, ...] = ("mic", "speaker")
 SOUNDCHECK_STATUSES: tuple[str, ...] = ("idle", "testing", "ok", "fail")
 SOUNDCHECK_FAIL_PROMPTS: dict[str, str] = {
@@ -1006,25 +1006,25 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
         id="control",
         title="Hands-free & desktop",
-        prompt='Nice! Tap {talk} once to talk hands-free, then tap again to send. Try asking "What\'s on my screen?" or "Turn volume up".',
+        prompt='Tap {talk} once to talk hands-free, then tap again to send. Try asking "What\'s on my screen?" or "Turn volume up".',
     ),
     OrbTourStep(
         id="dictate",
         title="Plain dictation",
-        prompt="Great. For fast private dictation straight at your cursor with zero AI, hold {dictate} and say a few words.",
+        prompt="For fast private dictation straight at your cursor with zero AI, hold {dictate} and say a few words.",
     ),
     OrbTourStep(
         id="mute",
         title="Quick-mute",
-        prompt="Got it! Double-tap {talk} anytime to mute or unmute my voice. Give it a quick double-tap now.",
+        prompt="You got it! Double-tap {talk} anytime to mute or unmute my voice. Give it a quick double-tap now.",
         tuned_prompt="Muted! Double-tap {talk} once more to unmute my voice.",
         muted_prompt="My voice is muted — double-tap {talk} anytime to mute or unmute. Give it a quick double-tap now to unmute.",
     ),
     OrbTourStep(
         id="customize",
         title="Customize by voice",
-        prompt='Last one! You can configure me by voice — try saying "speak faster", "enable talkback", or "turn on the wake word".',
-        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "enable talkback" or "turn on the wake word".',
+        prompt='Last one! You can configure me by voice — try saying "speak faster", "enable talkback", or "turn on the wake word" to activate by voice.',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "enable talkback" or "turn on the wake word" to activate by voice.',
     ),
 )
 
@@ -1036,8 +1036,8 @@ ORB_TOUR_STEPS_VOICE_FIRST: tuple[OrbTourStep, ...] = (
     OrbTourStep(
         id="customize",
         title="Talkback & wake word",
-        prompt='Last one! You can toggle features by voice — try saying "enable talkback" or "turn on the wake word".',
-        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "enable talkback" or "turn on the wake word".',
+        prompt='Last one! You can toggle features by voice — try saying "enable talkback" or "turn on the wake word" to activate by voice.',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "enable talkback" or "turn on the wake word" to activate by voice.',
     ),
 )
 
@@ -1119,7 +1119,7 @@ ORB_TOUR_STEPS_NO_MODEL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
         id="connect_model",
         title="Connect AI model",
-        prompt='Nice! Connect Claude, an API key, or Ollama anytime to unlock {talk} voice commands — run fogg settings, or say "stop tutorial" when ready.',
+        prompt='Connect Claude, an API key, or Ollama anytime to unlock {talk} voice commands — run fogg settings, or say "stop tutorial" when ready.',
         action_label="Connect model",
         action_cmd="connect_model",
     ),
@@ -1149,6 +1149,7 @@ class OrbTourGuide:
         self.voice_ready = bool(voice_ready)
         self.voice_tuned: bool = False
         self.mute_tested: bool = False
+        self.customized_features: list[str] = []
         self.gear: dict[str, str] = {g: "idle" for g in SOUNDCHECK_GEAR}
 
         if self.setup_needed:
@@ -1252,9 +1253,30 @@ class OrbTourGuide:
 
     def farewell_text(self, *, completed: bool = True) -> str:
         if completed:
-            return self.tracker.format_text(
-                "You're all set! Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
-            )
+            has_tb = "talkback" in self.customized_features
+            has_wake = "wake_word" in self.customized_features
+            if has_tb and has_wake:
+                tpl = (
+                    'You\'re all set! Say "Fogg, what time is it?" to activate by voice, '
+                    'then reply "And in Tokyo?" while talkback listens — no key needed. '
+                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                )
+            elif has_tb:
+                tpl = (
+                    'You\'re all set! With talkback on, just speak a follow-up right after I reply — '
+                    'try asking "What time is it?", then say "And in Tokyo?" with no key. '
+                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                )
+            elif has_wake:
+                tpl = (
+                    'You\'re all set! With the wake word on, just say "Fogg, what time is it?" anytime — no key needed. '
+                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                )
+            else:
+                tpl = (
+                    "You're all set! Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                )
+            return self.tracker.format_text(tpl)
         return self.tracker.format_text(
             "All set! Hold {talk} to talk or {dictate} to dictate anytime."
         )
@@ -1382,6 +1404,17 @@ class OrbTourGuide:
             self.tracker.done["control"] = detail
             if "control" not in completed:
                 completed.append("control")
+
+        if turn.ok and cur == "customize":
+            for d in turn.did:
+                route = str(d.get("route") or "").strip()
+                if route in ("talkback", "wake_word"):
+                    args = d.get("args") if isinstance(d.get("args"), dict) else {}
+                    st = str(args.get("state") or "").strip().lower()
+                    if st not in ("off", "disable", "disabled", "false", "no") and route not in self.customized_features:
+                        self.customized_features.append(route)
+            if turn.via in ("wake", "follow") and "wake_word" not in self.customized_features:
+                self.customized_features.append("wake_word")
 
         matched_current = bool(cur and cur in self.tracker.done)
         advanced = False

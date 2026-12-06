@@ -802,7 +802,7 @@ def _voice_install_progress_path():
     return os.path.join(RUN, "voice_install_progress.json")
 
 
-def _write_voice_install_progress(active, percent, stage="", label="", detail="", error=""):
+def _write_voice_install_progress(active, percent, stage="", label="", detail="", error="", *, pid=None):
     """Persist structured Kokoro voice install progress atomically for UI & overlay readers."""
     try:
         pct = max(0, min(100, int(round(float(percent)))))
@@ -818,7 +818,7 @@ def _write_voice_install_progress(active, percent, stage="", label="", detail=""
         "label": str(label or "").strip(),
         "detail": str(detail or "").strip(),
         "error": str(error or "").strip(),
-        "pid": os.getpid(),
+        "pid": os.getpid() if pid is None else int(pid),
         "started_at": started,
         "updated_at": now,
     }

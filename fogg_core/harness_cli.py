@@ -2079,7 +2079,7 @@ def start_background_voice_install(*, here=None):
                 timeout=5,
             )
             if r.returncode == 0:
-                _write_voice_install_progress(True, 2, stage="starting", label="Starting local Kokoro voice install…")
+                _write_voice_install_progress(True, 2, stage="starting", label="Starting local Kokoro voice install…", pid=0)
                 return True
         except Exception:
             pass
@@ -2092,7 +2092,7 @@ def start_background_voice_install(*, here=None):
         )
         log_fh.close()
         _write_json_atomic(_voice_install_marker_path(), {"pid": proc.pid, "started_at": int(time.time())})
-        _write_voice_install_progress(True, 2, stage="starting", label="Starting local Kokoro voice install…")
+        _write_voice_install_progress(True, 2, stage="starting", label="Starting local Kokoro voice install…", pid=proc.pid)
         return True
     except OSError:
         return False
@@ -2372,6 +2372,184 @@ def _format_init_row(glyph, label, detail="", *, kind="ok", color=True):
     lbl_pad = f"{label:<22}"
     lbl_str = _bold_txt(lbl_pad, color=color) if kind in ("ok", "live") else lbl_pad
     return f"  {g_str}  {lbl_str}  {detail}" if detail else f"  {g_str}  {label}"
+
+
+def _visible_term_len(text):
+    import re
+    import unicodedata
+    plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07", "", str(text or ""))
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in plain)
+
+
+def _visual_term_rows(text, cols):
+    if not cols or cols <= 0:
+        return 1
+    n = _visible_term_len(text)
+    return max(1, (n + cols - 1) // cols)
+
+
+def _truncate_plain(text, max_cols):
+    import unicodedata
+    s = str(text or "").strip()
+    if not max_cols or max_cols <= 0 or _visible_term_len(s) <= max_cols:
+        return s
+    if max_cols == 1:
+        return "…"
+    out = []
+    used = 0
+    for ch in s:
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + w > max_cols - 1:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out).rstrip() + "…"
+
+
+def _can_live_update_tty(output_fn=print):
+    return (
+        output_fn is print
+        and sys.stdout is not None
+        and bool(getattr(sys.stdout, "isatty", lambda: False)())
+    )
+
+
+def _format_voice_init_row(cfg, vp=None, *, health=None, color=True, max_cols=None):
+    """Format the `Local voice (Kokoro)` setup row for live or terminal state."""
+    prefix_w = 29  # "  X  " (5) + 22-char label + "  " (2)
+    budget = (max_cols - 1 - prefix_w) if (max_cols and max_cols > prefix_w + 4) else None
+    vs = voice_settings(cfg)
+    if health and health.get("ready"):
+        spk_lbl = voice_speaker_label(health.get("speaker") or vs.get("speaker"))
+        detail = f"ready · {spk_lbl}"
+        if budget:
+            detail = _truncate_plain(detail, budget)
+        return _format_init_row("✓", "Local voice (Kokoro)", detail, kind="ok", color=color)
+
+    data = vp if isinstance(vp, dict) else {}
+    if data.get("active"):
+        pct = max(2, min(99, int(data.get("percent") or 2)))
+        bar = _render_progress_bar(pct, color=color)
+        bar_w = _visible_term_len(bar)
+        if budget and (30 + bar_w > budget):
+            detail = f"installing  {bar}" if (12 + bar_w <= budget) else bar
+        else:
+            detail = f"installing in the background  {bar}"
+        sub = str(data.get("detail") or data.get("label") or "").strip()
+        if sub.lower().startswith(("starting local kokoro", "installing local kokoro")):
+            sub = ""
+        if sub and budget:
+            rem = budget - _visible_term_len(detail) - 4  # "  · "
+            if rem >= 12:
+                detail = f"{detail}  {_dim_txt('· ' + _truncate_plain(sub, rem), color=color)}"
+        return _format_init_row("→", "Local voice (Kokoro)", detail, kind="live", color=color)
+
+    stage = str(data.get("stage") or "").strip()
+    err = str(data.get("error") or "").splitlines()[0].strip() if data.get("error") else ""
+    if stage == "ready" or (int(data.get("percent") or 0) >= 100 and not err):
+        spk_lbl = voice_speaker_label(vs.get("speaker"))
+        detail = f"ready · {spk_lbl}"
+        if budget:
+            detail = _truncate_plain(detail, budget)
+        return _format_init_row("✓", "Local voice (Kokoro)", detail, kind="ok", color=color)
+
+    if stage == "error" or err:
+        err_txt = err or "install failed"
+        detail = f"failed ({err_txt}) — run `fogg voice install`"
+        if budget and _visible_term_len(detail) > budget:
+            detail = _truncate_plain(f"failed ({err_txt})", budget)
+        return _format_init_row("!", "Local voice (Kokoro)", detail, kind="warn", color=color)
+
+    detail = "stopped — run `fogg voice install` anytime"
+    if budget:
+        detail = _truncate_plain(detail, budget)
+    return _format_init_row("•", "Local voice (Kokoro)", detail, kind="muted", color=color)
+
+
+def _watch_voice_install_row(
+    cfg,
+    lines_after_voice,
+    *,
+    color=True,
+    stream=None,
+    poll_s=0.4,
+    max_wait_s=900.0,
+    read_progress_fn=None,
+    health_fn=None,
+    term_size_fn=None,
+    sleep_fn=None,
+):
+    """Live-update the printed `Local voice (Kokoro)` setup row until background install finishes."""
+    import shutil
+    out = stream if stream is not None else sys.stdout
+    get_prog = read_progress_fn or read_voice_install_progress
+    get_health = health_fn or (lambda c: voice_health(c, timeout=0.6))
+    get_size = term_size_fn or (lambda: shutil.get_terminal_size((80, 24)))
+    do_sleep = sleep_fn or time.sleep
+
+    started = time.monotonic()
+    last_row = None
+    wrote_hint = False
+    fallback_inline = False
+
+    def _size():
+        ts = get_size()
+        cols = max(20, int(getattr(ts, "columns", 80) or 80))
+        rows = max(4, int(getattr(ts, "lines", 24) or 24))
+        return cols, rows
+
+    try:
+        while True:
+            cols, rows = _size()
+            rows_up = 1 + sum(_visual_term_rows(ln, cols) for ln in lines_after_voice)
+            vp = get_prog() or {}
+            if vp.get("active"):
+                row = _format_voice_init_row(cfg, vp, color=color, max_cols=cols)
+                if rows_up < rows:
+                    if row != last_row or not wrote_hint:
+                        hint_plain = _truncate_plain(
+                            "  Ctrl+C returns to shell (Kokoro keeps installing in background)",
+                            max(10, cols - 1),
+                        )
+                        hint = _dim_txt(hint_plain, color=color)
+                        out.write(f"\x1b[{rows_up}A\r\x1b[2K{row}\r\x1b[{rows_up}B\r\x1b[2K{hint}")
+                        out.flush()
+                        last_row = row
+                        wrote_hint = True
+                else:
+                    if row != last_row:
+                        out.write(f"\r\x1b[2K{row}")
+                        out.flush()
+                        last_row = row
+                        fallback_inline = True
+                if (time.monotonic() - started) >= max_wait_s:
+                    if wrote_hint:
+                        out.write("\r\x1b[2K")
+                        out.flush()
+                    elif fallback_inline:
+                        out.write("\n")
+                        out.flush()
+                    return 0
+                do_sleep(poll_s)
+                continue
+
+            vs = voice_settings(cfg)
+            health = get_health(cfg) if vs.get("url") else None
+            final_row = _format_voice_init_row(cfg, vp, health=health, color=color, max_cols=cols)
+            if rows_up < rows:
+                out.write(f"\x1b[{rows_up}A\r\x1b[2K{final_row}\r\x1b[{rows_up}B\r\x1b[2K")
+            else:
+                out.write(f"\r\x1b[2K{final_row}\n")
+            out.flush()
+            return 0
+    except KeyboardInterrupt:
+        if wrote_hint:
+            out.write("\r\x1b[2K")
+            out.flush()
+        elif fallback_inline:
+            out.write("\n")
+            out.flush()
+        return 130
 
 
 OMARCHY_PLUGINS_DIR = os.path.expanduser("~/.config/omarchy/plugins")
@@ -2662,18 +2840,20 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     vs = voice_settings(cfg)
     v_health = voice_health(cfg, timeout=0.6) if vs.get("url") else None
     voice_bg_active = False
+    live_tty = _can_live_update_tty(output_fn)
+    init_cols = shutil.get_terminal_size((80, 24)).columns if live_tty else None
     if v_health and v_health.get("ready"):
         if not no_voice and not voice_enabled(cfg):
             set_voice_persisted(True, cfg)
-        spk_lbl = voice_speaker_label(v_health.get("speaker") or vs.get("speaker"))
-        output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"ready · {spk_lbl}", kind="ok", color=color))
+        output_fn(_format_voice_init_row(cfg, health=v_health, color=color, max_cols=init_cols))
     elif is_voice_installing():
         voice_bg_active = True
         if not no_voice and not voice_enabled(cfg):
             set_voice_persisted(True, cfg)
-        vp = read_voice_install_progress()
-        bar = _render_progress_bar(vp.get("percent") or 4, color=color)
-        output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))
+        vp = dict(read_voice_install_progress() or {})
+        vp["active"] = True
+        vp["percent"] = vp.get("percent") or 4
+        output_fn(_format_voice_init_row(cfg, vp, color=color, max_cols=init_cols))
     elif not no_voice and voice_runtime_installed(cfg):
         try:
             cmd_voice(cfg, ["start"])
@@ -2695,9 +2875,10 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
                 voice_bg_active = True
                 if not voice_enabled(cfg):
                     set_voice_persisted(True, cfg)
-                vp = read_voice_install_progress()
-                bar = _render_progress_bar(vp.get("percent") or 2, color=color)
-                output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))
+                vp = dict(read_voice_install_progress() or {})
+                vp["active"] = True
+                vp["percent"] = vp.get("percent") or 2
+                output_fn(_format_voice_init_row(cfg, vp, color=color, max_cols=init_cols))
             else:
                 output_fn(_format_init_row("•", "Local voice (Kokoro)", "run `fogg voice install` anytime for spoken replies", kind="muted", color=color))
         else:
@@ -2713,33 +2894,42 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         pass
     _notify_desktop("Fogg is ready", f"Hold {talk_key} to talk · Hold {dict_key} to dictate", timeout_ms=8000)
 
+    lines_after_voice = []
+
+    def _emit_after(line=""):
+        text = str(line)
+        output_fn(text)
+        lines_after_voice.extend(text.split("\n"))
+
     def _ctrl_line(chord, desc):
         padded = f"{chord:<18}"
         return f"  {_fg_rgb(47, 213, 255, padded, bold=True, color=color)}  {desc}"
 
-    output_fn("")
-    output_fn("  " + _bold_txt("Controls", color=color))
-    output_fn(_ctrl_line(f"Hold {talk_key}", "Talk to Fogg (ask anything, control desktop, see screen)"))
-    output_fn(_ctrl_line(f"Tap {talk_key}", "Hands-free latch (tap again to send)"))
-    output_fn(_ctrl_line(f"2× {talk_key}", "Mute / unmute spoken voice"))
-    output_fn(_ctrl_line(f"Hold {dict_key}", "Plain dictation straight at cursor (private, 0 AI)"))
-    output_fn(_ctrl_line("Fogg bar icon", "Switch models, voice speed, wake word, or Settings"))
+    _emit_after("")
+    _emit_after("  " + _bold_txt("Controls", color=color))
+    _emit_after(_ctrl_line(f"Hold {talk_key}", "Talk to Fogg (ask anything, control desktop, see screen)"))
+    _emit_after(_ctrl_line(f"Tap {talk_key}", "Hands-free latch (tap again to send)"))
+    _emit_after(_ctrl_line(f"2× {talk_key}", "Mute / unmute spoken voice"))
+    _emit_after(_ctrl_line(f"Hold {dict_key}", "Plain dictation straight at cursor (private, 0 AI)"))
+    _emit_after(_ctrl_line("Fogg bar icon", "Switch models, voice speed, wake word, or Settings"))
 
     has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
     if not no_tutorial and has_gui:
         fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(HERE, "fogg")
         if os.path.isfile(os.path.join(HERE, "ui", "orb_tour.py")) or os.path.isfile(os.path.join(HERE, "ui", "onboarding.py")):
             spark_star = _fg_rgb(47, 213, 255, "✦", bold=True, color=color)
-            output_fn("")
-            output_fn(f"  {spark_star} " + _bold_txt("Look down — the Fogg orb is rising to walk you through setup by voice.", color=color))
+            _emit_after("")
+            _emit_after(f"  {spark_star} " + _bold_txt("Look down — the Fogg orb is rising to walk you through setup by voice.", color=color))
             tail = (
-                "Live Kokoro install progress appears on the orb · say \"skip\" or \"stop tutorial\" anytime."
+                "Live Kokoro install progress appears above and on the orb · say \"skip\" or \"stop tutorial\" anytime."
                 if voice_bg_active
                 else "Say \"skip\" or \"stop tutorial\" anytime."
             )
-            output_fn(f"    {_dim_txt(tail, color=color)}")
+            _emit_after(f"    {_dim_txt(tail, color=color)}")
             spawn([fogg_bin, "tutorial"])
-    output_fn("")
+    _emit_after("")
+    if voice_bg_active and live_tty:
+        return _watch_voice_install_row(cfg, lines_after_voice, color=color)
     return 0
 
 
@@ -2941,6 +3131,8 @@ def cmd_config(cfg, argv):
         return 0
     if what == "reset":
         info = reset_config()
+        if not wake_enabled(info.get("config")):
+            _systemctl("disable", "--now", WAKE_UNIT)
         bak = f" (backup: {info['backup']})" if info.get("backup") else ""
         print(f"Reset {info['path']} to defaults{bak}")
         return 0
@@ -3782,6 +3974,7 @@ def status_snapshot(cfg):
     voice_prog = read_voice_install_progress()
     return {
         "wake_active": _svc_active(WAKE_UNIT),
+        "wake_enabled": wake_enabled(cfg),
         "wake_word": wake_word_display,
         "voice_enabled": voice_enabled(cfg),
         "voice_active": _svc_active(VOICE_UNIT),

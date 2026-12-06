@@ -7,8 +7,8 @@ quick-mute, and voice customization using spoken prompts, live captions, and a
 live Kokoro installation progress bar when TTS is installing in the background.
 
 While Kokoro is still downloading the tour opens with a soundcheck instead: a
-recorded opening line ("Prep your gear for a soundcheck"), a microphone test, and
-a speaker test ("You are good") on the orb's bubble to click and test, the arrow
+recorded opening line ("Prep your gear for a soundcheck."), a microphone test, and
+a speaker test ("You are good.") on the orb's bubble to click and test, the arrow
 moving from one to the other as each is confirmed to work.
 """
 
@@ -681,7 +681,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 final_done=True,
             )
             # Let the farewell voice stream finish cleanly (or stop if user barges in).
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + min(20.0, max(12.0, hold / 1000.0 + 4.0))
             while speaker.is_speaking() and not stop_requested and time.monotonic() < deadline:
                 if _is_fogg_busy(fogg):
                     speaker.stop()

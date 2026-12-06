@@ -131,7 +131,7 @@ SETTING_RULES = {
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
-        ("wake", "gpu"),
+        ("wake", "enabled"), ("wake", "gpu"),
         ("harness", "enabled"), ("harness", "confirm_destructive"),
         ("vision", "enabled"), ("vision", "include_cursor"),
         ("dictation", "enabled"),

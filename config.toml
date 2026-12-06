@@ -226,7 +226,8 @@ on_interrupt = "background"   # "background" (keep running when you speak again)
 max_concurrent = 3            # max concurrent background harness tasks (1-5)
 
 [wake]
-# Hands-free wake word (`fogg wake on|off|status`). Restart fogg-listen after edits.
+# Hands-free wake word (`fogg wake on|off|status`, off by default). Restart fogg-listen after edits.
+enabled = false
 words = ["fogg", "fog"]
 hint = "Assistant name: Fogg. Commands start with Fogg or Hey Fogg."
 loudness = 2.0

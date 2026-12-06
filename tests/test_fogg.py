@@ -277,6 +277,9 @@ class TestConfigAndRoutes(unittest.TestCase):
         with mock.patch.object(fogg, "aec_device", return_value="fogg-echo-cancel-source"), \
              mock.patch("os.path.exists", return_value=True):
             auto_cpu = fogg.wake_settings({})
+        self.assertFalse(auto_cpu["enabled"])
+        self.assertFalse(fogg.wake_enabled({}))
+        self.assertTrue(fogg.wake_enabled({"wake": {"enabled": True}}))
         self.assertTrue(auto_cpu["model"].endswith("ggml-base.en.bin"))
         self.assertFalse(auto_cpu["gpu"])
         self.assertEqual(auto_cpu["threads"], 8)
@@ -1564,6 +1567,34 @@ class TestWhisperAndWakeCLI(unittest.TestCase):
             self.assertEqual(fogg.cmd_wake(["off"]), 0)
         m_overlay.assert_called_once()
 
+        # Shipped config defaults wake.enabled to false; `wake on` / `wake off` persist it.
+        import tomllib
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        self.assertIs(shipped["wake"]["enabled"], False)
+        self.assertFalse(fogg.wake_enabled(shipped))
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_path = os.path.join(tmp.name, "config.toml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write("[wake]\nenabled = false\n")
+        cfg = {"wake": {"enabled": False}}
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}):
+            with mock.patch.object(fogg, "_install_and_start_unit"), \
+                 mock.patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(fogg.cmd_wake(["on"], cfg), 0)
+            self.assertTrue(cfg["wake"]["enabled"])
+            with open(cfg_path, "rb") as fh:
+                self.assertIs(tomllib.load(fh)["wake"]["enabled"], True)
+
+            with mock.patch("subprocess.run", side_effect=fake_run(["inactive\n", ""])), \
+                 mock.patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(fogg.cmd_wake(["off"], cfg), 0)
+            self.assertFalse(cfg["wake"]["enabled"])
+            with open(cfg_path, "rb") as fh:
+                self.assertIs(tomllib.load(fh)["wake"]["enabled"], False)
+
     def test_followup_defaults_and_setting_rules(self):
         w = fogg.wake_settings({"wake": {"device": "@DEFAULT_SOURCE@"}})
         self.assertEqual(w["converse_s"], 10.0)
@@ -2663,7 +2694,7 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
         os.makedirs(keys_dir)
         key_file = os.path.join(keys_dir, "gemini.key")
         with open(cfg_path, "w", encoding="utf-8") as fh:
-            fh.write("[wake]\nconverse_s = 42\n[voice]\nenabled = false\n[self_improve]\nenabled = true\n")
+            fh.write("[wake]\nenabled = true\nconverse_s = 42\n[voice]\nenabled = false\n[self_improve]\nenabled = true\n")
         with open(learned_path, "w", encoding="utf-8") as fh:
             fh.write("- Keep replies short.\n")
         with open(key_file, "w", encoding="utf-8") as fh:
@@ -2687,17 +2718,20 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
             with open(os.path.join(HERE, "config.toml"), "rb") as fh:
                 shipped = tomllib.load(fh)
             self.assertEqual(restored["wake"]["converse_s"], shipped["wake"]["converse_s"])
+            self.assertFalse(fogg.wake_enabled(restored))
             self.assertTrue(fogg.voice_enabled(restored))
             self.assertFalse(fogg.self_improve_enabled(restored))
             self.assertTrue(os.path.isfile(learned_path))
             self.assertTrue(os.path.isfile(key_file))
 
-            # CLI `fogg config reset` works cleanly.
+            # CLI `fogg config reset` works cleanly and turns off the wake listener.
             out = io.StringIO()
-            with mock.patch("sys.stdout", out):
+            with mock.patch("sys.stdout", out), \
+                 mock.patch.object(fogg, "_systemctl") as m_sys:
                 rc = fogg.cmd_config(restored, ["reset"])
             self.assertEqual(rc, 0)
             self.assertIn("Reset", out.getvalue())
+            m_sys.assert_called_once_with("disable", "--now", fogg.WAKE_UNIT)
 
         # Settings UI wires the Reset to Defaults button, confirmation dialog, and live reload.
         with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
@@ -10461,8 +10495,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, soundcheck=True)
         self.assertEqual(g.step_ids, ("soundcheck", "talk", "control", "dictate", "mute", "customize"))
         self.assertEqual(g.current_header(), "Setup 1/6 · Soundcheck")
-        self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck")
-        self.assertEqual(g.current_prompt(voice_muted=True), "Prep your gear for a soundcheck")
+        self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck.")
+        self.assertEqual(g.current_prompt(voice_muted=True), "Prep your gear for a soundcheck.")
         self.assertEqual(g.current_tour_meta()["soundcheck"], idle_meta)
         self.assertEqual(g.state_snapshot()["step"], "soundcheck")
 
@@ -10475,7 +10509,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         # Confirmed to work: the arrow turns to the speaker, and the line is the plain one again.
         self.assertFalse(g.set_gear("mic", "ok")["advanced"])
         self.assertEqual(g.gear_meta(), {"mic": "ok", "speaker": "idle", "target": "speaker"})
-        self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck")
+        self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck.")
         self.assertFalse(g.set_gear("speaker", "fail")["advanced"])
         self.assertEqual(g.current_prompt(), ow.SOUNDCHECK_FAIL_PROMPTS["speaker"])
         # Nonsense changes nothing.
@@ -10634,7 +10668,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
                  "progress": {"visible": True, "value": 0.45}}
         FakeSpark.sent = []
         with mock.patch.object(fogg, "Spark", FakeSpark):
-            rc_clip = fogg.speak_wav({}, wav, text="Prep your gear for a soundcheck", dry=True, kind="tour",
+            rc_clip = fogg.speak_wav({}, wav, text="Prep your gear for a soundcheck.", dry=True, kind="tour",
                                      extra_overlay=extra, end_hold_ms=120000)
         self.assertEqual(rc_clip, 0)
         clip_msgs = [m for m in FakeSpark.sent if m.get("state") == "speaking"]
@@ -10736,7 +10770,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(len(clip_calls), 2, clip_calls)
         opening = clip_calls[0]
         self.assertEqual(opening["file"], ui_tour.SOUNDCHECK_CLIP)
-        self.assertEqual(opening["text"], "Prep your gear for a soundcheck")
+        self.assertEqual(opening["text"], "Prep your gear for a soundcheck.")
         self.assertEqual(opening["kind"], "tour")
         self.assertEqual(opening["extra_overlay"]["tour"]["step"], "soundcheck")
         self.assertEqual(opening["extra_overlay"]["tour"]["soundcheck"], idle_meta)
@@ -10756,9 +10790,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(mic_listen[0]["text"], "Say something…")
         self.assertTrue(mic_listen[0]["native_levels"])
         self.assertEqual(mic_listen[0]["tour"]["soundcheck"]["mic"], "testing")
-        # The speaker test plays the speaker recording ("You are good"), on an output that is neither muted nor at zero.
+        # The speaker test plays the speaker recording ("You are good."), on an output that is neither muted nor at zero.
         self.assertEqual(clip_calls[1]["file"], ui_tour.SOUNDCHECK_SPEAKER_CLIP)
-        self.assertEqual(clip_calls[1]["text"], "You are good")
+        self.assertEqual(clip_calls[1]["text"], "You are good.")
         self.assertEqual(clip_calls[1]["extra_overlay"]["tour"]["soundcheck"], {"mic": "ok", "speaker": "testing", "target": "speaker"})
         # In order: the speaker fails, the microphone is confirmed and the arrow turns, then both are lit.
         order = [g for _s, _t, g in gear_seen]
@@ -10774,7 +10808,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertNotIn("soundcheck", after[0]["tour"])
         both_lit = next(m for m in sent_msgs
                         if (m.get("tour") or {}).get("soundcheck") == {"mic": "ok", "speaker": "ok", "target": ""})
-        self.assertEqual(both_lit["text"], "You are good")
+        self.assertEqual(both_lit["text"], "You are good.")
         self.assertLess(sent_msgs.index(both_lit), sent_msgs.index(after[0]))
         with open(os.path.join(tour_state, "onboarding.json"), encoding="utf-8") as fh:
             self.assertIn("soundcheck", json.load(fh)["tutorial"]["done"])
@@ -10813,6 +10847,82 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         for prop in ("property color c1", "property color c2", "property color c3", "property color c4"):
             self.assertIn(prop, sc_qml)
         self.assertNotIn("import Quickshell", sc_qml)
+
+    def test_orb_tour_copy_and_dynamic_farewell_examples(self):
+        from ui import onboarding_wizard as ow
+
+        # 1. Soundcheck punctuation, filler cleanup, mute wording, and wake-word suffix.
+        self.assertEqual(ow.SOUNDCHECK_PROMPT, "Prep your gear for a soundcheck.")
+        self.assertEqual(ow.SOUNDCHECK_SPEAKER_PROMPT, "You are good.")
+
+        all_steps = (*ow.ORB_TOUR_STEPS_FULL, *ow.ORB_TOUR_STEPS_VOICE_FIRST, *ow.ORB_TOUR_STEPS_NO_MODEL)
+        for st in all_steps:
+            self.assertFalse(st.prompt.startswith(("Nice!", "Great.", "Got it!")), f"unexpected filler in {st.id}: {st.prompt}")
+            if st.id == "mute":
+                self.assertTrue(st.prompt.startswith("You got it!"), st.prompt)
+            if st.id == "customize":
+                self.assertIn('"turn on the wake word" to activate by voice.', st.prompt)
+                self.assertIn('"turn on the wake word" to activate by voice.', st.muted_prompt)
+
+        def _guide_at_customize():
+            g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True)
+            while g.current_step_id != "customize":
+                g.skip()
+            return g
+
+        # 2. Choosing talkback on step 6 adds a talkback follow-up example to the farewell.
+        g_tb = _guide_at_customize()
+        res_tb = g_tb.feed_turn(ow.normalize_entry({
+            "heard": "enable talkback",
+            "via": "key",
+            "did": [{"route": "talkback", "args": {"state": "on"}}],
+        }))
+        self.assertTrue(res_tb["finished"])
+        fw_tb = g_tb.farewell_text(completed=True)
+        self.assertTrue(fw_tb.startswith("You're all set!"))
+        self.assertIn("talkback", fw_tb.lower())
+        self.assertIn("And in Tokyo?", fw_tb)
+        self.assertIn("Right Alt", fw_tb)
+
+        # 3. Choosing wake word on step 6 adds a hands-free wake-word example to the farewell.
+        g_wk = _guide_at_customize()
+        res_wk = g_wk.feed_turn(ow.normalize_entry({
+            "heard": "turn on the wake word",
+            "via": "key",
+            "did": [{"route": "wake_word", "args": {"state": "on"}}],
+        }))
+        self.assertTrue(res_wk["finished"])
+        fw_wk = g_wk.farewell_text(completed=True)
+        self.assertTrue(fw_wk.startswith("You're all set!"))
+        self.assertIn("Fogg, what time is it?", fw_wk)
+        self.assertIn("Right Alt", fw_wk)
+
+        # 4. Turning both on in one turn explains both in the farewell.
+        g_both = _guide_at_customize()
+        res_both = g_both.feed_turn(ow.normalize_entry({
+            "heard": "enable talkback and turn on the wake word",
+            "via": "key",
+            "did": [
+                {"route": "talkback", "args": {"state": "on"}},
+                {"route": "wake_word", "args": {"state": "on"}},
+            ],
+        }))
+        self.assertTrue(res_both["finished"])
+        fw_both = g_both.farewell_text(completed=True)
+        self.assertIn("Fogg, what time is it?", fw_both)
+        self.assertIn("And in Tokyo?", fw_both)
+
+        # 5. Disabling or skipping keeps the plain farewell.
+        g_off = _guide_at_customize()
+        g_off.feed_turn(ow.normalize_entry({
+            "heard": "disable talkback",
+            "via": "key",
+            "did": [{"route": "talkback", "args": {"state": "off"}}],
+        }))
+        self.assertEqual(
+            g_off.farewell_text(completed=True),
+            "You're all set! Hold Right Alt to talk, Left Alt to dictate, or click the Fogg icon in your bar anytime.",
+        )
 
     def test_voice_pause_route_and_voice_first_onboarding(self):
         import tomllib
@@ -15735,6 +15845,168 @@ class TestAnswerReplyWindow(unittest.TestCase):
         with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
             inst = fh.read()
         self.assertIn('/fogg/voice"', inst)
+
+    def test_init_live_updates_kokoro_terminal_row(self):
+        import io
+        from ui import onboarding as ui_onb
+
+        cfg = {"voice": {"url": "http://127.0.0.1:8177/stream", "speaker": "af_bella"}}
+
+        # 1. `_format_voice_init_row` stays within terminal width across narrow & wide columns.
+        row_wide = fogg._format_voice_init_row(
+            cfg,
+            {"active": True, "percent": 38, "stage": "torch", "label": "Installing PyTorch (CUDA)…"},
+            color=False, max_cols=110,
+        )
+        self.assertIn("38%", row_wide)
+        self.assertIn("Installing PyTorch", row_wide)
+        self.assertLess(fogg._visible_term_len(row_wide), 110)
+
+        row_narrow = fogg._format_voice_init_row(
+            cfg,
+            {"active": True, "percent": 42, "stage": "torch", "label": "Installing PyTorch (CUDA)…"},
+            color=False, max_cols=68,
+        )
+        self.assertIn("42%", row_narrow)
+        self.assertLess(fogg._visible_term_len(row_narrow), 68)
+
+        row_ready = fogg._format_voice_init_row(
+            cfg,
+            {"active": False, "percent": 100, "stage": "ready"},
+            health={"ready": True, "speaker": "af_bella"},
+            color=False, max_cols=80,
+        )
+        self.assertIn("✓", row_ready)
+        self.assertIn("ready", row_ready)
+
+        row_err = fogg._format_voice_init_row(
+            cfg,
+            {"active": False, "percent": 0, "stage": "error", "error": "network timeout"},
+            color=False, max_cols=80,
+        )
+        self.assertIn("!", row_err)
+        self.assertIn("failed (network timeout)", row_err)
+
+        # 2. `_watch_voice_install_row` moves cursor up over wrapped lines, updates live, then flips to ready.
+        after = [
+            "",
+            "  Controls",
+            "  " + "x" * 95,  # wraps to 2 rows in an 80-col terminal
+            "",
+        ]
+        # rows_up = 1 (voice row) + 1 + 1 + 2 + 1 = 6
+        ticks = iter([
+            {"active": True, "percent": 12, "stage": "torch", "label": "Installing PyTorch (CUDA)…"},
+            {"active": True, "percent": 64, "stage": "kokoro", "label": "Installing Kokoro-82M TTS…"},
+            {"active": False, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready"},
+        ])
+        buf = io.StringIO()
+        rc = fogg._watch_voice_install_row(
+            cfg,
+            after,
+            color=False,
+            stream=buf,
+            poll_s=0.0,
+            read_progress_fn=lambda: next(ticks),
+            health_fn=lambda _c: {"ready": True, "speaker": "af_bella"},
+            term_size_fn=lambda: os.terminal_size((80, 24)),
+            sleep_fn=lambda _s: None,
+        )
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("\x1b[6A\r\x1b[2K", out)
+        self.assertIn("12%", out)
+        self.assertIn("64%", out)
+        self.assertIn("ready · ", out)
+        self.assertTrue(out.endswith("\x1b[6B\r\x1b[2K"))
+
+        # 3. Tiny terminal (voice row scrolled off top) updates inline without cursor-up corruption.
+        ticks_tiny = iter([
+            {"active": True, "percent": 50, "stage": "kokoro", "label": "Installing Kokoro…"},
+            {"active": False, "percent": 100, "stage": "ready"},
+        ])
+        buf_tiny = io.StringIO()
+        rc_tiny = fogg._watch_voice_install_row(
+            cfg,
+            after,
+            color=False,
+            stream=buf_tiny,
+            poll_s=0.0,
+            read_progress_fn=lambda: next(ticks_tiny),
+            health_fn=lambda _c: {"ready": True, "speaker": "af_bella"},
+            term_size_fn=lambda: os.terminal_size((80, 5)),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(rc_tiny, 0)
+        self.assertNotIn("\x1b[6A", buf_tiny.getvalue())
+        self.assertIn("50%", buf_tiny.getvalue())
+        self.assertIn("ready · ", buf_tiny.getvalue())
+
+        # 4. Ctrl+C exits cleanly with 130 and clears temporary hint without killing background install.
+        buf_int = io.StringIO()
+        def _raise_kb(_s):
+            raise KeyboardInterrupt
+        rc_int = fogg._watch_voice_install_row(
+            cfg,
+            ["", "  Controls", ""],
+            color=False,
+            stream=buf_int,
+            poll_s=0.0,
+            read_progress_fn=lambda: {"active": True, "percent": 20, "stage": "torch"},
+            term_size_fn=lambda: os.terminal_size((80, 24)),
+            sleep_fn=_raise_kb,
+        )
+        self.assertEqual(rc_int, 130)
+        self.assertTrue(buf_int.getvalue().endswith("\r\x1b[2K"))
+
+        # 5. `cmd_init` invokes `_watch_voice_install_row` on a TTY, and skips it for non-TTY output_fn.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            st_dir = os.path.join(tmpdir, "state-live-init")
+            run_dir = os.path.join(tmpdir, "run-live-init")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            base_cfg = {
+                "model": {"provider": "claude"},
+                "subtitles": {"enabled": True, "model": "auto", "gpu": False},
+                "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+            }
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "RUN", run_dir), \
+                 mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+                 mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+                 mock.patch.object(fogg, "user_config_path", return_value=os.path.join(tmpdir, "config.toml")), \
+                 mock.patch.object(fogg, "load_config", return_value=base_cfg), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+                 mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+                 mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+                 mock.patch.object(fogg, "voice_health", return_value=None), \
+                 mock.patch.object(fogg, "is_voice_installing", return_value=True), \
+                 mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": True, "percent": 15, "stage": "torch"}), \
+                 mock.patch.object(fogg, "_notify_desktop", return_value=True), \
+                 mock.patch.object(fogg, "_can_live_update_tty", return_value=True), \
+                 mock.patch.object(fogg, "_watch_voice_install_row", return_value=0) as m_watch:
+                rc_tty = fogg.cmd_init(base_cfg, ["--no-tutorial"], input_fn=lambda _p: "n", output_fn=lambda _s: None)
+            self.assertEqual(rc_tty, 0)
+            m_watch.assert_called_once()
+            watched_lines = m_watch.call_args[0][1]
+            self.assertTrue(any("Controls" in ln for ln in watched_lines))
+
+            # 6. `start_background_voice_install` seeds pid=0 (not caller PID) under systemd-run so
+            #    a live watcher in the caller process can never self-deadlock on its own PID.
+            run_seed = os.path.join(tmpdir, "run-seed")
+            os.makedirs(run_seed)
+            with mock.patch.object(fogg, "RUN", run_seed), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "IS_DEV_SANDBOX", False), \
+                 mock.patch.object(fogg, "is_voice_installing", return_value=False), \
+                 mock.patch("shutil.which", return_value="/usr/bin/systemd-run"), \
+                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
+                ok = fogg.start_background_voice_install()
+            self.assertTrue(ok)
+            seeded = fogg._read_json(os.path.join(run_seed, "voice_install_progress.json"), default={})
+            self.assertEqual(seeded.get("pid"), 0)
+            self.assertTrue(seeded.get("active"))
 
 
 if __name__ == "__main__":
