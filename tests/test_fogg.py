@@ -10847,7 +10847,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(talk_msgs, [], sent_msgs)
         after = [m for m in sent_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "voice_tune"]
         self.assertTrue(after, sent_msgs)
-        self.assertIn("Let's set me up", after[0]["text"])
+        self.assertIn("Hold Right Alt and say", after[0]["text"])
         self.assertNotIn("My local voice is ready!", after[0]["text"])
         self.assertNotIn("soundcheck", after[0]["tour"])
         both_lit = next(m for m in sent_msgs
@@ -10957,7 +10957,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             if st.id == "voice_tune":
                 self.assertEqual(
                     ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True).current_prompt(),
-                    'Hi, I\'m Fogg. Let\'s set me up - hold Right Alt and say "speak slower", "longer pauses", or "sounds good" to continue. You can also ask "What\'s on the screen" and anything else you think of.',
+                    'Hi, I\'m Fogg. Hold Right Alt and say "speak slower", "longer pauses", or "sounds good" to continue. You can also ask "What\'s on the screen" and anything else you think of.',
                 )
             if st.id == "mute":
                 self.assertTrue(st.prompt.startswith("You got it!"), st.prompt)
@@ -10975,8 +10975,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
                 g.skip()
             return g
 
-        # 2. Choosing talkback on step 5 adds a talkback follow-up example to the farewell
-        #    and clarifies that clicking the bar icon opens settings.
+        # 2. Choosing talkback on step 4 uses the concise farewell reminder.
         g_tb = _guide_at_customize()
         res_tb = g_tb.feed_turn(ow.normalize_entry({
             "heard": "enable talkback",
@@ -10984,14 +10983,12 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             "did": [{"route": "talkback", "args": {"state": "on"}}],
         }))
         self.assertTrue(res_tb["finished"])
-        fw_tb = g_tb.farewell_text(completed=True)
-        self.assertTrue(fw_tb.startswith("You're all set!"))
-        self.assertIn("talkback", fw_tb.lower())
-        self.assertIn("And in Tokyo?", fw_tb)
-        self.assertIn("Right Alt", fw_tb)
-        self.assertIn("click the Fogg icon in your bar for settings.", fw_tb)
+        self.assertEqual(
+            g_tb.farewell_text(completed=True),
+            "You're all set! Remember - hold Right Alt to talk, Left Alt to dictate, and click the Fogg icon for settings.",
+        )
 
-        # 3. Choosing wake word on step 5 still adds a hands-free wake-word example if user asks for it.
+        # 3. Choosing wake word on step 4 still adds a hands-free wake-word example if user asks for it.
         g_wk = _guide_at_customize()
         res_wk = g_wk.feed_turn(ow.normalize_entry({
             "heard": "turn on the wake word",
@@ -11003,7 +11000,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertTrue(fw_wk.startswith("You're all set!"))
         self.assertIn("Fogg, what time is it?", fw_wk)
         self.assertIn("Right Alt", fw_wk)
-        self.assertIn("click the Fogg icon in your bar for settings.", fw_wk)
+        self.assertIn("click the Fogg icon for settings.", fw_wk)
 
         # 4. Turning both on in one turn explains both in the farewell.
         g_both = _guide_at_customize()
@@ -11019,9 +11016,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         fw_both = g_both.farewell_text(completed=True)
         self.assertIn("Fogg, what time is it?", fw_both)
         self.assertIn("And in Tokyo?", fw_both)
-        self.assertIn("click the Fogg icon in your bar for settings.", fw_both)
+        self.assertIn("click the Fogg icon for settings.", fw_both)
 
-        # 5. Disabling or skipping keeps the plain farewell with explicit settings wording.
+        # 5. Disabling or skipping keeps the same concise farewell reminder.
         g_off = _guide_at_customize()
         g_off.feed_turn(ow.normalize_entry({
             "heard": "disable talkback",
@@ -11030,8 +11027,57 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         }))
         self.assertEqual(
             g_off.farewell_text(completed=True),
-            "You're all set! Hold Right Alt to talk, Left Alt to dictate, or click the Fogg icon in your bar for settings.",
+            "You're all set! Remember - hold Right Alt to talk, Left Alt to dictate, and click the Fogg icon for settings.",
         )
+
+        # 6. Spoken farewell acts like a usual Fogg message: VoiceStream uses end_hold_ms=1500
+        #    and does not send a second long-held overlay("done") once speech succeeds.
+        from ui import orb_tour as ui_tour
+        vs_calls = []
+        ov_calls = []
+
+        class _FakeVS:
+            def __init__(self, cfg, **kw):
+                vs_calls.append(kw)
+                self.err = kw.get("extra_overlay", {}).get("_test_err")
+            def push(self, *_a):
+                pass
+            def finish(self, *_a):
+                pass
+            def wait(self):
+                return {"spoken": True}
+            def abort(self):
+                pass
+
+        spk = ui_tour._OrbSpeaker(fogg)
+        with mock.patch.object(ui_tour, "_is_fogg_busy", return_value=False), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=True), \
+             mock.patch.object(fogg, "VoiceStream", _FakeVS), \
+             mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: ov_calls.append((st, kw)) or True):
+            self.assertTrue(spk.show_or_speak(
+                {},
+                "You're all set!",
+                header="",
+                tour_meta={"active": False},
+                progress={"visible": False},
+                speak=True,
+                hold_ms=9000,
+                final_done=True,
+            ))
+            spk._thread.join(timeout=2.0)
+        self.assertEqual(len(vs_calls), 1)
+        self.assertEqual(vs_calls[0]["end_hold_ms"], 1500)
+        self.assertEqual(ov_calls, [])
+
+        # 7. Clicking the orb bead opens Fogg settings.
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            ov_qml = fh.read()
+        self.assertIn("function openSettings()", ov_qml)
+        self.assertIn('Quickshell.execDetached([bin, "settings"])', ov_qml)
+        self.assertIn("id: orbSettingsHit", ov_qml)
+        self.assertIn("shape: RegionShape.Ellipse", ov_qml)
+        self.assertIn("root.openSettings()", ov_qml)
 
     def test_voice_pause_route_and_voice_first_onboarding(self):
         import tomllib

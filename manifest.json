@@ -6,7 +6,7 @@
   "author": "Eastern Vikings",
   "license": "MIT",
   "homepage": "https://github.com/easternvikings/fogg",
-  "description": "Voice layer for Omarchy and Hyprland with a reactive Quickshell spark overlay, live captions, local STT/TTS, wake word, and desktop controls.",
+  "description": "Voice layer for Omarchy and Hyprland with a reactive Quickshell overlay, live captions, local STT/TTS, wake word, and desktop controls.",
   "kinds": [
     "service",
     "bar-widget"

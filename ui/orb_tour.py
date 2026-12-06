@@ -376,7 +376,7 @@ class _OrbSpeaker:
                     hold_audio=False,
                     kind="tour",
                     extra_overlay=extra,
-                    end_hold_ms=hold_ms,
+                    end_hold_ms=1500 if final_done else hold_ms,
                 )
                 with self._lock:
                     self._stream = vs
@@ -392,7 +392,7 @@ class _OrbSpeaker:
                 facts = vs.wait()
                 if facts.get("barged_in") or self._cancel.is_set():
                     return
-                if final_done and not _is_fogg_busy(self.fogg):
+                if final_done and facts.get("voice_error") and not _is_fogg_busy(self.fogg):
                     self.fogg.overlay(
                         "done",
                         text=text,
@@ -684,7 +684,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             pass
         if announce and not _is_fogg_busy(fogg):
             farewell = guide.farewell_text(completed=completed)
-            hold = max(2400, fogg.reading_ms(cfg, farewell))
+            hold = fogg.reading_ms(cfg, farewell)
             speaker.show_or_speak(
                 cfg,
                 farewell,

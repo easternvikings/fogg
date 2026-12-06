@@ -368,6 +368,11 @@ Item {
             Quickshell.execDetached([bin, "bug", "open"]);
     }
 
+    function openSettings() {
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "settings"]);
+    }
+
     function applyProgress(p) {
         if (!p || p === false || p.visible === false || p.done === true
                 || (typeof p.value === "number" && isFinite(p.value) && p.value >= 1)) {
@@ -876,7 +881,7 @@ Item {
 
         readonly property real textWidth: 620
         readonly property real orbCenterY: height - root.bottomGap - root.orbSize * 0.5
-        readonly property bool holdingOpen: bubble.holdOpen
+        readonly property bool holdingOpen: bubble.holdOpen || orbSettingsHit.hovered
 
         onHoldingOpenChanged: {
             if (!holdingOpen) {
@@ -919,9 +924,13 @@ Item {
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "fogg"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        // Only the transcription/command bubble accepts pointer input; the orb stays click-through.
+        // The transcription/command bubble and the orb bead accept pointer input; the outer glow stays click-through.
         mask: Region {
             item: bubble.interactive ? bubble : null
+            Region {
+                item: orbSettingsHit.interactive ? orbSettingsHit : null
+                shape: RegionShape.Ellipse
+            }
         }
 
         FrameAnimation {
@@ -1157,6 +1166,37 @@ Item {
             }
 
             fragmentShader: Qt.resolvedUrl("spark.frag.qsb")
+        }
+
+        // Circular click target over the orb bead to open Fogg settings.
+        Item {
+            id: orbSettingsHit
+
+            readonly property bool interactive: root.phase !== "idle" && win.visible
+            readonly property bool hovered: orbSettingsMouse.containsMouse
+
+            width: root.orbSize
+            height: root.orbSize
+            x: (parent.width - width) / 2
+            y: parent.height - root.bottomGap - root.orbSize
+            visible: interactive
+            z: 5
+
+            MouseArea {
+                id: orbSettingsMouse
+
+                anchors.fill: parent
+                enabled: orbSettingsHit.interactive
+                hoverEnabled: true
+                acceptedButtons: Qt.LeftButton
+                cursorShape: Qt.PointingHandCursor
+                onClicked: function(mouse) {
+                    const dx = mouse.x - width * 0.5;
+                    const dy = mouse.y - height * 0.5;
+                    if (dx * dx + dy * dy <= (width * 0.5) * (width * 0.5))
+                        root.openSettings();
+                }
+            }
         }
 
         // Passive icon-only muted indicator beneath the orb whenever Fogg's spoken voice is muted.

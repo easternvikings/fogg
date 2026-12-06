@@ -1,7 +1,5 @@
 # Fogg
 
-*by Eastern Vikings*
-
 A voice layer plugin for Omarchy / Hyprland (`easternvikings.fogg`). Press your talk key or say **Fogg**, speak, and it responds with a spoken answer, launches apps, controls windows/hardware, inspects your screen or clipboard, looks up live web/weather info, runs background watchers or timers, inspects logs, or delegates multi-step tasks to a voice agent. While listening and speaking, a reactive Quickshell spark glows at the bottom of the screen with live subtitles and word-by-word captions, paired with a native Omarchy bar widget for live status and quick toggles.
 
 Fogg is its own voice layer: what you say is never typed into the focused window unless you ask it to type or draft text.

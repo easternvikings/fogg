@@ -992,7 +992,7 @@ ORB_TOUR_STEP_SOUNDCHECK = OrbTourStep(
 ORB_TOUR_STEP_VOICE_TUNE = OrbTourStep(
     id="voice_tune",
     title="Tune Fogg's voice",
-    prompt='Hi, I\'m Fogg. Let\'s set me up - hold {talk} and say "speak slower", "longer pauses", or "sounds good" to continue. You can also ask "What\'s on the screen" and anything else you think of.',
+    prompt='Hi, I\'m Fogg. Hold {talk} and say "speak slower", "longer pauses", or "sounds good" to continue. You can also ask "What\'s on the screen" and anything else you think of.',
     tuned_prompt='How does this pace and pause feel? Hold {talk} to tweak again, or say "sounds good" to continue.',
     muted_prompt='Hi, I\'m Fogg! My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
 )
@@ -1280,22 +1280,16 @@ class OrbTourGuide:
                 tpl = (
                     'You\'re all set! Say "Fogg, what time is it?" to activate by voice, '
                     'then reply "And in Tokyo?" while talkback listens — no key needed. '
-                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
-                )
-            elif has_tb:
-                tpl = (
-                    'You\'re all set! With talkback on, just speak a follow-up right after I reply — '
-                    'try asking "What time is it?", then say "And in Tokyo?" with no key. '
-                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
+                    "Remember - hold {talk} to talk, {dictate} to dictate, and click the Fogg icon for settings."
                 )
             elif has_wake:
                 tpl = (
                     'You\'re all set! With the wake word on, just say "Fogg, what time is it?" anytime — no key needed. '
-                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
+                    "Remember - hold {talk} to talk, {dictate} to dictate, and click the Fogg icon for settings."
                 )
             else:
                 tpl = (
-                    "You're all set! Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
+                    "You're all set! Remember - hold {talk} to talk, {dictate} to dictate, and click the Fogg icon for settings."
                 )
             return self.tracker.format_text(tpl)
         return self.tracker.format_text(
