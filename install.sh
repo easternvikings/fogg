@@ -1,7 +1,5 @@
 #!/bin/bash
-# Install Fogg for Omarchy / Hyprland — works both as a one-command remote installer:
-#   curl -fsSL https://raw.githubusercontent.com/easternvikings/fogg/master/install.sh | bash
-# and from a local checkout:
+# Install Fogg for Omarchy / Hyprland from a local checkout or installed plugin directory:
 #   ./install.sh [--standalone] [--no-init] [--yes]
 #
 # Safe to run again; never overwrites your existing ~/.config/fogg/config.toml
@@ -13,6 +11,7 @@
 #   --yes, -y               accept default-Yes prompts automatically
 #   --no-tutorial           do not open the interactive Tutorial at the end
 #   --no-voice              skip background Kokoro local voice install
+#   --no-telemetry          skip anonymous usage stats prompt (keep off)
 #   --skip-keys             skip binding Right Alt / Left Alt in Hyprland
 
 set -euo pipefail
@@ -21,18 +20,16 @@ REPO_URL="${FOGG_REPO_URL:-https://github.com/easternvikings/fogg}"
 STANDALONE=0
 NO_INIT=0
 INIT_ARGS=()
-PASSTHRU_ARGS=()
 
 for arg in "$@"; do
   case "$arg" in
-    --standalone) STANDALONE=1; PASSTHRU_ARGS+=("$arg") ;;
-    --no-init) NO_INIT=1; PASSTHRU_ARGS+=("$arg") ;;
-    --yes|-y|--no-tutorial|--no-voice|--skip-keys)
+    --standalone) STANDALONE=1 ;;
+    --no-init) NO_INIT=1 ;;
+    --yes|-y|--no-tutorial|--no-voice|--no-telemetry|--skip-keys)
       INIT_ARGS+=("$arg")
-      PASSTHRU_ARGS+=("$arg")
       ;;
     -h|--help)
-      sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "Usage: install.sh [--standalone] [--no-init] [--yes] [--no-tutorial] [--no-voice] [--skip-keys]"
+      sed -n '2,15p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "Usage: install.sh [--standalone] [--no-init] [--yes] [--no-tutorial] [--no-voice] [--no-telemetry] [--skip-keys]"
       exit 0
       ;;
     *)
@@ -42,80 +39,16 @@ for arg in "$@"; do
   esac
 done
 
-# Detect whether we are running from a local Fogg checkout or piped via curl | bash.
+# Require running from a local Fogg checkout or Omarchy plugin directory.
 here=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 fi
 
 if [[ -z "$here" || ! -f "$here/fogg" || ! -f "$here/manifest.json" ]]; then
-  echo "==> Installing Fogg from $REPO_URL"
-  if command -v omarchy >/dev/null 2>&1 && (( ! STANDALONE )); then
-    plugin_dir="$HOME/.config/omarchy/plugins/easternvikings.fogg"
-    legacy_dir="$HOME/.config/omarchy/plugins/suns.fogg"
-    if [[ -L "$plugin_dir" && ! -e "$plugin_dir" ]]; then
-      rm -f "$plugin_dir"
-    fi
-    # Migrate legacy suns.fogg plugin directory/symlink if present.
-    if [[ -e "$legacy_dir" || -L "$legacy_dir" ]]; then
-      echo "==> Migrating legacy Omarchy plugin (suns.fogg -> easternvikings.fogg)"
-      if command -v omarchy-shell >/dev/null 2>&1; then
-        omarchy-shell shell setPluginEnabled suns.fogg false >/dev/null 2>&1 || true
-      fi
-      if [[ -L "$legacy_dir" ]]; then
-        rm -f "$legacy_dir"
-      elif [[ -d "$legacy_dir/.git" ]]; then
-        rm -rf "$legacy_dir"
-      else
-        omarchy plugin remove suns.fogg --yes >/dev/null 2>&1 || true
-      fi
-      if command -v omarchy-shell >/dev/null 2>&1; then
-        omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
-      fi
-    fi
-    # Free overlay.sock and drop duplicate tray icon before omarchy-shell loads easternvikings.fogg.
-    systemctl --user disable --now fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
-    if [[ -d "$plugin_dir/.git" ]]; then
-      echo "==> Updating existing Omarchy plugin (easternvikings.fogg)"
-      omarchy plugin update easternvikings.fogg --yes || true
-      omarchy plugin enable easternvikings.fogg >/dev/null 2>&1 || true
-    elif [[ -e "$plugin_dir" ]]; then
-      omarchy plugin enable easternvikings.fogg >/dev/null 2>&1 || true
-    else
-      omarchy plugin add "$REPO_URL" --enable --yes
-    fi
-    target_dir="$plugin_dir"
-  else
-    command -v git >/dev/null 2>&1 || { echo "Missing required command: git" >&2; exit 1; }
-    target_dir="$HOME/.local/share/fogg"
-    if [[ -d "$target_dir/.git" ]]; then
-      git -C "$target_dir" pull --ff-only || true
-    else
-      mkdir -p "$(dirname "$target_dir")"
-      git clone -- "$REPO_URL" "$target_dir"
-    fi
-    STANDALONE=1
-    PASSTHRU_ARGS+=("--standalone")
-  fi
-
-  if [[ -x "$target_dir/install.sh" ]]; then
-    if [[ ! -t 0 && -r /dev/tty ]]; then
-      exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}" </dev/tty
-    else
-      exec "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}"
-    fi
-  elif [[ -f "$target_dir/install.sh" ]]; then
-    if [[ ! -t 0 && -r /dev/tty ]]; then
-      exec bash "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}" </dev/tty
-    else
-      exec bash "$target_dir/install.sh" "${PASSTHRU_ARGS[@]}"
-    fi
-  elif [[ -f "$target_dir/fogg" && -f "$target_dir/manifest.json" ]]; then
-    here="$(readlink -f "$target_dir")"
-  else
-    echo "Install failed: $target_dir does not contain a valid Fogg checkout." >&2
-    exit 1
-  fi
+  echo "Run install.sh from a Fogg checkout, or install the Omarchy plugin first:" >&2
+  echo "  omarchy plugin add $REPO_URL --enable" >&2
+  exit 1
 fi
 
 command -v python3 >/dev/null || { echo "Missing required command: python3" >&2; exit 1; }

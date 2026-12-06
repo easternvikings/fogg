@@ -11902,8 +11902,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         self.assertNotIn("os.replace(tmp, p)", script)
         self.assertNotIn("omarchy.tray", script)
 
-    def test_piped_install_script_handles_packaged_plugin_without_install_sh(self):
-        import socket
+    def test_install_script_requires_local_checkout_and_avoids_remote_git_exec(self):
         import subprocess
         with open(os.path.join(HERE, "pkgbuild", "PKGBUILD"), encoding="utf-8") as fh:
             pb = fh.read()
@@ -11911,70 +11910,26 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
 
         with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
             script = fh.read()
+        self.assertNotIn("git clone", script)
+        self.assertNotIn("git -C", script)
+        self.assertNotIn("curl ", script)
+
         with tempfile.TemporaryDirectory(prefix="fogg-inst-", dir="/tmp") as td:
-            home = os.path.join(td, "home")
-            pkg_dir = os.path.join(td, "pkg-fogg")
-            fake_bin = os.path.join(td, "bin")
-            run_dir = os.path.join(td, "run")
-            plugin_parent = os.path.join(home, ".config", "omarchy", "plugins")
-            os.makedirs(pkg_dir)
-            os.makedirs(fake_bin)
-            os.makedirs(os.path.join(run_dir, "fogg"))
-            os.makedirs(plugin_parent)
-            os.makedirs(os.path.join(home, ".config", "fogg"))
-            # Packaged install without install.sh (like older /usr/lib/fogg symlinked from plugins/easternvikings.fogg)
-            with open(os.path.join(pkg_dir, "fogg"), "w", encoding="utf-8") as fh:
-                fh.write("#!/bin/sh\nexit 0\n")
-            os.chmod(os.path.join(pkg_dir, "fogg"), 0o755)
-            with open(os.path.join(pkg_dir, "manifest.json"), "w", encoding="utf-8") as fh:
-                fh.write('{"id":"easternvikings.fogg"}\n')
-            with open(os.path.join(pkg_dir, "config.toml"), "w", encoding="utf-8") as fh:
-                fh.write('[model]\nprovider = "local"\n')
-            with open(os.path.join(home, ".config", "fogg", "config.toml"), "w", encoding="utf-8") as fh:
-                fh.write('[model]\nprovider = "local"\n')
-            os.symlink(pkg_dir, os.path.join(plugin_parent, "easternvikings.fogg"))
-
-            for name, body in (
-                ("omarchy", "#!/bin/sh\nexit 0\n"),
-                ("omarchy-plugin-list", '#!/bin/sh\necho \'[{"id":"easternvikings.fogg","enabled":true}]\'\n'),
-                ("systemctl", "#!/bin/sh\nexit 1\n"),
-                ("wtype", "#!/bin/sh\nexit 0\n"),
-                ("jq", "#!/bin/sh\nexit 0\n"),
-            ):
-                p = os.path.join(fake_bin, name)
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(body)
-                os.chmod(p, 0o755)
-
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                sock.bind(os.path.join(run_dir, "fogg", "overlay.sock"))
-                env = {
-                    "HOME": home,
-                    "XDG_CONFIG_HOME": os.path.join(home, ".config"),
-                    "XDG_RUNTIME_DIR": run_dir,
-                    "PATH": f"{fake_bin}:/usr/bin:/bin",
-                }
-                r = subprocess.run(
-                    ["bash", "-s", "--", "--no-init"],
-                    input=script,
-                    text=True,
-                    capture_output=True,
-                    env=env,
-                    timeout=15,
-                )
-            finally:
-                sock.close()
-
-            self.assertEqual(r.returncode, 0, f"stderr:\n{r.stderr}\nstdout:\n{r.stdout}")
-            self.assertNotIn("No such file or directory", r.stderr)
-            self.assertIn("Omarchy plugin easternvikings.fogg is active", r.stdout)
+            r = subprocess.run(
+                ["bash", "-s", "--", "--no-init"],
+                input=script,
+                text=True,
+                capture_output=True,
+                env={"HOME": td, "PATH": "/usr/bin:/bin"},
+                timeout=15,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("omarchy plugin add https://github.com/easternvikings/fogg --enable", r.stderr)
 
     def test_install_sh_migrates_legacy_suns_fogg_to_easternvikings_fogg(self):
+        import shutil
         import socket
         import subprocess
-        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
-            script = fh.read()
         with tempfile.TemporaryDirectory(prefix="fogg-migrate-") as td:
             home = os.path.join(td, "home")
             pkg_dir = os.path.join(td, "pkg-fogg")
@@ -11988,6 +11943,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             os.makedirs(plugin_parent)
             os.makedirs(os.path.join(home, ".config", "fogg"))
 
+            shutil.copy2(os.path.join(HERE, "install.sh"), os.path.join(pkg_dir, "install.sh"))
             with open(os.path.join(pkg_dir, "fogg"), "w", encoding="utf-8") as fh:
                 fh.write("#!/bin/sh\nexit 0\n")
             os.chmod(os.path.join(pkg_dir, "fogg"), 0o755)
@@ -12003,9 +11959,6 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             omarchy_stub = (
                 "#!/bin/sh\n"
                 f'echo "omarchy $*" >> "{log_file}"\n'
-                'if [ "$1" = "plugin" ] && [ "$2" = "add" ]; then\n'
-                f'  ln -sfn "{pkg_dir}" "{os.path.join(plugin_parent, "easternvikings.fogg")}"\n'
-                "fi\n"
                 "exit 0\n"
             )
             shell_stub = f'#!/bin/sh\necho "omarchy-shell $*" >> "{log_file}"\nexit 0\n'
@@ -12032,8 +11985,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
                     "PATH": f"{fake_bin}:/usr/bin:/bin",
                 }
                 r = subprocess.run(
-                    ["bash", "-s", "--", "--no-init"],
-                    input=script,
+                    [os.path.join(pkg_dir, "install.sh"), "--no-init"],
                     text=True,
                     capture_output=True,
                     env=env,
@@ -12048,7 +12000,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             with open(log_file, encoding="utf-8") as fh:
                 calls = fh.read()
             self.assertIn("omarchy-shell shell setPluginEnabled suns.fogg false", calls)
-            self.assertIn("omarchy plugin add https://github.com/easternvikings/fogg --enable --yes", calls)
+            self.assertIn("omarchy plugin enable easternvikings.fogg", calls)
             self.assertIn("Omarchy plugin easternvikings.fogg is active", r.stdout)
 
     def test_dev_auto_sandbox_and_prod_package_isolation(self):
