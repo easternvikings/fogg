@@ -10566,6 +10566,46 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertFalse(g_late.enable_voice_tuning())
         self.assertEqual(g_late.current_step_id, "control")
 
+        # Holding on a completed soundcheck while Kokoro finishes avoids flashing silent `talk`.
+        g_hold = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_hold.set_gear("mic", "ok", wait_for_voice=True)
+        r_wait = g_hold.set_gear("speaker", "ok", wait_for_voice=True)
+        self.assertFalse(r_wait["advanced"])
+        self.assertTrue(r_wait["waiting_for_voice"])
+        self.assertTrue(g_hold.soundcheck_waiting)
+        self.assertEqual(g_hold.current_step_id, "soundcheck")
+        self.assertEqual(g_hold.current_prompt(), ow.SOUNDCHECK_SPEAKER_PROMPT)
+        self.assertIn("soundcheck", g_hold.tracker.done)
+        self.assertTrue(g_hold.enable_voice_tuning())
+        r_rel = g_hold.release_soundcheck()
+        self.assertTrue(r_rel["advanced"])
+        self.assertFalse(g_hold.soundcheck_waiting)
+        self.assertEqual(g_hold.current_step_id, "voice_tune")
+
+        # If Kokoro fails/stops while holding, release falls back cleanly to `talk`.
+        g_fb = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_fb.set_gear("mic", "ok", wait_for_voice=True)
+        g_fb.set_gear("speaker", "ok", wait_for_voice=True)
+        self.assertTrue(g_fb.release_soundcheck()["advanced"])
+        self.assertEqual(g_fb.current_step_id, "talk")
+
+        # Skipping out of a waiting soundcheck keeps soundcheck in `done` (not `skipped`).
+        g_hold_skip = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_hold_skip.set_gear("mic", "ok", wait_for_voice=True)
+        g_hold_skip.set_gear("speaker", "ok", wait_for_voice=True)
+        self.assertTrue(g_hold_skip.skip())
+        self.assertEqual(g_hold_skip.current_step_id, "talk")
+        self.assertIn("soundcheck", g_hold_skip.tracker.done)
+        self.assertNotIn("soundcheck", g_hold_skip.skipped)
+
+        # Pressing the talk key while holding releases soundcheck and handles the turn.
+        g_hold_turn = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_hold_turn.set_gear("mic", "ok", wait_for_voice=True)
+        g_hold_turn.set_gear("speaker", "ok", wait_for_voice=True)
+        r_ht = g_hold_turn.feed_turn(turn)
+        self.assertTrue(r_ht["advanced"])
+        self.assertEqual(g_hold_turn.current_step_id, "control")
+
         # 2. The soundcheck opens the tour only while the local voice is still on its way.
         installing = {"active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": ""}
         ready = {"active": False, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready"}
@@ -10682,7 +10722,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             self.assertEqual(fogg.speak_wav({}, wav, text="Prep", dry=True, stop=lambda: True), 2)
 
         # 6. End to end: the recorded line opens the tour, each click tests its gear, the arrow moves
-        #    from the microphone to the speaker, and with both confirmed the tour goes on to `talk`.
+        #    from the microphone to the speaker, and with both confirmed while Kokoro is still
+        #    installing the tour holds cleanly on "You are good." until Kokoro finishes — then goes
+        #    straight into `voice_tune` without ever flashing silent `talk`.
         tour_run = os.path.join(self.tmp.name, "run-soundcheck")
         tour_state = os.path.join(self.tmp.name, "state-soundcheck")
         os.makedirs(tour_run)
@@ -10690,6 +10732,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         sent_msgs = []
         clip_calls = []
         sink = {"muted": True}
+        voice_state = {"installing": True, "ready": False}
         ipc_ctl = ow.WizardIPC(tour_run)
 
         def fake_overlay(state, **fields):
@@ -10736,9 +10779,12 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             time.sleep(0.35)
             sink["muted"] = False
             ipc_ctl.append_command("test_mic", "", source="cli")
-            time.sleep(0.60)
+            time.sleep(0.55)
             ipc_ctl.append_command("test_speaker", "", source="cli")
-            time.sleep(0.90)
+            time.sleep(0.45)  # still holding on completed soundcheck while Kokoro finishes
+            voice_state["installing"] = False
+            voice_state["ready"] = True
+            time.sleep(0.95)
             ipc_ctl.append_command("close", "", source="cancel")
 
         drv = threading.Thread(target=driver, daemon=True)
@@ -10753,13 +10799,13 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
              mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
-             mock.patch.object(fogg, "read_voice_install_progress", return_value=dict(installing)), \
+             mock.patch.object(fogg, "read_voice_install_progress", side_effect=lambda: dict(installing if voice_state["installing"] else ready)), \
              mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(fogg, "speak_wav", side_effect=fake_speak_wav), \
              mock.patch.object(fogg, "_default_sink_state", side_effect=lambda: (0.6, sink["muted"], "wpctl")), \
              mock.patch.object(ui_tour, "_MicCheck", FakeMicCheck), \
-             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=False), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", side_effect=lambda *_a, **_kw: voice_state["ready"]), \
              mock.patch.object(ui_tour, "GEAR_SETTLE_S", 0.15), \
              mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
             rc = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
@@ -10801,10 +10847,13 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         i_both = order.index({"mic": "ok", "speaker": "ok", "target": ""})
         self.assertLess(i_fail, i_mic)
         self.assertLess(i_mic, i_both)
-        # Then on with the tour: `talk`, with no gear, and the soundcheck recorded as done.
-        after = [m for m in sent_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "talk"]
+        # Never flashes the silent `talk` prompt while waiting for Kokoro — goes straight into `voice_tune`.
+        talk_msgs = [m for m in sent_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "talk"]
+        self.assertEqual(talk_msgs, [], sent_msgs)
+        after = [m for m in sent_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "voice_tune"]
         self.assertTrue(after, sent_msgs)
-        self.assertIn("Right Alt", after[0]["text"])
+        self.assertIn("dial in my voice", after[0]["text"])
+        self.assertNotIn("My local voice is ready!", after[0]["text"])
         self.assertNotIn("soundcheck", after[0]["tour"])
         both_lit = next(m for m in sent_msgs
                         if (m.get("tour") or {}).get("soundcheck") == {"mic": "ok", "speaker": "ok", "target": ""})
@@ -10812,6 +10861,57 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertLess(sent_msgs.index(both_lit), sent_msgs.index(after[0]))
         with open(os.path.join(tour_state, "onboarding.json"), encoding="utf-8") as fh:
             self.assertIn("soundcheck", json.load(fh)["tutorial"]["done"])
+
+        # 6b. If Kokoro install fails while holding on completed soundcheck, fall back cleanly to `talk`.
+        err_run = os.path.join(self.tmp.name, "run-soundcheck-err")
+        err_state = os.path.join(self.tmp.name, "state-soundcheck-err")
+        os.makedirs(err_run)
+        os.makedirs(err_state)
+        err_msgs = []
+        err_voice = {"installing": True}
+        ipc_err = ow.WizardIPC(err_run)
+        err_prog = {"active": False, "percent": 0, "stage": "error", "label": "Kokoro install failed"}
+
+        def err_driver():
+            for _ in range(40):
+                if ipc_err.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.25)
+            ipc_err.append_command("test_mic", "", source="cli")
+            time.sleep(0.45)
+            ipc_err.append_command("test_speaker", "", source="cli")
+            time.sleep(0.35)
+            err_voice["installing"] = False
+            time.sleep(0.95)
+            ipc_err.append_command("close", "", source="cancel")
+
+        drv_err = threading.Thread(target=err_driver, daemon=True)
+        drv_err.start()
+        with mock.patch.object(fogg, "RUN", err_run), \
+             mock.patch.object(fogg, "STATE_DIR", err_state), \
+             mock.patch.object(fogg, "LOG", os.path.join(err_state, "log.jsonl")), \
+             mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: err_msgs.append({"state": st, **kw}) or True), \
+             mock.patch.object(fogg, "overlay_send", side_effect=lambda m: err_msgs.append(dict(m)) or True), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", side_effect=lambda: dict(installing if err_voice["installing"] else err_prog)), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(fogg, "speak_wav", side_effect=fake_speak_wav), \
+             mock.patch.object(fogg, "_default_sink_state", return_value=(0.6, False, "wpctl")), \
+             mock.patch.object(ui_tour, "_MicCheck", FakeMicCheck), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=False), \
+             mock.patch.object(ui_tour, "GEAR_SETTLE_S", 0.15), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
+            rc_err = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
+        drv_err.join(timeout=3.0)
+        self.assertEqual(rc_err, 0)
+        fb_talk = [m for m in err_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "talk"]
+        self.assertTrue(fb_talk, err_msgs)
 
         # 7. The recordings ship with Fogg: short 16-bit mono WAVs that speak_wav can play.
         for clip_path, min_s, max_s in (

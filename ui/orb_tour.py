@@ -594,36 +594,49 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         return shown
 
     def _end_gear_test(which: str, outcome: str) -> None:
-        """Light the gear that passed, or say what to check; with both lit the tour moves on."""
-        nonlocal gear_test
+        """Light the gear that passed, or say what to check; with both lit the tour moves on
+        (or holds calmly on the completed soundcheck until a background Kokoro install finishes)."""
+        nonlocal gear_test, last_shown_at, was_voice_installing
         gear_test = ""
         meta = guide.current_tour_meta()
+        prog = _current_progress()
+        voice_now_ready = _voice_ready_fast(fogg, cfg) if outcome == "ok" else False
+        if voice_now_ready:
+            was_voice_installing = False
+            guide.enable_voice_tuning()
+        wait_for_voice = bool(
+            outcome == "ok"
+            and not voice_now_ready
+            and (was_voice_installing or prog.get("visible"))
+        )
         if outcome in ("ok", "fail"):
-            res = guide.set_gear(which, outcome)
+            res = guide.set_gear(which, outcome, wait_for_voice=wait_for_voice)
         else:
             # Cut short (the talk key, a skip): as it was, unless a real turn has lit it since.
             res = guide.set_gear(which, "idle" if guide.gear.get(which) == "testing" else guide.gear[which])
         _write_state()
         if res.get("finished"):
             _schedule_finish(completed=True, delay=GEAR_SETTLE_S, busy_pad=0.4)
-        elif res.get("advanced"):
+        elif res.get("advanced") or res.get("waiting_for_voice"):
             fogg.overlay(
                 "speaking",
-                text=SOUNDCHECK_SPEAKER_PROMPT if which == "speaker" else SOUNDCHECK_PROMPT,
+                text=SOUNDCHECK_SPEAKER_PROMPT if (which == "speaker" or res.get("waiting_for_voice")) else SOUNDCHECK_PROMPT,
                 kind="answer",
                 style=fogg.style_of(cfg),
                 hold=STEP_HOLD_MS,
                 tour={**meta, "soundcheck": guide.gear_meta()},
-                progress=_current_progress(),
+                progress=prog,
             )
-            _schedule_present(speak=True, delay=GEAR_SETTLE_S, busy_pad=0.4)
+            last_shown_at = time.monotonic()
+            if res.get("advanced"):
+                _schedule_present(speak=True, delay=GEAR_SETTLE_S, busy_pad=0.4)
         elif not _present_current(speak=False):
             _schedule_present(speak=False, delay=0.12, busy_pad=0.12)
 
     def _start_gear_test(which: str) -> None:
         """A click on the soundcheck's microphone or speaker: test that one."""
         nonlocal gear_test, pending_present, last_shown_at
-        if gear_test or guide.current_step_id != "soundcheck" or _is_fogg_busy(fogg):
+        if gear_test or guide.current_step_id != "soundcheck" or guide.soundcheck_waiting or _is_fogg_busy(fogg):
             return
         speaker.stop()
         pending_present = False
@@ -797,7 +810,14 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 if "setup_wizard" in turn.routes:
                     continue
                 last_activity = now
-                res = guide.feed_turn(turn)
+                sc_wait = False
+                if guide.current_step_id == "soundcheck" and not guide.soundcheck_waiting:
+                    if _voice_ready_fast(fogg, cfg):
+                        was_voice_installing = False
+                        guide.enable_voice_tuning()
+                    else:
+                        sc_wait = bool(was_voice_installing or _current_progress().get("visible"))
+                res = guide.feed_turn(turn, wait_for_voice=sc_wait)
                 _write_state()
                 spoken_turn = bool(raw.get("spoken"))
                 read_delay = 1.4 if spoken_turn else min(4.2, max(1.8, 1.2 + len(turn.answer or "") * 0.035))
@@ -839,21 +859,30 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 if installing_now:
                     was_voice_installing = True
                     last_activity = now
-                elif was_voice_installing:
+                elif was_voice_installing or guide.soundcheck_waiting:
                     was_voice_installing = False
-                    if _voice_ready_fast(fogg, cfg):
+                    voice_now_ready = _voice_ready_fast(fogg, cfg)
+                    if voice_now_ready:
                         if guide.enable_voice_tuning():
                             _write_state()
-                        if (
-                            not pending_present and not pending_finish and not speaker.is_speaking()
-                            and guide.current_step_id != "soundcheck"
-                        ):
-                            _schedule_present(
-                                speak=True,
-                                delay=0.3,
-                                busy_pad=0.3,
-                                prefix="My local voice is ready!",
-                            )
+                    if guide.soundcheck_waiting:
+                        rel = guide.release_soundcheck()
+                        _write_state()
+                        if rel.get("finished"):
+                            _schedule_finish(completed=True, delay=0.3, busy_pad=0.3)
+                        elif rel.get("advanced"):
+                            _schedule_present(speak=True, delay=0.3, busy_pad=0.3)
+                    elif (
+                        voice_now_ready
+                        and not pending_present and not pending_finish and not speaker.is_speaking()
+                        and guide.current_step_id != "soundcheck"
+                    ):
+                        _schedule_present(
+                            speak=True,
+                            delay=0.3,
+                            busy_pad=0.3,
+                            prefix="My local voice is ready!",
+                        )
 
                 if prog_payload != last_prog_payload:
                     last_prog_payload = prog_payload

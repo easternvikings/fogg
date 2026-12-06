@@ -992,9 +992,9 @@ ORB_TOUR_STEP_SOUNDCHECK = OrbTourStep(
 ORB_TOUR_STEP_VOICE_TUNE = OrbTourStep(
     id="voice_tune",
     title="Tune Fogg's voice",
-    prompt='Let\'s dial in my voice — hold {talk} and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+    prompt='Hi, I\'m Fogg! First, let\'s dial in my voice — hold {talk} and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
     tuned_prompt='How does this pace and pause feel? Hold {talk} to tweak again, or say "sounds good" to continue.',
-    muted_prompt='My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
+    muted_prompt='Hi, I\'m Fogg! My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
 )
 
 ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
@@ -1200,19 +1200,44 @@ class OrbTourGuide:
         """The gear the soundcheck points at next: the first not yet confirmed to work."""
         return next((g for g in SOUNDCHECK_GEAR if self.gear[g] != "ok"), "")
 
+    @property
+    def soundcheck_waiting(self) -> bool:
+        """True once mic and speaker both passed while holding on soundcheck for voice install."""
+        return (
+            not self.finished
+            and self.current_step_id == "soundcheck"
+            and not self.soundcheck_target
+            and "soundcheck" in self.tracker.done
+        )
+
     def gear_meta(self) -> dict[str, str]:
         return {**self.gear, "target": self.soundcheck_target}
 
-    def set_gear(self, which: str, status: str) -> dict[str, Any]:
-        """Record how one soundcheck test stands; the step is done once the mic and the speaker both work."""
+    def set_gear(self, which: str, status: str, *, wait_for_voice: bool = False) -> dict[str, Any]:
+        """Record how one soundcheck test stands; the step is done once the mic and the speaker both work.
+
+        When `wait_for_voice` is True (local Kokoro voice is still downloading), hold on the
+        completed soundcheck state until `release_soundcheck()` is called so the tour never
+        flashes a silent `talk` prompt only to replace it moments later with `voice_tune`.
+        """
         if which not in SOUNDCHECK_GEAR or status not in SOUNDCHECK_STATUSES:
-            return {"advanced": False, "finished": self.finished}
+            return {"advanced": False, "finished": self.finished, "waiting_for_voice": False}
         self.gear[which] = status
         if self.finished or self.current_step_id != "soundcheck" or self.soundcheck_target:
-            return {"advanced": False, "finished": self.finished}
+            return {"advanced": False, "finished": self.finished, "waiting_for_voice": False}
         self.tracker.done["soundcheck"] = "Mic & speaker ✓"
+        if wait_for_voice:
+            return {"advanced": False, "finished": self.finished, "waiting_for_voice": True}
         self._advance_past_completed()
-        return {"advanced": True, "finished": self.finished}
+        return {"advanced": True, "finished": self.finished, "waiting_for_voice": False}
+
+    def release_soundcheck(self) -> dict[str, Any]:
+        """Advance past a completed soundcheck once background voice installation finishes or stops."""
+        if not self.soundcheck_waiting:
+            return {"advanced": False, "finished": self.finished}
+        prev_idx = self.index
+        self._advance_past_completed()
+        return {"advanced": (self.index != prev_idx) or self.finished, "finished": self.finished}
 
     @property
     def current_step(self) -> OrbTourStep | None:
@@ -1238,6 +1263,8 @@ class OrbTourGuide:
         if s is None:
             return self.farewell_text(completed=True)
         if s.id == "soundcheck":
+            if not self.soundcheck_target:
+                return SOUNDCHECK_SPEAKER_PROMPT
             # A test that failed says what to check; the arrow still points at it.
             failed = next((g for g in SOUNDCHECK_GEAR if self.gear[g] == "fail"), "")
             return SOUNDCHECK_FAIL_PROMPTS[failed] if failed else s.prompt
@@ -1315,12 +1342,12 @@ class OrbTourGuide:
             self.tracker.done["voice_tune"] = "Voice tuned ✓"
         elif cur == "mute" and self.mute_tested:
             self.tracker.done["mute"] = "Muted ✓"
-        elif cur is not None:
+        elif cur is not None and cur not in self.tracker.done:
             self.skipped.add(cur)
         self.index += 1
         return self._advance_past_completed()
 
-    def feed_turn(self, turn: Turn) -> dict[str, Any]:
+    def feed_turn(self, turn: Turn, *, wait_for_voice: bool = False) -> dict[str, Any]:
         """Observe one real Fogg/dictation Turn and advance if the current step was satisfied."""
         if self.finished or turn.ignored:
             return {
@@ -1330,13 +1357,25 @@ class OrbTourGuide:
 
         cur = self.current_step_id
         if cur == "soundcheck":
-            # Words that came in through the talk or dictation key are a microphone that works.
-            moved = self.set_gear("mic", "ok") if turn.ok else {"advanced": False}
-            return {
-                "advanced": bool(moved["advanced"]), "finished": self.finished, "matched_current": bool(turn.ok),
-                "completed": ["soundcheck"] if moved["advanced"] else [], "ok": bool(turn.ok), "tuned": False,
-                "speak_prompt": bool(moved["advanced"]),
-            }
+            if self.soundcheck_waiting:
+                # User deliberately pressed the talk key while waiting for Kokoro: move on now.
+                rel = self.release_soundcheck()
+                if self.finished:
+                    return {
+                        "advanced": bool(rel["advanced"]), "finished": True, "matched_current": bool(turn.ok),
+                        "completed": ["soundcheck"], "ok": bool(turn.ok), "tuned": False, "speak_prompt": False,
+                    }
+                cur = self.current_step_id
+            else:
+                # Words that came in through the talk or dictation key are a microphone that works.
+                moved = self.set_gear("mic", "ok", wait_for_voice=wait_for_voice) if turn.ok else {"advanced": False}
+                return {
+                    "advanced": bool(moved["advanced"]), "finished": self.finished, "matched_current": bool(turn.ok),
+                    "completed": ["soundcheck"] if (moved["advanced"] or moved.get("waiting_for_voice")) else [],
+                    "ok": bool(turn.ok), "tuned": False,
+                    "speak_prompt": bool(moved["advanced"]),
+                    "waiting_for_voice": bool(moved.get("waiting_for_voice")),
+                }
         prev_done = dict(self.tracker.done)
         res = self.tracker.feed(turn)
         if not res:
