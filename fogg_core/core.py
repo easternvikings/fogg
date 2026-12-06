@@ -105,10 +105,15 @@ def user_config_path(create=True):
         os.makedirs(CONFIG_DIR, exist_ok=True)
         src = os.path.join(HERE, "config.toml")
         if os.path.exists(src):
-            shutil.copy2(src, own)
+            shutil.copyfile(src, own)
         else:
             with open(own, "w", encoding="utf-8") as f:
                 f.write("")
+        # Never let a stale runtime mute toggle silently shadow a freshly created config.toml.
+        try:
+            os.unlink(os.path.join(STATE_DIR, "voice"))
+        except OSError:
+            pass
     return own
 
 
@@ -3069,20 +3074,36 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
                     },
                 )
         else:
-            default_reply = (
-                "Got it — sending that upgrade to T3 Code. I'll let you know once it's live."
-                if t3_code_status(cfg)["installed"] or self_improve_settings(cfg)["fallback"] != "terminal"
-                else "Got it — opening that upgrade in a terminal. I'll let you know once it's live."
-            )
-            reply = val("reply", default_reply)
-            want_logs = str(values.get("include_logs") or "").strip().lower() in ("yes", "true", "1")
-            result.update(kind="answer", label=reply, evolve_request=req_text,
-                          **({"evolve_new_thread": True} if want_new else {}),
-                          **({"evolve_title": title} if title else {}),
-                          **({"evolve_include_logs": True} if want_logs else {}))
-            if not dry:
-                evolve_enqueue(cfg, request=req_text, heard=heard, window=win or {},
-                               new_thread=want_new, title=title, include_logs=want_logs)
+            si = self_improve_settings(cfg)
+            t3s = t3_code_status(cfg, check_running=True)
+            fb_enabled = si["fallback"] == "terminal"
+            t3_ready = bool(t3s["cli_installed"] and t3s["running"])
+            if not t3s["cli_installed"] and not (fb_enabled and t3s["fallback_ready"]):
+                if not fb_enabled:
+                    reply = "T3 Code isn't installed and terminal fallback is off. Install T3 Code or enable terminal fallback in Settings."
+                elif t3s["fallback_terminal"]:
+                    reply = "Self-upgrades need T3 Code or a coding CLI like Claude or Codex. Install one or set agent_command in config."
+                else:
+                    reply = "Self-upgrades need T3 Code or a terminal with a coding CLI installed."
+                result.update(kind="answer", label=reply, answer=reply, evolve_request=req_text, evolve_unavailable=True)
+            else:
+                if t3_ready or (t3s["cli_installed"] and not (fb_enabled and t3s["fallback_ready"])):
+                    reply = val("reply", "Got it — sending that upgrade to T3 Code. I'll let you know once it's live.")
+                else:
+                    term_name = t3s["fallback_terminal"] or "your terminal"
+                    reply = (
+                        f"T3 Code isn't running — opening that upgrade in {term_name}."
+                        if t3s["installed"]
+                        else f"Opening that upgrade in {term_name}."
+                    )
+                want_logs = str(values.get("include_logs") or "").strip().lower() in ("yes", "true", "1")
+                result.update(kind="answer", label=reply, evolve_request=req_text,
+                              **({"evolve_new_thread": True} if want_new else {}),
+                              **({"evolve_title": title} if title else {}),
+                              **({"evolve_include_logs": True} if want_logs else {}))
+                if not dry:
+                    evolve_enqueue(cfg, request=req_text, heard=heard, window=win or {},
+                                   new_thread=want_new, title=title, include_logs=want_logs)
     elif action == "learn":
         if not self_improve_enabled(cfg):
             raise Problem("Self-improvement mode is disabled")

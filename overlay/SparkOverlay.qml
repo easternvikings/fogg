@@ -38,6 +38,16 @@
 // Any of them but "thinking" may carry "heard": what the user said, kept small
 // above the text, so that an odd answer is seen to come from a word misheard.
 //
+// The orb walkthrough sends "tour" with its messages, or by itself as
+// {"state": "tour", "tour": {...}}: the step for the dots, and on the soundcheck
+// step the gear to test and which is next (drawn by Soundcheck.qml):
+//
+//   "tour": {"active": true, "index": 1, "total": 6,
+//            "soundcheck": {"mic": "ok", "speaker": "idle", "target": "speaker"}}
+//
+// A click on the microphone or the speaker runs `fogg tutorial cmd test_mic`
+// (or test_speaker), and the tour answers with the gear's new state.
+//
 // Plain dictation (words typed at the cursor, no model) says so with
 // "mode": "dictate" on every message that starts or moves its turn:
 //
@@ -86,6 +96,7 @@ Item {
     property string mode: "fogg"
     readonly property bool isDictate: mode === "dictate"
     readonly property color ice: "#d6e8ff"   // dictation's one colour, as in spark.frag
+    readonly property color core: "#f7f4ff"  // the orb's bright centre, for the loading bar
     readonly property bool isCommand: caption.length > 0 && (phase !== "idle" || fadingOut)
                                       && phase !== "error" && !quietNotice && !isDictate
                                       && (kind === "command" || kind === "action")
@@ -152,6 +163,12 @@ Item {
     property int tourIndex: 0
     property int tourTotal: 0
 
+    // The walkthrough's soundcheck: a microphone and a speaker to click and test.
+    property bool gearVisible: false
+    property string gearMic: "idle"      // idle | testing | ok | fail
+    property string gearSpeaker: "idle"
+    property string gearTarget: ""       // mic | speaker: where the arrow points
+
     // Look, sent by fogg from the [overlay] section of its config.
     property real orbSize: 180
     property real bottomGap: 56
@@ -176,6 +193,15 @@ Item {
         const gate = quiet * 1.6;
         const v = (rms - gate) / Math.max(loud - gate, 0.001);
         heard = Math.min(1, Math.pow(Math.max(0, v), 0.75) * sensitivity);
+    }
+
+    // The orb's palette as one left-to-right gradient, sampled at t in 0..1.
+    function paletteAt(t) {
+        const cs = [spark.c1, spark.c2, spark.c3, spark.c4];
+        const x = Math.max(0, Math.min(1, t)) * 3;
+        const i = Math.min(2, Math.floor(x));
+        const a = cs[i], b = cs[i + 1], f = x - i;
+        return Qt.rgba(a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f, a.b + (b.b - a.b) * f, 1);
     }
 
     function plain(t) {
@@ -276,6 +302,7 @@ Item {
             tourActive = false;
             tourIndex = 0;
             tourTotal = 0;
+            applyGear(null);
             return;
         }
         if (typeof t === "object") {
@@ -284,7 +311,22 @@ Item {
             tourActive = true;
             tourTotal = total;
             tourIndex = idx;
+            applyGear(t.soundcheck);
         }
+    }
+
+    function applyGear(g) {
+        const status = s => (s === "testing" || s === "ok" || s === "fail") ? s : "idle";
+        gearVisible = Boolean(g) && typeof g === "object";
+        gearMic = gearVisible ? status(g.mic) : "idle";
+        gearSpeaker = gearVisible ? status(g.speaker) : "idle";
+        gearTarget = gearVisible && (g.target === "mic" || g.target === "speaker") ? g.target : "";
+    }
+
+    // A click on the walkthrough, sent to the tour that is running.
+    function tourCommand(cmd) {
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "tutorial", "cmd", cmd]);
     }
 
     // Take the mode from a message. One that starts or moves a turn (`turn`)
@@ -324,6 +366,7 @@ Item {
         tourActive = false;
         tourIndex = 0;
         tourTotal = 0;
+        gearVisible = false;
         copiedFeedback = false;
         copiedTimer.stop();
         copyPulseAnim.stop();
@@ -1195,17 +1238,18 @@ Item {
             readonly property bool canCopy: root.phase !== "idle" && copyTarget.length > 0
             readonly property bool canCopySaid: root.said.length > 0 && !root.isCommand && root.phase !== "idle"
             readonly property bool canReportBug: root.bugId.length > 0 && root.phase !== "idle"
-            readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug) && visible
+            readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug || gearRow.visible) && visible
             readonly property bool holdOpen: interactive
                                              && (bubbleHover.hovered || bubbleMouse.containsMouse
                                                  || saidMouse.containsMouse || editPointer.active
-                                                 || reportMouse.containsMouse)
+                                                 || reportMouse.containsMouse || gearRow.hovered)
 
             x: (parent.width - width) / 2
             y: parent.height - root.bottomGap - root.orbSize - 26 - height
             width: Math.max(tourDots.visible ? tourDots.width : 0,
                             captionRow.visible ? captionRow.width : 0,
                             saidLine.visible ? saidLine.width : 0,
+                            gearRow.visible ? gearRow.width : 0,
                             progressBox.visible ? progressBox.width : 0) + 36
             height: lines.height + 20
             radius: Math.min(height / 2, 20)
@@ -1283,19 +1327,35 @@ Item {
                         model: root.tourTotal
 
                         Rectangle {
+                            id: dot
+
                             required property int index
                             readonly property bool isCurrent: (index + 1) === root.tourIndex
                             readonly property bool isPast: (index + 1) < root.tourIndex
+                            // Each dot is its own slice of the orb's palette laid across the row.
+                            readonly property bool tinted: isCurrent || isPast
+                            readonly property real span: Math.max(1, tourDots.width)
 
                             width: isCurrent ? 16 : 5
                             height: 5
                             radius: 2.5
-                            color: isCurrent ? spark.c1
-                                 : isPast ? Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.50)
-                                 : Qt.rgba(1, 1, 1, 0.22)
+                            opacity: isCurrent ? 1 : isPast ? 0.55 : 0.22
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop {
+                                    position: 0
+                                    color: dot.tinted ? root.paletteAt(dot.x / dot.span) : "#ffffff"
+                                    Behavior on color { ColorAnimation { duration: 180 } }
+                                }
+                                GradientStop {
+                                    position: 1
+                                    color: dot.tinted ? root.paletteAt((dot.x + dot.width) / dot.span) : "#ffffff"
+                                    Behavior on color { ColorAnimation { duration: 180 } }
+                                }
+                            }
 
                             Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-                            Behavior on color { ColorAnimation { duration: 180 } }
+                            Behavior on opacity { NumberAnimation { duration: 180 } }
                         }
                     }
                 }
@@ -1611,6 +1671,26 @@ Item {
                     }
                 }
 
+                // The walkthrough's soundcheck: a microphone and a speaker to click and test,
+                // and an arrow at whichever is next.
+                Soundcheck {
+                    id: gearRow
+
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: root.gearVisible && root.phase !== "idle" && !root.isDictate
+                    topPadding: captionRow.visible ? 3 : 0
+                    c1: spark.c1
+                    c2: spark.c2
+                    c3: spark.c3
+                    c4: spark.c4
+                    mic: root.gearMic
+                    speaker: root.gearSpeaker
+                    target: root.gearTarget
+                    level: root.level
+                    live: win.visible
+                    onTest: what => root.tourCommand("test_" + what)
+                }
+
                 // Live inline progress bar (e.g. background Kokoro voice installation).
                 Column {
                     id: progressBox
@@ -1643,7 +1723,7 @@ Item {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             text: Math.round(root.progressValue * 100) + "%"
-                            color: root.progressDone ? "#44ff88" : spark.c1
+                            color: root.progressDone ? "#44ff88" : root.core
                             font.family: "monospace"
                             font.pixelSize: 11
                             font.bold: true
@@ -1661,7 +1741,7 @@ Item {
                             height: parent.height
                             radius: parent.radius
                             width: root.progressValue > 0 ? Math.max(6, parent.width * root.progressValue) : 0
-                            color: root.progressDone ? "#44ff88" : spark.c1
+                            color: root.progressDone ? "#44ff88" : root.core
 
                             Behavior on width {
                                 NumberAnimation { duration: 220; easing.type: Easing.OutCubic }

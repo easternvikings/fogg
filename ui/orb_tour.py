@@ -5,6 +5,11 @@ Instead of opening a separate desktop window, the Fogg Spark orb rises on screen
 and walks the user through push-to-talk, hands-free latch, plain dictation,
 quick-mute, and voice customization using spoken prompts, live captions, and a
 live Kokoro installation progress bar when TTS is installing in the background.
+
+While Kokoro is still downloading the tour opens with a soundcheck instead: one
+recorded line ("Prep your gear for a soundcheck"), and a microphone and a
+speaker on the orb's bubble to click and test, the arrow moving from one to the
+other as each is confirmed to work.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ from ui.onboarding import (  # noqa: E402
     detect_hyprland_talk_key,
 )
 from ui.onboarding_wizard import (  # noqa: E402
+    SOUNDCHECK_LISTENING_PROMPT,
+    SOUNDCHECK_PROMPT,
     LogTail,
     OrbTourGuide,
     WizardIPC,
@@ -39,6 +46,13 @@ STEP_HOLD_MS = 120_000
 KEEPALIVE_S = 75.0
 IDLE_TIMEOUT_S = 300.0
 POLL_S = 0.12
+
+# The soundcheck's one spoken line is a recording: the local voice is still downloading.
+SOUNDCHECK_CLIP = os.path.join(HERE, "assets", "sounds", "soundcheck.wav")
+MIC_TEST_S = 6.0            # how long a microphone test waits for a voice
+MIC_LINGER_S = 0.6          # and how long it goes on listening once it has heard one
+MIC_FRAME_BYTES = 640 * 2   # 40 ms of 16 kHz 16-bit mono
+GEAR_SETTLE_S = 0.9         # both lit, before the tour moves on
 
 
 def _format_voice_progress_payload(
@@ -117,6 +131,125 @@ def _voice_ready_fast(fogg_mod, cfg: dict[str, Any]) -> bool:
     return bool(vs.get("command"))
 
 
+def _soundcheck_wanted(fogg_mod, snap: dict[str, Any], voice_ready: bool) -> bool:
+    """The tour opens with the soundcheck while the local voice is still being downloaded."""
+    if voice_ready:
+        return False
+    if snap.get("voice_installing"):
+        return True
+    return bool(_format_voice_progress_payload(fogg_mod.read_voice_install_progress()).get("visible"))
+
+
+class _VoiceGate:
+    """Tells a voice from the room it is in: enough frames well over the room's own level,
+    which is learned as it goes (quick to fall to a quiet frame, slow to rise)."""
+
+    def __init__(self, min_bar: float, need: int = 6) -> None:
+        self.min_bar = float(min_bar)
+        self.need = int(need)
+        self.floor: float | None = None
+        self.hits = 0
+
+    def feed(self, level: float) -> bool:
+        """Take one frame's level; true once a voice has been heard."""
+        if self.floor is None:
+            self.floor = level
+        else:
+            self.floor += (level - self.floor) * (0.25 if level < self.floor else 0.02)
+        if level > max(self.floor * 3.0, self.min_bar):
+            self.hits += 1
+        return self.hits >= self.need
+
+
+class _MicCheck:
+    """One microphone test: listens for a few seconds, the orb moving with the level,
+    and ends "ok" soon after a voice is heard, or "fail" when none was."""
+
+    def __init__(self, fogg_mod) -> None:
+        self.fogg = fogg_mod
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._outcome = ""
+
+    @property
+    def running(self) -> bool:
+        t = self._thread
+        return bool(t is not None and t.is_alive())
+
+    def start(self, cfg: dict[str, Any]) -> None:
+        self.stop()
+        self._stop.clear()
+        self._outcome = ""
+        self._thread = threading.Thread(target=self._run, args=(cfg,), name="fogg-orb-tour-mic", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+
+    def take_outcome(self) -> str:
+        """"ok" | "fail" | "stopped" for the test that last ended, once."""
+        out, self._outcome = self._outcome, ""
+        return out
+
+    def _run(self, cfg: dict[str, Any]) -> None:
+        import select
+        import subprocess
+        fogg = self.fogg
+        outcome, proc, spark = "fail", None, None
+        try:
+            dev = fogg.best_mic_device(cfg)
+            # The echo-cancelled source is far quieter than a bare microphone.
+            gate = _VoiceGate(0.0006 if dev == fogg.AEC_SOURCE else 0.002)
+            proc = subprocess.Popen(
+                ["parec", f"--device={dev}", f"--rate={fogg.RATE}", "--channels=1", "--format=s16le",
+                 "--raw", "--latency-msec=20", "--process-time-msec=20", "--client-name=fogg-soundcheck"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            )
+            spark = fogg.Spark()
+            fd = proc.stdout.fileno()
+            buf, last, heard_at = bytearray(), 0, 0.0
+            deadline = time.monotonic() + MIC_TEST_S
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now >= deadline or (heard_at and now - heard_at >= MIC_LINGER_S):
+                    break
+                # A microphone that gives nothing at all must not hold the test open.
+                if not select.select([fd], [], [], 0.1)[0]:
+                    continue
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+                buf.extend(data)
+                while len(buf) >= MIC_FRAME_BYTES:
+                    frame = bytes(buf[:MIC_FRAME_BYTES])
+                    del buf[:MIC_FRAME_BYTES]
+                    plain, sharp, last = fogg.frame_levels(frame, last)
+                    spark.send({"state": "level", "rms": round(plain, 5)})
+                    if gate.feed(sharp) and not heard_at:
+                        heard_at = time.monotonic()
+            if self._stop.is_set():
+                outcome = "stopped"
+            elif heard_at:
+                outcome = "ok"
+        except (OSError, ValueError):
+            outcome = "fail"
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            if spark is not None:
+                spark.close()
+            self._outcome = outcome
+
+
 class _OrbSpeaker:
     """Non-blocking tour speaker that yields instantly on user barge-in or Skip/End."""
 
@@ -126,6 +259,60 @@ class _OrbSpeaker:
         self._stream: Any = None
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
+        self._clip_outcome = ""
+
+    def take_clip_outcome(self) -> str:
+        """"played" | "stopped" | "failed" for the recording that last ended, once."""
+        out, self._clip_outcome = self._clip_outcome, ""
+        return out
+
+    def play_clip(
+        self,
+        cfg: dict[str, Any],
+        clip: str,
+        text: str,
+        *,
+        tour_meta: dict[str, Any],
+        progress: dict[str, Any],
+        hold_ms: int = STEP_HOLD_MS,
+    ) -> bool:
+        """Play a recorded line, the orb moving with it and `text` lighting up as it is said.
+        False when there is nothing to play or Fogg has the floor."""
+        self.stop()
+        self._cancel.clear()
+        self._clip_outcome = ""
+        if _is_fogg_busy(self.fogg) or not os.path.isfile(clip):
+            return False
+        extra: dict[str, Any] = {"tour": tour_meta, "progress": progress}
+
+        def _worker() -> None:
+            outcome = "failed"
+            try:
+                rc = self.fogg.speak_wav(
+                    cfg, clip, text=text, kind="tour",
+                    extra_overlay=extra, end_hold_ms=hold_ms, stop=self._cancel.is_set,
+                )
+                outcome = "played" if rc == 0 else "stopped"
+            except Exception:
+                if self._cancel.is_set():
+                    outcome = "stopped"
+                elif not _is_fogg_busy(self.fogg):
+                    # Nothing to play it with: the line is still shown.
+                    self.fogg.overlay(
+                        "speaking",
+                        text=text,
+                        kind="answer",
+                        style=self.fogg.style_of(cfg),
+                        hold=hold_ms,
+                        **extra,
+                    )
+            finally:
+                self._clip_outcome = outcome
+
+        t = threading.Thread(target=_worker, name="fogg-orb-tour-clip", daemon=True)
+        self._thread = t
+        t.start()
+        return True
 
     def is_speaking(self) -> bool:
         t = self._thread
@@ -255,18 +442,22 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
     prov, _ = fogg.detect_ready_provider(cfg)
     talk_key, dictate_key = _detect_tour_keys(fogg)
 
+    voice_ready = _voice_ready_fast(fogg, cfg)
     guide = OrbTourGuide(
         talk_key=talk_key,
         dictate_key=dictate_key,
         model_ready=bool(prov),
         setup_needed=bool(snap.get("setup_needed")),
         setup_missing=list(snap.get("setup_missing") or []),
-        voice_ready=_voice_ready_fast(fogg, cfg),
+        voice_ready=voice_ready,
+        soundcheck=_soundcheck_wanted(fogg, snap, voice_ready),
     )
 
     log_tail = LogTail(fogg.LOG, start_at_end=True)
     cmd_tail = ipc.command_tail(start_at_end=True)
     speaker = _OrbSpeaker(fogg)
+    mic_check = _MicCheck(fogg)
+    gear_test = ""  # the soundcheck test that is running: "mic" | "speaker" | ""
 
     stop_requested = False
     prev_term = prev_int = None
@@ -291,7 +482,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
     last_prog_payload: dict[str, Any] = {"visible": False}
 
     # Deferred presentation state (waits cleanly for Fogg to finish answering the user).
-    announced_step_key: tuple[str | None, bool] | None = None
+    announced_step_key: tuple[str | None, bool, bool] | None = None
     pending_present = False
     pending_speak = True
     pending_prefix = ""
@@ -300,8 +491,8 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
     pending_finish = False
     pending_finish_completed = True
 
-    def _step_key() -> tuple[str | None, bool]:
-        return (guide.current_step_id, bool(guide.voice_tuned))
+    def _step_key() -> tuple[str | None, bool, bool]:
+        return (guide.current_step_id, bool(guide.voice_tuned), bool(guide.mute_tested))
 
     def _schedule_present(
         *,
@@ -346,13 +537,15 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             return False
         new_prov, _ = fogg.detect_ready_provider(cfg)
         talk_key, dictate_key = _detect_tour_keys(fogg)
+        new_voice_ready = _voice_ready_fast(fogg, cfg)
         guide = OrbTourGuide(
             talk_key=talk_key,
             dictate_key=dictate_key,
             model_ready=bool(new_prov),
             setup_needed=False,
             setup_missing=[],
-            voice_ready=_voice_ready_fast(fogg, cfg),
+            voice_ready=new_voice_ready,
+            soundcheck=_soundcheck_wanted(fogg, new_snap, new_voice_ready),
         )
         _write_state()
         return True
@@ -375,21 +568,96 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             if prompt.startswith("Hi, I'm Fogg! "):
                 prompt = prompt[len("Hi, I'm Fogg! "):]
             prompt = f"{prefix} {prompt}"
-        shown = speaker.show_or_speak(
-            cfg,
-            prompt,
-            header="",
-            tour_meta=guide.current_tour_meta(),
-            progress=prog,
-            speak=speak,
-            hold_ms=STEP_HOLD_MS,
-            final_done=False,
-        )
+        on_soundcheck = guide.current_step_id == "soundcheck"
+        shown = False
+        if on_soundcheck and speak and last_voice_enabled and prompt == SOUNDCHECK_PROMPT:
+            shown = speaker.play_clip(
+                cfg, SOUNDCHECK_CLIP, prompt, tour_meta=guide.current_tour_meta(), progress=prog,
+            )
+        if not shown:
+            shown = speaker.show_or_speak(
+                cfg,
+                prompt,
+                header="",
+                tour_meta=guide.current_tour_meta(),
+                progress=prog,
+                speak=speak and not on_soundcheck,
+                hold_ms=STEP_HOLD_MS,
+                final_done=False,
+            )
         if shown:
             last_shown_at = cur_t
             if speak:
                 announced_step_key = _step_key()
         return shown
+
+    def _end_gear_test(which: str, outcome: str) -> None:
+        """Light the gear that passed, or say what to check; with both lit the tour moves on."""
+        nonlocal gear_test
+        gear_test = ""
+        meta = guide.current_tour_meta()
+        if outcome in ("ok", "fail"):
+            res = guide.set_gear(which, outcome)
+        else:
+            # Cut short (the talk key, a skip): as it was, unless a real turn has lit it since.
+            res = guide.set_gear(which, "idle" if guide.gear.get(which) == "testing" else guide.gear[which])
+        _write_state()
+        if res.get("finished"):
+            _schedule_finish(completed=True, delay=GEAR_SETTLE_S, busy_pad=0.4)
+        elif res.get("advanced"):
+            fogg.overlay(
+                "speaking",
+                text=SOUNDCHECK_PROMPT,
+                kind="answer",
+                style=fogg.style_of(cfg),
+                hold=STEP_HOLD_MS,
+                tour={**meta, "soundcheck": guide.gear_meta()},
+                progress=_current_progress(),
+            )
+            _schedule_present(speak=True, delay=GEAR_SETTLE_S, busy_pad=0.4)
+        elif not _present_current(speak=False):
+            _schedule_present(speak=False, delay=0.12, busy_pad=0.12)
+
+    def _start_gear_test(which: str) -> None:
+        """A click on the soundcheck's microphone or speaker: test that one."""
+        nonlocal gear_test, pending_present, last_shown_at
+        if gear_test or guide.current_step_id != "soundcheck" or _is_fogg_busy(fogg):
+            return
+        speaker.stop()
+        pending_present = False
+        guide.set_gear(which, "testing")
+        _write_state()
+        meta, prog = guide.current_tour_meta(), _current_progress()
+        if which == "mic":
+            fogg.overlay(
+                "listening",
+                text=SOUNDCHECK_LISTENING_PROMPT,
+                kind="answer",
+                native_levels=True,
+                style=fogg.style_of(cfg),
+                hold=int((MIC_TEST_S + 5) * 1000),
+                tour=meta,
+                progress=prog,
+            )
+            mic_check.start(cfg)
+        else:
+            # Played to the end on an output that is neither muted nor at zero.
+            vol, muted, _ = fogg._default_sink_state()
+            audible = not muted and (vol is None or vol > 0.005)
+            if not (audible and speaker.play_clip(cfg, SOUNDCHECK_CLIP, SOUNDCHECK_PROMPT, tour_meta=meta, progress=prog)):
+                _end_gear_test(which, "fail")
+                return
+        gear_test = which
+        last_shown_at = time.monotonic()
+
+    def _cancel_gear_test() -> None:
+        nonlocal gear_test
+        if not gear_test:
+            return
+        mic_check.stop()
+        mic_check.take_outcome()
+        guide.set_gear(gear_test, "idle" if guide.gear.get(gear_test) == "testing" else guide.gear[gear_test])
+        gear_test = ""
 
     def _finish_tour(*, completed: bool, announce: bool = True) -> None:
         speaker.stop()
@@ -449,6 +717,10 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                     continue
                 src = str(item.get("source") or "").strip().lower()
                 last_activity = now
+                if cmd in ("test_mic", "test_speaker"):
+                    _start_gear_test(cmd[len("test_"):])
+                    continue
+                _cancel_gear_test()
                 if cmd in ("close", "finish", "stop", "exit"):
                     want_announce = src != "cancel"
                     if want_announce and _is_fogg_busy(fogg):
@@ -508,6 +780,8 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                         _schedule_finish(completed=True, delay=1.5, busy_pad=1.4)
                     elif mres.get("advanced"):
                         _schedule_present(speak=True, delay=1.5, busy_pad=1.4)
+                    elif mres.get("matched_current"):
+                        _schedule_present(speak=False, delay=1.5, busy_pad=0.6)
                     elif now_voice and guide.current_step_id == "voice_tune":
                         _schedule_present(speak=True, delay=0.8, busy_pad=0.4)
 
@@ -539,10 +813,20 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 last_activity = now
                 if speaker.is_speaking():
                     speaker.stop()
+                if mic_check.running:
+                    mic_check.stop()
                 if pending_present or pending_finish:
                     pending_not_before = max(pending_not_before, now + pending_busy_pad)
                 time.sleep(POLL_S)
                 continue
+
+            # A soundcheck test that has ended lights its gear, or says what to check.
+            if gear_test == "mic" and not mic_check.running:
+                last_activity = now
+                _end_gear_test("mic", mic_check.take_outcome())
+            elif gear_test == "speaker" and not speaker.is_speaking():
+                last_activity = now
+                _end_gear_test("speaker", {"played": "ok", "failed": "fail"}.get(speaker.take_clip_outcome(), ""))
 
             # 4. Poll live Kokoro background installation progress.
             if (now - last_prog_check) >= 0.40:
@@ -558,7 +842,10 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                     if _voice_ready_fast(fogg, cfg):
                         if guide.enable_voice_tuning():
                             _write_state()
-                        if not pending_present and not pending_finish and not speaker.is_speaking():
+                        if (
+                            not pending_present and not pending_finish and not speaker.is_speaking()
+                            and guide.current_step_id != "soundcheck"
+                        ):
                             _schedule_present(
                                 speak=True,
                                 delay=0.3,
@@ -577,7 +864,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 _finish_tour(completed=pending_finish_completed, announce=True)
                 return 0
 
-            if pending_present and now >= pending_not_before:
+            if pending_present and now >= pending_not_before and not gear_test:
                 pending_present = False
                 pref = pending_prefix
                 spk = pending_speak
@@ -592,7 +879,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 _finish_tour(completed=False, announce=False)
                 return 0
 
-            if not speaker.is_speaking() and (now - last_shown_at) >= KEEPALIVE_S:
+            if not gear_test and not speaker.is_speaking() and (now - last_shown_at) >= KEEPALIVE_S:
                 _present_current(speak=False)
 
             time.sleep(POLL_S)
@@ -604,6 +891,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         return 0
     finally:
         speaker.stop()
+        mic_check.stop()
         ipc.clear_state()
         if prev_term is not None:
             signal.signal(signal.SIGTERM, prev_term)

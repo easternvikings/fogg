@@ -2663,16 +2663,22 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     v_health = voice_health(cfg, timeout=0.6) if vs.get("url") else None
     voice_bg_active = False
     if v_health and v_health.get("ready"):
+        if not no_voice and not voice_enabled(cfg):
+            set_voice_persisted(True, cfg)
         spk_lbl = voice_speaker_label(v_health.get("speaker") or vs.get("speaker"))
         output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"ready · {spk_lbl}", kind="ok", color=color))
     elif is_voice_installing():
         voice_bg_active = True
+        if not no_voice and not voice_enabled(cfg):
+            set_voice_persisted(True, cfg)
         vp = read_voice_install_progress()
         bar = _render_progress_bar(vp.get("percent") or 4, color=color)
         output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))
     elif not no_voice and voice_runtime_installed(cfg):
         try:
             cmd_voice(cfg, ["start"])
+            if not voice_enabled(cfg):
+                set_voice_persisted(True, cfg)
             spk_lbl = voice_speaker_label(vs.get("speaker"))
             output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"ready · {spk_lbl}", kind="ok", color=color))
         except Problem as e:
@@ -2687,6 +2693,8 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         ):
             if start_background_voice_install():
                 voice_bg_active = True
+                if not voice_enabled(cfg):
+                    set_voice_persisted(True, cfg)
                 vp = read_voice_install_progress()
                 bar = _render_progress_bar(vp.get("percent") or 2, color=color)
                 output_fn(_format_init_row("✓", "Local voice (Kokoro)", f"installing in the background  {bar}", kind="live", color=color))

@@ -89,6 +89,8 @@ if (( PURGE )); then
   rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg"
   echo "Removed Fogg services, launchers, config (~/.config/fogg), and state (~/.local/state/fogg)."
 else
+  # Clear ephemeral mute toggle so a later reinstall does not inherit a stale silent state.
+  rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/fogg/voice"
   echo "Removed Fogg services, CLI symlink, and desktop entries."
   echo "Kept ~/.config/fogg and ~/.local/state/fogg (re-run with --purge to delete them)."
 fi

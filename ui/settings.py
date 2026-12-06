@@ -2282,6 +2282,12 @@ def run_app(argv: list[str]) -> int:
                 self._evolve_thread_row.set_visible(bool(on))
                 if on:
                     self._refresh_server_statuses_async()
+                    st = self._t3_status or {}
+                    si_cur = self.fogg.self_improve_settings(self.cfg)
+                    if not st.get("installed") and not (si_cur["fallback"] == "terminal" and st.get("fallback_ready")):
+                        self._toast(
+                            "Learned preferences ready · install T3 Code or a coding CLI for code upgrades"
+                        )
 
             g_dev.add(self._switch_row(
                 "Enable Voice Self-Upgrades", "Dev mode · speak upgrades aloud",
@@ -2373,8 +2379,13 @@ def run_app(argv: list[str]) -> int:
             if hasattr(self, "_t3_fallback_row"):
                 if self._t3_status.get("fallback_ready"):
                     term = self._t3_status.get("fallback_terminal") or "terminal"
-                    agent = self._t3_status.get("fallback_agent") or "interactive shell"
+                    agent = self._t3_status.get("fallback_agent") or ""
                     self._t3_fallback_row.set_subtitle(GLib.markup_escape_text(f"{term} · {agent}"))
+                elif self._t3_status.get("fallback_terminal"):
+                    term = self._t3_status.get("fallback_terminal")
+                    self._t3_fallback_row.set_subtitle(
+                        GLib.markup_escape_text(f"{term} found · no coding CLI detected (set Agent CLI Override or install claude/codex)")
+                    )
                 else:
                     self._t3_fallback_row.set_subtitle("No terminal detected")
 

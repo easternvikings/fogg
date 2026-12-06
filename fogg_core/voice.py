@@ -20,7 +20,18 @@ def voice_state_path():
 
 
 def voice_enabled(cfg):
-    return _read_toggle(voice_state_path(), cfg.get("voice", {}).get("enabled", False))
+    v = cfg.get("voice") if isinstance(cfg, dict) else None
+    has_cfg_val = isinstance(v, dict) and "enabled" in v
+    cfg_val = bool(v["enabled"]) if has_cfg_val else False
+    state_path = voice_state_path()
+    cfg_path = cfg.get("_path") if isinstance(cfg, dict) else None
+    if has_cfg_val and isinstance(cfg_path, str) and cfg_path:
+        try:
+            if os.path.exists(state_path) and os.path.getmtime(cfg_path) > os.path.getmtime(state_path) + 0.05:
+                return cfg_val
+        except OSError:
+            pass
+    return _read_toggle(state_path, cfg_val)
 
 
 def set_voice(on):
@@ -1147,8 +1158,10 @@ def install_voice(cfg, *, start=True):
         if start:
             _write_voice_install_progress(True, 85, stage="start", label="Starting Kokoro voice server…")
             rc = cmd_voice(cfg, ["start"])
+            set_voice_persisted(True, cfg)
             _write_voice_install_progress(False, 100, stage="ready", label="Local Kokoro voice ready")
             return rc
+        set_voice_persisted(True, cfg)
         _write_voice_install_progress(False, 100, stage="ready", label="Local Kokoro voice installed")
         return 0
     except Exception as e:
@@ -1435,8 +1448,13 @@ def phrase_start(pcm, rate, channels, at_s, top):
     return 0.0 if first == 0 else max(at_s - 1.0, 0.0)
 
 
-def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, told=None, kind="answer"):
-    """Play a 16-bit WAV file, the spark moving with it. Returns 0 (finished) or 2 (barge-in)."""
+def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, told=None, kind="answer",
+              extra_overlay=None, end_hold_ms=1500, stop=None):
+    """Play a 16-bit WAV file, the spark moving with it. Returns 0 (finished) or 2 (barge-in).
+
+    `extra_overlay` rides along on the spark's messages (the orb tour's step and gear),
+    `end_hold_ms` is how long the line stays up once played, and `stop`, when it
+    returns true, ends the playback like a barge-in."""
     import array
     import signal
     import subprocess
@@ -1469,7 +1487,9 @@ def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, to
         return 2
 
     spark, player_run, rest = Spark(), None, ""
-    msg = {"state": "speaking", "text": text, "kind": "answer", "style": style_of(cfg), "said": lit[0], "hold": 30000}
+    extra = dict(extra_overlay) if isinstance(extra_overlay, dict) else {}
+    msg = {"state": "speaking", "text": text, "kind": "answer", "style": style_of(cfg), "said": lit[0], "hold": 30000,
+           **extra}
     if heard:
         msg["heard"] = heard
     if not spark.send(msg) and overlay_start():
@@ -1512,7 +1532,7 @@ def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, to
         play(0)
         offset, t0 = 0.0, time.monotonic() + 0.1
         while (at := offset + time.monotonic() - t0) < seconds:
-            if theirs():
+            if theirs() or (stop is not None and stop()):
                 barged = True
                 return 2
             said = "" if dry else read("hush")
@@ -1543,7 +1563,9 @@ def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, to
             except subprocess.TimeoutExpired:
                 pass
         if last:
-            end_msg = {"state": "speaking", "text": text, "kind": "answer", "style": style_of(cfg), "said": told["said"], "hold": 1500}
+            # Without the progress bar: it may have moved on since, and the overlay keeps what it has.
+            end_msg = {"state": "speaking", "text": text, "kind": "answer", "style": style_of(cfg), "said": told["said"],
+                       "hold": max(200, int(end_hold_ms or 1500)), **{k: v for k, v in extra.items() if k != "progress"}}
             if heard:
                 end_msg["heard"] = heard
             spark.send(end_msg)

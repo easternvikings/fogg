@@ -29,7 +29,8 @@ atexit.register(_TEST_SANDBOX.cleanup)
 # `qs` (in this process or in a daemon it starts) gets this do-nothing stub.
 _STUB_BIN = os.path.join(_TEST_SANDBOX.name, "bin")
 os.makedirs(_STUB_BIN)
-for _stub_name in ("qs", "omarchy", "omarchy-shell"):
+# Nor may one play a sound or open the microphone.
+for _stub_name in ("qs", "omarchy", "omarchy-shell", "pw-play", "paplay", "parec"):
     _stub_path = os.path.join(_STUB_BIN, _stub_name)
     with open(_stub_path, "w", encoding="utf-8") as _stub:
         _stub.write("#!/bin/sh\nexit 0\n")
@@ -4007,7 +4008,13 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
         # 4) perform(evolve) forwards new_thread & title to evolve_enqueue.
         routes = fogg.routes_of({"self_improve": {"enabled": True},
                                  "route": [{"name": "answer", "action": "answer", "args": {"text": "t"}}]})
-        with mock.patch.object(fogg, "evolve_enqueue") as m_enq:
+        t3_ready = {
+            "installed": True, "cli_installed": True, "cli_path": "/usr/bin/t3",
+            "app_installed": True, "app_path": "/usr/bin/t3code", "running": True,
+            "fallback_enabled": True, "fallback_terminal": "foot", "fallback_agent": "claude", "fallback_ready": True,
+        }
+        with mock.patch.object(fogg, "t3_code_status", return_value=t3_ready), \
+             mock.patch.object(fogg, "evolve_enqueue") as m_enq:
             res_p = fogg.perform(
                 {"self_improve": {"enabled": True}},
                 routes["evolve"],
@@ -4026,7 +4033,8 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
             include_logs=False,
         )
 
-        with mock.patch.object(fogg, "evolve_enqueue") as m_enq_logs:
+        with mock.patch.object(fogg, "t3_code_status", return_value=t3_ready), \
+             mock.patch.object(fogg, "evolve_enqueue") as m_enq_logs:
             res_logs = fogg.perform(
                 {"self_improve": {"enabled": True}},
                 routes["evolve"],
@@ -4089,7 +4097,13 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
                "voice": {"enabled": False},
                "route": [{"name": "answer", "action": "answer", "args": {"text": "t"}}]}
         routes = fogg.routes_of(cfg)
-        with mock.patch.object(fogg, "evolve_enqueue") as m_enq:
+        t3_ready = {
+            "installed": True, "cli_installed": True, "cli_path": "/usr/bin/t3",
+            "app_installed": True, "app_path": "/usr/bin/t3code", "running": True,
+            "fallback_enabled": True, "fallback_terminal": "foot", "fallback_agent": "claude", "fallback_ready": True,
+        }
+        with mock.patch.object(fogg, "t3_code_status", return_value=t3_ready), \
+             mock.patch.object(fogg, "evolve_enqueue") as m_enq:
             res = fogg.perform(cfg, routes["evolve"],
                                {"request": "Read logs", "reply": "Sending to T3 Code."},
                                "You should be able to see logs", window={"class": "foot", "title": "~"})
@@ -4201,16 +4215,16 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
         with open(res3["script_file"], encoding="utf-8") as f:
             self.assertIn('/usr/bin/codex --prompt-file "$PROMPT_FILE"', f.read())
 
-        # 4) No agent CLI installed -> still opens terminal showing saved prompt file.
+        # 4) No agent CLI installed -> fails cleanly without popping an empty shell.
         popen_calls.clear()
         with mock.patch("subprocess.run", side_effect=FileNotFoundError("no t3")), \
              mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/foot" if n == "foot" else None), \
              mock.patch("subprocess.Popen", side_effect=fake_popen):
             res4 = fogg.evolve_send_to_t3(cfg, {"request": "Shell only", "heard": "Shell only", "prompt": "P"})
-        self.assertTrue(res4["ok"])
-        self.assertEqual(res4["agent"], "shell")
-        with open(res4["script_file"], encoding="utf-8") as f:
-            self.assertIn("No coding agent CLI", f.read())
+        self.assertFalse(res4["ok"])
+        self.assertEqual(len(popen_calls), 0)
+        self.assertIn("No coding agent CLI found", res4["error"])
+        self.assertEqual(self.server.messages[-1]["state"], "error")
 
         # 5) fallback = "none" disables terminal fallback and surfaces an overlay error.
         no_fb_cfg = {**cfg, "self_improve": {**cfg["self_improve"], "fallback": "none"}}
@@ -4221,6 +4235,93 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
         self.assertFalse(res5["ok"])
         self.assertEqual(len(popen_calls), 0)
         self.assertEqual(self.server.messages[-1]["state"], "error")
+
+    def test_evolve_fallback_ux_replies_prompt_user_bins_and_upfront_warning(self):
+        import io
+        import stat
+        import sys
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import ui as fogg_ui
+
+        cfg = {
+            "self_improve": {"enabled": True, "repo": self.tmp.name, "t3_command": ["t3"], "fallback": "terminal"},
+            "route": [{"name": "answer", "action": "answer", "args": {"text": "t"}}],
+        }
+        routes = fogg.routes_of(cfg)
+
+        # 1) Terminal fallback prompt omits misleading worktree & background announce instructions.
+        t_prompt = fogg.build_evolve_prompt(cfg, "Fix bug", in_worktree=False, background=False)
+        self.assertIn("dev checkout only", t_prompt)
+        self.assertNotIn("dev worktree only", t_prompt)
+        self.assertNotIn("fogg announce", t_prompt)
+
+        # 2) Unexpected T3 failure -> terminal fallback shows overlay note and uses dev checkout prompt.
+        popen_calls = []
+        with mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=1, stdout="", stderr="t3 down")), \
+             mock.patch("shutil.which", side_effect=lambda n: {"foot": "/usr/bin/foot", "claude": "/usr/bin/claude"}.get(n)), \
+             mock.patch("subprocess.Popen", side_effect=lambda a, **kw: (popen_calls.append(a), mock.MagicMock(pid=99))[1]):
+            res_fb = fogg.evolve_send_to_t3(cfg, {"request": "Tweak spark", "heard": "Tweak spark"})
+        self.assertTrue(res_fb["ok"])
+        self.assertEqual(self.server.messages[-1]["state"], "done")
+        self.assertIn("T3 Code unavailable · opened in foot", self.server.messages[-1]["text"])
+        with open(res_fb["prompt_file"], encoding="utf-8") as f:
+            written = f.read()
+        self.assertIn("dev checkout only", written)
+        self.assertNotIn("fogg announce", written)
+
+        # 3) _which_with_user_bins finds coding CLIs in user bin dirs even when not on PATH.
+        extra_bin = os.path.join(self.tmp.name, "user_bin")
+        os.makedirs(extra_bin)
+        fake_codex = os.path.join(extra_bin, "codex")
+        with open(fake_codex, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(fake_codex, stat.S_IRWXU)
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}), \
+             mock.patch.object(fogg, "_EXTRA_USER_BIN_DIRS", (extra_bin,)):
+            self.assertEqual(fogg._which_with_user_bins("codex"), fake_codex)
+
+        # 4) perform(evolve): accurate spoken replies for closed T3, missing T3, and missing CLI.
+        base_st = {
+            "installed": False, "cli_installed": False, "cli_path": "",
+            "app_installed": False, "app_path": "", "running": False,
+            "can_omarchy_install": False, "install_command": [], "install_hint": "https://t3.codes",
+            "open_command": [], "url": "https://t3.codes",
+            "fallback_enabled": True, "fallback_terminal": "foot", "fallback_agent": "claude", "fallback_ready": True,
+        }
+        with mock.patch.object(fogg, "t3_code_status", return_value={**base_st, "installed": True, "cli_installed": True, "running": False}), \
+             mock.patch.object(fogg, "evolve_enqueue") as m_enq:
+            r_closed = fogg.perform(cfg, routes["evolve"], {"request": "Fix X", "reply": "Sending to T3 Code."}, "fix X")
+        self.assertIn("T3 Code isn't running", r_closed["label"])
+        self.assertIn("foot", r_closed["label"])
+        m_enq.assert_called_once()
+
+        with mock.patch.object(fogg, "t3_code_status", return_value=base_st), \
+             mock.patch.object(fogg, "evolve_enqueue") as m_enq2:
+            r_not3 = fogg.perform(cfg, routes["evolve"], {"request": "Fix X", "reply": "Sending to T3 Code."}, "fix X")
+        self.assertEqual(r_not3["label"], "Opening that upgrade in foot.")
+        m_enq2.assert_called_once()
+
+        no_cli_st = {**base_st, "fallback_agent": "", "fallback_ready": False}
+        with mock.patch.object(fogg, "t3_code_status", return_value=no_cli_st), \
+             mock.patch.object(fogg, "evolve_enqueue") as m_enq3:
+            r_nocli = fogg.perform(cfg, routes["evolve"], {"request": "Fix X"}, "fix X")
+        self.assertTrue(r_nocli.get("evolve_unavailable"))
+        self.assertIn("coding CLI", r_nocli["label"])
+        m_enq3.assert_not_called()
+
+        # 5) t3_code_status, format_t3_status_summary, and `fogg evolve on` warn when no coding CLI is found.
+        with mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/foot" if n == "foot" else None), \
+             mock.patch("os.path.isfile", return_value=False):
+            st_nocli = fogg.t3_code_status(cfg)
+            sum_nocli = fogg_ui.format_t3_status_summary(st_nocli)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = fogg.cmd_evolve(cfg, ["on"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(st_nocli["fallback_ready"])
+        self.assertIn("coding CLI", sum_nocli["subtitle"])
+        self.assertIn("neither T3 Code nor a coding CLI", buf.getvalue())
 
     def test_t3_ws_rpc_loopback_handles_handshake_push_frames_and_exits(self):
         import base64
@@ -10013,8 +10114,17 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertTrue(r3["advanced"])
         self.assertEqual(g.current_step_id, "mute")
 
-        r4 = g.feed_mute_toggle(True)
-        self.assertTrue(r4["advanced"])
+        r4_mute = g.feed_mute_toggle(True)
+        self.assertTrue(r4_mute["matched_current"])
+        self.assertTrue(r4_mute["awaiting_unmute"])
+        self.assertFalse(r4_mute["advanced"])
+        self.assertEqual(g.current_step_id, "mute")
+        self.assertIn("unmute", g.current_prompt(voice_muted=True).lower())
+
+        r4_unmute = g.feed_mute_toggle(False)
+        self.assertTrue(r4_unmute["matched_current"])
+        self.assertFalse(r4_unmute["awaiting_unmute"])
+        self.assertTrue(r4_unmute["advanced"])
         self.assertEqual(g.current_step_id, "customize")
         self.assertIn("Voice muted", g.current_prompt(voice_muted=True))
         self.assertIn("enable talkback", g.current_prompt(voice_muted=False))
@@ -10084,6 +10194,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             time.sleep(0.12)
             ipc_ctl.append_command("skip", "", source="voice")
             time.sleep(0.20)
+            ipc_ctl.append_command("skip", "", source="voice")
+            time.sleep(0.20)
             ipc_ctl.append_command("close", "", source="voice")
 
         drv = threading.Thread(target=driver, daemon=True)
@@ -10108,12 +10220,13 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.isfile(os.path.join(tour_state, "onboarding.json")))
         speaking_msgs = [m for m in sent_msgs if m.get("state") == "speaking"]
-        self.assertGreaterEqual(len(speaking_msgs), 2)
-        self.assertIn("Right Alt", speaking_msgs[0].get("text", ""))
-        self.assertEqual(speaking_msgs[0].get("tour", {}).get("step"), "talk")
+        self.assertGreaterEqual(len(speaking_msgs), 3)
+        self.assertEqual(speaking_msgs[0].get("tour", {}).get("step"), "soundcheck")
         self.assertTrue(speaking_msgs[0].get("progress", {}).get("visible"))
         self.assertAlmostEqual(speaking_msgs[0].get("progress", {}).get("value"), 0.45, places=2)
-        self.assertEqual(speaking_msgs[1].get("tour", {}).get("step"), "control")
+        self.assertIn("Right Alt", speaking_msgs[1].get("text", ""))
+        self.assertEqual(speaking_msgs[1].get("tour", {}).get("step"), "talk")
+        self.assertEqual(speaking_msgs[2].get("tour", {}).get("step"), "control")
 
         # 6. `cmd_tutorial` defaults to orb tour (not GTK window) when GUI is available.
         with mock.patch.object(fogg, "RUN", tour_run), \
@@ -10230,6 +10343,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
                 if ipc_ctl.is_alive():
                     break
                 time.sleep(0.03)
+            time.sleep(0.10)
+            ipc_ctl.append_command("skip", "", source="voice")
             time.sleep(0.20)
             prog_state["val"] = {"active": False, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready", "detail": ""}
             prog_state["ready"] = True
@@ -10243,6 +10358,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "LOG", tour_log), \
              mock.patch.object(fogg, "overlay", side_effect=fake_overlay), \
              mock.patch.object(fogg, "overlay_send", side_effect=fake_overlay_send), \
+             mock.patch.object(fogg, "speak_wav", return_value=0), \
              mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
              mock.patch.object(fogg, "voice_enabled", return_value=True), \
              mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
@@ -10331,6 +10447,366 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             ov_qml = fh.read()
         self.assertIn("p.done === true", ov_qml)
         self.assertIn("p.value >= 1", ov_qml)
+
+    def test_orb_tour_soundcheck_opens_tour_while_kokoro_downloads(self):
+        import subprocess
+        from ui import onboarding_wizard as ow
+        from ui import orb_tour as ui_tour
+
+        idle_meta = {"mic": "idle", "speaker": "idle", "target": "mic"}
+
+        # 1. Guide: the soundcheck is an extra first step only when asked for, and never before setup is done.
+        self.assertEqual(ow.OrbTourGuide(model_ready=True).current_step_id, "talk")
+        self.assertEqual(ow.OrbTourGuide(setup_needed=True, soundcheck=True).current_step_id, "setup_needed")
+        g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, soundcheck=True)
+        self.assertEqual(g.step_ids, ("soundcheck", "talk", "control", "dictate", "mute", "customize"))
+        self.assertEqual(g.current_header(), "Setup 1/6 · Soundcheck")
+        self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck")
+        self.assertEqual(g.current_prompt(voice_muted=True), "Prep your gear for a soundcheck")
+        self.assertEqual(g.current_tour_meta()["soundcheck"], idle_meta)
+        self.assertEqual(g.state_snapshot()["step"], "soundcheck")
+
+        # The arrow stays on the microphone while it is tested and when it fails, and a failure says what to check.
+        self.assertFalse(g.set_gear("mic", "testing")["advanced"])
+        self.assertEqual(g.gear_meta(), {"mic": "testing", "speaker": "idle", "target": "mic"})
+        self.assertFalse(g.set_gear("mic", "fail")["advanced"])
+        self.assertEqual(g.soundcheck_target, "mic")
+        self.assertEqual(g.current_prompt(), ow.SOUNDCHECK_FAIL_PROMPTS["mic"])
+        # Confirmed to work: the arrow turns to the speaker, and the line is the plain one again.
+        self.assertFalse(g.set_gear("mic", "ok")["advanced"])
+        self.assertEqual(g.gear_meta(), {"mic": "ok", "speaker": "idle", "target": "speaker"})
+        self.assertEqual(g.current_prompt(), "Prep your gear for a soundcheck")
+        self.assertFalse(g.set_gear("speaker", "fail")["advanced"])
+        self.assertEqual(g.current_prompt(), ow.SOUNDCHECK_FAIL_PROMPTS["speaker"])
+        # Nonsense changes nothing.
+        self.assertFalse(g.set_gear("headphones", "ok")["advanced"])
+        self.assertFalse(g.set_gear("speaker", "great")["advanced"])
+        self.assertEqual(g.gear["speaker"], "fail")
+        # Both confirmed: the step is done and the tour moves on, with no gear on the next step.
+        moved = g.set_gear("speaker", "ok")
+        self.assertTrue(moved["advanced"])
+        self.assertFalse(moved["finished"])
+        self.assertEqual(g.current_step_id, "talk")
+        self.assertIn("soundcheck", g.tracker.done)
+        self.assertNotIn("soundcheck", g.current_tour_meta())
+        self.assertEqual(g.current_header(), "Setup 2/6 · Talk to Fogg")
+
+        # Either order works: speaker first leaves the arrow on the microphone.
+        g_rev = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        self.assertFalse(g_rev.set_gear("speaker", "ok")["advanced"])
+        self.assertEqual(g_rev.soundcheck_target, "mic")
+        # A real turn through the talk key is a microphone that works; it is not yet the `talk` step.
+        turn = ow.normalize_entry({"heard": "what time is it", "via": "key", "did": [{"route": "answer", "args": {"text": "10:30"}}]})
+        r_turn = g_rev.feed_turn(turn)
+        self.assertTrue(r_turn["advanced"])
+        self.assertEqual(g_rev.current_step_id, "talk")
+        self.assertNotIn("talk", g_rev.tracker.done)
+        g_turn = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        self.assertFalse(g_turn.feed_turn(turn)["advanced"])
+        self.assertEqual(g_turn.gear_meta(), {"mic": "ok", "speaker": "idle", "target": "speaker"})
+        failed_turn = ow.normalize_entry({"heard": "what time is it", "via": "key", "error": "model down", "did": []})
+        g_err = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_err.feed_turn(failed_turn)
+        self.assertEqual(g_err.gear["mic"], "idle")
+        # Skipping it goes straight to `talk`.
+        g_skip = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        self.assertTrue(g_skip.skip())
+        self.assertEqual(g_skip.current_step_id, "talk")
+        self.assertIn("soundcheck", g_skip.skipped)
+
+        # Kokoro finishing during the soundcheck upgrades what follows to the voice-first steps, in place.
+        g_up = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        self.assertTrue(g_up.enable_voice_tuning())
+        self.assertEqual(g_up.current_step_id, "soundcheck")
+        self.assertEqual(g_up.step_ids[:2], ("soundcheck", "voice_tune"))
+        g_up.set_gear("mic", "ok")
+        self.assertTrue(g_up.set_gear("speaker", "ok")["advanced"])
+        self.assertEqual(g_up.current_step_id, "voice_tune")
+        g_on_talk = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_on_talk.skip()
+        self.assertTrue(g_on_talk.enable_voice_tuning())
+        self.assertEqual(g_on_talk.current_step_id, "voice_tune")
+        g_late = ow.OrbTourGuide(model_ready=True, soundcheck=True)
+        g_late.skip()
+        g_late.skip()
+        self.assertFalse(g_late.enable_voice_tuning())
+        self.assertEqual(g_late.current_step_id, "control")
+
+        # 2. The soundcheck opens the tour only while the local voice is still on its way.
+        installing = {"active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": ""}
+        ready = {"active": False, "percent": 100, "stage": "ready", "label": "Local Kokoro voice ready"}
+        with mock.patch.object(fogg, "read_voice_install_progress", return_value=installing):
+            self.assertTrue(ui_tour._soundcheck_wanted(fogg, {"voice_installing": True}, False))
+            self.assertTrue(ui_tour._soundcheck_wanted(fogg, {}, False))
+            self.assertFalse(ui_tour._soundcheck_wanted(fogg, {"voice_installing": True}, True))
+        with mock.patch.object(fogg, "read_voice_install_progress", return_value=ready):
+            self.assertFalse(ui_tour._soundcheck_wanted(fogg, {}, False))
+
+        # 3. The voice gate: a room is not a voice, a dead microphone is nothing, a voice over the room is one.
+        room = [0.00009, 0.00011, 0.00008, 0.00010, 0.00012, 0.00009] * 12
+        gate = ui_tour._VoiceGate(0.0006)
+        self.assertFalse(any(gate.feed(x) for x in room))
+        gate = ui_tour._VoiceGate(0.002)
+        self.assertFalse(any(gate.feed(0.0) for _ in range(150)))
+        gate = ui_tour._VoiceGate(0.002)
+        heard = [gate.feed(x) for x in room[:20] + [0.02] * 8]
+        self.assertFalse(any(heard[:25]))
+        self.assertTrue(heard[-1])
+        # A steady hum well over the bar from the start is the room too: only what rises over it counts.
+        gate = ui_tour._VoiceGate(0.002)
+        self.assertFalse(any(gate.feed(0.01) for _ in range(150)))
+
+        # 4. The microphone test itself, on a stand-in recorder: "ok" soon after a voice, "fail" on a quiet room.
+        class FakeSpark:
+            sent = []
+
+            def send(self, msg):
+                FakeSpark.sent.append(dict(msg))
+                return True
+
+            def close(self):
+                pass
+
+        def recorder(loud):
+            def make(argv, **kw):
+                self.assertEqual(argv[0], "parec")
+                self.assertIn("--device=@DEFAULT_SOURCE@", argv)
+                r, w = os.pipe()
+                quiet = array.array("h", [0, 3, -2, 1] * 160).tobytes()
+                voice = array.array(
+                    "h", (int(9000 * math.sin(2 * math.pi * 1800 * i / 16000)) for i in range(640))
+                ).tobytes()
+
+                def feed():
+                    try:
+                        for i in range(200):
+                            os.write(w, voice if (loud and i >= 4) else quiet)
+                            time.sleep(0.004)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            os.close(w)
+                        except OSError:
+                            pass
+
+                threading.Thread(target=feed, daemon=True).start()
+                proc = mock.MagicMock()
+                proc.stdout = os.fdopen(r, "rb", buffering=0)
+                return proc
+            return make
+
+        for loud, want in ((True, "ok"), (False, "fail")):
+            FakeSpark.sent = []
+            check = ui_tour._MicCheck(fogg)
+            with mock.patch.object(subprocess, "Popen", side_effect=recorder(loud)), \
+                 mock.patch.object(fogg, "Spark", FakeSpark), \
+                 mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
+                 mock.patch.object(ui_tour, "MIC_TEST_S", 0.5), \
+                 mock.patch.object(ui_tour, "MIC_LINGER_S", 0.05):
+                check.start({})
+                for _ in range(100):
+                    if not check.running:
+                        break
+                    time.sleep(0.02)
+            self.assertFalse(check.running)
+            self.assertEqual(check.take_outcome(), want)
+            self.assertEqual(check.take_outcome(), "")
+            # The orb moves with what the microphone hears.
+            self.assertTrue(FakeSpark.sent)
+            self.assertTrue(all(m["state"] == "level" and "rms" in m for m in FakeSpark.sent))
+        # No recorder at all is a failed test, not a crash.
+        check = ui_tour._MicCheck(fogg)
+        with mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError("parec")), \
+             mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"):
+            check.start({})
+            for _ in range(100):
+                if not check.running:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(check.take_outcome(), "fail")
+
+        # 5. speak_wav carries the tour's step and gear on the spark's messages, holds the line as long
+        #    as asked, never re-sends a progress bar that may have moved on, and stops when told to.
+        wav = os.path.join(self.tmp.name, "clip.wav")
+        make_wav(wav, frames=1600)
+        extra = {"tour": {"active": True, "step": "soundcheck", "soundcheck": dict(idle_meta)},
+                 "progress": {"visible": True, "value": 0.45}}
+        FakeSpark.sent = []
+        with mock.patch.object(fogg, "Spark", FakeSpark):
+            rc_clip = fogg.speak_wav({}, wav, text="Prep your gear for a soundcheck", dry=True, kind="tour",
+                                     extra_overlay=extra, end_hold_ms=120000)
+        self.assertEqual(rc_clip, 0)
+        clip_msgs = [m for m in FakeSpark.sent if m.get("state") == "speaking"]
+        self.assertEqual(len(clip_msgs), 2)
+        self.assertEqual(clip_msgs[0]["tour"]["soundcheck"], idle_meta)
+        self.assertEqual(clip_msgs[0]["progress"], {"visible": True, "value": 0.45})
+        self.assertEqual(clip_msgs[1]["tour"]["step"], "soundcheck")
+        self.assertEqual(clip_msgs[1]["hold"], 120000)
+        self.assertNotIn("progress", clip_msgs[1])
+        with mock.patch.object(fogg, "Spark", FakeSpark):
+            self.assertEqual(fogg.speak_wav({}, wav, text="Prep", dry=True, stop=lambda: True), 2)
+
+        # 6. End to end: the recorded line opens the tour, each click tests its gear, the arrow moves
+        #    from the microphone to the speaker, and with both confirmed the tour goes on to `talk`.
+        tour_run = os.path.join(self.tmp.name, "run-soundcheck")
+        tour_state = os.path.join(self.tmp.name, "state-soundcheck")
+        os.makedirs(tour_run)
+        os.makedirs(tour_state)
+        sent_msgs = []
+        clip_calls = []
+        sink = {"muted": True}
+        ipc_ctl = ow.WizardIPC(tour_run)
+
+        def fake_overlay(state, **fields):
+            sent_msgs.append({"state": state, **{k: v for k, v in fields.items() if v is not None}})
+            return True
+
+        def fake_overlay_send(msg):
+            sent_msgs.append(dict(msg))
+            return True
+
+        def fake_speak_wav(cfg, file, text="", **kw):
+            clip_calls.append({"file": file, "text": text, **kw})
+            sent_msgs.append({"state": "speaking", "text": text, "clip": True, **(kw.get("extra_overlay") or {})})
+            time.sleep(0.05)
+            return 0
+
+        class FakeMicCheck:
+            def __init__(self, _fogg):
+                self._until = 0.0
+                self._outcome = ""
+
+            @property
+            def running(self):
+                return time.monotonic() < self._until
+
+            def start(self, _cfg):
+                self._until = time.monotonic() + 0.15
+                self._outcome = "ok"
+
+            def stop(self):
+                self._until = 0.0
+
+            def take_outcome(self):
+                out, self._outcome = self._outcome, ""
+                return out
+
+        def driver():
+            for _ in range(40):
+                if ipc_ctl.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.30)
+            ipc_ctl.append_command("test_speaker", "", source="cli")   # output muted: fails, arrow stays on the mic
+            time.sleep(0.35)
+            sink["muted"] = False
+            ipc_ctl.append_command("test_mic", "", source="cli")
+            time.sleep(0.60)
+            ipc_ctl.append_command("test_speaker", "", source="cli")
+            time.sleep(0.90)
+            ipc_ctl.append_command("close", "", source="cancel")
+
+        drv = threading.Thread(target=driver, daemon=True)
+        drv.start()
+        with mock.patch.object(fogg, "RUN", tour_run), \
+             mock.patch.object(fogg, "STATE_DIR", tour_state), \
+             mock.patch.object(fogg, "LOG", os.path.join(tour_state, "log.jsonl")), \
+             mock.patch.object(fogg, "overlay", side_effect=fake_overlay), \
+             mock.patch.object(fogg, "overlay_send", side_effect=fake_overlay_send), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", return_value=dict(installing)), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(fogg, "speak_wav", side_effect=fake_speak_wav), \
+             mock.patch.object(fogg, "_default_sink_state", side_effect=lambda: (0.6, sink["muted"], "wpctl")), \
+             mock.patch.object(ui_tour, "_MicCheck", FakeMicCheck), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=False), \
+             mock.patch.object(ui_tour, "GEAR_SETTLE_S", 0.15), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
+            rc = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
+        drv.join(timeout=3.0)
+        self.assertEqual(rc, 0)
+
+        # The opening line is the recording, with the arrow on the microphone and the download bar under it.
+        self.assertEqual(len(clip_calls), 2, clip_calls)
+        opening = clip_calls[0]
+        self.assertEqual(opening["file"], ui_tour.SOUNDCHECK_CLIP)
+        self.assertEqual(opening["text"], "Prep your gear for a soundcheck")
+        self.assertEqual(opening["kind"], "tour")
+        self.assertEqual(opening["extra_overlay"]["tour"]["step"], "soundcheck")
+        self.assertEqual(opening["extra_overlay"]["tour"]["soundcheck"], idle_meta)
+        self.assertTrue(opening["extra_overlay"]["progress"]["visible"])
+        self.assertTrue(callable(opening["stop"]))
+
+        gear_seen = [(m["state"], m.get("text"), m["tour"]["soundcheck"]) for m in sent_msgs
+                     if isinstance(m.get("tour"), dict) and "soundcheck" in m["tour"]]
+        # A muted output fails the speaker without playing anything, and says what to check.
+        self.assertIn(
+            ("speaking", ow.SOUNDCHECK_FAIL_PROMPTS["speaker"], {"mic": "idle", "speaker": "fail", "target": "mic"}),
+            gear_seen,
+        )
+        # The microphone test listens, with the orb on the tour's own levels.
+        mic_listen = [m for m in sent_msgs if m.get("state") == "listening"]
+        self.assertEqual(len(mic_listen), 1)
+        self.assertEqual(mic_listen[0]["text"], "Say something…")
+        self.assertTrue(mic_listen[0]["native_levels"])
+        self.assertEqual(mic_listen[0]["tour"]["soundcheck"]["mic"], "testing")
+        # The speaker test plays the recording, on an output that is neither muted nor at zero.
+        self.assertEqual(clip_calls[1]["file"], ui_tour.SOUNDCHECK_CLIP)
+        self.assertEqual(clip_calls[1]["extra_overlay"]["tour"]["soundcheck"], {"mic": "ok", "speaker": "testing", "target": "speaker"})
+        # In order: the speaker fails, the microphone is confirmed and the arrow turns, then both are lit.
+        order = [g for _s, _t, g in gear_seen]
+        i_fail = order.index({"mic": "idle", "speaker": "fail", "target": "mic"})
+        i_mic = order.index({"mic": "ok", "speaker": "fail", "target": "speaker"})
+        i_both = order.index({"mic": "ok", "speaker": "ok", "target": ""})
+        self.assertLess(i_fail, i_mic)
+        self.assertLess(i_mic, i_both)
+        # Then on with the tour: `talk`, with no gear, and the soundcheck recorded as done.
+        after = [m for m in sent_msgs if m.get("state") == "speaking" and (m.get("tour") or {}).get("step") == "talk"]
+        self.assertTrue(after, sent_msgs)
+        self.assertIn("Right Alt", after[0]["text"])
+        self.assertNotIn("soundcheck", after[0]["tour"])
+        both_lit = next(m for m in sent_msgs
+                        if (m.get("tour") or {}).get("soundcheck") == {"mic": "ok", "speaker": "ok", "target": ""})
+        self.assertLess(sent_msgs.index(both_lit), sent_msgs.index(after[0]))
+        with open(os.path.join(tour_state, "onboarding.json"), encoding="utf-8") as fh:
+            self.assertIn("soundcheck", json.load(fh)["tutorial"]["done"])
+
+        # 7. The recording ships with Fogg: a short 16-bit mono WAV that speak_wav can play.
+        self.assertTrue(os.path.isfile(ui_tour.SOUNDCHECK_CLIP))
+        self.assertTrue(ui_tour.SOUNDCHECK_CLIP.startswith(os.path.join(HERE, "assets") + os.sep))
+        with wave.open(ui_tour.SOUNDCHECK_CLIP, "rb") as w:
+            self.assertEqual((w.getsampwidth(), w.getnchannels()), (2, 1))
+            self.assertTrue(0.8 < w.getnframes() / w.getframerate() < 3.0)
+        with open(os.path.join(HERE, "pkgbuild", "PKGBUILD"), encoding="utf-8") as fh:
+            self.assertIn("for dir in fogg_core ui overlay voice pipewire assets; do", fh.read())
+
+        # 8. QML contracts: the overlay draws the soundcheck row from the tour's "soundcheck" and sends
+        #    a click back as `fogg tutorial cmd test_mic|test_speaker`.
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            ov_qml = fh.read()
+        self.assertIn("applyGear(t.soundcheck)", ov_qml)
+        self.assertIn("id: gearRow", ov_qml)
+        self.assertIn('onTest: what => root.tourCommand("test_" + what)', ov_qml)
+        self.assertIn('Quickshell.execDetached([bin, "tutorial", "cmd", cmd])', ov_qml)
+        self.assertIn("gearRow.visible ? gearRow.width : 0", ov_qml)
+        with open(os.path.join(HERE, "overlay", "Soundcheck.qml"), encoding="utf-8") as fh:
+            sc_qml = fh.read()
+        self.assertIn('text: "click 2 test"', sc_qml)
+        self.assertIn("signal test(string what)", sc_qml)
+        self.assertIn('shown: check.target === "mic"', sc_qml)
+        self.assertIn('shown: check.target === "speaker"', sc_qml)
+        self.assertIn('onClicked: check.test("mic")', sc_qml)
+        self.assertIn('onClicked: check.test("speaker")', sc_qml)
+        # The row is laid across the orb's own four colours.
+        for prop in ("property color c1", "property color c2", "property color c3", "property color c4"):
+            self.assertIn(prop, sc_qml)
+        self.assertNotIn("import Quickshell", sc_qml)
 
     def test_voice_pause_route_and_voice_first_onboarding(self):
         import tomllib
@@ -14146,9 +14622,13 @@ class TestDictationMode(unittest.TestCase):
                 fogg.cmd_subtitles({}, ["start"])
         self.assertIn("missing shared lib", str(ctx.exception))
 
-        # 5. install_voice uses CPU torch index on VM/CPU and creates venv via uv
+        # 5. install_voice uses CPU torch index on VM/CPU, creates venv via uv, and unmutes voice
         with tempfile.TemporaryDirectory() as home:
             steps = []
+            cfg_dir = os.path.join(home, ".config", "fogg")
+            st_dir = os.path.join(home, ".local", "state", "fogg")
+            os.makedirs(cfg_dir, exist_ok=True)
+            os.makedirs(st_dir, exist_ok=True)
             py_target = os.path.join(home, ".local/share/fogg/voice-venv/bin/python")
             def fake_step(argv, err_prefix):
                 steps.append(argv)
@@ -14156,11 +14636,16 @@ class TestDictationMode(unittest.TestCase):
                     os.makedirs(os.path.dirname(py_target), exist_ok=True)
                     open(py_target, "w", encoding="utf-8").close()
             with mock.patch.dict(os.environ, {"HOME": home}), \
+                 mock.patch.object(fogg, "CONFIG_DIR", cfg_dir), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
                  mock.patch.object(fogg, "_find_uv_bin", return_value="/usr/bin/uv"), \
                  mock.patch.object(fogg, "_has_nvidia_gpu", return_value=False), \
                  mock.patch.object(fogg, "_run_install_step", side_effect=fake_step), \
                  mock.patch.object(fogg, "cmd_voice", return_value=0) as m_vstart:
+                fogg.set_voice_persisted(False)
+                self.assertFalse(fogg.voice_enabled(fogg.load_config()))
                 rc = fogg.install_voice({"voice": {"python": py_target}}, start=True)
+                self.assertTrue(fogg.voice_enabled(fogg.load_config()))
             self.assertEqual(rc, 0)
             self.assertEqual(steps[0][:4], ["/usr/bin/uv", "venv", "--python", "3.12"])
             self.assertTrue(any("whl/cpu" in " ".join(s) for s in steps))
@@ -15153,6 +15638,97 @@ class TestAnswerReplyWindow(unittest.TestCase):
             fogg._announce_message(cfg, "Build failed — should I retry?", quiet=True, allow_followup=True)
             self.assertEqual(len(spawned), 2)
             self.assertEqual(spawned[1][1], "_reply")
+
+    def test_reinstall_init_and_tour_do_not_leave_voice_muted(self):
+        from ui import onboarding as ui_onb
+        from ui import onboarding_wizard as ow
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg_dir = os.path.join(tmp.name, "cfg")
+        st_dir = os.path.join(tmp.name, "state")
+        run_dir = os.path.join(tmp.name, "run")
+        os.makedirs(cfg_dir)
+        os.makedirs(st_dir)
+        os.makedirs(run_dir)
+
+        # 1. Fresh config creation via user_config_path clears any stale STATE_DIR/voice toggle.
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(fogg, "CONFIG_DIR", cfg_dir), \
+             mock.patch.object(fogg, "STATE_DIR", st_dir):
+            os.environ.pop("FOGG_CONFIG", None)
+            fogg.set_voice(False)
+            self.assertTrue(os.path.exists(fogg.voice_state_path()))
+            created = fogg.user_config_path(create=True)
+            self.assertTrue(os.path.isfile(created))
+            self.assertFalse(os.path.exists(fogg.voice_state_path()))
+            self.assertTrue(fogg.voice_enabled(fogg.load_config()))
+
+            # 2. Direct manual edit of config.toml newer than STATE_DIR/voice takes effect immediately.
+            fogg.set_voice_persisted(False)
+            self.assertFalse(fogg.voice_enabled(fogg.load_config()))
+            with open(created, encoding="utf-8") as fh:
+                raw = fh.read()
+            self.assertIn("enabled = false", raw)
+            # Replace only the [voice] enabled = false line (keep [self_improve] false).
+            idx = raw.index("[voice]")
+            updated = raw[:idx] + raw[idx:].replace("enabled = false", "enabled = true", 1)
+            with open(created, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            st_mtime = os.path.getmtime(fogg.voice_state_path())
+            os.utime(created, (st_mtime + 2.0, st_mtime + 2.0))
+            self.assertTrue(fogg.voice_enabled(fogg.load_config()))
+
+            # 3. `fogg init` unmutes a previously muted voice when enabling Kokoro,
+            #    but keeps mute untouched when `--no-voice` is passed or Kokoro is declined.
+            fogg.set_voice_persisted(False)
+            self.assertFalse(fogg.voice_enabled(fogg.load_config()))
+            with mock.patch.object(fogg, "RUN", run_dir), \
+                 mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+                 mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+                 mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+                 mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+                 mock.patch.object(fogg, "voice_health", return_value=None), \
+                 mock.patch.object(fogg, "voice_runtime_installed", return_value=False), \
+                 mock.patch.object(fogg, "start_background_voice_install", return_value=True) as m_bgv, \
+                 mock.patch.object(fogg, "_notify_desktop", return_value=True):
+                rc_nov = fogg.cmd_init(fogg.load_config(), ["--no-tutorial", "--no-voice"], input_fn=lambda _p: "y", output_fn=lambda _s: None)
+                self.assertEqual(rc_nov, 0)
+                m_bgv.assert_not_called()
+                self.assertFalse(fogg.voice_enabled(fogg.load_config()))
+
+                rc_yes = fogg.cmd_init(fogg.load_config(), ["--no-tutorial", "--yes"], input_fn=lambda _p: "y", output_fn=lambda _s: None)
+                self.assertEqual(rc_yes, 0)
+                m_bgv.assert_called_once()
+                self.assertTrue(fogg.voice_enabled(fogg.load_config()))
+
+        # 4. OrbTourGuide Quick-mute step handles voice mute command & already-muted entry cleanly.
+        g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True)
+        for _ in range(3):
+            g.skip()
+        self.assertEqual(g.current_step_id, "mute")
+        # Voice command "mute Fogg" keeps step active and asks to unmute.
+        r_vmute = g.feed_turn(ow.normalize_entry({
+            "heard": "mute Fogg", "via": "key",
+            "did": [{"route": "voice", "args": {"state": "off"}, "label": "Voice off"}],
+        }))
+        self.assertTrue(r_vmute["matched_current"])
+        self.assertFalse(r_vmute["advanced"])
+        self.assertEqual(g.current_step_id, "mute")
+        # Double-tap unmute advances to customize.
+        r_vunmute = g.feed_mute_toggle(False)
+        self.assertTrue(r_vunmute["advanced"])
+        self.assertEqual(g.current_step_id, "customize")
+
+        # 5. uninstall.sh and install.sh both clear stale ~/.local/state/fogg/voice.
+        with open(os.path.join(HERE, "uninstall.sh"), encoding="utf-8") as fh:
+            uninst = fh.read()
+        self.assertIn('/fogg/voice"', uninst)
+        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
+            inst = fh.read()
+        self.assertIn('/fogg/voice"', inst)
 
 
 if __name__ == "__main__":

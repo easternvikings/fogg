@@ -157,6 +157,38 @@ _EVOLVE_AGENT_SPECS = (
     ("copilot", ("--interactive", "{prompt}")),
 )
 
+_EXTRA_USER_BIN_DIRS = (
+    "~/.local/bin",
+    "~/.npm-global/bin",
+    "~/.bun/bin",
+    "~/.cargo/bin",
+    "~/.volta/bin",
+    "~/.local/share/mise/shims",
+    "~/.asdf/shims",
+    "/usr/local/bin",
+)
+
+
+def _which_with_user_bins(name):
+    """Resolve `name` on PATH, falling back to common user bin dirs (e.g. under systemd)."""
+    import shutil
+    if not name:
+        return ""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.sep in name:
+        p = os.path.expanduser(name)
+        return p if os.path.isfile(p) and os.access(p, os.X_OK) else ""
+    extra = [os.path.expanduser(d) for d in _EXTRA_USER_BIN_DIRS]
+    extra_path = os.pathsep.join(d for d in extra if os.path.isdir(d))
+    if not extra_path:
+        return ""
+    try:
+        return shutil.which(name, path=extra_path) or ""
+    except TypeError:
+        return ""
+
 
 def _cmd_list(raw):
     import shlex
@@ -308,13 +340,12 @@ def _detect_evolve_terminal(cfg):
 
 def _detect_evolve_agent(cfg):
     """Detect the coding agent CLI to run inside the terminal fallback."""
-    import shutil
     import subprocess
     si = self_improve_settings(cfg)
     if si["agent_command"]:
         cmd = list(si["agent_command"])
         exe = cmd[0]
-        resolved = shutil.which(exe) or (exe if os.path.isfile(exe) else "")
+        resolved = _which_with_user_bins(exe)
         return {
             "name": os.path.basename(exe),
             "path": resolved or exe,
@@ -324,7 +355,7 @@ def _detect_evolve_agent(cfg):
             "available": bool(resolved),
         }
     specs = list(_EVOLVE_AGENT_SPECS)
-    default_agent_bin = shutil.which("omarchy-default-agent")
+    default_agent_bin = _which_with_user_bins("omarchy-default-agent")
     if default_agent_bin:
         try:
             r = subprocess.run([default_agent_bin], capture_output=True, text=True, timeout=1.0)
@@ -337,9 +368,9 @@ def _detect_evolve_agent(cfg):
         path = ""
         if name == "claude":
             c0 = claude_command(cfg)[0]
-            path = shutil.which(c0) or (c0 if os.path.isfile(c0) and os.access(c0, os.X_OK) else "")
+            path = _which_with_user_bins(c0)
         if not path:
-            path = shutil.which(name) or ""
+            path = _which_with_user_bins(name)
         if path:
             return {
                 "name": name,
@@ -410,7 +441,7 @@ def t3_code_status(cfg, check_running=False):
         "fallback_enabled": si["fallback"] == "terminal",
         "fallback_terminal": term["name"] if term["available"] else "",
         "fallback_agent": agent["name"] if agent["available"] else "",
-        "fallback_ready": bool(term["available"]),
+        "fallback_ready": bool(term["available"] and agent["available"]),
     }
 
 
@@ -418,19 +449,28 @@ def t3_code_recommendation(cfg, status=None):
     """Structured T3 Code companion recommendation copy shared across Setup Wizard, Settings, and CLI."""
     st = status if isinstance(status, dict) else t3_code_status(cfg)
     if st["fallback_ready"]:
-        fb_desc = st["fallback_terminal"] + (f" + {st['fallback_agent']}" if st["fallback_agent"] else "")
+        fb_desc = f"{st['fallback_terminal']} + {st['fallback_agent']}"
+        fb_note = (
+            f"Without T3 Code (or whenever it isn't running), Fogg automatically falls back to launching "
+            f"self-upgrades in your terminal ({fb_desc})."
+        )
+        fb_benefit = f"Don't want T3 Code right now? Self-upgrades automatically fall back to {fb_desc}."
+    elif st.get("fallback_terminal"):
+        fb_note = (
+            "Without T3 Code, terminal fallback needs a coding CLI (claude, codex, opencode, gemini, pi, copilot) "
+            "or [self_improve].agent_command."
+        )
+        fb_benefit = "Install a coding CLI (claude, codex, opencode, gemini, ...) to enable automatic terminal fallback."
     else:
-        fb_desc = "a local terminal"
+        fb_note = "Install T3 Code (or a local terminal + coding CLI) to run voice self-upgrades."
+        fb_benefit = "Install a terminal + coding CLI if you prefer local terminal fallback over T3 Code."
     return {
         "headline": "Pairs great with T3 Code",
         "summary": (
             "Run voice self-upgrades in background T3 Code threads with clean diffs, persistent follow-ups, "
             "and your choice of coding models — without popping a terminal window over your work."
         ),
-        "fallback_note": (
-            f"Without T3 Code (or whenever it isn't running), Fogg automatically falls back to launching "
-            f"self-upgrades in your terminal ({fb_desc})."
-        ),
+        "fallback_note": fb_note,
         "benefits": [
             (
                 "Zero-interruption background upgrades",
@@ -446,7 +486,7 @@ def t3_code_recommendation(cfg, status=None):
             ),
             (
                 "Built-in terminal fallback",
-                f"Don't want T3 Code right now? Self-upgrades automatically fall back to {fb_desc}.",
+                fb_benefit,
             ),
         ],
         "status": st,
@@ -556,6 +596,8 @@ def evolve_run_in_terminal(cfg, payload, reason=""):
         cfg, req_text, heard_text_val, payload.get("window"),
         include_logs=bool(payload.get("include_logs")),
         is_bug_report=bool(payload.get("is_bug_report")),
+        in_worktree=False,
+        background=False,
     )
     want_new = _wants_new_evolve_thread(heard_text_val, req_text, explicit=payload.get("new_thread"))
     title = _evolve_thread_title(si, request=req_text, explicit_title=payload.get("title", ""), want_new=want_new)
@@ -570,6 +612,14 @@ def evolve_run_in_terminal(cfg, payload, reason=""):
         return {"ok": False, "backend": "terminal", "error": err, "t3_error": reason}
 
     agent = _detect_evolve_agent(cfg)
+    if not agent["available"]:
+        err = (
+            f"Configured coding agent CLI not found ({si['agent_command'][0]})"
+            if agent["configured"] else
+            "No coding agent CLI found (claude, codex, opencode, agy, gemini, pi, copilot). "
+            "Install T3 Code, install a coding CLI, or set [self_improve].agent_command."
+        )
+        return {"ok": False, "backend": "terminal", "error": err, "t3_error": reason}
     os.makedirs(STATE_DIR, exist_ok=True)
     stamp = f"{now_ms()}-{os.getpid()}"
     prompt_file = os.path.join(STATE_DIR, f"evolve-prompt-{stamp}.md")
@@ -735,8 +785,9 @@ def recent_log_context(limit=0, *, max_age_s=None):
     return "\n".join(out[-limit:])
 
 
-def build_evolve_prompt(cfg, request, heard="", window=None, *, is_followup=False, include_logs=False, is_bug_report=False):
-    """Build a minimal T3 Code prompt; static repo conventions live in AGENTS.md."""
+def build_evolve_prompt(cfg, request, heard="", window=None, *, is_followup=False,
+                        include_logs=False, is_bug_report=False, in_worktree=None, background=True):
+    """Build a minimal self-upgrade prompt; static repo conventions live in AGENTS.md."""
     si = self_improve_settings(cfg)
     task = (request or "").strip() or (heard or "").strip()
     if is_bug_report:
@@ -757,11 +808,19 @@ def build_evolve_prompt(cfg, request, heard="", window=None, *, is_followup=Fals
     if history:
         sections.append("## Recent Fogg log\n" + history)
     if not is_followup:
-        sections.append(
-            'Develop and verify tests in this dev worktree only — production Fogg is installed separately '
-            'and promoted explicitly via `bin/install` (never modify live user configs or services). '
-            'When verified, notify the user via `fogg announce "<short 1-2 sentence spoken summary; say it is ready to install>"`.'
+        use_wt = bool(si.get("worktree", True)) if in_worktree is None else bool(in_worktree)
+        where = (
+            "in this dev worktree only"
+            if use_wt else
+            "in this dev checkout only (leave any unrelated uncommitted changes intact)"
         )
+        footer = (
+            f"Develop and verify tests {where} — production Fogg is installed separately "
+            "and promoted explicitly via `bin/install` (never modify live user configs or services)."
+        )
+        if background:
+            footer += ' When verified, notify the user via `fogg announce "<short 1-2 sentence spoken summary; say it is ready to install>"`.'
+        sections.append(footer)
     return "\n\n".join(sections)
 
 
@@ -1519,7 +1578,7 @@ def evolve_send_to_t3(cfg, payload):
     req_text, heard_text_val = payload.get("request", ""), payload.get("heard", "")
     explicit_prompt = payload.get("prompt")
 
-    def _prompt(is_followup=False):
+    def _prompt(is_followup=False, in_worktree=None, background=True):
         if explicit_prompt:
             return explicit_prompt
         return build_evolve_prompt(
@@ -1527,6 +1586,8 @@ def evolve_send_to_t3(cfg, payload):
             is_followup=is_followup,
             include_logs=bool(payload.get("include_logs")),
             is_bug_report=bool(payload.get("is_bug_report")),
+            in_worktree=in_worktree,
+            background=background,
         )
 
     want_new = _wants_new_evolve_thread(heard_text_val, req_text, explicit=payload.get("new_thread"))
@@ -1535,7 +1596,11 @@ def evolve_send_to_t3(cfg, payload):
 
     if payload.get("force_terminal"):
         with locked("evolve_send", wait=30):
-            fb = evolve_run_in_terminal(cfg, {**payload, "prompt": _prompt(is_followup=False)}, reason="requested terminal mode")
+            fb = evolve_run_in_terminal(
+                cfg,
+                {**payload, "prompt": _prompt(is_followup=False, in_worktree=False, background=False)},
+                reason="requested terminal mode",
+            )
             if fb.get("ok"):
                 return fb
             err = fb.get("error") or "terminal fallback failed"
@@ -1612,8 +1677,14 @@ def evolve_send_to_t3(cfg, payload):
 
         t3_err = err or (f"T3 Code CLI not found ({t3[0]})" if cli_missing else "t3 thread dispatch failed")
         if si["fallback"] == "terminal":
-            fb = evolve_run_in_terminal(cfg, {**payload, "prompt": _prompt(is_followup=False)}, reason=t3_err)
+            fb = evolve_run_in_terminal(
+                cfg,
+                {**payload, "prompt": _prompt(is_followup=False, in_worktree=False, background=False)},
+                reason=t3_err,
+            )
             if fb.get("ok"):
+                if not cli_missing:
+                    overlay("done", text=f"T3 Code unavailable · opened in {fb['terminal']}", hold=2800)
                 return fb
             fb_err = fb.get("error") or "terminal fallback failed"
             combined = f"T3 Code: {t3_err}; Terminal fallback: {fb_err}"
@@ -1635,6 +1706,14 @@ def cmd_evolve(cfg, argv):
             raise Problem("Cannot enable self-improvement while FOGG_PRODUCTION is set")
         set_self_improve(True)
         print("Self-improvement mode: on (dev only; disable before shipping with `fogg evolve off`)")
+        si = self_improve_settings(cfg)
+        t3s = t3_code_status(cfg)
+        if not t3s["installed"] and not (si["fallback"] == "terminal" and t3s["fallback_ready"]):
+            print(
+                "Note: neither T3 Code nor a coding CLI was detected. "
+                "Learned preferences will work, but code upgrades need T3 Code "
+                f"({t3s['install_hint']}) or a coding CLI (claude, codex, opencode, gemini, ...)."
+            )
         return 0
     if what == "off":
         set_self_improve(False)
@@ -1647,7 +1726,12 @@ def cmd_evolve(cfg, argv):
         t3_desc = f"{t3s['cli_path']} (installed)" if t3s["cli_installed"] else f"{' '.join(si['t3_command'])} (not installed — recommend {t3s['install_hint']})"
         print(f"T3 Code CLI: {t3_desc}")
         if si["fallback"] == "terminal":
-            fb_desc = (t3s["fallback_terminal"] + (f" + {t3s['fallback_agent']}" if t3s["fallback_agent"] else " (shell only)")) if t3s["fallback_ready"] else "unavailable (no terminal found)"
+            if t3s["fallback_ready"]:
+                fb_desc = f"{t3s['fallback_terminal']} + {t3s['fallback_agent']}"
+            elif t3s["fallback_terminal"]:
+                fb_desc = f"unavailable ({t3s['fallback_terminal']} found, but no coding CLI — install claude/codex/etc. or set agent_command)"
+            else:
+                fb_desc = "unavailable (no terminal found)"
             print(f"Terminal fallback: on ({fb_desc})")
         else:
             print("Terminal fallback: off")

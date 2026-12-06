@@ -237,7 +237,8 @@ def format_t3_status_summary(t3_status: dict) -> dict[str, str]:
     cli_path = str(t3_status.get("cli_path") or "")
     fb_term = str(t3_status.get("fallback_terminal") or "")
     fb_agent = str(t3_status.get("fallback_agent") or "")
-    fb_desc = (fb_term + (f" + {fb_agent}" if fb_agent else "")) if fb_term else "local terminal"
+    fb_ready = bool(t3_status.get("fallback_ready")) if "fallback_ready" in t3_status else bool(fb_term and fb_agent)
+    fb_desc = f"{fb_term} + {fb_agent}" if (fb_ready and fb_term and fb_agent) else ""
     install_hint = str(t3_status.get("install_hint") or t3_status.get("url") or "https://t3.codes")
     if installed and running:
         return {
@@ -248,16 +249,21 @@ def format_t3_status_summary(t3_status: dict) -> dict[str, str]:
             "action_label": "Open T3 Code",
         }
     if installed:
+        fb_tail = f"falls back to {fb_desc} when closed" if fb_desc else "no coding CLI detected for terminal fallback"
         return {
             "title": "T3 Code",
-            "subtitle": f"Installed ({cli_path or 'desktop app'}) · launch for background self-upgrades (falls back to {fb_desc} when closed)",
+            "subtitle": f"Installed ({cli_path or 'desktop app'}) · launch for background self-upgrades ({fb_tail})",
             "badge": "Installed",
             "badge_ok": "1",
             "action_label": "Open T3 Code",
         }
+    if fb_desc:
+        miss_sub = f"Not installed · install via `{install_hint}` for background threaded upgrades (without it, Fogg falls back to {fb_desc})"
+    else:
+        miss_sub = f"Not installed · install via `{install_hint}` (or install a coding CLI like claude/codex for terminal fallback)"
     return {
         "title": "T3 Code (Recommended)",
-        "subtitle": f"Not installed · install via `{install_hint}` for background threaded upgrades (without it, Fogg falls back to {fb_desc})",
+        "subtitle": miss_sub,
         "badge": "Optional",
         "badge_ok": "",
         "action_label": "Install T3 Code" if t3_status.get("install_command") else "Get T3 Code",

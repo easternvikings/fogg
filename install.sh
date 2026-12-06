@@ -177,6 +177,7 @@ if [[ -e ~/.config/fogg/config.toml ]]; then
   echo "Kept your config: ~/.config/fogg/config.toml"
 else
   cp "$here/config.toml" ~/.config/fogg/config.toml
+  rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/fogg/voice"
   echo "Wrote ~/.config/fogg/config.toml"
 fi
 

@@ -3334,15 +3334,19 @@ def cmd_check(cfg):
     if self_improve_enabled(cfg):
         si = self_improve_settings(cfg)
         t3s = t3_code_status(cfg)
-        fb_desc = f"{t3s['fallback_terminal']}" + (f" + {t3s['fallback_agent']}" if t3s["fallback_agent"] else "") if t3s["fallback_ready"] else "none"
+        fb_desc = f"{t3s['fallback_terminal']} + {t3s['fallback_agent']}" if t3s["fallback_ready"] else "none"
         if t3s["cli_installed"]:
             fb_note = f", terminal fallback: {fb_desc}" if si["fallback"] == "terminal" else ", fallback off"
             line(True, f"self-improve dev mode (T3 Code via {t3s['cli_path']}{fb_note}, repo {si['repo']})")
         elif si["fallback"] == "terminal" and t3s["fallback_ready"]:
             line(True, f"self-improve dev mode (terminal fallback: {fb_desc}; install T3 Code for background threads, repo {si['repo']})")
         else:
-            line(False, f"self-improve dev mode (repo {si['repo']})",
-                 f"Install T3 Code ({t3s['install_hint']}) or a terminal (foot/kitty/alacritty) for fallback")
+            hint = (
+                f"Install T3 Code ({t3s['install_hint']}) or a coding CLI (claude/codex/opencode/gemini)"
+                if t3s["fallback_terminal"] else
+                f"Install T3 Code ({t3s['install_hint']}) or a terminal + coding CLI for fallback"
+            )
+            line(False, f"self-improve dev mode (repo {si['repo']})", hint)
     for name, route in routes.items():
         if "run" in route:
             cmd = os.path.expanduser(route["run"][0])

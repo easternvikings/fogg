@@ -971,6 +971,23 @@ class OrbTourStep:
     action_cmd: str = ""
 
 
+# Shown first while the local voice is still downloading: a recorded line, and a
+# microphone and a speaker on the orb to click and test, one after the other.
+SOUNDCHECK_PROMPT = "Prep your gear for a soundcheck"
+SOUNDCHECK_LISTENING_PROMPT = "Say something…"
+SOUNDCHECK_GEAR: tuple[str, ...] = ("mic", "speaker")
+SOUNDCHECK_STATUSES: tuple[str, ...] = ("idle", "testing", "ok", "fail")
+SOUNDCHECK_FAIL_PROMPTS: dict[str, str] = {
+    "mic": "Heard nothing — check your mic, then click to retry",
+    "speaker": "No sound out — check your output, then click to retry",
+}
+
+ORB_TOUR_STEP_SOUNDCHECK = OrbTourStep(
+    id="soundcheck",
+    title="Soundcheck",
+    prompt=SOUNDCHECK_PROMPT,
+)
+
 ORB_TOUR_STEP_VOICE_TUNE = OrbTourStep(
     id="voice_tune",
     title="Tune Fogg's voice",
@@ -999,6 +1016,8 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
         id="mute",
         title="Quick-mute",
         prompt="Got it! Double-tap {talk} anytime to mute or unmute my voice. Give it a quick double-tap now.",
+        tuned_prompt="Muted! Double-tap {talk} once more to unmute my voice.",
+        muted_prompt="My voice is muted — double-tap {talk} anytime to mute or unmute. Give it a quick double-tap now to unmute.",
     ),
     OrbTourStep(
         id="customize",
@@ -1118,6 +1137,7 @@ class OrbTourGuide:
         setup_needed: bool = False,
         setup_missing: tuple[str, ...] | list[str] = (),
         voice_ready: bool = False,
+        soundcheck: bool = False,
     ) -> None:
         self.tracker = TutorialTracker()
         self.tracker.set_talk_key(talk_key)
@@ -1127,6 +1147,8 @@ class OrbTourGuide:
         self.setup_missing = tuple(str(x).strip() for x in setup_missing if str(x).strip())
         self.voice_ready = bool(voice_ready)
         self.voice_tuned: bool = False
+        self.mute_tested: bool = False
+        self.gear: dict[str, str] = {g: "idle" for g in SOUNDCHECK_GEAR}
 
         if self.setup_needed:
             missing_txt = ", ".join(self.setup_missing).lower() if self.setup_missing else "speech recognition and talk keys"
@@ -1145,6 +1167,8 @@ class OrbTourGuide:
             self.steps = ORB_TOUR_STEPS_VOICE_FIRST
         else:
             self.steps = ORB_TOUR_STEPS_FULL
+        if soundcheck and not self.setup_needed:
+            self.steps = (ORB_TOUR_STEP_SOUNDCHECK, *self.steps)
 
         self.step_ids: tuple[str, ...] = tuple(s.id for s in self.steps)
         self.index: int = 0
@@ -1152,21 +1176,41 @@ class OrbTourGuide:
         self.finished: bool = False
 
     def enable_voice_tuning(self) -> bool:
-        """Upgrade Step 1 from `talk` to `voice_tune` when Kokoro finishes installing before Step 1 completes."""
+        """Upgrade the `talk` step to `voice_tune` when Kokoro finishes installing before `talk` completes."""
         self.voice_ready = True
         if (
             self.finished
             or self.setup_needed
             or not self.model_ready
-            or self.index != 0
-            or self.current_step_id != "talk"
+            or "talk" not in self.step_ids
+            or self.index > self.step_ids.index("talk")
             or "talk" in self.tracker.done
             or "talk" in self.skipped
         ):
             return False
-        self.steps = ORB_TOUR_STEPS_VOICE_FIRST
+        # Whatever comes before `talk` (the soundcheck) stays where it is.
+        self.steps = (*self.steps[:self.step_ids.index("talk")], *ORB_TOUR_STEPS_VOICE_FIRST)
         self.step_ids = tuple(s.id for s in self.steps)
         return True
+
+    @property
+    def soundcheck_target(self) -> str:
+        """The gear the soundcheck points at next: the first not yet confirmed to work."""
+        return next((g for g in SOUNDCHECK_GEAR if self.gear[g] != "ok"), "")
+
+    def gear_meta(self) -> dict[str, str]:
+        return {**self.gear, "target": self.soundcheck_target}
+
+    def set_gear(self, which: str, status: str) -> dict[str, Any]:
+        """Record how one soundcheck test stands; the step is done once the mic and the speaker both work."""
+        if which not in SOUNDCHECK_GEAR or status not in SOUNDCHECK_STATUSES:
+            return {"advanced": False, "finished": self.finished}
+        self.gear[which] = status
+        if self.finished or self.current_step_id != "soundcheck" or self.soundcheck_target:
+            return {"advanced": False, "finished": self.finished}
+        self.tracker.done["soundcheck"] = "Mic & speaker ✓"
+        self._advance_past_completed()
+        return {"advanced": True, "finished": self.finished}
 
     @property
     def current_step(self) -> OrbTourStep | None:
@@ -1191,7 +1235,13 @@ class OrbTourGuide:
         s = self.current_step
         if s is None:
             return self.farewell_text(completed=True)
-        if voice_muted and s.muted_prompt:
+        if s.id == "soundcheck":
+            # A test that failed says what to check; the arrow still points at it.
+            failed = next((g for g in SOUNDCHECK_GEAR if self.gear[g] == "fail"), "")
+            return SOUNDCHECK_FAIL_PROMPTS[failed] if failed else s.prompt
+        if s.id == "mute" and self.mute_tested and voice_muted and s.tuned_prompt:
+            tpl = s.tuned_prompt
+        elif voice_muted and s.muted_prompt:
             tpl = s.muted_prompt
         elif s.id == "voice_tune" and self.voice_tuned and s.tuned_prompt:
             tpl = s.tuned_prompt
@@ -1212,7 +1262,7 @@ class OrbTourGuide:
         s = self.current_step
         if s is None:
             return {"active": False}
-        return {
+        meta = {
             "active": True,
             "step": s.id,
             "index": self.index + 1,
@@ -1220,6 +1270,9 @@ class OrbTourGuide:
             "action_label": s.action_label,
             "action_cmd": s.action_cmd,
         }
+        if s.id == "soundcheck":
+            meta["soundcheck"] = self.gear_meta()
+        return meta
 
     def _advance_past_completed(self) -> bool:
         """Advance to the next step not already completed/skipped. Returns True if a step remains."""
@@ -1237,6 +1290,8 @@ class OrbTourGuide:
         cur = self.current_step_id
         if cur == "voice_tune" and self.voice_tuned:
             self.tracker.done["voice_tune"] = "Voice tuned ✓"
+        elif cur == "mute" and self.mute_tested:
+            self.tracker.done["mute"] = "Muted ✓"
         elif cur is not None:
             self.skipped.add(cur)
         self.index += 1
@@ -1251,6 +1306,14 @@ class OrbTourGuide:
             }
 
         cur = self.current_step_id
+        if cur == "soundcheck":
+            # Words that came in through the talk or dictation key are a microphone that works.
+            moved = self.set_gear("mic", "ok") if turn.ok else {"advanced": False}
+            return {
+                "advanced": bool(moved["advanced"]), "finished": self.finished, "matched_current": bool(turn.ok),
+                "completed": ["soundcheck"] if moved["advanced"] else [], "ok": bool(turn.ok), "tuned": False,
+                "speak_prompt": bool(moved["advanced"]),
+            }
         prev_done = dict(self.tracker.done)
         res = self.tracker.feed(turn)
         if not res:
@@ -1293,6 +1356,26 @@ class OrbTourGuide:
                 if "voice_tune" not in completed:
                     completed.append("voice_tune")
 
+        # On the mute step, muting by voice command keeps the step active so the user
+        # unmutes before continuing instead of finishing the tour silently muted.
+        if cur == "mute" and turn.ok:
+            for d in turn.did:
+                if str(d.get("route") or "").strip() == "voice":
+                    args = d.get("args") if isinstance(d.get("args"), dict) else {}
+                    if str(args.get("state") or "").strip().lower() in ("off", "mute"):
+                        self.mute_tested = True
+                        if "mute" not in prev_done:
+                            self.tracker.done.pop("mute", None)
+                        return {
+                            "advanced": False,
+                            "finished": self.finished,
+                            "matched_current": True,
+                            "tuned": False,
+                            "speak_prompt": False,
+                            "completed": [],
+                            "ok": True,
+                        }
+
         if turn.ok and cur == "control" and (turn.latched or "control" in completed) and "control" not in self.tracker.done:
             detail = f'Latched "{turn.heard}"' if turn.heard else "Hands-free latched"
             self.tracker.done["control"] = detail
@@ -1317,13 +1400,26 @@ class OrbTourGuide:
         }
 
     def feed_mute_toggle(self, muted: bool) -> dict[str, Any]:
-        """Observe a live voice mute/unmute toggle (e.g. double-tap Right Alt)."""
+        """Observe a live voice mute/unmute toggle (e.g. double-tap Right Alt).
+
+        Muting stays on the `mute` step and prompts the user to double-tap once more
+        to unmute, so finishing the tour never leaves Fogg silently muted.
+        """
         if self.finished:
-            return {"advanced": False, "finished": True, "matched_current": False, "completed": []}
+            return {"advanced": False, "finished": True, "matched_current": False, "awaiting_unmute": False, "completed": []}
         cur = self.current_step_id
         if cur != "mute":
-            return {"advanced": False, "finished": False, "matched_current": False, "completed": []}
-        completed = self.tracker.mark_mute_toggled(muted)
+            return {"advanced": False, "finished": False, "matched_current": False, "awaiting_unmute": False, "completed": []}
+        if muted:
+            self.mute_tested = True
+            return {
+                "advanced": False,
+                "finished": False,
+                "matched_current": True,
+                "awaiting_unmute": True,
+                "completed": [],
+            }
+        completed = self.tracker.mark_mute_toggled(False)
         prev_idx = self.index
         self._advance_past_completed()
         advanced = (self.index != prev_idx) or self.finished
@@ -1331,6 +1427,7 @@ class OrbTourGuide:
             "advanced": advanced,
             "finished": self.finished,
             "matched_current": True,
+            "awaiting_unmute": False,
             "completed": completed,
         }
 
