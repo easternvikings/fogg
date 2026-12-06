@@ -782,7 +782,7 @@ TUTORIAL_STEPS: tuple[TutorialStep, ...] = (
     TutorialStep(
         id="control",
         title="Control your desktop or screen",
-        hint='Tap {talk} once (hands-free), say "What\'s on my screen?" or "Turn volume up", tap again to send',
+        hint='Tap {talk} once (hands-free), say "What\'s on my screen?" or "What\'s using the most memory?", tap again to send',
         badge="Tap {talk}",
     ),
     TutorialStep(
@@ -800,7 +800,7 @@ TUTORIAL_STEPS: tuple[TutorialStep, ...] = (
     TutorialStep(
         id="customize",
         title="Customize Fogg by voice",
-        hint='Say "speak faster", "enable talkback", or "turn on the wake word"',
+        hint='Say "enable talkback" or "speak faster"',
         badge="Voice",
     ),
 )
@@ -812,7 +812,7 @@ _CONTROL_ROUTES: frozenset[str] = frozenset({
     "vision", "volume", "media", "windows", "window", "workspace",
     "device", "open_app", "open_url", "web_search", "web_answer",
     "nightlight", "clipboard", "timer", "reminder", "notes",
-    "watch", "logs", "harness", "screenshot",
+    "watch", "logs", "harness", "screenshot", "terminal", "agent",
 })
 
 _CUSTOMIZE_ROUTES: frozenset[str] = frozenset({
@@ -992,9 +992,9 @@ ORB_TOUR_STEP_SOUNDCHECK = OrbTourStep(
 ORB_TOUR_STEP_VOICE_TUNE = OrbTourStep(
     id="voice_tune",
     title="Tune Fogg's voice",
-    prompt='Hi, I\'m Fogg! First, let\'s dial in my voice — hold {talk} and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+    prompt='Let\'s dial in my voice — hold {talk} and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
     tuned_prompt='How does this pace and pause feel? Hold {talk} to tweak again, or say "sounds good" to continue.',
-    muted_prompt='Hi, I\'m Fogg! My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
+    muted_prompt='My voice is muted — double-tap {talk} to unmute and tune my pace, or say "next" to continue.',
 )
 
 ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
@@ -1006,7 +1006,7 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
         id="control",
         title="Hands-free & desktop",
-        prompt='Tap {talk} once to talk hands-free, then tap again to send. Try asking "What\'s on my screen?" or "Turn volume up".',
+        prompt='Tap {talk} once to talk hands-free, then tap again to send. Try asking "What\'s on my screen?" or "What\'s using the most memory?".',
     ),
     OrbTourStep(
         id="dictate",
@@ -1022,9 +1022,9 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
     ),
     OrbTourStep(
         id="customize",
-        title="Customize by voice",
-        prompt='Last one! You can configure me by voice — try saying "speak faster", "enable talkback", or "turn on the wake word" to activate by voice.',
-        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "enable talkback" or "turn on the wake word" to activate by voice.',
+        title="Talkback",
+        prompt='Last one! You can configure me by voice — try saying "enable talkback" so I listen for a follow-up right after I reply.',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "enable talkback" so I listen for a follow-up right after I reply.',
     ),
 )
 
@@ -1035,9 +1035,9 @@ ORB_TOUR_STEPS_VOICE_FIRST: tuple[OrbTourStep, ...] = (
     ORB_TOUR_STEPS_FULL[3],
     OrbTourStep(
         id="customize",
-        title="Talkback & wake word",
-        prompt='Last one! You can toggle features by voice — try saying "enable talkback" or "turn on the wake word" to activate by voice.',
-        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "enable talkback" or "turn on the wake word" to activate by voice.',
+        title="Talkback",
+        prompt='Last one! You can toggle features by voice — try saying "enable talkback" so I listen for a follow-up right after I reply.',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "enable talkback" so I listen for a follow-up right after I reply.',
     ),
 )
 
@@ -1259,22 +1259,22 @@ class OrbTourGuide:
                 tpl = (
                     'You\'re all set! Say "Fogg, what time is it?" to activate by voice, '
                     'then reply "And in Tokyo?" while talkback listens — no key needed. '
-                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
                 )
             elif has_tb:
                 tpl = (
                     'You\'re all set! With talkback on, just speak a follow-up right after I reply — '
                     'try asking "What time is it?", then say "And in Tokyo?" with no key. '
-                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
                 )
             elif has_wake:
                 tpl = (
                     'You\'re all set! With the wake word on, just say "Fogg, what time is it?" anytime — no key needed. '
-                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                    "Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
                 )
             else:
                 tpl = (
-                    "You're all set! Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar anytime."
+                    "You're all set! Hold {talk} to talk, {dictate} to dictate, or click the Fogg icon in your bar for settings."
                 )
             return self.tracker.format_text(tpl)
         return self.tracker.format_text(
@@ -1355,14 +1355,18 @@ class OrbTourGuide:
 
         # On the voice_tune step, let the user tweak pace/pause/speaker repeatedly and hear
         # the updated cadence after each tweak until they say "sounds good" / "next".
+        # Successfully running any other command via the talk key (e.g. raising volume) also passes step 1.
         if cur == "voice_tune" and turn.ok:
             voice_tweaked = False
+            voice_muted_cmd = False
             for d in turn.did:
                 if str(d.get("route") or "").strip() == "voice":
                     args = d.get("args") if isinstance(d.get("args"), dict) else {}
                     if any(str(args.get(k) or "").strip() for k in ("speed", "pause", "speaker")):
                         voice_tweaked = True
                         break
+                    if str(args.get("state") or "").strip().lower() in ("off", "mute"):
+                        voice_muted_cmd = True
             if voice_tweaked:
                 self.voice_tuned = True
                 return {
@@ -1374,8 +1378,16 @@ class OrbTourGuide:
                     "completed": completed,
                     "ok": True,
                 }
+            command_routes = [
+                r for r in turn.routes
+                if r not in ("answer", "ignore", "setup_wizard", "dictate")
+            ]
             if _is_voice_tune_confirmation(turn.heard or ""):
                 self.tracker.done["voice_tune"] = "Voice tuned ✓" if self.voice_tuned else "Voice ready ✓"
+                if "voice_tune" not in completed:
+                    completed.append("voice_tune")
+            elif turn.via == "key" and command_routes and not voice_muted_cmd:
+                self.tracker.done["voice_tune"] = pretty_did_label(turn.did)
                 if "voice_tune" not in completed:
                     completed.append("voice_tune")
 

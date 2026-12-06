@@ -1755,9 +1755,10 @@ def active_orb_tour_context():
         lines.append(
             "Tour routing: on voice_tune, requests about Fogg's speaking speed, pace, pauses, or voice "
             "(including speech mishearings like 'speaks lower'/'speak lower' for 'speak slower') go to `voice`, "
-            "not `volume`; approving the voice or asking to continue/proceed/next goes to `setup_wizard(command='skip')` "
-            "(alone, since the orb immediately speaks the next step); asking where we were/to repeat goes to "
-            "`setup_wizard(command='repeat')`; asking to end setup goes to `setup_wizard(command='close')`."
+            "not `volume`; running any other command via the talk key also completes step 1 (so do not nudge back "
+            "to step 1 after executing a command); approving the voice or asking to continue/proceed/next goes to "
+            "`setup_wizard(command='skip')` (alone, since the orb immediately speaks the next step); asking where "
+            "we were/to repeat goes to `setup_wizard(command='repeat')`; asking to end setup goes to `setup_wizard(command='close')`."
         )
     else:
         lines.append(
@@ -1777,7 +1778,7 @@ def active_orb_tour_stt_terms():
     if step == "voice_tune":
         return ["speak slower", "speak faster", "longer pauses", "shorter pauses", "sounds good"]
     if step == "customize":
-        return ["enable talkback", "talkback", "turn on the wake word", "wake word"]
+        return ["enable talkback", "talkback"]
     return []
 
 
@@ -2414,7 +2415,7 @@ def _can_live_update_tty(output_fn=print):
     )
 
 
-def _format_voice_init_row(cfg, vp=None, *, health=None, color=True, max_cols=None):
+def _format_voice_init_row(cfg, vp=None, *, health=None, color=True, max_cols=None, show_bar=True):
     """Format the `Local voice (Kokoro)` setup row for live or terminal state."""
     prefix_w = 29  # "  X  " (5) + 22-char label + "  " (2)
     budget = (max_cols - 1 - prefix_w) if (max_cols and max_cols > prefix_w + 4) else None
@@ -2428,6 +2429,11 @@ def _format_voice_init_row(cfg, vp=None, *, health=None, color=True, max_cols=No
 
     data = vp if isinstance(vp, dict) else {}
     if data.get("active"):
+        if not show_bar:
+            detail = "installing in the background (progress on orb)"
+            if budget:
+                detail = _truncate_plain(detail, budget)
+            return _format_init_row("→", "Local voice (Kokoro)", detail, kind="live", color=color)
         pct = max(2, min(99, int(data.get("percent") or 2)))
         bar = _render_progress_bar(pct, color=color)
         bar_w = _visible_term_len(bar)
@@ -2836,7 +2842,18 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         _prompt_model_setup(cfg, input_fn=input_fn, output_fn=output_fn)
         cfg = load_config()
 
-    # 5. Local spoken voice (Kokoro-82M) — non-blocking background install with live progress bar.
+    # 5. Local spoken voice (Kokoro-82M) — non-blocking background install.
+    # When the GUI orb tour is about to launch, let the orb own the live progress bar
+    # so we never animate two bars for the same install (and return the shell immediately).
+    has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    will_launch_tour = bool(
+        not no_tutorial
+        and has_gui
+        and (
+            os.path.isfile(os.path.join(HERE, "ui", "orb_tour.py"))
+            or os.path.isfile(os.path.join(HERE, "ui", "onboarding.py"))
+        )
+    )
     vs = voice_settings(cfg)
     v_health = voice_health(cfg, timeout=0.6) if vs.get("url") else None
     voice_bg_active = False
@@ -2853,7 +2870,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         vp = dict(read_voice_install_progress() or {})
         vp["active"] = True
         vp["percent"] = vp.get("percent") or 4
-        output_fn(_format_voice_init_row(cfg, vp, color=color, max_cols=init_cols))
+        output_fn(_format_voice_init_row(cfg, vp, color=color, max_cols=init_cols, show_bar=not will_launch_tour))
     elif not no_voice and voice_runtime_installed(cfg):
         try:
             cmd_voice(cfg, ["start"])
@@ -2878,7 +2895,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
                 vp = dict(read_voice_install_progress() or {})
                 vp["active"] = True
                 vp["percent"] = vp.get("percent") or 2
-                output_fn(_format_voice_init_row(cfg, vp, color=color, max_cols=init_cols))
+                output_fn(_format_voice_init_row(cfg, vp, color=color, max_cols=init_cols, show_bar=not will_launch_tour))
             else:
                 output_fn(_format_init_row("•", "Local voice (Kokoro)", "run `fogg voice install` anytime for spoken replies", kind="muted", color=color))
         else:
@@ -2913,22 +2930,20 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     _emit_after(_ctrl_line(f"Hold {dict_key}", "Plain dictation straight at cursor (private, 0 AI)"))
     _emit_after(_ctrl_line("Fogg bar icon", "Switch models, voice speed, wake word, or Settings"))
 
-    has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
-    if not no_tutorial and has_gui:
+    if will_launch_tour:
         fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(HERE, "fogg")
-        if os.path.isfile(os.path.join(HERE, "ui", "orb_tour.py")) or os.path.isfile(os.path.join(HERE, "ui", "onboarding.py")):
-            spark_star = _fg_rgb(47, 213, 255, "✦", bold=True, color=color)
-            _emit_after("")
-            _emit_after(f"  {spark_star} " + _bold_txt("Look down — the Fogg orb is rising to walk you through setup by voice.", color=color))
-            tail = (
-                "Live Kokoro install progress appears above and on the orb · say \"skip\" or \"stop tutorial\" anytime."
-                if voice_bg_active
-                else "Say \"skip\" or \"stop tutorial\" anytime."
-            )
-            _emit_after(f"    {_dim_txt(tail, color=color)}")
-            spawn([fogg_bin, "tutorial"])
+        spark_star = _fg_rgb(47, 213, 255, "✦", bold=True, color=color)
+        _emit_after("")
+        _emit_after(f"  {spark_star} " + _bold_txt("Look down — the Fogg orb is rising to walk you through setup by voice.", color=color))
+        tail = (
+            "Live Kokoro install progress appears on the orb · say \"skip\" or \"stop tutorial\" anytime."
+            if voice_bg_active
+            else "Say \"skip\" or \"stop tutorial\" anytime."
+        )
+        _emit_after(f"    {_dim_txt(tail, color=color)}")
+        spawn([fogg_bin, "tutorial"])
     _emit_after("")
-    if voice_bg_active and live_tty:
+    if voice_bg_active and live_tty and not will_launch_tour:
         return _watch_voice_install_row(cfg, lines_after_voice, color=color)
     return 0
 

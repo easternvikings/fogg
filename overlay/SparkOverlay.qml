@@ -14,7 +14,7 @@
 //   {"state": "partial", "text": "live transcript as you speak"}
 //       updates the caption while listening, without resetting timers or carried text
 //   {"state": "latched", "latched": true}
-//       marks the current listening session as tap-latched hands-free (shows Send / Cancel pill)
+//       marks the current listening session as tap-latched hands-free
 //   {"state": "streaming", "text": "partial reply as model writes it", "heard": "..."}
 //       streams reply words live above the spark while thinking/before TTS starts
 //   {"state": "thinking", "text": "what was heard"}
@@ -265,17 +265,6 @@ Item {
             Quickshell.execDetached([bin, "bug", "open", "--bug", bugId]);
         else
             Quickshell.execDetached([bin, "bug", "open"]);
-    }
-
-    // The hands-free pill's two buttons go to whichever of the two is recording.
-    function submitLatched() {
-        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
-        Quickshell.execDetached(isDictate ? [bin, "dictate", "toggle"] : [bin, "toggle"]);
-    }
-
-    function cancelLatched() {
-        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
-        Quickshell.execDetached(isDictate ? [bin, "dictate", "cancel"] : [bin, "cancel"]);
     }
 
     function applyProgress(p) {
@@ -795,10 +784,9 @@ Item {
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "fogg"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        // The transcription/command bubble and hands-free pill accept pointer input; the orb stays click-through.
+        // Only the transcription/command bubble accepts pointer input; the orb stays click-through.
         mask: Region {
             item: bubble.interactive ? bubble : null
-            Region { item: latchBar.interactive ? latchBar : null }
         }
 
         FrameAnimation {
@@ -1036,119 +1024,6 @@ Item {
             fragmentShader: Qt.resolvedUrl("spark.frag.qsb")
         }
 
-        // Compact hands-free pill beneath the orb when tap-latched: click to send or cancel.
-        Rectangle {
-            id: latchBar
-
-            readonly property bool hasSpoken: root.kind === "heard" && root.caption.length > 0
-            readonly property bool wanted: root.phase === "listening" && root.latched && !root.followup
-                                           && win.visible
-            readonly property bool interactive: wanted && visible
-            readonly property color accent: root.isDictate ? root.ice : spark.c1
-
-            x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
-            width: latchRow.width + 20
-            height: latchRow.height + 10
-            radius: Math.min(height / 2, 13)
-            color: Qt.rgba(0.042, 0.048, 0.078, 0.90)
-            border.width: 1
-            border.color: cancelLatchMouse.containsMouse ? Qt.rgba(1, 0.55, 0.45, 0.48)
-                        : (latchBar.hasSpoken || sendLatchMouse.containsMouse)
-                          ? Qt.rgba(accent.r, accent.g, accent.b, 0.48)
-                        : Qt.rgba(1, 1, 1, 0.20)
-            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
-            visible: opacity > 0.004
-            z: 7
-
-            Behavior on opacity {
-                enabled: !root.fadingOut
-                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
-            }
-            Behavior on border.color {
-                ColorAnimation { duration: 140 }
-            }
-
-            Row {
-                id: latchRow
-
-                anchors.centerIn: parent
-                spacing: 10
-
-                Item {
-                    id: sendLatchItem
-                    width: sendLatchLbl.implicitWidth
-                    height: Math.max(sendLatchLbl.implicitHeight, 16)
-
-                    Text {
-                        id: sendLatchLbl
-                        anchors.centerIn: parent
-                        text: root.isDictate
-                              ? (latchBar.hasSpoken ? "Tap to type" : "Dictating · Tap to type")
-                              : (latchBar.hasSpoken ? "Tap to send" : "Listening · Tap to send")
-                        color: sendLatchMouse.containsMouse ? "#ffffff"
-                             : latchBar.hasSpoken ? "#e6f6ff"
-                             : Qt.rgba(1, 1, 1, 0.78)
-                        font.family: "monospace"
-                        font.pixelSize: 11
-                        font.bold: latchBar.hasSpoken
-
-                        Behavior on color {
-                            ColorAnimation { duration: 110 }
-                        }
-                    }
-
-                    MouseArea {
-                        id: sendLatchMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        enabled: latchBar.interactive
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.submitLatched()
-                    }
-                }
-
-                Rectangle {
-                    width: 1
-                    height: 11
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Qt.rgba(1, 1, 1, 0.18)
-                }
-
-                Item {
-                    id: cancelLatchItem
-                    width: cancelLatchLbl.implicitWidth
-                    height: Math.max(cancelLatchLbl.implicitHeight, 16)
-
-                    Text {
-                        id: cancelLatchLbl
-                        anchors.centerIn: parent
-                        text: "Cancel"
-                        color: cancelLatchMouse.containsMouse ? "#ffb4a6" : Qt.rgba(1, 1, 1, 0.56)
-                        font.family: "monospace"
-                        font.pixelSize: 11
-
-                        Behavior on color {
-                            ColorAnimation { duration: 110 }
-                        }
-                    }
-
-                    MouseArea {
-                        id: cancelLatchMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        enabled: latchBar.interactive
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.cancelLatched()
-                    }
-                }
-            }
-        }
-
         // Passive icon-only muted indicator beneath the orb whenever Fogg's spoken voice is muted.
         Rectangle {
             id: voiceMuteBadge
@@ -1159,7 +1034,7 @@ Item {
                                                   || root.caption === "Voice off")
             // Dictation never speaks, so there is no voice to show muted.
             readonly property bool wanted: root.voiceMuted && !muteToast && !root.isDictate
-                                           && !latchBar.wanted && root.phase !== "idle" && win.visible
+                                           && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
             y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.54))

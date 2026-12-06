@@ -10858,11 +10858,24 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         all_steps = (*ow.ORB_TOUR_STEPS_FULL, *ow.ORB_TOUR_STEPS_VOICE_FIRST, *ow.ORB_TOUR_STEPS_NO_MODEL)
         for st in all_steps:
             self.assertFalse(st.prompt.startswith(("Nice!", "Great.", "Got it!")), f"unexpected filler in {st.id}: {st.prompt}")
+            if st.id == "voice_tune":
+                self.assertEqual(
+                    ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True).current_prompt(),
+                    'Let\'s dial in my voice — hold Right Alt and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+                )
+            if st.id == "control":
+                self.assertIn("What's on my screen?", st.prompt)
+                self.assertIn("What's using the most memory?", st.prompt)
+                self.assertNotIn("Turn volume up", st.prompt)
             if st.id == "mute":
                 self.assertTrue(st.prompt.startswith("You got it!"), st.prompt)
             if st.id == "customize":
-                self.assertIn('"turn on the wake word" to activate by voice.', st.prompt)
-                self.assertIn('"turn on the wake word" to activate by voice.', st.muted_prompt)
+                self.assertIn('"enable talkback"', st.prompt)
+                self.assertIn('"enable talkback"', st.muted_prompt)
+                self.assertNotIn("wake word", st.prompt.lower())
+                self.assertNotIn("wake word", st.muted_prompt.lower())
+                self.assertNotIn("activate by voice", st.prompt.lower())
+                self.assertNotIn("activate by voice", st.muted_prompt.lower())
 
         def _guide_at_customize():
             g = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True)
@@ -10870,7 +10883,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
                 g.skip()
             return g
 
-        # 2. Choosing talkback on step 6 adds a talkback follow-up example to the farewell.
+        # 2. Choosing talkback on step 5 adds a talkback follow-up example to the farewell
+        #    and clarifies that clicking the bar icon opens settings.
         g_tb = _guide_at_customize()
         res_tb = g_tb.feed_turn(ow.normalize_entry({
             "heard": "enable talkback",
@@ -10883,8 +10897,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertIn("talkback", fw_tb.lower())
         self.assertIn("And in Tokyo?", fw_tb)
         self.assertIn("Right Alt", fw_tb)
+        self.assertIn("click the Fogg icon in your bar for settings.", fw_tb)
 
-        # 3. Choosing wake word on step 6 adds a hands-free wake-word example to the farewell.
+        # 3. Choosing wake word on step 5 still adds a hands-free wake-word example if user asks for it.
         g_wk = _guide_at_customize()
         res_wk = g_wk.feed_turn(ow.normalize_entry({
             "heard": "turn on the wake word",
@@ -10896,6 +10911,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertTrue(fw_wk.startswith("You're all set!"))
         self.assertIn("Fogg, what time is it?", fw_wk)
         self.assertIn("Right Alt", fw_wk)
+        self.assertIn("click the Fogg icon in your bar for settings.", fw_wk)
 
         # 4. Turning both on in one turn explains both in the farewell.
         g_both = _guide_at_customize()
@@ -10911,8 +10927,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         fw_both = g_both.farewell_text(completed=True)
         self.assertIn("Fogg, what time is it?", fw_both)
         self.assertIn("And in Tokyo?", fw_both)
+        self.assertIn("click the Fogg icon in your bar for settings.", fw_both)
 
-        # 5. Disabling or skipping keeps the plain farewell.
+        # 5. Disabling or skipping keeps the plain farewell with explicit settings wording.
         g_off = _guide_at_customize()
         g_off.feed_turn(ow.normalize_entry({
             "heard": "disable talkback",
@@ -10921,7 +10938,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         }))
         self.assertEqual(
             g_off.farewell_text(completed=True),
-            "You're all set! Hold Right Alt to talk, Left Alt to dictate, or click the Fogg icon in your bar anytime.",
+            "You're all set! Hold Right Alt to talk, Left Alt to dictate, or click the Fogg icon in your bar for settings.",
         )
 
     def test_voice_pause_route_and_voice_first_onboarding(self):
@@ -11119,18 +11136,35 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(ow.match_wizard_command("where were we", tour_active=True, tour_step="control"), ("repeat", ""))
         self.assertEqual(ow.match_wizard_command("back to setup", tour_active=True, tour_step="dictate"), ("repeat", ""))
 
-        # Off-topic questions/actions on Step 1 never silently mark future steps done & skip them later.
+        # Dictation, mute toggles, and voice mute on Step 1 never advance or mark future steps done.
         g_pos = ow.OrbTourGuide(model_ready=True, voice_ready=True)
         for off_raw in (
-            {"heard": "What's the weather?", "via": "key", "did": [{"route": "web_answer", "args": {"query": "weather"}, "answer": "Sunny."}]},
-            {"heard": "What model are you using?", "via": "key", "did": [{"route": "model", "args": {"op": "status"}, "answer": "Claude Opus."}]},
             {"mode": "dictate", "via": "dictate", "words": 5, "output": "type"},
+            {"heard": "mute Fogg", "via": "key", "did": [{"route": "voice", "args": {"state": "off"}}]},
         ):
             r_off = g_pos.feed_turn(ow.normalize_entry(off_raw))
             self.assertFalse(r_off["advanced"])
             self.assertEqual(g_pos.current_step_id, "voice_tune")
         self.assertFalse(g_pos.feed_mute_toggle(False)["advanced"])
         self.assertEqual(g_pos.tracker.done, {})
+
+        # Successfully executing a real command via the talk key on Step 1 (e.g. raising volume)
+        # counts as a pass and advances cleanly to Step 2 without silently completing future steps.
+        g_cmd = ow.OrbTourGuide(model_ready=True, voice_ready=True)
+        r_vol = g_cmd.feed_turn(ow.normalize_entry({
+            "heard": "Can you speak a little louder?",
+            "via": "key",
+            "did": [
+                {"route": "volume", "args": {"change": "up"}},
+                {"route": "answer", "args": {"text": "Turned the volume up."}},
+            ],
+        }))
+        self.assertTrue(r_vol["advanced"])
+        self.assertTrue(r_vol["matched_current"])
+        self.assertEqual(g_cmd.current_step_id, "control")
+        self.assertIn("voice_tune", g_cmd.tracker.done)
+        self.assertNotIn("control", g_cmd.tracker.done)
+        self.assertNotIn("customize", g_cmd.tracker.done)
 
         # Longer confirmation advances via feed_turn, while negations & questions do NOT advance.
         r_q = g_pos.feed_turn(ow.normalize_entry({
@@ -13638,15 +13672,14 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             self.assertEqual(live_err.finalize(), "")
         self.assertFalse(live_err.final_ok)
 
-        # 9. SparkOverlay.qml wires the latched Send/Cancel pill without stealing keyboard focus.
+        # 9. SparkOverlay.qml tracks latched state cleanly without rendering info buttons under the orb
+        #    and without stealing keyboard focus.
         with open(os.path.join(fogg.HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             qml = fh.read()
         self.assertIn("property bool latched: false", qml)
         self.assertIn('if (m.state === "latched")', qml)
-        self.assertIn("id: latchBar", qml)
-        self.assertIn("function submitLatched()", qml)
-        self.assertIn("function cancelLatched()", qml)
-        self.assertIn("Region { item: latchBar.interactive ? latchBar : null }", qml)
+        self.assertNotIn("id: latchBar", qml)
+        self.assertNotIn("Listening · Tap to send", qml)
         self.assertIn("WlrKeyboardFocus.None", qml)
 
     def test_worker_emits_latched_ui_after_double_tap_window_and_finalizes_latch(self):
@@ -14619,8 +14652,7 @@ class TestDictationMode(unittest.TestCase):
         self.assertEqual(frag.count("dictate"), 2)
         self.assertIn('property real dictate: root.isDictate ? 1 : 0', ov_qml)
         self.assertNotIn('id: dictatePill', ov_qml)
-        self.assertIn('? [bin, "dictate", "toggle"] : [bin, "toggle"]', ov_qml)
-        self.assertIn('? [bin, "dictate", "cancel"] : [bin, "cancel"]', ov_qml)
+        self.assertNotIn('id: latchBar', ov_qml)
         self.assertIn('running: root.phase === "listening" && !root.isDictate', ov_qml)
         self.assertIn("data.dictation_keys", svc_qml)
         for text in (ov_qml, svc_qml, bar_qml):
@@ -15870,6 +15902,17 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertIn("42%", row_narrow)
         self.assertLess(fogg._visible_term_len(row_narrow), 68)
 
+        # 1b. `_format_voice_init_row(..., show_bar=False)` omits the terminal progress bar when the orb owns it.
+        row_orb = fogg._format_voice_init_row(
+            cfg,
+            {"active": True, "percent": 38, "stage": "torch", "label": "Installing PyTorch (CUDA)…"},
+            color=False, max_cols=110, show_bar=False,
+        )
+        self.assertIn("progress on orb", row_orb)
+        self.assertNotIn("38%", row_orb)
+        self.assertNotIn("█", row_orb)
+        self.assertLess(fogg._visible_term_len(row_orb), 110)
+
         row_ready = fogg._format_voice_init_row(
             cfg,
             {"active": False, "percent": 100, "stage": "ready"},
@@ -15959,7 +16002,8 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertEqual(rc_int, 130)
         self.assertTrue(buf_int.getvalue().endswith("\r\x1b[2K"))
 
-        # 5. `cmd_init` invokes `_watch_voice_install_row` on a TTY, and skips it for non-TTY output_fn.
+        # 5. `cmd_init` invokes `_watch_voice_install_row` on a TTY only when the orb tour is NOT launched
+        #    (`--no-tutorial` or headless), and hands progress cleanly to the orb in GUI installs.
         with tempfile.TemporaryDirectory() as tmpdir:
             st_dir = os.path.join(tmpdir, "state-live-init")
             run_dir = os.path.join(tmpdir, "run-live-init")
@@ -15991,6 +16035,64 @@ class TestAnswerReplyWindow(unittest.TestCase):
             m_watch.assert_called_once()
             watched_lines = m_watch.call_args[0][1]
             self.assertTrue(any("Controls" in ln for ln in watched_lines))
+
+            # 5b. When the GUI orb tour launches, skip the duplicate terminal progress bar & watcher.
+            gui_out = []
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "RUN", run_dir), \
+                 mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+                 mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+                 mock.patch.object(fogg, "user_config_path", return_value=os.path.join(tmpdir, "config.toml")), \
+                 mock.patch.object(fogg, "load_config", return_value=base_cfg), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+                 mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+                 mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+                 mock.patch.object(fogg, "voice_health", return_value=None), \
+                 mock.patch.object(fogg, "is_voice_installing", return_value=True), \
+                 mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": True, "percent": 15, "stage": "torch"}), \
+                 mock.patch.object(fogg, "_notify_desktop", return_value=True), \
+                 mock.patch.object(fogg, "_can_live_update_tty", return_value=True), \
+                 mock.patch.object(fogg, "spawn") as m_spawn_gui, \
+                 mock.patch.object(fogg, "_watch_voice_install_row", return_value=0) as m_watch_gui, \
+                 mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False):
+                rc_gui = fogg.cmd_init(base_cfg, [], input_fn=lambda _p: "n", output_fn=gui_out.append)
+            self.assertEqual(rc_gui, 0)
+            m_spawn_gui.assert_called_once()
+            self.assertEqual(m_spawn_gui.call_args[0][0][-1], "tutorial")
+            m_watch_gui.assert_not_called()
+            self.assertTrue(any("progress on orb" in ln for ln in gui_out))
+            self.assertTrue(any("appears on the orb" in ln for ln in gui_out))
+            voice_rows = [ln for ln in gui_out if "Local voice (Kokoro)" in ln]
+            self.assertEqual(len(voice_rows), 1)
+            self.assertNotIn("15%", voice_rows[0])
+            self.assertNotIn("█", voice_rows[0])
+
+            # 5c. Headless TTY (no GUI) falls back to the terminal progress bar & watcher even without --no-tutorial.
+            headless_out = []
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "RUN", run_dir), \
+                 mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+                 mock.patch.object(fogg, "_ensure_overlay_ready", return_value=False), \
+                 mock.patch.object(fogg, "user_config_path", return_value=os.path.join(tmpdir, "config.toml")), \
+                 mock.patch.object(fogg, "load_config", return_value=base_cfg), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+                 mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+                 mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+                 mock.patch.object(fogg, "voice_health", return_value=None), \
+                 mock.patch.object(fogg, "is_voice_installing", return_value=True), \
+                 mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": True, "percent": 15, "stage": "torch"}), \
+                 mock.patch.object(fogg, "_notify_desktop", return_value=True), \
+                 mock.patch.object(fogg, "_can_live_update_tty", return_value=True), \
+                 mock.patch.object(fogg, "spawn") as m_spawn_hl, \
+                 mock.patch.object(fogg, "_watch_voice_install_row", return_value=0) as m_watch_hl, \
+                 mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "", "DISPLAY": ""}, clear=False):
+                rc_hl = fogg.cmd_init(base_cfg, [], input_fn=lambda _p: "n", output_fn=headless_out.append)
+            self.assertEqual(rc_hl, 0)
+            m_spawn_hl.assert_not_called()
+            m_watch_hl.assert_called_once()
+            self.assertTrue(any("Local voice (Kokoro)" in ln and "15%" in ln for ln in headless_out))
 
             # 6. `start_background_voice_install` seeds pid=0 (not caller PID) under systemd-run so
             #    a live watcher in the caller process can never self-deadlock on its own PID.
