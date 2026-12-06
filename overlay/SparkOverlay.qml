@@ -70,8 +70,9 @@ import Quickshell.Wayland
 Item {
     id: root
 
-    // Executable path injected by Service.qml when hosted inside omarchy-shell.
-    property string foggBin: "fogg"
+    // Executable path injected by Service.qml when hosted inside omarchy-shell,
+    // or passed via FOGG_BIN by standalone `fogg overlay`.
+    property string foggBin: Quickshell.env("FOGG_BIN") || "fogg"
     signal tasksChanged(int count)
     signal taskProgressChanged(int count, string label, string progress, int elapsedSec, string mode)
     // Ensure runDir exists and clear a stale socket first, and never bind one that a
@@ -180,6 +181,101 @@ Item {
     // socket and can never take the live one from under the installed overlay.
     readonly property string runDir: Quickshell.env("FOGG_RUNTIME_DIR")
                                      || ((Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/fogg")
+
+    // Dynamically bind Escape (and Alt+Escape while holding Alt push-to-talk)
+    // only while Fogg is active on screen, so Escape stays untouched in apps.
+    readonly property bool hasHyprland: Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") !== ""
+    readonly property string escapeOwner: Date.now().toString() + "-" + Math.random().toString(36).slice(2)
+    readonly property string escapeShortcutName: "close-" + Qt.md5(root.runDir).slice(0, 8)
+    readonly property string escapeGlobalTarget: "fogg:" + escapeShortcutName
+    readonly property bool escapeArmed: root.socketReady && root.phase !== "idle"
+    property bool escapeSyncKnown: false
+    property bool escapeSyncApplied: false
+    property bool escapeSyncTarget: false
+    property bool escapeForcePending: false
+
+    function escapeLua(enable, closing) {
+        const owner = JSON.stringify(root.escapeOwner);
+        const target = JSON.stringify(root.escapeGlobalTarget);
+        if (closing) {
+            return "_G.__fogg_esc = _G.__fogg_esc or { kbs = {}, closed = {} }; "
+                + "local st = _G.__fogg_esc; "
+                + "st.closed[" + owner + "] = true; "
+                + "if st.owner == " + owner + " then "
+                + "for _, kb in pairs(st.kbs) do "
+                + "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
+                + "end end";
+        }
+        if (!enable) {
+            return "local st = _G.__fogg_esc; "
+                + "if not st or st.owner ~= " + owner + " then return end; "
+                + "for _, kb in pairs(st.kbs) do "
+                + "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
+                + "end";
+        }
+        return "_G.__fogg_esc = _G.__fogg_esc or { kbs = {}, closed = {} }; "
+            + "local st = _G.__fogg_esc; "
+            + "if st.closed[" + owner + "] then return end; "
+            + "local function alive(kb) return kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' end; "
+            + "local function disable() "
+            + "for _, kb in pairs(st.kbs) do if alive(kb) then kb:set_enabled(false) end end "
+            + "end; "
+            + "st.owner = " + owner + "; "
+            + "st.target = " + target + "; "
+            + "if not st.hooked then "
+            + "st.hooked = true; "
+            + "hl.on('layer.closed', function(layer) "
+            + "if layer and layer.namespace == 'fogg' then disable() end "
+            + "end) end; "
+            + "for _, key in ipairs({'ESCAPE', 'ALT + ESCAPE'}) do "
+            + "if not alive(st.kbs[key]) then "
+            + "st.kbs[key] = hl.bind(key, function() "
+            + "disable(); "
+            + "if st.target then hl.dispatch(hl.dsp.global(st.target)) end "
+            + "end) end; "
+            + "st.kbs[key]:set_enabled(true) end";
+    }
+
+    function syncEscapeBind(force) {
+        if (!root.hasHyprland)
+            return;
+        const want = root.escapeArmed;
+        if (force)
+            escapeSyncKnown = false;
+        if (escapeBindProc.running) {
+            if (force)
+                escapeForcePending = true;
+            return;
+        }
+        if (escapeSyncKnown && escapeSyncApplied === want)
+            return;
+        if (!escapeSyncKnown && !want) {
+            escapeSyncKnown = true;
+            escapeSyncApplied = false;
+            return;
+        }
+        escapeSyncTarget = want;
+        escapeBindProc.command = ["hyprctl", "eval", escapeLua(want, false)];
+        escapeBindProc.running = true;
+    }
+
+    function dismissByEscape() {
+        // The Hyprland bind already disabled itself synchronously on keypress.
+        escapeSyncKnown = true;
+        escapeSyncApplied = false;
+        if (phase === "idle" && !fadingOut)
+            return;
+        handle('{"state":"idle","reason":"cancel"}');
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "cancel"]);
+    }
+
+    onEscapeArmedChanged: syncEscapeBind(false)
+
+    Component.onDestruction: {
+        if (root.hasHyprland && (escapeSyncApplied || escapeBindProc.running))
+            Quickshell.execDetached(["hyprctl", "eval", escapeLua(false, true)]);
+    }
 
     // Room noise differs from desk to desk and hour to hour, so measure
     // against what this microphone has been giving: the floor drops fast to
@@ -721,6 +817,40 @@ Item {
         repeat: true
         running: root.phase === "thinking" && root.thinkingStartedAt > 0
         onTriggered: root.thinkingElapsedSec = Math.max(0, Math.floor((Date.now() - root.thinkingStartedAt) / 1000))
+    }
+
+    GlobalShortcut {
+        id: escapeShortcut
+        appid: "fogg"
+        name: root.escapeShortcutName
+        description: "Close Fogg"
+        onPressed: root.dismissByEscape()
+    }
+
+    Connections {
+        target: Hyprland
+        function onRawEvent(event) {
+            if (event && event.name === "configreloaded") {
+                if (root.escapeArmed) {
+                    root.syncEscapeBind(true);
+                } else {
+                    root.escapeSyncKnown = true;
+                    root.escapeSyncApplied = false;
+                }
+            }
+        }
+    }
+
+    Process {
+        id: escapeBindProc
+        onExited: {
+            const retryForce = root.escapeForcePending;
+            root.escapeForcePending = false;
+            root.escapeSyncKnown = true;
+            root.escapeSyncApplied = root.escapeSyncTarget;
+            if (retryForce || root.escapeSyncApplied !== root.escapeArmed)
+                Qt.callLater(() => root.syncEscapeBind(retryForce));
+        }
     }
 
     Process {

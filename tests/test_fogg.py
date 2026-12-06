@@ -10861,7 +10861,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             if st.id == "voice_tune":
                 self.assertEqual(
                     ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True).current_prompt(),
-                    'Let\'s dial in my voice — hold Right Alt and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
+                    'Hi, I\'m Fogg! First, let\'s dial in my voice — hold Right Alt and say "speak slower", "faster", "longer pauses", or "sounds good" to continue.',
                 )
             if st.id == "control":
                 self.assertIn("What's on my screen?", st.prompt)
@@ -16109,6 +16109,39 @@ class TestAnswerReplyWindow(unittest.TestCase):
             seeded = fogg._read_json(os.path.join(run_seed, "voice_install_progress.json"), default={})
             self.assertEqual(seeded.get("pid"), 0)
             self.assertTrue(seeded.get("active"))
+
+    def test_escape_closes_fogg_overlay(self):
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        # Non-focus-stealing overlay stays click/type-through while Escape closes Fogg dynamically.
+        self.assertIn("WlrLayershell.keyboardFocus: WlrKeyboardFocus.None", qml)
+        self.assertIn('readonly property bool escapeArmed: root.socketReady && root.phase !== "idle"', qml)
+        self.assertIn("GlobalShortcut {", qml)
+        self.assertIn("onPressed: root.dismissByEscape()", qml)
+        self.assertIn("{'ESCAPE', 'ALT + ESCAPE'}", qml)
+        self.assertIn("hl.on('layer.closed'", qml)
+        self.assertIn("kb:set_enabled(false)", qml)
+        self.assertIn('handle(\'{"state":"idle","reason":"cancel"}\')', qml)
+        self.assertIn('Quickshell.execDetached([bin, "cancel"])', qml)
+        self.assertIn('event.name === "configreloaded"', qml)
+        self.assertIn("Component.onDestruction:", qml)
+        self.assertIn('Quickshell.env("FOGG_BIN") || "fogg"', qml)
+
+        # Standalone `fogg overlay` exports FOGG_BIN so Escape cancel hits the matching checkout/sandbox.
+        captured_env = {}
+        def _fake_execvp(cmd, argv):
+            captured_env["FOGG_RUNTIME_DIR"] = os.environ.get("FOGG_RUNTIME_DIR")
+            captured_env["FOGG_BIN"] = os.environ.get("FOGG_BIN")
+            raise SystemExit(0)
+
+        with mock.patch.object(fogg, "overlay_claim", return_value=True), \
+             mock.patch.object(fogg, "load_config", return_value={"overlay": {}}), \
+             mock.patch("os.execvp", side_effect=_fake_execvp), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            with self.assertRaises(SystemExit):
+                fogg.cmd_overlay()
+        self.assertEqual(captured_env["FOGG_RUNTIME_DIR"], fogg.RUN)
+        self.assertEqual(captured_env["FOGG_BIN"], os.path.join(fogg.HERE, "fogg"))
 
 
 if __name__ == "__main__":

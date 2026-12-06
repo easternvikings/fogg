@@ -4096,6 +4096,7 @@ def cmd_overlay():
     # The overlay binds the socket this install talks to: the dev sandbox's when
     # run from a checkout, and never the installed overlay's.
     os.environ["FOGG_RUNTIME_DIR"] = RUN
+    os.environ["FOGG_BIN"] = os.path.join(HERE, "fogg")
     try:
         software = load_config().get("overlay", {}).get("software", False)
     except Problem:
