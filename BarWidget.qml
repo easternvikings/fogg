@@ -32,6 +32,8 @@ BarWidget {
   readonly property real voiceVolume: foggService ? foggService.voiceVolume : 1.0
   readonly property bool subtitlesEnabled: foggService ? foggService.subtitlesEnabled : true
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
+  readonly property bool talkbackEnabled: foggService ? foggService.talkbackEnabled : false
+  readonly property int talkbackWindowSec: foggService ? Number(foggService.talkbackWindowSec) || 6 : 6
   readonly property bool sttReady: foggService ? foggService.sttReady : true
   readonly property bool setupNeeded: foggService ? foggService.setupNeeded : false
   readonly property var setupMissing: foggService && foggService.setupMissing ? foggService.setupMissing : []
@@ -71,13 +73,13 @@ BarWidget {
 
   readonly property var speedPresets: [0.75, 1.0, 1.1, 1.25, 1.5, 2.0]
   readonly property var activePressOptions: [
-    { id: "deactivate", label: "Deactivate Fogg", detail: "Toggle off" },
-    { id: "interrupt", label: "Interrupt & listen", detail: "Barge in" }
+    { id: "deactivate", label: "Deactivate Fogg", detail: "" },
+    { id: "interrupt", label: "Interrupt & listen", detail: "" }
   ]
   readonly property var doubleTapOptions: [
-    { id: "mute_voice", label: "Mute / unmute voice", detail: "2× tap" },
-    { id: "command", label: "Custom command", detail: "Settings" },
-    { id: "off", label: "Disabled", detail: "Off" }
+    { id: "mute_voice", label: "Mute / unmute voice", detail: "" },
+    { id: "command", label: "Custom command", detail: "" },
+    { id: "off", label: "Disabled", detail: "" }
   ]
 
   // Panel open/close lifecycle matching Omarchy's native Panel contract so
@@ -127,7 +129,7 @@ BarWidget {
   }
 
   readonly property string statusText: {
-    if (phase === "listening") return "Listening now"
+    if (phase === "listening") return "Listening"
     if (phase === "thinking") {
       if (liveWorkStep !== "") return liveWorkStep.length > 44 ? liveWorkStep.slice(0, 43) + "…" : liveWorkStep
       return "Thinking…"
@@ -135,18 +137,14 @@ BarWidget {
     if (phase === "speaking") return "Speaking"
     if (phase === "error") return "Error"
     if (runningTaskCount > 0) {
-      if (liveWorkStep !== "") return "Working · " + (liveWorkStep.length > 36 ? liveWorkStep.slice(0, 35) + "…" : liveWorkStep)
-      return runningTaskCount === 1 ? "Working · 1 task" : ("Working · " + runningTaskCount + " tasks")
+      if (liveWorkStep !== "") return liveWorkStep.length > 44 ? liveWorkStep.slice(0, 43) + "…" : liveWorkStep
+      return runningTaskCount === 1 ? "1 task" : (runningTaskCount + " tasks")
     }
     if (setupNeeded) return "Setup needed"
-    if (voiceInstalling) return voiceInstallPercent > 0 ? ("Installing voice · " + voiceInstallPercent + "%") : "Installing voice…"
-    if (!voiceEnabled && wakeActive) return "Wake on · Voice muted"
-    if (!voiceEnabled) return "Voice muted"
-    return wakeActive ? "Hands-free · Ready" : "Ready · Push to talk"
+    if (voiceInstalling) return voiceInstallPercent > 0 ? ("Voice · " + voiceInstallPercent + "%") : "Voice…"
+    if (!voiceEnabled) return "Muted"
+    return wakeActive ? "Hands-free" : "Ready"
   }
-
-  readonly property int enabledControlsCount:
-    (wakeActive ? 1 : 0) + (voiceEnabled ? 1 : 0) + (subtitlesEnabled ? 1 : 0) + (pauseOther ? 1 : 0)
 
   readonly property string tooltipText: {
     var tip = "Fogg · " + statusText
@@ -305,6 +303,29 @@ BarWidget {
     else root.runFallback(["config", "set", "audio.pause_other", root.pauseOther ? "false" : "true"])
   }
 
+  function triggerToggleTalkback() {
+    if (root.foggService) root.foggService.toggleTalkback()
+    else root.runFallback(["talkback", root.talkbackEnabled ? "off" : "on"])
+  }
+
+  function triggerSetTalkbackWindow(seconds) {
+    var secs = Math.max(1, Math.min(60, Math.round(Number(seconds))))
+    if (!isFinite(secs)) return
+    if (root.foggService) root.foggService.setTalkbackWindow(secs)
+    else root.runFallback(["config", "set", "speech.reply_window_s", String(secs)])
+  }
+
+  function stepTalkbackWindow(delta) {
+    var cur = Math.max(1, Math.min(60, Math.round(Number(root.talkbackWindowSec) || 6)))
+    var next = cur
+    if (delta > 0) {
+      next = cur < 10 ? cur + 1 : Math.min(60, Math.floor(cur / 5) * 5 + 5)
+    } else if (delta < 0) {
+      next = cur <= 10 ? Math.max(1, cur - 1) : Math.max(10, Math.ceil(cur / 5) * 5 - 5)
+    }
+    if (next !== cur) root.triggerSetTalkbackWindow(next)
+  }
+
   function triggerSetVolume(volume) {
     var next = Math.max(0, Math.min(1, Math.round(Number(volume) * 20) / 20))
     if (root.foggService) root.foggService.setVoiceVolume(next)
@@ -412,6 +433,7 @@ BarWidget {
     rows.push([{ kind: "keys", id: "keys" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
     rows.push([{ kind: "tile", id: "subtitles" }, { kind: "tile", id: "pauseMedia" }])
+    rows.push([{ kind: "tile", id: "talkback" }])
     var speedRow = []
     for (var sp = 0; sp < speedPresets.length; sp++)
       speedRow.push({ kind: "speed", id: String(sp), preset: speedPresets[sp] })
@@ -463,6 +485,8 @@ BarWidget {
       keyCol = Math.min(keyCol, keyRows[keyRow].length - 1)
     } else if (dx !== 0 && keyTarget && keyTarget.kind === "volume") {
       triggerSetVolume(voiceVolume + dx * 0.05)
+    } else if (dx !== 0 && keyTarget && keyTarget.kind === "tile" && keyTarget.id === "talkback") {
+      stepTalkbackWindow(dx)
     } else if (dx !== 0) {
       var row = keyRows[keyRow]
       keyCol = Math.max(0, Math.min(row.length - 1, Math.min(keyCol, row.length - 1) + dx))
@@ -498,6 +522,7 @@ BarWidget {
       else if (t.id === "voice") triggerToggleVoice()
       else if (t.id === "subtitles") triggerToggleSubtitles()
       else if (t.id === "pauseMedia") triggerTogglePauseOther()
+      else if (t.id === "talkback") triggerToggleTalkback()
     } else if (t.kind === "speed") {
       triggerSetSpeed(t.preset)
     } else if (t.kind === "testVoice") {
@@ -662,6 +687,7 @@ BarWidget {
         if (t === "s" || t === "S") root.triggerSpeak()
         else if (t === "m" || t === "M") root.triggerToggleVoice()
         else if (t === "w" || t === "W") root.triggerToggleWake()
+        else if (t === "t" || t === "T") root.triggerToggleTalkback()
         else if (t === "k" || t === "K") root.enterKeysView()
         else if (t === "c" || t === "C") {
           if (root.recentReplies.length > 0) root.triggerCopyReply(0)
@@ -886,7 +912,7 @@ BarWidget {
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: "Finish 1-step setup"
+                text: "Finish setup"
                 color: root.popupForeground
                 font.family: root.widgetFontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -895,11 +921,10 @@ BarWidget {
               }
 
               Text {
+                visible: root.setupMissing.length > 0
                 width: parent.width
                 textFormat: Text.PlainText
-                text: root.setupMissing.length > 0
-                  ? ("Needs " + root.setupMissing.join(" · "))
-                  : "Speech recognition & talk key"
+                text: root.setupMissing.join(" · ")
                 color: root.dimForeground
                 font.family: root.widgetFontFamily
                 font.pixelSize: Math.max(10, Style.font.caption)
@@ -1001,17 +1026,6 @@ BarWidget {
                   NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic }
                 }
               }
-            }
-
-            Text {
-              visible: root.voiceInstallDetail !== ""
-              width: parent.width
-              textFormat: Text.PlainText
-              text: root.voiceInstallDetail
-              color: root.dimForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Math.max(10, Style.font.caption - 1)
-              elide: Text.ElideRight
             }
           }
         }
@@ -1232,89 +1246,99 @@ BarWidget {
           width: parent.width
           spacing: Style.space(10)
 
-          Item {
-            width: parent.width
-            implicitHeight: controlsHeader.implicitHeight
-
-            PanelSectionHeader {
-              id: controlsHeader
-              text: "Controls"
-              foreground: root.popupForeground
-              fontFamily: root.widgetFontFamily
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: root.enabledControlsCount + " of 4 active"
-              color: root.dimForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Style.font.caption
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-            }
+          PanelSectionHeader {
+            id: controlsHeader
+            text: "Controls"
+            foreground: root.popupForeground
+            fontFamily: root.widgetFontFamily
           }
 
-          Grid {
-            id: controlGrid
+          Column {
             width: parent.width
-            columns: 2
-            columnSpacing: Style.space(8)
-            rowSpacing: Style.space(8)
+            spacing: Style.space(8)
 
-            readonly property real tileWidth: (width - columnSpacing) / 2
+            Grid {
+              id: controlGrid
+              width: parent.width
+              columns: 2
+              columnSpacing: Style.space(8)
+              rowSpacing: Style.space(8)
 
-            ControlTile {
-              width: controlGrid.tileWidth
-              glyph: root.wakeActive ? "󰗋" : "󰍭"
-              title: "Wake word"
-              subtitle: root.wakeActive ? ("Say \"" + root.wakeWord + "\"") : "Off"
-              active: root.wakeActive
-              hasCursor: root.hasKey("tile", "wake")
-              tooltipText: root.wakeActive ? "Disable hands-free wake word (W)" : "Enable hands-free wake word (W)"
-              onHovered: root.pointAt("tile", "wake")
-              onClicked: root.triggerToggleWake()
+              readonly property real tileWidth: (width - columnSpacing) / 2
+
+              ControlTile {
+                width: controlGrid.tileWidth
+                glyph: root.wakeActive ? "󰗋" : "󰍭"
+                title: "Wake word"
+                subtitle: root.wakeActive ? root.wakeWord : ""
+                active: root.wakeActive
+                hasCursor: root.hasKey("tile", "wake")
+                tooltipText: root.wakeActive ? "Disable hands-free wake word (W)" : "Enable hands-free wake word (W)"
+                onHovered: root.pointAt("tile", "wake")
+                onClicked: root.triggerToggleWake()
+              }
+
+              ControlTile {
+                width: controlGrid.tileWidth
+                glyph: root.voiceEnabled ? "󰕾" : "󰖁"
+                title: "Voice replies"
+                subtitle: root.voiceInstalling
+                  ? (root.voiceInstallPercent > 0 ? (root.voiceInstallPercent + "%") : "…")
+                  : (root.voiceEnabled ? root.formatSpeed(root.voiceSpeed) : "")
+                active: root.voiceEnabled
+                hasCursor: root.hasKey("tile", "voice")
+                tooltipText: root.voiceInstalling
+                  ? ("Installing local Kokoro voice (" + root.voiceInstallPercent + "%) — live captions work now")
+                  : (root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)")
+                onHovered: root.pointAt("tile", "voice")
+                onClicked: root.triggerToggleVoice()
+              }
+
+              ControlTile {
+                width: controlGrid.tileWidth
+                glyph: root.subtitlesEnabled ? "󰨖" : "󰨗"
+                title: "Live subtitles"
+                subtitle: root.subtitlesEnabled && root.subtitlesActive ? "Live" : ""
+                active: root.subtitlesEnabled
+                hasCursor: root.hasKey("tile", "subtitles")
+                tooltipText: root.subtitlesEnabled ? "Turn off live streaming captions" : "Turn on live streaming captions"
+                onHovered: root.pointAt("tile", "subtitles")
+                onClicked: root.triggerToggleSubtitles()
+              }
+
+              ControlTile {
+                width: controlGrid.tileWidth
+                glyph: root.pauseOther ? "󰏤" : "󰐊"
+                title: "Pause media"
+                subtitle: ""
+                active: root.pauseOther
+                hasCursor: root.hasKey("tile", "pauseMedia")
+                tooltipText: root.pauseOther ? "Keep media playing while talking" : "Pause media players while talking"
+                onHovered: root.pointAt("tile", "pauseMedia")
+                onClicked: root.triggerTogglePauseOther()
+              }
             }
 
             ControlTile {
-              width: controlGrid.tileWidth
-              glyph: root.voiceEnabled ? "󰕾" : "󰖁"
-              title: "Voice replies"
-              subtitle: root.voiceInstalling
-                ? (root.voiceInstallPercent > 0 ? ("Installing · " + root.voiceInstallPercent + "%") : "Installing…")
-                : (root.voiceEnabled ? ("On · " + root.formatSpeed(root.voiceSpeed)) : "Muted")
-              active: root.voiceEnabled
-              hasCursor: root.hasKey("tile", "voice")
-              tooltipText: root.voiceInstalling
-                ? ("Installing local Kokoro voice (" + root.voiceInstallPercent + "%) — live captions work now")
-                : (root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)")
-              onHovered: root.pointAt("tile", "voice")
-              onClicked: root.triggerToggleVoice()
-            }
-
-            ControlTile {
-              width: controlGrid.tileWidth
-              glyph: root.subtitlesEnabled ? "󰨖" : "󰨗"
-              title: "Live subtitles"
-              subtitle: root.subtitlesEnabled ? (root.subtitlesActive ? "Streaming" : "Enabled") : "Off"
-              active: root.subtitlesEnabled
-              hasCursor: root.hasKey("tile", "subtitles")
-              tooltipText: root.subtitlesEnabled ? "Turn off live streaming captions" : "Turn on live streaming captions"
-              onHovered: root.pointAt("tile", "subtitles")
-              onClicked: root.triggerToggleSubtitles()
-            }
-
-            ControlTile {
-              width: controlGrid.tileWidth
-              glyph: root.pauseOther ? "󰏤" : "󰐊"
-              title: "Pause media"
-              subtitle: root.pauseOther ? "While talking" : "Off"
-              active: root.pauseOther
-              hasCursor: root.hasKey("tile", "pauseMedia")
-              tooltipText: root.pauseOther ? "Keep media playing while talking" : "Pause media players while talking"
-              onHovered: root.pointAt("tile", "pauseMedia")
-              onClicked: root.triggerTogglePauseOther()
+              width: parent.width
+              glyph: root.talkbackEnabled ? "󰊌" : "󰠢"
+              title: "Talkback"
+              subtitle: root.talkbackEnabled
+                ? ("Listen " + root.talkbackWindowSec + "s after replies")
+                : ("Off · Listen " + root.talkbackWindowSec + "s after replies")
+              active: root.talkbackEnabled
+              hasCursor: root.hasKey("tile", "talkback")
+              showStepper: true
+              stepText: root.talkbackWindowSec + "s"
+              canStepDown: root.talkbackWindowSec > 1
+              canStepUp: root.talkbackWindowSec < 60
+              tooltipText: root.talkbackEnabled
+                ? ("Disable " + root.talkbackWindowSec + "s listening window after Fogg replies (T · ←/→ adjusts)")
+                : ("Listen " + root.talkbackWindowSec + "s after Fogg replies so you can talk back hands-free (T · ←/→ adjusts)")
+              onHovered: root.pointAt("tile", "talkback")
+              onClicked: root.triggerToggleTalkback()
+              onStepDown: root.stepTalkbackWindow(-1)
+              onStepUp: root.stepTalkbackWindow(1)
             }
           }
         }
@@ -1349,7 +1373,7 @@ BarWidget {
 
               Text {
                 textFormat: Text.PlainText
-                text: root.voiceEnabled ? root.formatSpeed(root.voiceSpeed) : (root.formatSpeed(root.voiceSpeed) + " · muted")
+                text: root.formatSpeed(root.voiceSpeed)
                 color: root.voiceEnabled ? Commons.Color.accent : root.dimForeground
                 font.family: root.widgetFontFamily
                 font.pixelSize: Style.font.caption
@@ -1636,7 +1660,7 @@ BarWidget {
 
           Item {
             width: parent.width
-            implicitHeight: repliesHeader.implicitHeight
+            implicitHeight: Math.max(repliesHeader.implicitHeight, repliesCopyHint.implicitHeight)
 
             PanelSectionHeader {
               id: repliesHeader
@@ -1647,14 +1671,38 @@ BarWidget {
               anchors.verticalCenter: parent.verticalCenter
             }
 
-            Text {
-              textFormat: Text.PlainText
-              text: "Click to copy"
-              color: root.dimForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Style.font.caption
+            Item {
+              id: repliesCopyHint
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(20)
+              height: Style.space(20)
+              implicitHeight: Style.space(20)
+
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: root.copiedReplyIndex === 0 ? "󰄬" : "󰆏"
+                color: (root.copiedReplyIndex === 0 || repliesCopyHintMouse.containsMouse)
+                  ? Commons.Color.accent
+                  : root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              MouseArea {
+                id: repliesCopyHintMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.triggerCopyReply(0)
+              }
+
+              PanelToolTip {
+                visible: repliesCopyHintMouse.containsMouse
+                text: "Copy latest reply (C)"
+                fontFamily: root.widgetFontFamily
+              }
             }
           }
 
@@ -1727,7 +1775,7 @@ BarWidget {
         SubViewHeader {
           width: parent.width
           title: "Model & provider"
-          subtitle: root.modelLabel !== "" ? root.modelLabel : "Choose active LLM"
+          subtitle: root.modelLabel
           trailingGlyph: "󰒓"
           trailingTooltip: "API keys & advanced model settings"
           backHasCursor: root.hasKey("sub", "back")
@@ -1760,14 +1808,13 @@ BarWidget {
             }
 
             Text {
+              visible: root.browsedProvider && !root.browsedProvider.ready
               textFormat: Text.PlainText
-              text: root.browsedProvider
-                ? (root.browsedProvider.ready ? "Ready" : "Needs API key")
-                : ""
-              color: root.browsedProvider && !root.browsedProvider.ready ? root.urgentColor : root.dimForeground
+              text: "Needs API key"
+              color: root.urgentColor
               font.family: root.widgetFontFamily
               font.pixelSize: Style.font.caption
-              font.bold: root.browsedProvider && !root.browsedProvider.ready
+              font.bold: true
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
             }
@@ -1910,7 +1957,7 @@ BarWidget {
 
             PanelSectionHeader {
               id: boundKeysHeader
-              text: root.activationKeys.length > 1 ? "Bound keys" : "Bound key"
+              text: "Bound keys"
               foreground: root.popupForeground
               fontFamily: root.widgetFontFamily
               anchors.left: parent.left
@@ -1948,60 +1995,126 @@ BarWidget {
               anchors.verticalCenter: parent.verticalCenter
               anchors.leftMargin: Style.space(10)
               anchors.rightMargin: Style.space(10)
-              spacing: Style.space(7)
+              spacing: Style.space(8)
 
-              Flow {
-                visible: root.activationKeys.length > 0
+              // Row 1: Talk key (Fogg voice assistant)
+              Item {
                 width: parent.width
-                spacing: Style.space(6)
+                implicitHeight: Math.max(talkBindLabel.implicitHeight, talkBindKeys.implicitHeight, Style.space(22))
 
-                Repeater {
-                  model: root.activationKeys
-
-                  KeycapPill {
-                    required property string modelData
-                    text: modelData
-                    maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - Style.space(16))
-                  }
-                }
-              }
-
-              Row {
-                visible: root.dictationKeys.length > 0
-                width: parent.width
-                spacing: Style.space(6)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "Dictate"
-                  color: root.dimForeground
-                  font.family: root.widgetFontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
+                Row {
+                  id: talkBindLabel
+                  anchors.left: parent.left
                   anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(7)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "󰍬"
+                    color: root.activationKeys.length > 0 ? Commons.Color.accent : root.urgentColor
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.body
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "Talk"
+                    color: root.popupForeground
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
                 }
 
-                Repeater {
-                  model: root.dictationKeys
+                Row {
+                  id: talkBindKeys
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(5)
 
                   KeycapPill {
-                    required property string modelData
-                    text: modelData
-                    maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - Style.space(110))
+                    visible: root.activationKeys.length === 0
+                    text: "Not bound"
+                    urgent: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Repeater {
+                    model: root.activationKeys
+
+                    KeycapPill {
+                      required property string modelData
+                      text: modelData
+                      maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - talkBindLabel.implicitWidth - Style.space(20))
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
                   }
                 }
               }
 
-              Text {
-                textFormat: Text.PlainText
+              Rectangle {
                 width: parent.width
-                wrapMode: Text.WordWrap
-                text: root.activationKeys.length > 0
-                  ? ("Hold (" + root.tapMs + "ms+): push-to-talk · Tap: latch (tap again to send)")
-                  : "Bind \"fogg down\" and \"fogg up\" in ~/.config/hypr/bindings.lua to talk with a key."
-                color: root.dimForeground
-                font.family: root.widgetFontFamily
-                font.pixelSize: Style.font.caption
+                height: 1
+                color: root.alpha(root.popupForeground, 0.08)
+              }
+
+              // Row 2: Dictate key (plain local STT typing)
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(dictateBindLabel.implicitHeight, dictateBindKeys.implicitHeight, Style.space(22))
+
+                Row {
+                  id: dictateBindLabel
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(7)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "󰌌"
+                    color: root.dictationKeys.length > 0 ? root.dimForeground : root.alpha(root.popupForeground, 0.35)
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.body
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "Dictate"
+                    color: root.popupForeground
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                Row {
+                  id: dictateBindKeys
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(5)
+
+                  KeycapPill {
+                    visible: root.dictationKeys.length === 0
+                    text: "Not bound"
+                    muted: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Repeater {
+                    model: root.dictationKeys
+
+                    KeycapPill {
+                      required property string modelData
+                      text: modelData
+                      maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - dictateBindLabel.implicitWidth - Style.space(20))
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+                }
               }
             }
           }
@@ -2050,28 +2163,11 @@ BarWidget {
           width: parent.width
           spacing: Style.space(8)
 
-          Item {
-            width: parent.width
-            implicitHeight: doubleTapHeader.implicitHeight
-
-            PanelSectionHeader {
-              id: doubleTapHeader
-              text: "Double-tap"
-              foreground: root.popupForeground
-              fontFamily: root.widgetFontFamily
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Within " + root.doubleMs + "ms"
-              color: root.dimForeground
-              font.family: root.widgetFontFamily
-              font.pixelSize: Style.font.caption
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-            }
+          PanelSectionHeader {
+            id: doubleTapHeader
+            text: "Double-tap"
+            foreground: root.popupForeground
+            fontFamily: root.widgetFontFamily
           }
 
           Column {
@@ -2162,8 +2258,8 @@ BarWidget {
     Row {
       anchors.left: parent.left
       anchors.leftMargin: Style.space(10)
-      anchors.right: crowDetail.left
-      anchors.rightMargin: Style.space(8)
+      anchors.right: crowDetail.visible ? crowDetail.left : parent.right
+      anchors.rightMargin: Style.space(crowDetail.visible ? 8 : 10)
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(8)
 
@@ -2194,6 +2290,7 @@ BarWidget {
 
     Text {
       id: crowDetail
+      visible: crow.detail !== ""
       anchors.right: parent.right
       anchors.rightMargin: Style.space(10)
       anchors.verticalCenter: parent.verticalCenter
@@ -2274,6 +2371,7 @@ BarWidget {
       }
 
       Text {
+        visible: svh.subtitle !== ""
         textFormat: Text.PlainText
         text: svh.subtitle.toUpperCase()
         width: parent.width
@@ -2530,12 +2628,18 @@ BarWidget {
     id: ctile
     signal clicked()
     signal hovered()
+    signal stepDown()
+    signal stepUp()
     property string glyph: ""
     property string title: ""
     property string subtitle: ""
     property string tooltipText: ""
     property bool active: false
     property bool hasCursor: false
+    property bool showStepper: false
+    property string stepText: ""
+    property bool canStepDown: true
+    property bool canStepUp: true
 
     implicitHeight: Style.space(62)
     radius: Style.cornerRadius
@@ -2606,7 +2710,7 @@ BarWidget {
       }
 
       Column {
-        width: Math.max(0, parent.width - iconPill.width - Style.space(10))
+        width: Math.max(0, parent.width - iconPill.width - Style.space(10) - (ctile.showStepper ? stepperPill.width + Style.space(22) : 0))
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(2)
 
@@ -2622,6 +2726,7 @@ BarWidget {
         }
 
         Text {
+          visible: ctile.subtitle !== ""
           textFormat: Text.PlainText
           text: ctile.subtitle
           width: parent.width
@@ -2640,6 +2745,107 @@ BarWidget {
       cursorShape: Qt.PointingHandCursor
       onEntered: ctile.hovered()
       onClicked: ctile.clicked()
+    }
+
+    Rectangle {
+      id: stepperPill
+      visible: ctile.showStepper
+      z: 2
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(22)
+      anchors.verticalCenter: parent.verticalCenter
+      width: stepperRow.implicitWidth + Style.space(6)
+      height: Style.space(24)
+      radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+      color: root.alpha(root.popupForeground, 0.06)
+      border.width: 1
+      border.color: root.alpha(ctile.active ? Commons.Color.accent : root.popupForeground, ctile.active ? 0.35 : 0.14)
+
+      MouseArea {
+        anchors.fill: parent
+        hoverEnabled: true
+        onEntered: ctile.hovered()
+      }
+
+      Row {
+        id: stepperRow
+        anchors.centerIn: parent
+        spacing: Style.space(2)
+
+        Rectangle {
+          width: Style.space(20)
+          height: Style.space(18)
+          radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+          color: stepDownMouse.containsMouse && ctile.canStepDown
+            ? root.alpha(Commons.Color.accent, 0.24)
+            : "transparent"
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "−"
+            color: !ctile.canStepDown
+              ? root.alpha(root.popupForeground, 0.25)
+              : (stepDownMouse.containsMouse ? Commons.Color.accent : root.popupForeground)
+            font.family: root.widgetFontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+
+          MouseArea {
+            id: stepDownMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: ctile.canStepDown
+            cursorShape: ctile.canStepDown ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onEntered: ctile.hovered()
+            onClicked: ctile.stepDown()
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: ctile.stepText
+          width: Style.space(26)
+          horizontalAlignment: Text.AlignHCenter
+          anchors.verticalCenter: parent.verticalCenter
+          color: ctile.active ? Commons.Color.accent : root.popupForeground
+          font.family: root.widgetFontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+
+        Rectangle {
+          width: Style.space(20)
+          height: Style.space(18)
+          radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+          color: stepUpMouse.containsMouse && ctile.canStepUp
+            ? root.alpha(Commons.Color.accent, 0.24)
+            : "transparent"
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "+"
+            color: !ctile.canStepUp
+              ? root.alpha(root.popupForeground, 0.25)
+              : (stepUpMouse.containsMouse ? Commons.Color.accent : root.popupForeground)
+            font.family: root.widgetFontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+
+          MouseArea {
+            id: stepUpMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: ctile.canStepUp
+            cursorShape: ctile.canStepUp ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onEntered: ctile.hovered()
+            onClicked: ctile.stepUp()
+          }
+        }
+      }
     }
 
     PanelToolTip {

@@ -147,10 +147,10 @@ Item {
     property string progressLabel: ""
     property bool progressDone: false
 
-    // Compact Skip / End controls beneath the orb during the interactive orb setup tour.
+    // Minimal visual step dots inside the bubble during the orb walkthrough.
     property bool tourActive: false
-    property string tourActionLabel: ""
-    property string tourActionCmd: ""
+    property int tourIndex: 0
+    property int tourTotal: 0
 
     // Look, sent by fogg from the [overlay] section of its config.
     property real orbSize: 180
@@ -252,13 +252,6 @@ Item {
         Quickshell.execDetached(isDictate ? [bin, "dictate", "cancel"] : [bin, "cancel"]);
     }
 
-    function sendTourCmd(cmd) {
-        if (!cmd || cmd.length === 0)
-            return;
-        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
-        Quickshell.execDetached([bin, "tutorial", "cmd", cmd]);
-    }
-
     function applyProgress(p) {
         if (!p || p === false || p.visible === false || p.done === true
                 || (typeof p.value === "number" && isFinite(p.value) && p.value >= 1)) {
@@ -281,14 +274,16 @@ Item {
     function applyTour(t) {
         if (!t || t === false || t.active === false) {
             tourActive = false;
-            tourActionLabel = "";
-            tourActionCmd = "";
+            tourIndex = 0;
+            tourTotal = 0;
             return;
         }
         if (typeof t === "object") {
+            const total = typeof t.total === "number" ? Math.max(0, Math.floor(t.total)) : 0;
+            const idx = typeof t.index === "number" ? Math.max(0, Math.floor(t.index)) : 0;
             tourActive = true;
-            tourActionLabel = typeof t.action_label === "string" ? t.action_label : "";
-            tourActionCmd = typeof t.action_cmd === "string" ? t.action_cmd : "";
+            tourTotal = total;
+            tourIndex = idx;
         }
     }
 
@@ -327,8 +322,8 @@ Item {
         bugId = "";
         progressVisible = false;
         tourActive = false;
-        tourActionLabel = "";
-        tourActionCmd = "";
+        tourIndex = 0;
+        tourTotal = 0;
         copiedFeedback = false;
         copiedTimer.stop();
         copyPulseAnim.stop();
@@ -757,11 +752,10 @@ Item {
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "fogg"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        // The transcription/command bubble and hands-free/tour pills accept pointer input; the orb stays click-through.
+        // The transcription/command bubble and hands-free pill accept pointer input; the orb stays click-through.
         mask: Region {
             item: bubble.interactive ? bubble : null
             Region { item: latchBar.interactive ? latchBar : null }
-            Region { item: tourBar.interactive ? tourBar : null }
         }
 
         FrameAnimation {
@@ -1112,168 +1106,26 @@ Item {
             }
         }
 
-        // Compact interactive pill beneath the orb during the orb-guided setup tour.
+        // Passive icon-only muted indicator beneath the orb whenever Fogg's spoken voice is muted.
         Rectangle {
-            id: tourBar
-
-            readonly property bool wanted: root.tourActive && !latchBar.wanted && !root.isDictate
-                                           && (root.phase === "speaking" || root.phase === "done")
-                                           && win.visible
-            readonly property bool interactive: wanted && visible
-            readonly property bool hasAction: root.tourActionLabel.length > 0 && root.tourActionCmd.length > 0
-
-            x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
-            width: tourRow.width + 20
-            height: tourRow.height + 10
-            radius: Math.min(height / 2, 13)
-            color: Qt.rgba(0.042, 0.048, 0.078, 0.90)
-            border.width: 1
-            border.color: endTourMouse.containsMouse ? Qt.rgba(1, 0.55, 0.45, 0.48)
-                        : (actionTourMouse.containsMouse || skipTourMouse.containsMouse)
-                          ? Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.48)
-                        : Qt.rgba(1, 1, 1, 0.20)
-            opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
-            visible: opacity > 0.004
-            z: 7
-
-            Behavior on opacity {
-                enabled: !root.fadingOut
-                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
-            }
-            Behavior on border.color {
-                ColorAnimation { duration: 140 }
-            }
-
-            Row {
-                id: tourRow
-
-                anchors.centerIn: parent
-                spacing: 10
-
-                Item {
-                    id: actionTourItem
-                    visible: tourBar.hasAction
-                    width: visible ? actionTourLbl.implicitWidth : 0
-                    height: Math.max(actionTourLbl.implicitHeight, 16)
-
-                    Text {
-                        id: actionTourLbl
-                        anchors.centerIn: parent
-                        text: root.tourActionLabel
-                        color: actionTourMouse.containsMouse ? "#ffffff" : spark.c1
-                        font.family: "monospace"
-                        font.pixelSize: 11
-                        font.bold: true
-
-                        Behavior on color { ColorAnimation { duration: 110 } }
-                    }
-
-                    MouseArea {
-                        id: actionTourMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        enabled: tourBar.interactive && tourBar.hasAction
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.sendTourCmd(root.tourActionCmd)
-                    }
-                }
-
-                Rectangle {
-                    visible: tourBar.hasAction
-                    width: 1
-                    height: 11
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Qt.rgba(1, 1, 1, 0.18)
-                }
-
-                Item {
-                    id: skipTourItem
-                    width: skipTourLbl.implicitWidth
-                    height: Math.max(skipTourLbl.implicitHeight, 16)
-
-                    Text {
-                        id: skipTourLbl
-                        anchors.centerIn: parent
-                        text: "Skip"
-                        color: skipTourMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.78)
-                        font.family: "monospace"
-                        font.pixelSize: 11
-
-                        Behavior on color { ColorAnimation { duration: 110 } }
-                    }
-
-                    MouseArea {
-                        id: skipTourMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        enabled: tourBar.interactive
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.sendTourCmd("skip")
-                    }
-                }
-
-                Rectangle {
-                    width: 1
-                    height: 11
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: Qt.rgba(1, 1, 1, 0.18)
-                }
-
-                Item {
-                    id: endTourItem
-                    width: endTourLbl.implicitWidth
-                    height: Math.max(endTourLbl.implicitHeight, 16)
-
-                    Text {
-                        id: endTourLbl
-                        anchors.centerIn: parent
-                        text: "End setup"
-                        color: endTourMouse.containsMouse ? "#ffb4a6" : Qt.rgba(1, 1, 1, 0.56)
-                        font.family: "monospace"
-                        font.pixelSize: 11
-
-                        Behavior on color { ColorAnimation { duration: 110 } }
-                    }
-
-                    MouseArea {
-                        id: endTourMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        enabled: tourBar.interactive
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.sendTourCmd("close")
-                    }
-                }
-            }
-        }
-
-        // Passive muted indicator beneath the orb whenever Fogg's spoken voice is muted.
-        Rectangle {
-            id: voiceMuteLabel
+            id: voiceMuteBadge
 
             readonly property bool muteToast: root.phase === "done"
                                               && (root.caption === "Voice muted"
                                                   || root.caption === "Fogg muted"
                                                   || root.caption === "Voice off")
-            // Dictation never speaks, so there is no voice to call muted.
+            // Dictation never speaks, so there is no voice to show muted.
             readonly property bool wanted: root.voiceMuted && !muteToast && !root.isDictate
-                                           && !latchBar.wanted && !tourBar.wanted && root.phase !== "idle" && win.visible
+                                           && !latchBar.wanted && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.52))
-            width: muteLabelRow.width + 20
-            height: muteLabelRow.height + 8
-            radius: Math.min(height / 2, 12)
-            color: Qt.rgba(0.05, 0.045, 0.075, 0.86)
+            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.54))
+            width: 26
+            height: 26
+            radius: 13
+            color: Qt.rgba(0.05, 0.045, 0.075, 0.84)
             border.width: 1
-            border.color: Qt.rgba(1, 0.55, 0.45, 0.36)
+            border.color: Qt.rgba(1, 0.55, 0.45, 0.40)
             opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
             visible: opacity > 0.004
             z: 6
@@ -1283,26 +1135,38 @@ Item {
                 NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
             }
 
-            Row {
-                id: muteLabelRow
-
+            Canvas {
+                id: muteIconCanvas
                 anchors.centerIn: parent
-                spacing: 6
-
-                Text {
-                    text: "󰖁"
-                    color: "#ffb4a6"
-                    font.pixelSize: 12
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                Text {
-                    text: "Fogg muted"
-                    color: "#ffd6cc"
-                    font.family: "monospace"
-                    font.pixelSize: 11
-                    font.bold: true
-                    anchors.verticalCenter: parent.verticalCenter
+                width: 14
+                height: 14
+                antialiasing: true
+                onVisibleChanged: if (visible) requestPaint()
+                Component.onCompleted: requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    // Speaker silhouette
+                    ctx.fillStyle = "#ffb4a6";
+                    ctx.beginPath();
+                    ctx.moveTo(2.0, 5.1);
+                    ctx.lineTo(4.6, 5.1);
+                    ctx.lineTo(8.0, 2.3);
+                    ctx.lineTo(8.0, 11.7);
+                    ctx.lineTo(4.6, 8.9);
+                    ctx.lineTo(2.0, 8.9);
+                    ctx.closePath();
+                    ctx.fill();
+                    // Mute slash
+                    ctx.strokeStyle = "#ffb4a6";
+                    ctx.lineWidth = 1.65;
+                    ctx.lineCap = "round";
+                    ctx.beginPath();
+                    ctx.moveTo(9.8, 4.9);
+                    ctx.lineTo(12.6, 9.1);
+                    ctx.moveTo(12.6, 4.9);
+                    ctx.lineTo(9.8, 9.1);
+                    ctx.stroke();
                 }
             }
         }
@@ -1339,7 +1203,8 @@ Item {
 
             x: (parent.width - width) / 2
             y: parent.height - root.bottomGap - root.orbSize - 26 - height
-            width: Math.max(captionRow.visible ? captionRow.width : 0,
+            width: Math.max(tourDots.visible ? tourDots.width : 0,
+                            captionRow.visible ? captionRow.width : 0,
                             saidLine.visible ? saidLine.width : 0,
                             progressBox.visible ? progressBox.width : 0) + 36
             height: lines.height + 20
@@ -1405,6 +1270,35 @@ Item {
 
                 anchors.centerIn: parent
                 spacing: 7
+
+                // Visual step dots during the orb walkthrough (zero header text).
+                Row {
+                    id: tourDots
+
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 6
+                    visible: root.tourActive && root.tourTotal > 1 && root.phase !== "idle" && !root.isDictate
+
+                    Repeater {
+                        model: root.tourTotal
+
+                        Rectangle {
+                            required property int index
+                            readonly property bool isCurrent: (index + 1) === root.tourIndex
+                            readonly property bool isPast: (index + 1) < root.tourIndex
+
+                            width: isCurrent ? 16 : 5
+                            height: 5
+                            radius: 2.5
+                            color: isCurrent ? spark.c1
+                                 : isPast ? Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.50)
+                                 : Qt.rgba(1, 1, 1, 0.22)
+
+                            Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                            Behavior on color { ColorAnimation { duration: 180 } }
+                        }
+                    }
+                }
 
                 // What the user said, kept above what came of it (replaced by commands while running).
                 Text {
@@ -1485,6 +1379,7 @@ Item {
                             - (commandPulseDot.visible ? commandPulseDot.width + captionRow.spacing : 0)
                             - (commandPrefix.visible ? Math.ceil(commandPrefix.implicitWidth) + captionRow.spacing : 0)
                             - (commandElapsedLbl.visible ? Math.ceil(commandElapsedLbl.implicitWidth) + captionRow.spacing : 0)
+                            - (reportBtn.visible ? reportBtn.width + captionRow.spacing : 0)
                         width: Math.min(Math.ceil(label.implicitWidth) + (label.useEdit ? 6 : 0), maxWidth)
                         height: label.useEdit ? captionFlick.height : label.height
                         readonly property real actionBtnH: reportBtn.visible ? reportBtn.height : 0
@@ -1629,25 +1524,80 @@ Item {
 
                         visible: bubble.canReportBug
                         y: captionBox.height > 34 ? 0 : Math.max(0, Math.round((captionBox.height - height) / 2))
-                        width: Math.max(reportLbl.implicitWidth + 18, 86)
-                        height: 26
+                        width: 28
+                        height: 28
                         radius: 8
-                        color: reportMouse.pressed ? Qt.rgba(1, 0.56, 0.36, 0.34)
-                             : reportMouse.containsMouse ? Qt.rgba(1, 0.56, 0.36, 0.24)
-                             : Qt.rgba(1, 0.56, 0.36, 0.14)
+                        scale: reportMouse.pressed ? 0.93 : (reportMouse.containsMouse ? 1.07 : 1.0)
+                        color: reportMouse.pressed ? Qt.rgba(1.0, 0.42, 0.26, 0.68)
+                             : reportMouse.containsMouse ? Qt.rgba(1.0, 0.48, 0.32, 0.52)
+                             : Qt.rgba(0.95, 0.42, 0.28, 0.34)
                         border.width: 1
-                        border.color: reportMouse.containsMouse ? Qt.rgba(1, 0.65, 0.45, 0.72)
-                                    : Qt.rgba(1, 0.65, 0.45, 0.40)
+                        border.color: reportMouse.containsMouse ? Qt.rgba(1.0, 0.88, 0.78, 0.96)
+                                    : Qt.rgba(1.0, 0.72, 0.56, 0.72)
 
-                        Text {
-                            id: reportLbl
+                        Behavior on scale {
+                            NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+                        }
+                        Behavior on color {
+                            ColorAnimation { duration: 110 }
+                        }
+                        Behavior on border.color {
+                            ColorAnimation { duration: 110 }
+                        }
 
+                        // Subtle top inner sheen so the button reads immediately as tactile & clickable.
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.leftMargin: 4
+                            anchors.rightMargin: 4
+                            anchors.topMargin: 1
+                            height: 1
+                            radius: 0.5
+                            color: Qt.rgba(1, 1, 1, reportMouse.pressed ? 0.08 : 0.28)
+                        }
+
+                        Canvas {
+                            id: reportIconCanvas
                             anchors.centerIn: parent
-                            text: "Report bug"
-                            color: reportMouse.containsMouse ? "#ffffff" : "#ffd2bd"
-                            font.family: "monospace"
-                            font.pixelSize: 11
-                            font.bold: true
+                            width: 15
+                            height: 15
+                            antialiasing: true
+                            property color iconColor: reportMouse.containsMouse ? "#ffffff" : "#fff2eb"
+                            onIconColorChanged: requestPaint()
+                            onVisibleChanged: if (visible) requestPaint()
+                            Component.onCompleted: requestPaint()
+                            onPaint: {
+                                const ctx = getContext("2d");
+                                ctx.clearRect(0, 0, width, height);
+                                ctx.strokeStyle = iconColor;
+                                ctx.fillStyle = iconColor;
+                                ctx.lineWidth = 1.4;
+                                ctx.lineCap = "round";
+                                // Minimal bug body
+                                ctx.save();
+                                ctx.translate(7.5, 8.5);
+                                ctx.scale(3.0, 3.7);
+                                ctx.beginPath();
+                                ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+                                ctx.restore();
+                                ctx.stroke();
+                                ctx.beginPath();
+                                ctx.arc(7.5, 4.0, 1.6, Math.PI, 0);
+                                ctx.fill();
+                                // Antennae & legs
+                                ctx.beginPath();
+                                ctx.moveTo(6.0, 2.8); ctx.lineTo(4.9, 1.5);
+                                ctx.moveTo(9.0, 2.8); ctx.lineTo(10.1, 1.5);
+                                ctx.moveTo(4.4, 6.6); ctx.lineTo(2.1, 5.8);
+                                ctx.moveTo(4.4, 8.7); ctx.lineTo(1.9, 8.7);
+                                ctx.moveTo(4.7, 10.8); ctx.lineTo(2.4, 11.9);
+                                ctx.moveTo(10.6, 6.6); ctx.lineTo(12.9, 5.8);
+                                ctx.moveTo(10.6, 8.7); ctx.lineTo(13.1, 8.7);
+                                ctx.moveTo(10.3, 10.8); ctx.lineTo(12.6, 11.9);
+                                ctx.stroke();
+                            }
                         }
 
                         MouseArea {

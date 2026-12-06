@@ -1089,7 +1089,7 @@ def run_app(argv: list[str]) -> int:
             sec_tools = Gio.Menu()
             sec_tools.append("Refresh Status", "win.refresh")
             sec_tools.append("Setup Wizard…", "win.setup")
-            sec_tools.append("Report Bug…", "win.bug_report")
+            sec_tools.append("Report Bug", "win.bug_report")
             menu.append_section(None, sec_tools)
             sec_reset = Gio.Menu()
             sec_reset.append("Reset to Defaults…", "win.reset_defaults")
@@ -1442,12 +1442,18 @@ def run_app(argv: list[str]) -> int:
             g_wake.add(self._wake_switch)
             reply_s = max(1, int(round(float(self._get("speech", "reply_window_s", 6) or 6))))
             self._reply_listen_row = self._switch_row(
-                "Listen for Answers",
-                f"Keep the mic active for {reply_s}s whenever Fogg asks a question or waits for confirmation",
-                "speech", "reply_listen", True,
+                "Talkback",
+                f"Keep the mic active for {reply_s}s after Fogg replies so you can respond hands-free",
+                "speech", "talkback", False,
                 shortcut="Alt+N",
             )
             g_wake.add(self._reply_listen_row)
+            g_wake.add(self._spin_row(
+                "Talkback Window (s)",
+                "Seconds the mic stays active after Fogg replies",
+                "speech", "reply_window_s", 6, 1, 60, 1,
+                shortcut="Alt+Shift+6",
+            ))
             self._external_reload_hooks.append(self._sync_reply_listen_subtitle)
             self._add_rows(g_wake, [
                 ("combo", "Voice Barge-In", "Speak over Fogg to interrupt", "wake", "barge_in", [
@@ -1559,7 +1565,6 @@ def run_app(argv: list[str]) -> int:
                 ("entry", "Whisper Model Path", "subtitles", "model", "auto", False, "auto (GPU/CPU) or .bin path", {"shortcut": "Alt+Shift+2"}),
                 ("entry", "STT Server URL", "subtitles", "url", "http://127.0.0.1:8179/inference", {"shortcut": "Alt+Shift+3"}),
                 ("spin", "Speech Timeout (s)", "", "speech", "timeout_s", 60, 5, 300, 5, {"shortcut": "Alt+Shift+5"}),
-                ("spin", "Answer Reply Window (s)", "Seconds the mic stays active while waiting for your answer", "speech", "reply_window_s", 6, 1, 60, 1, {"shortcut": "Alt+Shift+6"}),
             ])
             g_adv.add(exp_stt)
 
@@ -1585,7 +1590,7 @@ def run_app(argv: list[str]) -> int:
             reply_s = max(1, int(round(float(self._get("speech", "reply_window_s", 6) or 6))))
             self._reply_listen_row.set_subtitle(
                 GLib.markup_escape_text(
-                    f"Keep the mic active for {reply_s}s whenever Fogg asks a question or waits for confirmation"
+                    f"Keep the mic active for {reply_s}s after Fogg replies so you can respond hands-free"
                 )
             )
 

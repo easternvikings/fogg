@@ -78,6 +78,7 @@ ROUTE_LABELS: dict[str, str] = {
     "logs": "logs",
     "harness": "agent",
     "stay": "stay",
+    "talkback": "talkback",
     "wake_word": "wake word",
     "voice": "voice",
     "model": "model",
@@ -356,8 +357,20 @@ _TOUR_ACTIVE_CMDS: dict[str, tuple[str, str]] = {
     "skip this step": ("skip", ""),
     "next": ("skip", ""),
     "next step": ("skip", ""),
+    "next question": ("skip", ""),
+    "next one": ("skip", ""),
+    "go to next step": ("skip", ""),
+    "move to next step": ("skip", ""),
+    "move to the next step": ("skip", ""),
+    "proceed": ("skip", ""),
+    "go ahead": ("skip", ""),
+    "keep going": ("skip", ""),
     "continue": ("skip", ""),
+    "let's continue": ("skip", ""),
+    "lets continue": ("skip", ""),
     "move on": ("skip", ""),
+    "let's move on": ("skip", ""),
+    "lets move on": ("skip", ""),
     "sounds good": ("skip", ""),
     "that sounds good": ("skip", ""),
     "sounds great": ("skip", ""),
@@ -372,6 +385,10 @@ _TOUR_ACTIVE_CMDS: dict[str, tuple[str, str]] = {
     "repeat that": ("repeat", ""),
     "say that again": ("repeat", ""),
     "what was that": ("repeat", ""),
+    "where were we": ("repeat", ""),
+    "back to setup": ("repeat", ""),
+    "get back to setup": ("repeat", ""),
+    "back to tutorial": ("repeat", ""),
     "done": ("close", ""),
     "finish": ("close", ""),
     "i'm done": ("close", ""),
@@ -381,6 +398,129 @@ _TOUR_ACTIVE_CMDS: dict[str, tuple[str, str]] = {
     "close": ("close", ""),
     "stop": ("close", ""),
     "cancel": ("close", ""),
+}
+
+# Short affirmative replies accepted only on the `voice_tune` step ("How does this pace and pause feel?").
+_VOICE_TUNE_ACTIVE_CMDS: dict[str, tuple[str, str]] = {
+    k: ("skip", "")
+    for k in (
+        "good",
+        "great",
+        "nice",
+        "fine",
+        "better",
+        "much better",
+        "way better",
+        "feels good",
+        "feels great",
+        "feels better",
+        "feels fine",
+        "feels nice",
+        "that feels good",
+        "that feels great",
+        "that feels better",
+        "it feels good",
+        "it feels great",
+        "it feels better",
+        "it sounds good",
+        "it sounds great",
+        "sounds fine",
+        "sounds nice",
+        "sounds better",
+        "it's good",
+        "its good",
+        "it's great",
+        "its great",
+        "it's fine",
+        "its fine",
+        "it's better",
+        "its better",
+        "that's better",
+        "thats better",
+        "that's great",
+        "thats great",
+        "that's fine",
+        "thats fine",
+        "i like it",
+        "like it",
+        "love it",
+        "works",
+        "works for me",
+        "good enough",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "okay",
+        "ok",
+        "sure",
+        "cool",
+        "awesome",
+        "let's go",
+        "lets go",
+        "ready",
+    )
+}
+
+# Direct voice-tuning phrases accepted on the `voice_tune` step (including common Whisper
+# phonetic splits like "speaks lower" for "speak slower") so they route to `voice`, never `volume`.
+_VOICE_TUNE_SPEED_CMDS: dict[str, str] = {
+    "slower": "slower",
+    "speak slower": "slower",
+    "speaks lower": "slower",
+    "speak lower": "slower",
+    "talk slower": "slower",
+    "talks lower": "slower",
+    "slow down": "slower",
+    "go slower": "slower",
+    "a bit slower": "slower",
+    "bit slower": "slower",
+    "a little slower": "slower",
+    "little slower": "slower",
+    "slightly slower": "slower",
+    "too fast": "slower",
+    "way too fast": "slower",
+    "a bit too fast": "slower",
+    "faster": "faster",
+    "speak faster": "faster",
+    "talk faster": "faster",
+    "speed up": "faster",
+    "go faster": "faster",
+    "a bit faster": "faster",
+    "bit faster": "faster",
+    "a little faster": "faster",
+    "little faster": "faster",
+    "slightly faster": "faster",
+    "too slow": "faster",
+    "way too slow": "faster",
+    "a bit too slow": "faster",
+    "normal speed": "default",
+    "default speed": "default",
+    "reset speed": "default",
+}
+
+_VOICE_TUNE_PAUSE_CMDS: dict[str, str] = {
+    "longer pauses": "longer",
+    "longer pause": "longer",
+    "more pauses": "longer",
+    "more pause": "longer",
+    "bigger pauses": "longer",
+    "slower pauses": "longer",
+    "natural pauses": "natural",
+    "natural pause": "natural",
+    "untrimmed pauses": "natural",
+    "shorter pauses": "shorter",
+    "shorter pause": "shorter",
+    "less pauses": "shorter",
+    "less pause": "shorter",
+    "smaller pauses": "shorter",
+    "faster pauses": "shorter",
+    "snappy pauses": "snappy",
+    "snappy pause": "snappy",
+    "no pauses": "none",
+    "no pause": "none",
+    "default pauses": "default",
+    "normal pauses": "default",
 }
 
 
@@ -406,20 +546,45 @@ def match_wizard_command(
     *,
     wizard_focused: bool = True,
     tour_active: bool = False,
+    tour_step: str = "",
 ) -> tuple[str, str] | None:
     """Fast-path matcher for explicit Setup/Tour lifecycle commands only."""
     cleaned = _strip_wake_and_politeness(heard, wake_words)
     if not cleaned:
         return None
-    if len(cleaned.split()) > 5:
+    if len(cleaned.split()) > 6:
         return None
     if cleaned in _ALWAYS_SETUP_CMDS:
         return _ALWAYS_SETUP_CMDS[cleaned]
     if tour_active and cleaned in _TOUR_ACTIVE_CMDS:
         return _TOUR_ACTIVE_CMDS[cleaned]
+    if tour_active and str(tour_step or "").strip().lower() == "voice_tune" and cleaned in _VOICE_TUNE_ACTIVE_CMDS:
+        return _VOICE_TUNE_ACTIVE_CMDS[cleaned]
     if wizard_focused and cleaned in _FOCUSED_SETUP_CMDS:
         return _FOCUSED_SETUP_CMDS[cleaned]
     return None
+
+
+def match_tour_voice_tune(
+    heard: str,
+    wake_words: tuple[str, ...] | list[str] = ("fogg", "fog"),
+) -> dict[str, str] | None:
+    """Fast-path matcher for `voice_tune` pace/pause tweaks (including STT mishearings like 'speaks lower')."""
+    cleaned = _strip_wake_and_politeness(heard, wake_words)
+    if not cleaned or len(cleaned.split()) > 8:
+        return None
+    parts = [p.strip() for p in re.split(r"\s+and\s+", cleaned) if p.strip()]
+    if not parts or len(parts) > 2:
+        return None
+    args: dict[str, str] = {}
+    for part in parts:
+        if part in _VOICE_TUNE_SPEED_CMDS and "speed" not in args:
+            args["speed"] = _VOICE_TUNE_SPEED_CMDS[part]
+        elif part in _VOICE_TUNE_PAUSE_CMDS and "pause" not in args:
+            args["pause"] = _VOICE_TUNE_PAUSE_CMDS[part]
+        else:
+            return None
+    return args or None
 
 
 # ----------------------------------------------------------------------- IPC --
@@ -635,7 +800,7 @@ TUTORIAL_STEPS: tuple[TutorialStep, ...] = (
     TutorialStep(
         id="customize",
         title="Customize Fogg by voice",
-        hint='Say "speak faster", "use Michael\'s voice", or "turn on the wake word"',
+        hint='Say "speak faster", "enable talkback", or "turn on the wake word"',
         badge="Voice",
     ),
 )
@@ -651,7 +816,7 @@ _CONTROL_ROUTES: frozenset[str] = frozenset({
 })
 
 _CUSTOMIZE_ROUTES: frozenset[str] = frozenset({
-    "voice", "model", "music_player", "wake_word",
+    "voice", "model", "music_player", "wake_word", "talkback",
     "followup_window", "caption_bubble", "barge_in", "activation_key", "dictation",
 })
 
@@ -838,8 +1003,8 @@ ORB_TOUR_STEPS_FULL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
         id="customize",
         title="Customize by voice",
-        prompt='Last one! You can configure me by voice — try saying "speak faster", "use Michael\'s voice", or "turn on the wake word".',
-        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "speak faster" or "turn on the wake word".',
+        prompt='Last one! You can configure me by voice — try saying "speak faster", "enable talkback", or "turn on the wake word".',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: customize me by voice, like "enable talkback" or "turn on the wake word".',
     ),
 )
 
@@ -850,26 +1015,78 @@ ORB_TOUR_STEPS_VOICE_FIRST: tuple[OrbTourStep, ...] = (
     ORB_TOUR_STEPS_FULL[3],
     OrbTourStep(
         id="customize",
-        title="Voice & wake word",
-        prompt='Last one! You can switch speakers or toggle features by voice — try saying "use Michael\'s voice" or "turn on the wake word".',
-        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "turn on the wake word" or "use Michael\'s voice".',
+        title="Talkback & wake word",
+        prompt='Last one! You can toggle features by voice — try saying "enable talkback" or "turn on the wake word".',
+        muted_prompt='Voice muted — double-tap {talk} again anytime to unmute. Last one: try saying "enable talkback" or "turn on the wake word".',
     ),
 )
 
 _VOICE_TUNE_CONFIRM_PHRASES: tuple[str, ...] = (
     "sounds good",
     "sounds great",
+    "sounds fine",
+    "sounds nice",
+    "sounds better",
+    "feels good",
+    "feels great",
+    "feels fine",
+    "feels nice",
+    "feels better",
     "looks good",
     "that's good",
     "thats good",
+    "that's great",
+    "thats great",
+    "that's fine",
+    "thats fine",
+    "that's better",
+    "thats better",
+    "it's good",
+    "its good",
+    "it's great",
+    "its great",
+    "it's fine",
+    "its fine",
+    "it's better",
+    "its better",
+    "much better",
+    "way better",
     "all good",
+    "good enough",
     "perfect",
+    "i like it",
+    "love it",
+    "works for me",
     "keep it",
     "keep this",
     "let's continue",
     "lets continue",
+    "let's move on",
+    "lets move on",
+    "let's go",
+    "lets go",
     "move on",
+    "keep going",
+    "go ahead",
+    "proceed",
+    "to the next step",
+    "to next step",
+    "to the next question",
+    "to next question",
 )
+
+_VOICE_TUNE_REJECT_RE = re.compile(
+    r"^(?:how|what|why|when|where)\b|\b(?:not|don't|dont|isn't|isnt|still|too fast|too slow|slower|faster|longer|shorter|change|tweak|different)\b"
+)
+
+
+def _is_voice_tune_confirmation(heard: str) -> bool:
+    cleaned = _strip_wake_and_politeness(heard, ())
+    if not cleaned or _VOICE_TUNE_REJECT_RE.search(cleaned):
+        return False
+    if cleaned in _VOICE_TUNE_ACTIVE_CMDS:
+        return True
+    return any(p in cleaned for p in _VOICE_TUNE_CONFIRM_PHRASES)
 
 ORB_TOUR_STEPS_NO_MODEL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
@@ -882,7 +1099,7 @@ ORB_TOUR_STEPS_NO_MODEL: tuple[OrbTourStep, ...] = (
     OrbTourStep(
         id="connect_model",
         title="Connect AI model",
-        prompt="Nice! Connect Claude, an API key, or Ollama anytime to unlock {talk} voice commands — click Connect model below, or click End setup when ready.",
+        prompt='Nice! Connect Claude, an API key, or Ollama anytime to unlock {talk} voice commands — run fogg settings, or say "stop tutorial" when ready.',
         action_label="Connect model",
         action_cmd="connect_model",
     ),
@@ -917,7 +1134,7 @@ class OrbTourGuide:
                 OrbTourStep(
                     id="setup_needed",
                     title="Finish setup",
-                    prompt=f"Hi, I'm Fogg! Finish quick setup for {missing_txt} — click Run setup below or run fogg init.",
+                    prompt=f'Hi, I\'m Fogg! Finish quick setup for {missing_txt} — run fogg init, or say "stop tutorial" to exit.',
                     action_label="Run setup",
                     action_cmd="run_init",
                 ),
@@ -1034,7 +1251,7 @@ class OrbTourGuide:
             }
 
         cur = self.current_step_id
-        prev_customize = "customize" in self.tracker.done
+        prev_done = dict(self.tracker.done)
         res = self.tracker.feed(turn)
         if not res:
             return {
@@ -1042,7 +1259,13 @@ class OrbTourGuide:
                 "completed": [], "ok": False, "tuned": False, "speak_prompt": False,
             }
 
-        completed = list(res.get("completed") or [])
+        # Keep the guided orb tour step-by-step: off-topic conversation or commands during
+        # step N should never silently mark future steps done and skip them later.
+        scoped_done = dict(prev_done)
+        if cur and cur in self.tracker.done:
+            scoped_done[cur] = self.tracker.done[cur]
+        self.tracker.done = scoped_done
+        completed = [c for c in (res.get("completed") or []) if c == cur]
 
         # On the voice_tune step, let the user tweak pace/pause/speaker repeatedly and hear
         # the updated cadence after each tweak until they say "sounds good" / "next".
@@ -1056,10 +1279,6 @@ class OrbTourGuide:
                         break
             if voice_tweaked:
                 self.voice_tuned = True
-                if not prev_customize:
-                    self.tracker.done.pop("customize", None)
-                    if "customize" in completed:
-                        completed.remove("customize")
                 return {
                     "advanced": False,
                     "finished": self.finished,
@@ -1069,8 +1288,7 @@ class OrbTourGuide:
                     "completed": completed,
                     "ok": True,
                 }
-            low_heard = (turn.heard or "").strip().lower()
-            if low_heard and any(p in low_heard for p in _VOICE_TUNE_CONFIRM_PHRASES):
+            if _is_voice_tune_confirmation(turn.heard or ""):
                 self.tracker.done["voice_tune"] = "Voice tuned ✓" if self.voice_tuned else "Voice ready ✓"
                 if "voice_tune" not in completed:
                     completed.append("voice_tune")
@@ -1103,30 +1321,34 @@ class OrbTourGuide:
         if self.finished:
             return {"advanced": False, "finished": True, "matched_current": False, "completed": []}
         cur = self.current_step_id
+        if cur != "mute":
+            return {"advanced": False, "finished": False, "matched_current": False, "completed": []}
         completed = self.tracker.mark_mute_toggled(muted)
-        matched_current = cur == "mute"
-        advanced = False
-        if matched_current:
-            prev_idx = self.index
-            self._advance_past_completed()
-            advanced = (self.index != prev_idx) or self.finished
+        prev_idx = self.index
+        self._advance_past_completed()
+        advanced = (self.index != prev_idx) or self.finished
         return {
             "advanced": advanced,
             "finished": self.finished,
-            "matched_current": matched_current,
+            "matched_current": True,
             "completed": completed,
         }
 
-    def state_snapshot(self) -> dict[str, Any]:
+    def state_snapshot(self, *, voice_muted: bool = False) -> dict[str, Any]:
+        s = self.current_step
         return {
             "mode": "orb_tour",
             "step": self.current_step_id or "done",
+            "title": s.title if s is not None else "",
+            "prompt": self.current_prompt(voice_muted=voice_muted) if s is not None else "",
+            "voice_tuned": self.voice_tuned,
             "index": min(self.index + 1, len(self.steps)),
             "total": len(self.steps),
             "done": sorted(self.tracker.done.keys()),
             "skipped": sorted(self.skipped),
             "talk_key": self.tracker.talk_key_label,
             "dictate_key": self.tracker.dictate_key_label,
+            "steps": [{"id": st.id, "title": st.title} for st in self.steps],
         }
 
     def summary(self) -> dict[str, Any]:

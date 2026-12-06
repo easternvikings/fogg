@@ -93,7 +93,12 @@ def _detect_tour_keys(fogg_mod) -> tuple[tuple[str, ...], tuple[str, ...]]:
 def _is_fogg_busy(fogg_mod) -> bool:
     if fogg_mod.read("recording") or fogg_mod.read("stage") or fogg_mod.read("awake"):
         return True
-    if fogg_mod.read("followup") or fogg_mod.read("followup_handoff.json"):
+    if (
+        fogg_mod.read("followup")
+        or fogg_mod.read("followup_handoff.json")
+        or fogg_mod.read("reply_listen")
+        or fogg_mod.read("reply_handoff.json")
+    ):
         return True
     if fogg_mod.speaking_now() and fogg_mod.speaking_kind() != "tour":
         return True
@@ -150,12 +155,12 @@ class _OrbSpeaker:
         speak: bool = True,
         hold_ms: int = STEP_HOLD_MS,
         final_done: bool = False,
-    ) -> None:
+    ) -> bool:
         self.stop()
         self._cancel.clear()
 
         if _is_fogg_busy(self.fogg):
-            return
+            return False
 
         extra: dict[str, Any] = {"tour": tour_meta, "progress": progress}
         can_speak = speak and _voice_ready_fast(self.fogg, cfg) and self.fogg.voice_is_streaming(cfg)
@@ -166,19 +171,19 @@ class _OrbSpeaker:
                 state,
                 text=text,
                 kind="answer",
-                heard=header,
+                heard=header or None,
                 style=self.fogg.style_of(cfg),
                 hold=hold_ms,
                 **extra,
             )
-            return
+            return True
 
         def _worker() -> None:
             vs = None
             try:
                 vs = self.fogg.VoiceStream(
                     cfg,
-                    heard=header,
+                    heard=header or None,
                     hold_audio=False,
                     kind="tour",
                     extra_overlay=extra,
@@ -203,7 +208,7 @@ class _OrbSpeaker:
                         "done",
                         text=text,
                         kind="answer",
-                        heard=header,
+                        heard=header or None,
                         style=self.fogg.style_of(cfg),
                         hold=hold_ms,
                         tour=False,
@@ -216,7 +221,7 @@ class _OrbSpeaker:
                         state,
                         text=text,
                         kind="answer",
-                        heard=header,
+                        heard=header or None,
                         style=self.fogg.style_of(cfg),
                         hold=hold_ms,
                         **extra,
@@ -229,6 +234,7 @@ class _OrbSpeaker:
         t = threading.Thread(target=_worker, name="fogg-orb-tour-speak", daemon=True)
         self._thread = t
         t.start()
+        return True
 
 
 def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
@@ -285,16 +291,45 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
     last_prog_payload: dict[str, Any] = {"visible": False}
 
     # Deferred presentation state (waits cleanly for Fogg to finish answering the user).
+    announced_step_key: tuple[str | None, bool] | None = None
     pending_present = False
     pending_speak = True
     pending_prefix = ""
     pending_not_before = 0.0
+    pending_busy_pad = 1.4
     pending_finish = False
     pending_finish_completed = True
 
+    def _step_key() -> tuple[str | None, bool]:
+        return (guide.current_step_id, bool(guide.voice_tuned))
+
+    def _schedule_present(
+        *,
+        speak: bool,
+        delay: float,
+        busy_pad: float = 1.4,
+        prefix: str = "",
+    ) -> None:
+        nonlocal pending_present, pending_speak, pending_prefix, pending_not_before, pending_busy_pad
+        keep_speak = (pending_present and pending_speak) or (announced_step_key != _step_key())
+        keep_prefix = pending_prefix if (pending_present and pending_prefix and not prefix) else prefix
+        pending_present = True
+        pending_speak = bool(speak or keep_speak)
+        pending_prefix = keep_prefix
+        pending_not_before = time.monotonic() + delay
+        pending_busy_pad = busy_pad
+
+    def _schedule_finish(*, completed: bool, delay: float, busy_pad: float = 1.4) -> None:
+        nonlocal pending_finish, pending_finish_completed, pending_present, pending_not_before, pending_busy_pad
+        pending_finish = True
+        pending_finish_completed = completed
+        pending_present = False
+        pending_not_before = time.monotonic() + delay
+        pending_busy_pad = busy_pad
+
     def _write_state() -> None:
         try:
-            ipc.write_state(guide.state_snapshot())
+            ipc.write_state(guide.state_snapshot(voice_muted=not last_voice_enabled))
         except OSError:
             pass
 
@@ -325,8 +360,8 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
     def _current_progress() -> dict[str, Any]:
         return _format_voice_progress_payload(fogg.read_voice_install_progress())
 
-    def _present_current(*, speak: bool = True, prefix: str = "") -> None:
-        nonlocal cfg, last_shown_at, last_prog_payload, last_voice_enabled
+    def _present_current(*, speak: bool = True, prefix: str = "") -> bool:
+        nonlocal cfg, last_shown_at, last_prog_payload, last_voice_enabled, announced_step_key
         cur_t = time.monotonic()
         try:
             cfg = fogg.load_config()
@@ -340,17 +375,21 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             if prompt.startswith("Hi, I'm Fogg! "):
                 prompt = prompt[len("Hi, I'm Fogg! "):]
             prompt = f"{prefix} {prompt}"
-        speaker.show_or_speak(
+        shown = speaker.show_or_speak(
             cfg,
             prompt,
-            header=guide.current_header(),
+            header="",
             tour_meta=guide.current_tour_meta(),
             progress=prog,
             speak=speak,
             hold_ms=STEP_HOLD_MS,
             final_done=False,
         )
-        last_shown_at = cur_t
+        if shown:
+            last_shown_at = cur_t
+            if speak:
+                announced_step_key = _step_key()
+        return shown
 
     def _finish_tour(*, completed: bool, announce: bool = True) -> None:
         speaker.stop()
@@ -364,7 +403,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             speaker.show_or_speak(
                 cfg,
                 farewell,
-                header="Fogg Ready",
+                header="",
                 tour_meta={"active": False},
                 progress={"visible": False},
                 speak=True,
@@ -390,7 +429,8 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         while _is_fogg_busy(fogg) and not stop_requested and time.monotonic() < wait_until:
             time.sleep(POLL_S)
         if not stop_requested:
-            _present_current(speak=True)
+            if not _present_current(speak=True):
+                _schedule_present(speak=True, delay=0.12, busy_pad=0.12)
 
         while not stop_requested:
             now = time.monotonic()
@@ -407,22 +447,32 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 cmd = str(item.get("command") or "").strip().lower()
                 if not cmd:
                     continue
+                src = str(item.get("source") or "").strip().lower()
                 last_activity = now
                 if cmd in ("close", "finish", "stop", "exit"):
-                    _finish_tour(completed=guide.finished, announce=(item.get("source") != "cancel"))
+                    want_announce = src != "cancel"
+                    if want_announce and _is_fogg_busy(fogg):
+                        _schedule_finish(completed=guide.finished, delay=0.08, busy_pad=0.08)
+                        continue
+                    _finish_tour(completed=guide.finished, announce=want_announce)
                     return 0
                 if cmd in ("skip", "next"):
                     has_more = guide.skip()
                     _write_state()
                     if not has_more:
+                        if _is_fogg_busy(fogg):
+                            _schedule_finish(completed=True, delay=0.08, busy_pad=0.08)
+                            continue
                         _finish_tour(completed=True, announce=True)
                         return 0
                     pending_present = False
-                    _present_current(speak=True)
+                    if not _present_current(speak=True):
+                        _schedule_present(speak=True, delay=0.08, busy_pad=0.08)
                 elif cmd in ("repeat", "open"):
                     _maybe_upgrade_from_setup_needed()
                     pending_present = False
-                    _present_current(speak=True)
+                    if not _present_current(speak=True):
+                        _schedule_present(speak=True, delay=0.08, busy_pad=0.08)
                 elif cmd == "connect_model":
                     run_bg([FOGG_BIN, "settings", "--page", "model"])
                 elif cmd in ("run_init", "fix", "install_key"):
@@ -430,13 +480,16 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 elif cmd == "recheck":
                     cfg = fogg.load_config()
                     upgraded = _maybe_upgrade_from_setup_needed()
-                    _present_current(speak=upgraded)
+                    pending_present = False
+                    if not _present_current(speak=upgraded):
+                        _schedule_present(speak=upgraded, delay=0.08, busy_pad=0.08)
 
             if guide.setup_needed and (now - last_setup_recheck) >= 1.5:
                 last_setup_recheck = now
                 if _maybe_upgrade_from_setup_needed():
                     pending_present = False
-                    _present_current(speak=True)
+                    if not _present_current(speak=True):
+                        _schedule_present(speak=True, delay=0.12, busy_pad=0.12)
 
             # 2. Observe live voice mute toggles (e.g. double-tap Right Alt).
             if (now - last_cfg_check) >= 0.25:
@@ -452,14 +505,11 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                     mres = guide.feed_mute_toggle(not now_voice)
                     _write_state()
                     if mres.get("finished"):
-                        pending_finish = True
-                        pending_finish_completed = True
-                        pending_not_before = now + 1.5
+                        _schedule_finish(completed=True, delay=1.5, busy_pad=1.4)
                     elif mres.get("advanced"):
-                        pending_present = True
-                        pending_speak = True
-                        pending_prefix = ""
-                        pending_not_before = now + 1.5
+                        _schedule_present(speak=True, delay=1.5, busy_pad=1.4)
+                    elif now_voice and guide.current_step_id == "voice_tune":
+                        _schedule_present(speak=True, delay=0.8, busy_pad=0.4)
 
             # 3. Observe real Fogg / dictation turns in log.jsonl.
             entries = log_tail.poll()
@@ -476,22 +526,13 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 spoken_turn = bool(raw.get("spoken"))
                 read_delay = 1.4 if spoken_turn else min(4.2, max(1.8, 1.2 + len(turn.answer or "") * 0.035))
                 if res.get("finished"):
-                    pending_finish = True
-                    pending_finish_completed = True
-                    pending_present = False
-                    pending_not_before = now + read_delay
-                elif res.get("advanced") or res.get("speak_prompt"):
-                    pending_present = True
-                    pending_speak = True
-                    pending_prefix = ""
-                    pending_not_before = now + read_delay
+                    _schedule_finish(completed=True, delay=read_delay, busy_pad=1.4)
+                elif res.get("advanced") or res.get("speak_prompt") or announced_step_key != _step_key():
+                    _schedule_present(speak=True, delay=read_delay, busy_pad=1.4)
                 else:
-                    # User ran an unrelated command or tried something else: wait for their
-                    # reply to finish, then quietly bring back the current step caption.
-                    pending_present = True
-                    pending_speak = False
-                    pending_prefix = ""
-                    pending_not_before = now + max(2.2, read_delay + 0.6)
+                    # User steered off-topic or asked a side question: give them breathing room
+                    # to read/reply at their own pace, then quietly restore the current step caption.
+                    _schedule_present(speak=False, delay=max(3.5, read_delay + 1.4), busy_pad=1.4)
 
             busy = _is_fogg_busy(fogg)
             if busy:
@@ -499,7 +540,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 if speaker.is_speaking():
                     speaker.stop()
                 if pending_present or pending_finish:
-                    pending_not_before = max(pending_not_before, now + 1.4)
+                    pending_not_before = max(pending_not_before, now + pending_busy_pad)
                 time.sleep(POLL_S)
                 continue
 
@@ -518,10 +559,12 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                         if guide.enable_voice_tuning():
                             _write_state()
                         if not pending_present and not pending_finish and not speaker.is_speaking():
-                            pending_present = True
-                            pending_speak = True
-                            pending_prefix = "My local voice is ready!"
-                            pending_not_before = now + 0.3
+                            _schedule_present(
+                                speak=True,
+                                delay=0.3,
+                                busy_pad=0.3,
+                                prefix="My local voice is ready!",
+                            )
 
                 if prog_payload != last_prog_payload:
                     last_prog_payload = prog_payload
@@ -538,8 +581,10 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 pending_present = False
                 pref = pending_prefix
                 spk = pending_speak
+                pad = pending_busy_pad
                 pending_prefix = ""
-                _present_current(speak=spk, prefix=pref)
+                if not _present_current(speak=spk, prefix=pref):
+                    _schedule_present(speak=spk, delay=0.12, busy_pad=pad, prefix=pref)
 
             # 6. Keepalive so the orb does not hit stuckTimer while user reads/thinks,
             #    and auto-dismiss gently after extended idle.

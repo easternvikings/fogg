@@ -302,7 +302,7 @@ def build_menu_spec(state: dict) -> list[dict]:
 
     items.append({"id": 12, "type": "separator"})
     if state.get("has_open_bug"):
-        items.append({"id": 18, "action": "bug_report", "label": "Report Last Bug…"})
+        items.append({"id": 18, "action": "bug_report", "label": "Report Last Bug"})
     items.extend([
         {"id": 1, "action": "settings", "label": "Settings…"},
         {"id": 13, "action": "quit", "label": "Quit Tray"},

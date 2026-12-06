@@ -207,7 +207,7 @@ fogg_core/           Modular Python implementation (core, wake, voice, audio, ev
 providers.py         Provider-agnostic ModelClient and per-provider LLM adapters
 config.toml          Default configuration and routes
 voice/server.py      Local streaming TTS HTTP server (Kokoro-82M)
-ui/                  GTK4/Libadwaita onboarding, settings, bug report, and standalone tray
+ui/                  GTK4/Libadwaita onboarding, settings, and standalone tray
 overlay/             Quickshell spark overlay (SparkOverlay.qml, shell.qml, spark.frag)
 pipewire/            Optional PipeWire WebRTC echo-cancellation drop-in
 bin/install          Verify, build Arch package, promote to /usr/lib/fogg, and restart units

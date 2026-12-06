@@ -122,7 +122,7 @@ SETTING_RULES = {
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
-        ("speech", "reply_listen"),
+        ("speech", "talkback"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
@@ -1398,14 +1398,16 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
 
 
 def speech_settings(cfg):
-    """Streaming STT, reply streaming, and answer-reply listening settings from [speech]."""
+    """Streaming STT, reply streaming, and talkback listening settings from [speech]."""
     s = cfg.get("speech", {}) if isinstance(cfg, dict) else {}
+    tb = bool(s.get("talkback", False))
     return {
         "timeout_s": max(5, int(s.get("timeout_s", 60))),
         "stream": bool(s.get("stream", True)),
         "stream_replies": bool(s.get("stream_replies", True)),
         "stream_clauses": bool(s.get("stream_clauses", True)),
-        "reply_listen": bool(s.get("reply_listen", True)),
+        "talkback": tb,
+        "reply_listen": tb,
         "reply_window_s": max(1, min(60, int(round(float(s.get("reply_window_s", 6)))))),
     }
 
@@ -1675,11 +1677,14 @@ def build_stt_hint(cfg, base_hint="", max_chars=None):
     """Compose a concise Whisper initial_prompt combining `base_hint` with custom vocabulary and app names."""
     vs = vocabulary_settings(cfg)
     base = " ".join(str(base_hint or "").split())
-    if not vs["enabled"]:
+    tour_terms = active_orb_tour_stt_terms()
+    if not vs["enabled"] and not tour_terms:
         return base
     limit = vs["max_hint_chars"] if max_chars is None else max(40, int(max_chars))
     terms, seen, base_low = [], set(), base.lower()
-    raw_terms = list(vs["words"]) + list(vs["replacements"].values()) + (_vocab_app_names(cfg) if vs["include_apps"] else [])
+    raw_terms = list(tour_terms)
+    if vs["enabled"]:
+        raw_terms += list(vs["words"]) + list(vs["replacements"].values()) + (_vocab_app_names(cfg) if vs["include_apps"] else [])
     for t in raw_terms:
         s = " ".join(str(t or "").split())
         low = s.lower()
@@ -1851,7 +1856,8 @@ def question(heard, window, history=""):
     noted = going_on()
     noted = f"Going on: {noted}\n" if noted else ""
     running_tasks = running_tasks_context()
-    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}"
+    tour_ctx = active_orb_tour_context()
+    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{tour_ctx}"
             f"Focused window: {where}\nHeard: {heard}")
 
 
@@ -3127,6 +3133,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(activation_key_run(cfg, op=val("op"), value=val("value"), dry=dry))
     elif action == "dictation":
         result.update(dictation_run(cfg, op=val("op"), value=val("value"), dry=dry))
+    elif action == "talkback":
+        result.update(talkback_run(cfg, state=val("state"), seconds=val("seconds"), dry=dry))
     elif action == "followup_window":
         result.update(followup_window_run(cfg, op=val("op"), seconds=val("seconds"), dry=dry))
     elif action == "caption_bubble":
@@ -3331,6 +3339,14 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             if brain:
                 brain.close()
                 brain = None
+        elif "voice" in routes:
+            vt_hit = _match_live_tour_voice_tune(cfg, heard)
+            if vt_hit is not None:
+                calls = [("voice", vt_hit)]
+                facts.update(model_ms=0, fast=True)
+                if brain:
+                    brain.close()
+                    brain = None
 
     if calls is None:
         try:
@@ -3516,7 +3532,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     elif is_silent:
         if voice_stream is not None:
             voice_stream.abort()
-        overlay("idle")
+        if not _is_live_orb_tour_nav(done):
+            overlay("idle")
     else:
         if voice_stream is not None:
             voice_stream.abort()

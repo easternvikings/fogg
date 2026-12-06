@@ -1699,6 +1699,101 @@ def setup_wizard_ipc():
     return _onboarding_wizard_mod().WizardIPC(RUN)
 
 
+def _active_orb_tour_state():
+    """Return live orb-tour state dict from setup_wizard.json, or None when inactive."""
+    try:
+        ipc = setup_wizard_ipc()
+        if not ipc.is_alive():
+            return None
+        st = ipc.read_state()
+        if isinstance(st, dict) and str(st.get("mode") or "") == "orb_tour":
+            return st
+    except Exception:
+        pass
+    return None
+
+
+def active_orb_tour_context():
+    """Live orb-tour context block injected into the router prompt while the tour is running."""
+    st = _active_orb_tour_state()
+    if not st:
+        return ""
+    step = str(st.get("step") or "").strip().lower()
+    title = str(st.get("title") or "").strip()
+    idx = int(st.get("index") or 1)
+    total = int(st.get("total") or 1)
+    prompt = str(st.get("prompt") or "").strip()[:240]
+    talk_key = str(st.get("talk_key") or "Right Alt").strip()
+    dictate_key = str(st.get("dictate_key") or "Left Alt").strip()
+    done_set = {str(x).strip().lower() for x in (st.get("done") or []) if str(x).strip()}
+    skip_set = {str(x).strip().lower() for x in (st.get("skipped") or []) if str(x).strip()}
+
+    hdr = f"Active orb setup tour (step {idx}/{total}, id={step})" + (f" · {title}" if title else "")
+    lines = [f"{hdr}: {prompt}" if prompt else f"{hdr}."]
+
+    raw_steps = st.get("steps")
+    if isinstance(raw_steps, list) and raw_steps:
+        roadmap = []
+        for i, item in enumerate(raw_steps, 1):
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or "").strip().lower()
+            stitle = str(item.get("title") or sid).strip()
+            tag = "[current] " if sid == step else ("[done] " if sid in done_set else ("[skipped] " if sid in skip_set else ""))
+            roadmap.append(f"{tag}{i}. {stitle}")
+        if roadmap:
+            lines.append(f"Onboarding steps ({talk_key} to talk, {dictate_key} to dictate): " + " -> ".join(roadmap) + ".")
+
+    lines.append(
+        "Mission #1 during setup: guide the user through all onboarding steps at the user's pace. "
+        "If the user steers off-topic, chats, or asks side questions, respond naturally and concisely "
+        "(or run the route they asked for), then add a brief, friendly nudge back toward the current step — "
+        "overriding the usual no-follow-up rule only for that gentle steer back. "
+        "Never rush them, never ask unrelated follow-ups that pull further off-topic, and keep guiding until all steps finish or they ask to stop."
+    )
+    if step == "voice_tune":
+        lines.append(
+            "Tour routing: on voice_tune, requests about Fogg's speaking speed, pace, pauses, or voice "
+            "(including speech mishearings like 'speaks lower'/'speak lower' for 'speak slower') go to `voice`, "
+            "not `volume`; approving the voice or asking to continue/proceed/next goes to `setup_wizard(command='skip')` "
+            "(alone, since the orb immediately speaks the next step); asking where we were/to repeat goes to "
+            "`setup_wizard(command='repeat')`; asking to end setup goes to `setup_wizard(command='close')`."
+        )
+    else:
+        lines.append(
+            "Tour routing: asking to skip/continue/move on goes to `setup_wizard(command='skip')` "
+            "(alone, since the orb immediately speaks the next step); asking where we were/to repeat/get back to setup "
+            "goes to `setup_wizard(command='repeat')`; asking to end setup goes to `setup_wizard(command='close')`."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def active_orb_tour_stt_terms():
+    """Extra Whisper hint terms while active orb-tour steps expect specific command phrasing."""
+    st = _active_orb_tour_state()
+    if not st:
+        return []
+    step = str(st.get("step") or "").strip().lower()
+    if step == "voice_tune":
+        return ["speak slower", "speak faster", "longer pauses", "shorter pauses", "sounds good"]
+    if step == "customize":
+        return ["enable talkback", "talkback", "turn on the wake word", "wake word"]
+    return []
+
+
+def _is_live_orb_tour_nav(done):
+    """True when `done` only sent a live orb-tour navigation command (skip/repeat/recheck)."""
+    if not done:
+        return False
+    for d in done:
+        if not isinstance(d, dict) or d.get("route") != "setup_wizard":
+            return False
+        cmd = str((d.get("args") or {}).get("command") or "").strip().lower()
+        if cmd not in ("skip", "next", "repeat", "open", "recheck"):
+            return False
+    return _active_orb_tour_state() is not None
+
+
 def _match_live_wizard_fast_path(cfg, heard, window=None):
     """If the orb tour or Setup window is alive, fast-match explicit tour/setup commands."""
     try:
@@ -1707,6 +1802,7 @@ def _match_live_wizard_fast_path(cfg, heard, window=None):
             return None
         st = ipc.read_state() or {}
         tour_active = str(st.get("mode") or "") == "orb_tour"
+        tour_step = str(st.get("step") or "").strip().lower() if tour_active else ""
         wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
         cls = str((window or {}).get("class") or "").strip().lower()
         wizard_focused = (cls == "dev.fogg.setup") if window else True
@@ -1715,7 +1811,20 @@ def _match_live_wizard_fast_path(cfg, heard, window=None):
             wake_words,
             wizard_focused=wizard_focused,
             tour_active=tour_active,
+            tour_step=tour_step,
         )
+    except Exception:
+        return None
+
+
+def _match_live_tour_voice_tune(cfg, heard):
+    """If the orb tour is on `voice_tune`, fast-match pace/pause tweaks directly to the `voice` route."""
+    try:
+        st = _active_orb_tour_state()
+        if not st or str(st.get("step") or "").strip().lower() != "voice_tune":
+            return None
+        wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
+        return _onboarding_wizard_mod().match_tour_voice_tune(heard, wake_words)
     except Exception:
         return None
 
@@ -2618,7 +2727,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
             tail = (
                 "Live Kokoro install progress appears on the orb · say \"skip\" or \"stop tutorial\" anytime."
                 if voice_bg_active
-                else "Say \"skip\" or \"stop tutorial\" anytime, or click End setup under the orb."
+                else "Say \"skip\" or \"stop tutorial\" anytime."
             )
             output_fn(f"    {_dim_txt(tail, color=color)}")
             spawn([fogg_bin, "tutorial"])
@@ -2717,7 +2826,7 @@ def cmd_tutorial(cfg, argv):
                         b0 = broken_binds[0]
                         short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
                         print(f"Note: {short_f}:{b0['line']} points to missing {b0['target']} — run `fogg init` to repair your talk key.")
-                    print('Fogg orb tour started — follow the orb on screen (say "stop tutorial" or click End setup anytime).')
+                    print('Fogg orb tour started — follow the orb on screen (say "skip" or "stop tutorial" anytime).')
                     return 0
                 if HERE not in sys.path:
                     sys.path.insert(0, HERE)
@@ -3292,18 +3401,6 @@ def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include
     return pfile
 
 
-def open_bug_report_ui(bug_id=""):
-    """Launch fogg's graphical Bug Report window in the background."""
-    script = os.path.join(HERE, "ui", "bug_report.py")
-    if not os.path.isfile(script):
-        raise Problem(f"Bug Report UI missing: {script}")
-    argv = [sys.executable, script]
-    if bug_id:
-        argv += ["--bug", str(bug_id)]
-    spawn(argv, "bug_report.log")
-    return argv
-
-
 def _bug_report_route_spec():
     return {
         "name": "bug_report",
@@ -3414,12 +3511,12 @@ def _recover_from_crash(cfg, exc, *, heard="", window=None, route="", by_voice=F
 
 
 def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
-    """Voice & CLI handler for reporting bugs/crashes via GUI, T3 Code, GitHub, or clipboard."""
+    """Voice & CLI handler for 1-click bug reporting via GitHub, T3 Code, or clipboard."""
     import shutil
     act = str(op or "").strip().lower()
     tgt = str(target or "").strip().lower()
     if not act:
-        act = tgt if tgt in ("t3", "github", "copy", "status", "clear", "open") else "open"
+        act = tgt if tgt in ("t3", "github", "copy", "status", "clear", "open", "submit", "report") else "open"
     if act in ("fix", "evolve", "t3code", "t3_code") or tgt in ("t3", "t3code", "t3_code"):
         act = "t3"
     elif act in ("issue", "gh") or tgt in ("github", "issue", "gh"):
@@ -3428,6 +3525,8 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
         act = "status"
     elif act in ("reset", "delete"):
         act = "clear"
+    elif act in ("submit", "report"):
+        act = "open"
 
     rep = find_bug_report(bug_id)
     clean_notes = str(notes or "").strip()
@@ -3456,43 +3555,72 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
         return _ans("Would copy the bug report." if dry else "Copied the bug report to your clipboard.",
                     bug_report_id=(rep or {}).get("id", ""), bug_report_action="copy")
 
+    # 1-click default: route straight to T3 Code in dev mode ([self_improve] enabled = true)
+    # when a bug/note exists, otherwise open a pre-filled redacted GitHub issue.
+    auto_target = False
+    if act == "open":
+        if self_improve_enabled(cfg) and (rep or clean_notes):
+            act = "t3"
+            auto_target = True
+        else:
+            act = "github"
+
     if act == "t3":
         if not rep and not clean_notes:
-            return _ans("No recent bug recorded. Say what went wrong or open the bug report window.")
+            return _ans("No recent bug recorded. Say what went wrong or run 'fogg bug github'.")
         if dry:
             return _ans(f"Would send bug report to T3 Code: {(rep or {}).get('summary') or clean_notes}",
                         bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
-        submit_bug_to_t3(cfg, rep, notes=clean_notes,
-                         summary_override="" if rep else clean_notes[:90])
-        return _ans("Sent the bug report to T3 Code to investigate and fix.",
-                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
+        try:
+            submit_bug_to_t3(cfg, rep, notes=clean_notes,
+                             summary_override="" if rep else clean_notes[:90])
+            return _ans("Sent the bug report to T3 Code to investigate and fix.",
+                        bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
+        except (Problem, OSError):
+            if not auto_target:
+                raise
+            act = "github"
 
-    if act == "github":
-        url = build_github_issue_url(rep, notes=clean_notes,
-                                     summary_override="" if rep else (clean_notes[:90] or "Bug report"))
-        if dry:
-            return _ans(f"Would open GitHub issue: {url[:80]}",
-                        bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
-        browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
-        if not browser:
-            write_clipboard(url)
-            return _ans("No browser found; copied the GitHub issue link to your clipboard.",
-                        bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
-        spawn([browser, url])
-        if rep and rep.get("id"):
-            mark_bug_reported(rep["id"], via="github")
-        return _act("", silent=True, bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
-
-    # Default: open graphical Bug Report UI pre-filled with latest captured bug.
+    url = build_github_issue_url(rep, notes=clean_notes,
+                                 summary_override="" if rep else (clean_notes[:90] or "Bug report"))
     if dry:
-        return _ans("Would open the Fogg Bug Report window.",
-                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="open")
-    open_bug_report_ui(bug_id=(rep or {}).get("id", ""))
-    return _act("", silent=True, bug_report_id=(rep or {}).get("id", ""), bug_report_action="open")
+        return _ans(f"Would open GitHub issue: {url[:80]}",
+                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+    browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
+    if not browser:
+        write_clipboard(url)
+        return _ans("No browser found; copied the GitHub issue link to your clipboard.",
+                    bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+    spawn([browser, url])
+    if rep and rep.get("id"):
+        mark_bug_reported(rep["id"], via="github")
+    return _act("Opened GitHub issue.", silent=True, bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+
+
+def _parse_bug_cli_args(rest):
+    bid, notes_parts = "", []
+    i = 0
+    while i < len(rest):
+        tok = str(rest[i])
+        if tok == "--bug" and i + 1 < len(rest):
+            bid = str(rest[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--bug="):
+            bid = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if not bid and tok.startswith("bug-"):
+            bid = tok
+        else:
+            notes_parts.append(tok)
+        i += 1
+    return bid, " ".join(notes_parts).strip()
 
 
 def cmd_bug(argv):
     """fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]"""
+    usage = "Usage: fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]"
     try:
         cfg = load_config()
     except Exception:
@@ -3501,13 +3629,8 @@ def cmd_bug(argv):
     what = argv[0].lower() if has_sub else "open"
     rest = argv[1:] if has_sub else list(argv)
     if what in ("-h", "--help", "help"):
-        print("Usage: fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]")
+        print(usage)
         return 0
-    if what == "open":
-        script = os.path.join(HERE, "ui", "bug_report.py")
-        if not os.path.isfile(script):
-            raise Problem(f"Bug Report UI missing: {script}")
-        os.execv(sys.executable, [sys.executable, script, *rest])
     if what == "list":
         n = int(rest[0]) if rest and rest[0].isdigit() else 10
         items = load_bug_reports(limit=n)
@@ -3519,21 +3642,32 @@ def cmd_bug(argv):
             print(f"{item.get('id', '-')}  [{item.get('kind', 'bug'):7}]  {item.get('time', '')}  ({st})  {item.get('summary', '')}")
         return 0
     if what == "show":
-        bid = rest[0] if rest else ""
+        bid, _ = _parse_bug_cli_args(rest)
+        if not bid and rest:
+            bid = rest[0]
         rep = find_bug_report(bid)
         if not rep:
             print("No saved bug reports.")
             return 0
         print(format_bug_report_markdown(rep))
         return 0
-    if what in ("copy", "t3", "github", "clear", "status"):
-        bid = rest[0] if rest and rest[0].startswith("bug-") else ""
-        notes = " ".join(rest[1:] if bid else rest).strip()
-        res = bug_report_run(cfg, op=what, bug_id=bid, notes=notes)
-        if res.get("label"):
-            print(res["label"])
+    if what in ("open", "submit", "report", "copy", "t3", "github", "clear", "status"):
+        bid, notes = _parse_bug_cli_args(rest)
+        try:
+            res = bug_report_run(cfg, op=what, bug_id=bid, notes=notes)
+        except Problem as e:
+            print(e, file=sys.stderr)
+            overlay("error", text=str(e), hold=2600)
+            return 1
+        msg = res.get("answer") or res.get("label") or ""
+        if msg:
+            print(msg)
+        if what in ("open", "submit", "report", "github", "t3"):
+            act = res.get("bug_report_action")
+            toast = "Sent to T3 Code" if act == "t3" else (msg or "Opened GitHub issue")
+            overlay("done", text=toast, hold=1800)
         return 0
-    print("Usage: fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]", file=sys.stderr)
+    print(usage, file=sys.stderr)
     return 1
 
 
@@ -3614,6 +3748,7 @@ def status_snapshot(cfg):
     audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
     wake_cfg = cfg.get("wake", {}) if isinstance(cfg.get("wake"), dict) else {}
     vs = voice_settings(cfg)
+    sp = speech_settings(cfg)
     ks = keys_settings(cfg)
     ds = dictation_settings(cfg)
     act_keys = detect_activation_keys()
@@ -3653,6 +3788,8 @@ def status_snapshot(cfg):
         "voice_speakers": [dict(s) for s in VOICE_SPEAKER_CATALOG],
         "subtitles_enabled": subtitles_enabled(cfg),
         "subtitles_active": stt_active,
+        "talkback_enabled": bool(sp["talkback"]),
+        "talkback_window_s": int(sp["reply_window_s"]),
         "stt_ready": stt_ready,
         "setup_needed": bool(setup_missing),
         "setup_missing": setup_missing,
@@ -3725,6 +3862,7 @@ def cmd_status(cfg, argv):
     print(f"wake word:   {'on' if snap['wake_active'] else 'off'}")
     print(f"voice:       {'on' if snap['voice_enabled'] else 'off'} (service {'active' if snap['voice_active'] else 'inactive'})")
     print(f"subtitles:   {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
+    print(f"talkback:    {'on (' + str(snap['talkback_window_s']) + 's)' if snap['talkback_enabled'] else 'off'}")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
     print(f"model:       {snap['model_label']}")
     act_keys = snap.get("activation_keys") or []
@@ -3919,6 +4057,13 @@ HELP_SECTIONS = (
                 ("fogg subtitles on | off | install | start | stop | restart | status",),
                 "",
                 ("subtitles",),
+            ),
+            (
+                "talkback",
+                "Post-reply listening window after Fogg speaks",
+                ("fogg talkback [on | off | toggle | status | SECONDS]",),
+                "",
+                ("talkback",),
             ),
             (
                 "audio",
@@ -4244,6 +4389,19 @@ def cmd_help(argv, *, output_fn=print, err_fn=None):
     return 1
 
 
+def cmd_talkback(cfg, argv):
+    """fogg talkback [on | off | toggle | status | SECONDS]"""
+    arg = str(argv[0]).strip() if argv else "status"
+    extra = str(argv[1]).strip() if len(argv) > 1 else None
+    low = arg.lower()
+    if low in ("on", "off", "toggle", "status", "enable", "disable", "true", "false"):
+        res = talkback_run(cfg, state=low, seconds=extra, dry=False)
+    else:
+        res = talkback_run(cfg, state="", seconds=arg, dry=False)
+    print(res.get("answer") or res.get("label") or "")
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         return cmd_help(argv[1:] if argv and argv[0] == "help" else [])
@@ -4283,6 +4441,7 @@ def main(argv):
         "unmute": lambda c, r: cmd_mute(c, ["off"]),
         "keys": cmd_keys,
         "subtitles": cmd_subtitles,
+        "talkback": cmd_talkback,
         "evolve": cmd_evolve,
         "logs": cmd_logs,
         "vision": cmd_vision,

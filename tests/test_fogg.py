@@ -197,9 +197,10 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("tray_icon", routes)
             self.assertIn("audio_enhance", routes)
             self.assertIn("dictation", routes)
+            self.assertIn("talkback", routes)
             self.assertNotIn("evolve", routes)
             self.assertNotIn("learn", routes)
-            self.assertEqual(len(routes), 42)
+            self.assertEqual(len(routes), 43)
 
     def test_routes_d_dropins_append_override_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -8941,14 +8942,41 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         self.assertEqual(last_msg["bug_id"], bid)
         self.assertIn("timed out", last_msg["text"].lower())
 
-        # Saying "report it" opens the Bug Report UI pre-selected to that bug.
-        with mock.patch.object(fogg, "open_bug_report_ui") as m_open:
+        # Saying "report it" with self_improve off opens a pre-filled redacted GitHub issue directly (1-click, no GTK window).
+        with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "spawn") as m_spawn:
             ev_yes = fogg.handle(cfg, "report it", window={"class": "t3code", "title": "T3"})
-        m_open.assert_called_once_with(bug_id=bid)
+        m_spawn.assert_called_once()
+        launched = m_spawn.call_args[0][0]
+        self.assertEqual(launched[0], "/usr/bin/xdg-open")
+        self.assertIn("/issues/new?", launched[1])
+        self.assertIn("Voice+harness+timed+out", launched[1])
         self.assertTrue(ev_yes["did"][0].get("silent"))
+        self.assertEqual(ev_yes["did"][0].get("bug_report_action"), "github")
+        self.assertEqual(fogg.latest_bug_report()["status"], "reported")
+        self.assertIsNone(fogg.latest_bug_report(only_open=True))
 
-        # Re-arm offer and say "send it to T3 Code" -> dispatches straight to evolve_enqueue.
-        fogg._deliver_failure_gracefully(cfg, {"heard": "retry"}, rep, "That timed out. Want to report it?")
+        # Re-arm offer with self_improve enabled -> saying "report it" auto-routes straight to T3 Code.
+        cfg_si = {**cfg, "self_improve": {"enabled": True, "repo": self.tmp.name}}
+        rep_si = fogg.record_bug_report(
+            cfg_si, kind="timeout", error="Voice harness timed out after 120 s",
+            error_type="TimeoutError", heard="retry", route="harness",
+        )
+        fogg._deliver_failure_gracefully(cfg_si, {"heard": "retry"}, rep_si, "That timed out. Want to report it?")
+        with mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_ev:
+            ev_si = fogg.handle(cfg_si, "report it", window={"class": "t3code", "title": "T3"})
+        m_ev.assert_called_once()
+        self.assertIn("T3 Code", ev_si["did"][0]["answer"])
+        self.assertEqual(ev_si["did"][0].get("bug_report_action"), "t3")
+        self.assertEqual(fogg.latest_bug_report()["status"], "reported")
+        self.assertIsNone(fogg.latest_bug_report(only_open=True))
+
+        # Re-arm offer with self_improve off and explicitly say "send it to T3 Code" -> dispatches straight to evolve_enqueue.
+        rep_t3 = fogg.record_bug_report(
+            cfg, kind="timeout", error="Voice harness timed out after 120 s",
+            error_type="TimeoutError", heard="retry", route="harness",
+        )
+        fogg._deliver_failure_gracefully(cfg, {"heard": "retry"}, rep_t3, "That timed out. Want to report it?")
         with mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_ev:
             ev_t3 = fogg.handle(cfg, "send it to T3 Code", window={"class": "t3code", "title": "T3"})
         m_ev.assert_called_once()
@@ -9001,26 +9029,42 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         import tomllib
         if HERE not in sys.path:
             sys.path.insert(0, HERE)
-        from ui import bug_report as ui_bug, tray as ui_tray
+        from ui import tray as ui_tray
+
+        # Simplified 1-click bug reporting drops the legacy GTK form window.
+        self.assertFalse(os.path.exists(os.path.join(HERE, "ui", "bug_report.py")))
 
         cfg = self._cfg()
         rep = fogg.record_bug_report(
             cfg, kind="timeout", error="Voice harness timed out after 120 s",
             error_type="TimeoutError", heard="bind archive key", route="harness",
         )
-        lbl = ui_bug.format_bug_choice_label(rep)
-        self.assertIn("Timeout", lbl)
-        draft = ui_bug.build_bug_report_draft(fogg, rep, notes="Happened twice on T3 Code")
-        self.assertIn("Happened twice on T3 Code", draft["markdown"])
-        self.assertIn("/issues/new?", draft["github_url"])
-        self.assertIn("Voice+harness+timed+out", draft["github_url"])
+        md = fogg.format_bug_report_markdown(rep, notes="Happened twice on T3 Code")
+        self.assertIn("Happened twice on T3 Code", md)
+        gh_url = fogg.build_github_issue_url(rep, notes="Happened twice on T3 Code")
+        self.assertIn("/issues/new?", gh_url)
+        self.assertIn("Voice+harness+timed+out", gh_url)
 
-        # CLI list / show / copy / clear / help.
+        # Auto-select T3 falls back cleanly to GitHub if T3 submit fails.
+        cfg_si = {**cfg, "self_improve": {"enabled": True, "repo": self.tmp.name}}
+        with mock.patch.object(fogg, "submit_bug_to_t3", side_effect=fogg.Problem("t3 unavailable")), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "spawn") as m_fb:
+            res_fb = fogg.bug_report_run(cfg_si, op="open", bug_id=rep["id"])
+        m_fb.assert_called_once()
+        self.assertEqual(res_fb.get("bug_report_action"), "github")
+
+        # CLI open --bug ID / list / show / copy / clear / help.
         copied = []
+        opened = []
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf), \
+             mock.patch.object(fogg, "load_config", return_value=cfg), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "spawn", side_effect=lambda argv, *a, **kw: opened.append(argv)), \
              mock.patch.object(fogg, "write_clipboard", side_effect=copied.append):
             self.assertEqual(fogg.cmd_bug(["--help"]), 0)
+            self.assertEqual(fogg.cmd_bug(["open", "--bug", rep["id"]]), 0)
             self.assertEqual(fogg.cmd_bug(["list"]), 0)
             self.assertEqual(fogg.cmd_bug(["show", rep["id"]]), 0)
             self.assertEqual(fogg.cmd_bug(["copy", rep["id"]]), 0)
@@ -9028,14 +9072,15 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         out_txt = buf.getvalue()
         self.assertIn("Usage: fogg bug", out_txt)
         self.assertIn(rep["id"], out_txt)
+        self.assertTrue(opened and "/issues/new?" in opened[0][1])
         self.assertTrue(copied and "Voice harness timed out" in copied[0])
         self.assertIsNone(fogg.latest_bug_report())
 
-        # Tray menu only surfaces Report Last Bug… contextually when an open bug exists.
+        # Tray menu only surfaces Report Last Bug contextually when an open bug exists.
         m_clean = ui_tray.build_menu_spec({"voice_on": True, "subtitles_on": True, "wake_on": False, "speed": 1.25, "has_open_bug": False})
         m_bug = ui_tray.build_menu_spec({"voice_on": True, "subtitles_on": True, "wake_on": False, "speed": 1.25, "has_open_bug": True})
         self.assertFalse(any(x.get("action") == "bug_report" for x in m_clean))
-        self.assertEqual(next(x for x in m_bug if x.get("action") == "bug_report")["label"], "Report Last Bug…")
+        self.assertEqual(next(x for x in m_bug if x.get("action") == "bug_report")["label"], "Report Last Bug")
 
         # Overlay QML wires bugId, Report bug button, and openBugReport; config.toml defines bug_report route.
         with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as f:
@@ -9630,7 +9675,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
             bar_qml = fh.read()
         self.assertIn('if (setupNeeded) return "Setup needed"', bar_qml)
-        self.assertIn("Finish 1-step setup", bar_qml)
+        self.assertIn('text: "Finish setup"', bar_qml)
         self.assertIn('title: "Tutorial"', bar_qml)
 
         with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as fh:
@@ -9972,8 +10017,21 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertTrue(r4["advanced"])
         self.assertEqual(g.current_step_id, "customize")
         self.assertIn("Voice muted", g.current_prompt(voice_muted=True))
+        self.assertIn("enable talkback", g.current_prompt(voice_muted=False))
+        self.assertIn("enable talkback", g.current_prompt(voice_muted=True))
+        self.assertNotIn("Michael", g.current_prompt(voice_muted=False))
+        self.assertNotIn("Michael", g.current_prompt(voice_muted=True))
 
-        r5 = g.feed_turn(ow.normalize_entry({"heard": "speak faster", "via": "key", "did": [{"route": "voice", "args": {"speed": "faster"}}]}))
+        g_vf_prompt = ow.OrbTourGuide(talk_key=("Right Alt",), dictate_key=("Left Alt",), model_ready=True, voice_ready=True)
+        for _ in range(4):
+            g_vf_prompt.skip()
+        self.assertEqual(g_vf_prompt.current_step_id, "customize")
+        self.assertIn("enable talkback", g_vf_prompt.current_prompt(voice_muted=False))
+        self.assertIn("enable talkback", g_vf_prompt.current_prompt(voice_muted=True))
+        self.assertNotIn("Michael", g_vf_prompt.current_prompt(voice_muted=False))
+        self.assertNotIn("Michael", g_vf_prompt.current_prompt(voice_muted=True))
+
+        r5 = g.feed_turn(ow.normalize_entry({"heard": "enable talkback", "via": "key", "did": [{"route": "talkback", "args": {"state": "on"}}]}))
         self.assertTrue(r5["advanced"])
         self.assertTrue(r5["finished"])
 
@@ -10067,13 +10125,18 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(rc_tut, 0)
         m_orb.assert_called_once()
 
-        # 7. QML contracts: SparkOverlay has progress bar + tour controls; BarWidget & Service expose Kokoro progress.
+        # 7. QML contracts: SparkOverlay keeps Kokoro install status bar + visual tour step dots (no tourBar);
+        #    BarWidget & Service expose Kokoro progress.
         with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             ov_qml = fh.read()
         self.assertIn('m.state === "progress"', ov_qml)
         self.assertIn('m.state === "tour"', ov_qml)
         self.assertIn("id: progressBox", ov_qml)
-        self.assertIn("id: tourBar", ov_qml)
+        self.assertIn("id: progressLabelTxt", ov_qml)
+        self.assertIn("id: tourDots", ov_qml)
+        self.assertNotIn("id: tourBar", ov_qml)
+        self.assertNotIn("End setup", ov_qml)
+        self.assertNotIn('text: "Report bug"', ov_qml)
 
         with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
             svc_qml = fh.read()
@@ -10088,6 +10151,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         # 8. Unified terminal orb banner, progress bar, primary key resolution, and aligned init data.
         banner_plain = fogg.render_orb_banner(color=False, version="0.1.0")
         self.assertIn("F O G G", banner_plain)
+        self.assertIn("Voice layer for Omarchy & Hyprland", banner_plain)
         self.assertIn("✦", banner_plain)
         self.assertNotIn("\x1b[", banner_plain)
         banner_color = fogg.render_orb_banner(color=True)
@@ -10433,6 +10497,302 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(vf_spk[0].get("progress"), {"visible": False})
         self.assertEqual(vf_spk[1].get("tour", {}).get("step"), "control")
 
+    def test_orb_tour_step1_voice_tune_advances_and_handles_busy_race(self):
+        from ui import onboarding_wizard as ow
+        from ui import orb_tour as ui_tour
+
+        # 1. Voice-tune fast-path matches direct tweaks & Whisper's "Speaks lower." split, never unrelated phrases.
+        self.assertEqual(ow.match_tour_voice_tune("Speaks lower."), {"speed": "slower"})
+        self.assertEqual(ow.match_tour_voice_tune("Fogg, speak slower please"), {"speed": "slower"})
+        self.assertEqual(
+            ow.match_tour_voice_tune("speak slower and longer pauses"),
+            {"speed": "slower", "pause": "longer"},
+        )
+        self.assertEqual(ow.match_tour_voice_tune("faster"), {"speed": "faster"})
+        self.assertEqual(ow.match_tour_voice_tune("shorter pauses"), {"pause": "shorter"})
+        self.assertIsNone(ow.match_tour_voice_tune("turn volume down"))
+        self.assertIsNone(ow.match_tour_voice_tune("what time is it"))
+        self.assertIsNone(ow.match_tour_voice_tune("slower and open firefox"))
+
+        # 2. Natural confirmations advance on voice_tune without hijacking other steps.
+        for phrase in ("feels good", "good", "better", "much better", "yes", "okay", "I like it", "next question", "proceed"):
+            self.assertEqual(
+                ow.match_wizard_command(phrase, tour_active=True, tour_step="voice_tune"),
+                ("skip", ""),
+                phrase,
+            )
+        self.assertIsNone(ow.match_wizard_command("yes", tour_active=True, tour_step="control"))
+        self.assertIsNone(ow.match_wizard_command("good", tour_active=True, tour_step="dictate"))
+        self.assertEqual(ow.match_wizard_command("next question", tour_active=True, tour_step="control"), ("skip", ""))
+        self.assertEqual(ow.match_wizard_command("where were we", tour_active=True, tour_step="control"), ("repeat", ""))
+        self.assertEqual(ow.match_wizard_command("back to setup", tour_active=True, tour_step="dictate"), ("repeat", ""))
+
+        # Off-topic questions/actions on Step 1 never silently mark future steps done & skip them later.
+        g_pos = ow.OrbTourGuide(model_ready=True, voice_ready=True)
+        for off_raw in (
+            {"heard": "What's the weather?", "via": "key", "did": [{"route": "web_answer", "args": {"query": "weather"}, "answer": "Sunny."}]},
+            {"heard": "What model are you using?", "via": "key", "did": [{"route": "model", "args": {"op": "status"}, "answer": "Claude Opus."}]},
+            {"mode": "dictate", "via": "dictate", "words": 5, "output": "type"},
+        ):
+            r_off = g_pos.feed_turn(ow.normalize_entry(off_raw))
+            self.assertFalse(r_off["advanced"])
+            self.assertEqual(g_pos.current_step_id, "voice_tune")
+        self.assertFalse(g_pos.feed_mute_toggle(False)["advanced"])
+        self.assertEqual(g_pos.tracker.done, {})
+
+        # Longer confirmation advances via feed_turn, while negations & questions do NOT advance.
+        r_q = g_pos.feed_turn(ow.normalize_entry({
+            "heard": "How do we progress to the next step?", "via": "key",
+            "did": [{"route": "answer", "args": {"text": "Say sounds good."}}],
+        }))
+        self.assertFalse(r_q["advanced"])
+        self.assertEqual(g_pos.current_step_id, "voice_tune")
+
+        r_neg = g_pos.feed_turn(ow.normalize_entry({
+            "heard": "No, it's not good, still too fast", "via": "key",
+            "did": [{"route": "answer", "args": {"text": "Got it."}}],
+        }))
+        self.assertFalse(r_neg["advanced"])
+        self.assertEqual(g_pos.current_step_id, "voice_tune")
+
+        r_ok = g_pos.feed_turn(ow.normalize_entry({
+            "heard": "Yeah that feels much better now", "via": "key",
+            "did": [{"route": "answer", "args": {"text": "Awesome!"}}],
+        }))
+        self.assertTrue(r_ok["advanced"])
+        self.assertEqual(g_pos.current_step_id, "control")
+
+        # 3. Live tour context in question(), STT hint in build_stt_hint(), and fast-path routing in handle().
+        tour_run = os.path.join(self.tmp.name, "run-tour-ctx")
+        cfg_dir = os.path.join(self.tmp.name, "cfg-tour-ctx")
+        os.makedirs(tour_run)
+        os.makedirs(cfg_dir)
+        ipc = ow.WizardIPC(tour_run)
+        g_live = ow.OrbTourGuide(model_ready=True, voice_ready=True)
+        ipc.write_state(g_live.state_snapshot())
+
+        cfg = {
+            "wake": {"words": ["fogg", "fog"]},
+            "voice": {"enabled": True, "speed": 1.1, "trim_silence": True, "max_pause_ms": 70, "speaker": "af_bella"},
+            "overlay": {"show_heard": True},
+            "sounds": {"enabled": False},
+            "vocabulary": {"enabled": True, "include_apps": False, "words": ["Fogg"], "replacements": {}},
+        }
+        with mock.patch.object(fogg, "RUN", tour_run), \
+             mock.patch.object(fogg, "CONFIG_DIR", cfg_dir), \
+             mock.patch.object(fogg, "STATE_DIR", cfg_dir), \
+             mock.patch.object(fogg, "LOG", os.path.join(cfg_dir, "log.jsonl")):
+            q_txt = fogg.question("Speaks lower.", {"class": "foot", "title": "fogg"})
+            self.assertIn("Active orb setup tour (step 1/5, id=voice_tune)", q_txt)
+            self.assertIn("Onboarding steps (Right Alt to talk, Left Alt to dictate):", q_txt)
+            self.assertIn("[current] 1. Tune Fogg's voice", q_txt)
+            self.assertIn("Mission #1 during setup:", q_txt)
+            self.assertIn("off-topic", q_txt)
+            self.assertIn("speaks lower", q_txt.lower())
+            self.assertIn("`voice`", q_txt)
+
+            stt_hint = fogg.build_stt_hint(cfg, "Fogg.", max_chars=220)
+            self.assertIn("speak slower", stt_hint)
+            self.assertIn("longer pauses", stt_hint)
+            self.assertIn("sounds good", stt_hint)
+
+            # "Speaks lower." during voice_tune routes directly to `voice` (never `volume` / LLM).
+            routes = {
+                "voice": {
+                    "name": "voice",
+                    "action": "voice",
+                    "args": {"state": {"optional": True}, "speed": {"optional": True}, "pause": {"optional": True}, "speaker": {"optional": True}},
+                },
+                "volume": {"name": "volume", "run": ["true"], "args": {"change": {"map": {"down": "lower"}}}},
+                "setup_wizard": {
+                    "name": "setup_wizard",
+                    "action": "setup_wizard",
+                    "silent": True,
+                    "args": {"command": {"map": {"skip": "skip", "close": "close"}}, "target": {"optional": True}},
+                },
+            }
+            ov_calls = []
+            with mock.patch.object(fogg, "routes_of", return_value=routes), \
+                 mock.patch.object(fogg, "focused_window", return_value={"class": "foot"}), \
+                 mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: ov_calls.append(st) or True), \
+                 mock.patch.object(fogg, "voice_enabled", return_value=False), \
+                 mock.patch.object(fogg, "decide", side_effect=AssertionError("decide should not run on voice_tune fast-path")):
+                ev_tune = fogg.handle(cfg, "Speaks lower.")
+            self.assertTrue(ev_tune.get("fast"))
+            self.assertEqual(ev_tune["did"][0]["route"], "voice")
+            self.assertEqual(ev_tune["did"][0]["args"], {"speed": "slower"})
+            self.assertAlmostEqual(cfg["voice"]["speed"], 0.95, places=2)
+
+            # Confirming with "Feels good." fast-paths to setup_wizard(skip) and does NOT flash overlay("idle").
+            ov_calls.clear()
+            ctail = ipc.command_tail(start_at_end=False)
+            with mock.patch.object(fogg, "routes_of", return_value=routes), \
+                 mock.patch.object(fogg, "focused_window", return_value={"class": "foot"}), \
+                 mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: ov_calls.append(st) or True), \
+                 mock.patch.object(fogg, "decide", side_effect=AssertionError("decide should not run on voice_tune confirm")):
+                ev_skip = fogg.handle(cfg, "Feels good.")
+            self.assertTrue(ev_skip.get("fast"))
+            self.assertEqual(ev_skip["did"][0]["route"], "setup_wizard")
+            self.assertEqual(ev_skip["did"][0]["args"], {"command": "skip"})
+            self.assertNotIn("idle", ov_calls)
+            self.assertEqual(ctail.poll()[-1]["command"], "skip")
+
+            # After advancing to Step 2 (control), voice_tune STT hint terms drop off.
+            g_live.skip()
+            ipc.write_state(g_live.state_snapshot())
+            self.assertNotIn("speak slower", fogg.build_stt_hint(cfg, "Fogg.", max_chars=220))
+
+        # 4. _is_fogg_busy respects active answer reply window (reply_listen / reply_handoff.json).
+        busy_run = os.path.join(self.tmp.name, "run-busy-reply")
+        os.makedirs(busy_run)
+        with mock.patch.object(fogg, "RUN", busy_run), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""):
+            self.assertFalse(ui_tour._is_fogg_busy(fogg))
+            fogg.write("reply_listen", "rep-1")
+            self.assertTrue(ui_tour._is_fogg_busy(fogg))
+            fogg.remove("reply_listen")
+            fogg.write("reply_handoff.json", "{}")
+            self.assertTrue(ui_tour._is_fogg_busy(fogg))
+            fogg.remove("reply_handoff.json")
+            self.assertFalse(ui_tour._is_fogg_busy(fogg))
+
+        # 5. End-to-end busy-race regression: voice "skip" arrives while `stage` is still set;
+        #    run_orb_tour defers and presents Step 2 cleanly once `stage` clears (never drops Step 2).
+        race_run = os.path.join(self.tmp.name, "run-tour-busy-race")
+        race_state = os.path.join(self.tmp.name, "state-tour-busy-race")
+        os.makedirs(race_run)
+        os.makedirs(race_state)
+        race_log = os.path.join(race_state, "log.jsonl")
+        race_msgs = []
+        ipc_race = ow.WizardIPC(race_run)
+
+        def race_driver():
+            for _ in range(40):
+                if ipc_race.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.15)
+            # Simulate Fogg voice turn still holding `stage` when setup_wizard.cmd is written.
+            with open(os.path.join(race_run, "stage"), "w", encoding="utf-8") as fh:
+                fh.write("deciding 999")
+            ipc_race.append_command("skip", "", source="voice")
+            time.sleep(0.18)
+            try:
+                os.unlink(os.path.join(race_run, "stage"))
+            except OSError:
+                pass
+            time.sleep(0.35)
+            ipc_race.append_command("close", "", source="cancel")
+
+        drv_race = threading.Thread(target=race_driver, daemon=True)
+        drv_race.start()
+        with mock.patch.object(fogg, "RUN", race_run), \
+             mock.patch.object(fogg, "STATE_DIR", race_state), \
+             mock.patch.object(fogg, "LOG", race_log), \
+             mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: race_msgs.append({"state": st, **kw}) or True), \
+             mock.patch.object(fogg, "overlay_send", side_effect=lambda m: race_msgs.append(dict(m)) or True), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": False}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": False, "percent": 100, "stage": "ready"}), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
+            rc_race = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
+        drv_race.join(timeout=2.0)
+        self.assertEqual(rc_race, 0)
+        race_spk = [m for m in race_msgs if m.get("state") == "speaking"]
+        self.assertGreaterEqual(len(race_spk), 2, f"expected Step 2 after stage cleared, got {race_spk}")
+        self.assertEqual(race_spk[0].get("tour", {}).get("step"), "voice_tune")
+        self.assertEqual(race_spk[1].get("tour", {}).get("step"), "control")
+
+        # 6. Regression: Step 2 advances to Step 3 (`dictate`), then an intervening turn (e.g.
+        #    "What's on my screen?") finishes before Step 3's 1.4s delay elapses. Step 3 MUST
+        #    still be spoken (`speak=True`), never downgraded to silent `speak=False`.
+        s3_run = os.path.join(self.tmp.name, "run-tour-step3-speak")
+        s3_state = os.path.join(self.tmp.name, "state-tour-step3-speak")
+        os.makedirs(s3_run)
+        os.makedirs(s3_state)
+        s3_log = os.path.join(s3_state, "log.jsonl")
+        open(s3_log, "w", encoding="utf-8").close()
+        ipc_s3 = ow.WizardIPC(s3_run)
+        speak_calls = []
+
+        orig_show_or_speak = ui_tour._OrbSpeaker.show_or_speak
+
+        def spy_show_or_speak(self_spk, cfg_arg, text, **kwargs):
+            speak_calls.append({
+                "step": (kwargs.get("tour_meta") or {}).get("step"),
+                "speak": bool(kwargs.get("speak")),
+                "text": text,
+            })
+            return orig_show_or_speak(self_spk, cfg_arg, text, **kwargs)
+
+        def s3_driver():
+            for _ in range(40):
+                if ipc_s3.is_alive():
+                    break
+                time.sleep(0.03)
+            time.sleep(0.15)
+            # Advance Step 1 (voice_tune) -> Step 2 (control).
+            ipc_s3.append_command("skip", "", source="voice")
+            time.sleep(0.25)
+            # Turn A: latched chat advances Step 2 -> Step 3 (`dictate`) and schedules speak=True after 1.4s.
+            with open(s3_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "heard": "Okay, that's pretty cool.",
+                    "via": "key",
+                    "latched": True,
+                    "spoken": True,
+                    "did": [{"route": "answer", "args": {"text": "Glad you like it!"}}],
+                }) + "\n")
+            time.sleep(0.30)
+            # Turn B arrives before Step 3 was presented (within the 1.4s delay) — does NOT match `dictate`.
+            with open(s3_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "heard": "What's on my screen?",
+                    "via": "key",
+                    "latched": True,
+                    "spoken": True,
+                    "did": [{"route": "vision", "args": {"scope": "window"}, "answer": "T3 Code."}],
+                }) + "\n")
+            # Wait for Step 3 to be presented after Turn B's 1.4s read delay.
+            deadline = time.monotonic() + 3.5
+            while time.monotonic() < deadline:
+                if any(c["step"] == "dictate" for c in speak_calls):
+                    break
+                time.sleep(0.05)
+            ipc_s3.append_command("close", "", source="cancel")
+
+        drv_s3 = threading.Thread(target=s3_driver, daemon=True)
+        drv_s3.start()
+        with mock.patch.object(fogg, "RUN", s3_run), \
+             mock.patch.object(fogg, "STATE_DIR", s3_state), \
+             mock.patch.object(fogg, "LOG", s3_log), \
+             mock.patch.object(fogg, "overlay", return_value=True), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "load_config", return_value={"voice": {"enabled": True, "url": ""}, "overlay": {}}), \
+             mock.patch.object(fogg, "voice_enabled", return_value=True), \
+             mock.patch.object(fogg, "voice_is_streaming", return_value=False), \
+             mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": False}), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": False, "percent": 100, "stage": "ready"}), \
+             mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
+             mock.patch.object(fogg, "voxtype_state", return_value=""), \
+             mock.patch.object(fogg, "speaking_now", return_value=False), \
+             mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))), \
+             mock.patch.object(ui_tour._OrbSpeaker, "show_or_speak", autospec=True, side_effect=spy_show_or_speak):
+            rc_s3 = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=6.0)
+        drv_s3.join(timeout=2.0)
+        self.assertEqual(rc_s3, 0)
+        dict_calls = [c for c in speak_calls if c["step"] == "dictate"]
+        self.assertTrue(dict_calls, f"expected Step 3 (dictate) to be presented, got {speak_calls}")
+        self.assertTrue(dict_calls[0]["speak"], f"Step 3 must be spoken (speak=True), got {dict_calls}")
+
     def test_broken_hyprland_bindings_detection_repair_and_installer_resilience(self):
         from ui import onboarding as ui_onb
 
@@ -10701,6 +11061,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "ControlTile",
             "SpeedPill",
             "ReplyRow",
+            "repliesCopyHint",
             "FooterTile",
             "SubViewHeader",
             "ProviderPill",
@@ -10721,7 +11082,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         ):
             self.assertIn(token, bar_qml, f"Missing expected panel token in BarWidget.qml: {token}")
 
-        # Voice speaker picker and Setup footer button are removed from the bar widget.
+        # Voice speaker picker, Setup footer button, and surrounding helper text are removed from the bar widget.
         for removed in (
             "speakerChip",
             "enterVoiceView",
@@ -10731,6 +11092,10 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "triggerOpenSetup",
             '"Setup"',
             'id: "setup"',
+            "Click to copy",
+            "push-to-talk",
+            "Within ",
+            "enabledControlsCount",
         ):
             self.assertNotIn(removed, bar_qml, f"Unexpected removed token left in BarWidget.qml: {removed}")
 
@@ -11977,12 +12342,13 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertNotIn("voice_toggle", last)
         self.assertFalse(last["style"]["voice_muted"])
 
-        # SparkOverlay shows a passive "Fogg muted" label under the orb when muted,
-        # without clickable mute/unmute buttons, while keeping voiceMuted synced for Service.qml.
+        # SparkOverlay shows a passive icon-only muted badge under the orb when muted,
+        # without surrounding helper text or mute buttons, while keeping voiceMuted synced for Service.qml.
         with open(os.path.join(fogg.HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             qml = fh.read()
-        self.assertIn("id: voiceMuteLabel", qml)
-        self.assertIn('text: "Fogg muted"', qml)
+        self.assertIn("id: voiceMuteBadge", qml)
+        self.assertNotIn("id: voiceMuteLabel", qml)
+        self.assertNotIn('text: "Fogg muted"', qml)
         self.assertNotIn("Voice muted · Unmute", qml)
         self.assertNotIn("voiceToggleBtn", qml)
         self.assertNotIn("toggleVoiceMute", qml)
@@ -14119,6 +14485,7 @@ class TestHelpLayout(unittest.TestCase):
         plain = fogg.format_help(color=False)
         colored = fogg.format_help(color=True)
         self.assertEqual(plain, re.sub(r"\x1b\[[0-9;]*m", "", colored))
+        self.assertIn("Fogg — voice layer for Omarchy & Hyprland", plain)
         for heading in ("Usage:", "Core:", "Setup & Config:", "Voice & Services:",
                         "Diagnostics:", "Skills & Agent:", "Overlay & Scripting:"):
             self.assertIn(heading, plain)
@@ -14191,14 +14558,14 @@ class TestAnswerReplyWindow(unittest.TestCase):
         return bytes(out)
 
     @staticmethod
-    def _cfg(reply_listen=True, reply_window_s=6, converse_s=10, ask_s=10):
+    def _cfg(talkback=True, reply_window_s=6, converse_s=10, ask_s=10):
         return {
             "speech": {
                 "timeout_s": 60,
                 "stream": True,
                 "stream_replies": False,
                 "stream_clauses": False,
-                "reply_listen": reply_listen,
+                "talkback": talkback,
                 "reply_window_s": reply_window_s,
             },
             "wake": {
@@ -14227,6 +14594,8 @@ class TestAnswerReplyWindow(unittest.TestCase):
             "route": [
                 {"name": "answer", "action": "answer", "args": {"text": "text"}},
                 {"name": "harness", "action": "harness", "args": {"task": "task"}},
+                {"name": "talkback", "action": "talkback", "args": {"state": {"optional": True}, "seconds": {"optional": True}}},
+                {"name": "stay", "action": "stay", "args": {"state": {"map": {"on": "on", "off": "off"}}}},
                 {"name": "ignore", "action": "none", "args": {}},
             ],
         }
@@ -14235,29 +14604,90 @@ class TestAnswerReplyWindow(unittest.TestCase):
         import tomllib
         with open(os.path.join(HERE, "config.toml"), "rb") as fh:
             shipped = tomllib.load(fh)
-        self.assertIs(shipped["speech"]["reply_listen"], True)
+        self.assertIs(shipped["speech"]["talkback"], False)
+        self.assertNotIn("reply_listen", shipped["speech"])
         self.assertEqual(shipped["speech"]["reply_window_s"], 6)
 
         sp_default = fogg.speech_settings({})
-        self.assertIs(sp_default["reply_listen"], True)
+        self.assertIs(sp_default["talkback"], False)
+        self.assertIs(sp_default["reply_listen"], False)
         self.assertEqual(sp_default["reply_window_s"], 6)
 
-        sp_off = fogg.speech_settings({"speech": {"reply_listen": False, "reply_window_s": 12}})
-        self.assertIs(sp_off["reply_listen"], False)
-        self.assertEqual(sp_off["reply_window_s"], 12)
+        sp_on = fogg.speech_settings({"speech": {"talkback": True, "reply_window_s": 12}})
+        self.assertIs(sp_on["talkback"], True)
+        self.assertEqual(sp_on["reply_window_s"], 12)
 
-        self.assertIs(fogg.normalize_setting("speech", "reply_listen", "off"), False)
-        self.assertIs(fogg.normalize_setting("speech", "reply_listen", "on"), True)
+        self.assertIs(fogg.normalize_setting("speech", "talkback", "off"), False)
+        self.assertIs(fogg.normalize_setting("speech", "talkback", "on"), True)
         self.assertEqual(fogg.normalize_setting("speech", "reply_window_s", 6), 6)
         self.assertEqual(fogg.normalize_setting("speech", "reply_window_s", 0), 1)
         self.assertEqual(fogg.normalize_setting("speech", "reply_window_s", 999), 60)
 
+        # Settings UI, Service.qml, and BarWidget.qml wire Talkback disabled by default.
         with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
             settings_py = fh.read()
-        self.assertIn("Listen for Answers", settings_py)
-        self.assertIn('"speech", "reply_listen"', settings_py)
-        self.assertIn("Answer Reply Window (s)", settings_py)
+        self.assertIn('"Talkback"', settings_py)
+        self.assertIn('"speech", "talkback", False', settings_py)
+        self.assertIn("Talkback Window (s)", settings_py)
         self.assertIn('"speech", "reply_window_s"', settings_py)
+
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        self.assertIn("property bool talkbackEnabled: false", svc_qml)
+        self.assertIn("property int talkbackWindowSec: 6", svc_qml)
+        self.assertIn("function toggleTalkback()", svc_qml)
+        self.assertIn("function setTalkbackWindow(", svc_qml)
+        self.assertIn("data.talkback_enabled", svc_qml)
+
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        self.assertIn('title: "Talkback"', bar_qml)
+        self.assertIn("talkbackEnabled", bar_qml)
+        self.assertIn("triggerToggleTalkback", bar_qml)
+        self.assertIn("stepTalkbackWindow", bar_qml)
+        self.assertIn("showStepper: true", bar_qml)
+        self.assertIn("id: talkBindLabel", bar_qml)
+        self.assertIn("id: dictateBindLabel", bar_qml)
+
+        # Config sync adds speech.talkback = false + route.talkback and strips legacy speech.reply_listen.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dst_cfg = os.path.join(tmp.name, "config.toml")
+        with open(dst_cfg, "w", encoding="utf-8") as fh:
+            fh.write('[speech]\nreply_listen = true\nreply_window_s = 6\n\n[[route]]\nname = "ignore"\naction = "none"\n')
+        changes = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), dst_cfg)
+        self.assertIn("speech.talkback", changes)
+        self.assertIn("-speech.reply_listen", changes)
+        self.assertIn("route.talkback", changes)
+        with open(dst_cfg, "rb") as fh:
+            synced = tomllib.load(fh)
+        self.assertIs(synced["speech"]["talkback"], False)
+        self.assertNotIn("reply_listen", synced["speech"])
+
+        # Voice route (`talkback_run`) and CLI (`cmd_talkback`) toggle & persist speech.talkback.
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": dst_cfg}):
+            live_cfg = fogg.load_config()
+            r_st = fogg.talkback_run(live_cfg, state="status")
+            self.assertIn("off", r_st["answer"].lower())
+            r_on = fogg.talkback_run(live_cfg, state="on")
+            self.assertIn("on", r_on["answer"].lower())
+            self.assertIn("6 seconds", r_on["answer"])
+            self.assertIs(live_cfg["speech"]["talkback"], True)
+            with open(dst_cfg, "rb") as fh:
+                self.assertIs(tomllib.load(fh)["speech"]["talkback"], True)
+            snap = fogg.status_snapshot(live_cfg)
+            self.assertIs(snap["talkback_enabled"], True)
+            self.assertEqual(snap["talkback_window_s"], 6)
+
+            r_off = fogg.talkback_run(live_cfg, state="off")
+            self.assertIn("off", r_off["answer"].lower())
+            self.assertIs(live_cfg["speech"]["talkback"], False)
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fogg.cmd_talkback(live_cfg, ["on"]), 0)
+            self.assertIs(live_cfg["speech"]["talkback"], True)
+            self.assertIn("Talkback on", buf.getvalue())
 
     def test_answer_reply_window_classification_and_settings_toggle(self):
         self.assertTrue(fogg._reply_asks_question("Which browser did you want?"))
@@ -14267,7 +14697,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertFalse(fogg._reply_asks_question("https://example.com?a=1"))
         self.assertFalse(fogg._reply_asks_question("?"))
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6, converse_s=0, ask_s=0)
+        cfg = self._cfg(talkback=True, reply_window_s=6, converse_s=0, ask_s=0)
         ev_stmt = {"heard": "time", "spoken": True, "did": [{"route": "answer", "args": {"text": "It is 5 PM."}}]}
         ev_q = {"heard": "open it", "spoken": True, "did": [{"route": "answer", "args": {"text": "Which browser?"}}]}
         ev_q_muted = {"heard": "open it", "spoken": False, "did": [{"route": "answer", "args": {"text": "Which browser?"}}]}
@@ -14276,9 +14706,13 @@ class TestAnswerReplyWindow(unittest.TestCase):
             "did": [{"route": "harness", "args": {"task": "close"}, "confirm_prompt": "Close Chromium? Say yes to confirm."}],
         }
 
+        # With Talkback enabled, ANY spoken/displayed reply (statement, question, or confirmation) opens the 6s window.
         fo_stmt = fogg.followup_outcome(cfg, ev_stmt)
         self.assertFalse(fo_stmt["awaiting_answer"])
-        self.assertEqual(fogg.answer_reply_window_s(cfg, fo_stmt)[0], 0.0)
+        win_s, clear_s, lbl_s = fogg.answer_reply_window_s(cfg, fo_stmt)
+        self.assertEqual(win_s, 6.0)
+        self.assertEqual(clear_s, 0)
+        self.assertEqual(lbl_s, "Listening")
 
         fo_q = fogg.followup_outcome(cfg, ev_q)
         self.assertTrue(fo_q["awaiting_answer"])
@@ -14287,7 +14721,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertEqual(clear_q, 0)
         self.assertEqual(lbl_q, "Listening")
 
-        # Unspoken/muted question adds reading time before the 6s reply window runs out.
+        # Unspoken/muted reply adds reading time before the 6s talkback window runs out.
         fo_qm = fogg.followup_outcome(cfg, ev_q_muted)
         win_qm, _, _ = fogg.answer_reply_window_s(cfg, fo_qm)
         self.assertGreater(win_qm, 6.0)
@@ -14301,16 +14735,17 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertEqual(clear_c, 0)
         self.assertEqual(lbl_c, "Say yes to confirm")
 
-        # Even with wake converse_s=0 & ask_s=0, questions still get 6s while reply_listen is enabled.
-        self.assertEqual(fogg.followup_window_s(cfg, fo_stmt)[0], 0.0)
+        # Even with wake converse_s=0 & ask_s=0, answers still get 6s while Talkback is enabled.
+        self.assertEqual(fogg.followup_window_s(cfg, fo_stmt)[0], 6.0)
         self.assertEqual(fogg.followup_window_s(cfg, fo_q)[0], 6.0)
 
-        # Disabling speech.reply_listen disables BOTH standalone answer windows and wake confirm/question boost.
-        cfg_off = self._cfg(reply_listen=False, reply_window_s=6, converse_s=0, ask_s=10)
+        # With Talkback disabled (default), standalone talkback window is off for statements, questions, and confirmations.
+        cfg_off = self._cfg(talkback=False, reply_window_s=6, converse_s=0, ask_s=0)
+        self.assertEqual(fogg.answer_reply_window_s(cfg_off, fo_stmt)[0], 0.0)
         self.assertEqual(fogg.answer_reply_window_s(cfg_off, fo_q)[0], 0.0)
         self.assertEqual(fogg.answer_reply_window_s(cfg_off, fo_conf)[0], 0.0)
+        self.assertEqual(fogg.followup_window_s(cfg_off, fo_stmt)[0], 0.0)
         self.assertEqual(fogg.followup_window_s(cfg_off, fo_q)[0], 0.0)
-        self.assertEqual(fogg.followup_window_s(cfg_off, fo_conf)[0], 0.0)
 
     def test_handoff_spawns_6s_reply_window_when_wake_off_and_skips_when_disabled(self):
         tmp = tempfile.TemporaryDirectory()
@@ -14322,7 +14757,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         overlay_srv = FakeOverlayServer(sock_path)
         self.addCleanup(overlay_srv.close)
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg = self._cfg(talkback=True, reply_window_s=6)
         ev_stmt = {"heard": "hi", "spoken": True, "did": [{"route": "answer", "args": {"text": "Hello."}}]}
         ev_q = {"heard": "open it", "spoken": True, "did": [{"route": "answer", "args": {"text": "Which browser?"}}]}
         ev_conf = {
@@ -14335,14 +14770,10 @@ class TestAnswerReplyWindow(unittest.TestCase):
                                  VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "can_reply_listen", return_value=True), \
+             mock.patch.object(fogg, "other_audio_playing", return_value=False), \
              mock.patch.object(fogg, "spawn", side_effect=lambda argv, log=None: spawned.append((argv, log))):
-            # Statement does NOT spawn a reply window when wake is off.
-            self.assertFalse(fogg._handoff_followup_from_key(cfg, ev_stmt))
-            self.assertEqual(spawned, [])
-            self.assertEqual(overlay_srv.messages, [])
-
-            # Question reply spawns `fogg _reply` and arms the 6s follow-up overlay UI.
-            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_q))
+            # With Talkback enabled, spoken statement spawns `fogg _reply` and arms the 6s window.
+            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_stmt))
             self.assertEqual(len(spawned), 1)
             self.assertEqual(spawned[0][0][1], "_reply")
             self.assertTrue(os.path.exists(os.path.join(run_dir, "reply_handoff.json")))
@@ -14354,22 +14785,27 @@ class TestAnswerReplyWindow(unittest.TestCase):
             self.assertTrue(overlay_srv.messages[-1]["followup"])
             self.assertEqual(overlay_srv.messages[-1]["followup_ms"], 6000)
             self.assertEqual(overlay_srv.messages[-1]["followup_total_ms"], 6000)
-            self.assertEqual(overlay_srv.messages[-1]["text"], "Which browser?")
+            self.assertEqual(overlay_srv.messages[-1]["text"], "Hello.")
 
-            # Confirmation prompt also spawns `fogg _reply` with confirm=True and 6s window.
-            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_conf))
+            # Question reply also spawns `fogg _reply` with 6s window.
+            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_q))
             self.assertEqual(len(spawned), 2)
+
+            # Confirmation prompt spawns `fogg _reply` with confirm=True and 6s window.
+            self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_conf))
+            self.assertEqual(len(spawned), 3)
             deadline = time.monotonic() + 2.0
-            while len(overlay_srv.messages) < 2 and time.monotonic() < deadline:
+            while len(overlay_srv.messages) < 3 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(overlay_srv.messages[-1]["confirm"])
             self.assertEqual(overlay_srv.messages[-1]["followup_ms"], 6000)
 
-            # Disabling speech.reply_listen prevents spawning for both questions and confirmations.
-            cfg_off = self._cfg(reply_listen=False, reply_window_s=6)
+            # Disabling speech.talkback prevents spawning for statements, questions, and confirmations.
+            cfg_off = self._cfg(talkback=False, reply_window_s=6)
+            self.assertFalse(fogg._handoff_followup_from_key(cfg_off, ev_stmt))
             self.assertFalse(fogg._handoff_followup_from_key(cfg_off, ev_q))
             self.assertFalse(fogg._handoff_followup_from_key(cfg_off, ev_conf))
-            self.assertEqual(len(spawned), 2)
+            self.assertEqual(len(spawned), 3)
 
     def test_cmd_reply_accepts_spoken_answer_and_chains_second_question(self):
         tmp = tempfile.TemporaryDirectory()
@@ -14381,11 +14817,12 @@ class TestAnswerReplyWindow(unittest.TestCase):
         overlay_srv = FakeOverlayServer(sock_path)
         self.addCleanup(overlay_srv.close)
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg = self._cfg(talkback=True, reply_window_s=6)
         sid = "reply-1001"
         audio_turn1 = self._tone_frames(10, 5) + self._tone_frames(12, 4500) + self._tone_frames(12, 5)
         audio_turn2 = self._tone_frames(10, 5) + self._tone_frames(10, 4500) + self._tone_frames(12, 5)
-        streams = [io.BytesIO(audio_turn1), io.BytesIO(audio_turn2)]
+        audio_turn3 = self._tone_frames(10, 5) + self._tone_frames(10, 4500) + self._tone_frames(12, 5)
+        streams = [io.BytesIO(audio_turn1), io.BytesIO(audio_turn2), io.BytesIO(audio_turn3)]
 
         class FakeProc:
             def __init__(self, bio):
@@ -14406,9 +14843,10 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 return 0
 
         handled = []
+        heard_seq = ["Chromium", "Yes", "That's all"]
 
         def fake_whisper(*_a, **_kw):
-            return "Chromium" if len(handled) == 0 else "Yes"
+            return heard_seq[min(len(handled), len(heard_seq) - 1)]
 
         def fake_handle(_cfg, heard, **kwargs):
             handled.append((heard, kwargs.get("facts")))
@@ -14418,9 +14856,14 @@ class TestAnswerReplyWindow(unittest.TestCase):
                     "did": [{"route": "harness", "args": {"task": "close Chromium"},
                              "confirm_prompt": "Close Chromium? Say yes to confirm."}],
                 }
+            if heard == "Yes":
+                return {
+                    "heard": heard, "spoken": True,
+                    "did": [{"route": "answer", "args": {"text": "Closed Chromium."}}],
+                }
             return {
-                "heard": heard, "spoken": True,
-                "did": [{"route": "answer", "args": {"text": "Closed Chromium."}}],
+                "heard": heard, "spoken": False,
+                "did": [{"route": "stay", "args": {"state": "off"}}],
             }
 
         with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
@@ -14445,14 +14888,17 @@ class TestAnswerReplyWindow(unittest.TestCase):
             rc = fogg.cmd_reply(cfg, sid)
 
         self.assertEqual(rc, 0)
-        self.assertEqual([h[0] for h in handled], ["Chromium", "Yes"])
+        self.assertEqual([h[0] for h in handled], ["Chromium", "Yes", "That's all"])
         self.assertEqual(handled[0][1], {"via": "reply"})
         self.assertFalse(os.path.exists(os.path.join(run_dir, "followup")))
         self.assertFalse(os.path.exists(os.path.join(run_dir, "reply_listen")))
-        # Chained second window sent a confirmation follow-up message to the overlay.
+        # Chained second window sent a confirmation follow-up message, and third chained after the statement reply.
         conf_msgs = [m for m in overlay_srv.messages if m.get("state") == "listening" and m.get("confirm")]
         self.assertEqual(len(conf_msgs), 1)
         self.assertEqual(conf_msgs[0]["followup_ms"], 6000)
+        stmt_msgs = [m for m in overlay_srv.messages if m.get("state") == "listening" and m.get("text") == "Closed Chromium."]
+        self.assertEqual(len(stmt_msgs), 1)
+        self.assertEqual(stmt_msgs[0]["followup_ms"], 6000)
 
     def test_cmd_reply_timeout_fades_out_clears_confirm_and_releases_audio(self):
         tmp = tempfile.TemporaryDirectory()
@@ -14464,7 +14910,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         overlay_srv = FakeOverlayServer(sock_path)
         self.addCleanup(overlay_srv.close)
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg = self._cfg(talkback=True, reply_window_s=6)
         sid = "reply-2002"
         # Steady quiet room frames exceeding a 0.45s window -> clean timeout.
         quiet_audio = self._tone_frames(25, 4)
@@ -14526,7 +14972,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         overlay_srv = FakeOverlayServer(sock_path)
         self.addCleanup(overlay_srv.close)
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg = self._cfg(talkback=True, reply_window_s=6)
         sid = "reply-3003"
         quiet_audio = self._tone_frames(120, 4)
 
@@ -14592,7 +15038,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         overlay_srv = FakeOverlayServer(sock_path)
         self.addCleanup(overlay_srv.close)
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg = self._cfg(talkback=True, reply_window_s=6)
         sid = "reply-4004"
         # Steady PC fan noise well above default min_level (0.001) -> should calibrate floor and time out cleanly.
         fan_audio = self._tone_frames(25, 220, freq_hz=180.0)
@@ -14646,7 +15092,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         overlay_srv = FakeOverlayServer(sock_path)
         self.addCleanup(overlay_srv.close)
 
-        cfg = self._cfg(reply_listen=True, reply_window_s=6)
+        cfg = self._cfg(talkback=True, reply_window_s=6)
         cfg["voice"] = {"enabled": False}
         ev_q = {"heard": "open browser", "spoken": True,
                 "did": [{"route": "answer", "args": {"text": "Firefox or Chromium?"}}]}
@@ -14684,9 +15130,11 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertEqual(ho["window_s"], 6.0)
         self.assertTrue(ho["keep_audio"])
 
-        # Async background announcement asking a question also spawns the 6s reply window; statements do not.
+        # Async background announcements also open the 6s talkback window when enabled, and skip when disabled.
         spawned.clear()
         os.unlink(os.path.join(run_dir, "reply_handoff.json"))
+        cfg_off = self._cfg(talkback=False, reply_window_s=6)
+        cfg_off["voice"] = {"enabled": False}
         with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
                                  VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
@@ -14697,11 +15145,14 @@ class TestAnswerReplyWindow(unittest.TestCase):
              mock.patch.object(fogg, "audio_release", return_value=True), \
              mock.patch.object(fogg, "log_event"), \
              mock.patch.object(fogg, "spawn", side_effect=lambda argv, log=None: spawned.append(argv)):
-            fogg._announce_message(cfg, "Build finished.", quiet=True, allow_followup=True)
+            fogg._announce_message(cfg_off, "Build finished.", quiet=True, allow_followup=True)
             self.assertEqual(spawned, [])
-            fogg._announce_message(cfg, "Build failed — should I retry?", quiet=True, allow_followup=True)
+            fogg._announce_message(cfg, "Build finished.", quiet=True, allow_followup=True)
             self.assertEqual(len(spawned), 1)
             self.assertEqual(spawned[0][1], "_reply")
+            fogg._announce_message(cfg, "Build failed — should I retry?", quiet=True, allow_followup=True)
+            self.assertEqual(len(spawned), 2)
+            self.assertEqual(spawned[1][1], "_reply")
 
 
 if __name__ == "__main__":

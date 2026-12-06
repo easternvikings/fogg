@@ -55,6 +55,8 @@ Item {
   property string voiceName: "af_bella"
   property bool subtitlesEnabled: true
   property bool subtitlesActive: false
+  property bool talkbackEnabled: false
+  property int talkbackWindowSec: 6
   property bool sttReady: true
   property bool setupNeeded: false
   property var setupMissing: []
@@ -132,6 +134,19 @@ Item {
     var next = !root.subtitlesEnabled
     root.subtitlesEnabled = next
     runAction(["subtitles", next ? "on" : "off"])
+  }
+
+  function toggleTalkback() {
+    var next = !root.talkbackEnabled
+    root.talkbackEnabled = next
+    runAction(["talkback", next ? "on" : "off"])
+  }
+
+  function setTalkbackWindow(seconds) {
+    var secs = Math.max(1, Math.min(60, Math.round(Number(seconds))))
+    if (!isFinite(secs)) return
+    root.talkbackWindowSec = secs
+    runAction(["config", "set", "speech.reply_window_s", String(secs)])
   }
 
   function togglePauseOther() {
@@ -320,6 +335,10 @@ Item {
         root.voiceName = String(data.voice_name || "af_bella").slice(0, 64)
         root.subtitlesEnabled = Boolean(data.subtitles_enabled)
         root.subtitlesActive = Boolean(data.subtitles_active)
+        root.talkbackEnabled = Boolean(data.talkback_enabled)
+        const parsedTalkbackS = parseInt(String(data.talkback_window_s), 10)
+        if (isFinite(parsedTalkbackS) && parsedTalkbackS >= 1 && parsedTalkbackS <= 60)
+          root.talkbackWindowSec = parsedTalkbackS
         root.sttReady = data.stt_ready !== undefined ? Boolean(data.stt_ready) : true
         root.setupNeeded = Boolean(data.setup_needed)
         const rawMissing = Array.isArray(data.setup_missing) ? data.setup_missing : []

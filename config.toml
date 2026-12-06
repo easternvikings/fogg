@@ -120,8 +120,8 @@ timeout_s = 60
 stream = true               # stream STT via warm local whisper-server (fallback: voxtype)
 stream_replies = true       # stream replies live above the spark
 stream_clauses = true       # flush long opening clauses to TTS early
-reply_listen = true         # keep the mic active automatically when Fogg asks a question or waits for confirmation
-reply_window_s = 6          # seconds the mic stays active while Fogg waits for your answer
+talkback = false            # keep the mic active for 6s after Fogg replies so you can respond hands-free
+reply_window_s = 6          # seconds the mic stays active during talkback
 
 [dictation]
 enabled = true
@@ -457,8 +457,19 @@ action = "stay"
 map = { on = "on", off = "off" }
 
 [[route]]
+name = "talkback"
+description = "Check, toggle, or adjust Talkback — Fogg's post-reply listening window (default 6s) where Fogg listens after saying something ('enable talkback', 'disable talkback', 'turn on/off talkback', 'is talkback on?', 'set talkback to 10 seconds')."
+action = "talkback"
+[route.args.state]
+map = { on = "on", off = "off", toggle = "toggle", status = "status" }
+optional = true
+[route.args.seconds]
+description = "optional talkback window duration in seconds (1-60)"
+optional = true
+
+[[route]]
 name = "followup_window"
-description = "Check or adjust Fogg's follow-up listening window after replying ('what's the follow-up timeout?', 'set follow-up window to 10s', 'increase/decrease follow-up window', 'turn off follow-up listening')."
+description = "Check or adjust Fogg's wake-word follow-up listening window ('what's the follow-up timeout?', 'set follow-up window to 10s', 'increase/decrease follow-up window', 'turn off follow-up listening')."
 action = "followup_window"
 [route.args.op]
 map = { status = "status", set = "set", increase = "increase", decrease = "decrease", off = "off" }
@@ -729,7 +740,7 @@ optional = true
 
 [[route]]
 name = "bug_report"
-description = "Open Fogg's Bug Report UI, report a bug to T3 Code or GitHub, copy last bug report, or check/clear saved bugs."
+description = "Submit a bug report directly to GitHub (or T3 Code when self-improvement is enabled), copy last bug report, or check/clear saved bugs."
 action = "bug_report"
 [route.args.op]
 map = { open = "open", t3 = "t3", github = "github", copy = "copy", status = "status", clear = "clear" }

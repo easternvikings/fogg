@@ -529,7 +529,7 @@ class Spark:
 
 FOLLOWUP_ANSWER_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
-    "harness", "model", "followup_window", "caption_bubble", "tray_icon", "barge_in",
+    "harness", "model", "talkback", "followup_window", "caption_bubble", "tray_icon", "barge_in",
     "activation_key", "media_check", "audio_enhance", "music_player", "bug_report",
 )
 # Conversational, Q&A, and fogg-setting replies (never start external media playback):
@@ -538,7 +538,7 @@ FOLLOWUP_ANSWER_ACTIONS = (
 # window open over background audio when their reply asks a question ending with "?".
 FOLLOWUP_CONVERSATIONAL_ACTIONS = (
     "answer", "evolve", "learn", "logs", "vision", "web_answer", "clipboard",
-    "notes", "timer", "watch", "model",
+    "notes", "timer", "watch", "model", "voice", "talkback",
     "followup_window", "caption_bubble", "tray_icon", "barge_in", "activation_key",
     "media_check", "audio_enhance", "music_player", "bug_report",
 )
@@ -572,6 +572,64 @@ def _parse_followup_seconds(raw):
         return parse_duration_s(s)
     except Problem as e:
         raise Problem(f"Invalid follow-up window: {raw}") from e
+
+
+def talkback_run(cfg, state="", seconds=None, dry=False):
+    """Report, toggle, or adjust Fogg's Talkback post-reply listening window (`speech.talkback` & `speech.reply_window_s`)."""
+    sp = speech_settings(cfg)
+    cur = bool(sp["talkback"])
+    cur_s = int(sp["reply_window_s"])
+    act = str(state or "").strip().lower()
+    secs = _parse_followup_seconds(seconds)
+
+    if not act:
+        if secs is not None:
+            act = "off" if secs == 0 else "on"
+        else:
+            act = "status"
+
+    if act in ("status", "get", "check", "show"):
+        if cur:
+            return _ans(f"Talkback is on — listening for {format_duration(cur_s)} after replies.")
+        return _ans("Talkback is off.")
+
+    if act in ("on", "enable", "enabled", "true", "yes"):
+        target_on = True
+    elif act in ("off", "disable", "disabled", "false", "no"):
+        target_on = False
+    elif act == "toggle":
+        target_on = not cur
+    else:
+        raise Problem(f"Unknown talkback state: {state}")
+
+    updates = {("speech", "talkback"): target_on}
+    target_s = cur_s
+    if secs is not None:
+        if secs == 0:
+            target_on = False
+            updates[("speech", "talkback")] = False
+        else:
+            target_s = normalize_setting("speech", "reply_window_s", secs)
+            updates[("speech", "reply_window_s")] = target_s
+
+    if dry:
+        if target_on:
+            return _ans(f"Would enable talkback ({format_duration(target_s)} after replies).")
+        return _ans("Would disable talkback.")
+
+    applied = update_config(updates)
+    target_on = bool(applied[("speech", "talkback")])
+    if ("speech", "reply_window_s") in applied:
+        target_s = int(applied[("speech", "reply_window_s")])
+    if isinstance(cfg, dict):
+        sp_tbl = cfg.setdefault("speech", {})
+        if isinstance(sp_tbl, dict):
+            sp_tbl["talkback"] = target_on
+            sp_tbl["reply_window_s"] = target_s
+
+    if target_on:
+        return _ans(f"Talkback on — listening for {format_duration(target_s)} after replies.")
+    return _ans("Talkback off.")
 
 
 def followup_window_run(cfg, op="", seconds=None, dry=False):
@@ -894,8 +952,8 @@ def followup_window_s(cfg, result, staying=False, fallback_wake=None):
     stay_s = float(w_cfg.get("stay_s", fb.get("stay_s", 120)))
 
     sp = speech_settings(cfg)
-    reply_listen = bool(sp["reply_listen"])
-    reply_s = float(sp["reply_window_s"]) if reply_listen else 0.0
+    talkback = bool(sp["talkback"])
+    reply_s = float(sp["reply_window_s"]) if talkback else 0.0
 
     o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
     done_ms = int(o.get("done_ms", 1300))
@@ -904,8 +962,6 @@ def followup_window_s(cfg, result, staying=False, fallback_wake=None):
     spoken = bool(result.get("spoken"))
 
     if mode == "confirm":
-        if not reply_listen and not staying:
-            return 0.0, 0, ""
         timeout_s = float(result.get("confirm_timeout_s") or safety_settings(cfg)["confirm_timeout_s"])
         return max(5.0, timeout_s), 0, "Say yes to confirm"
     if mode == "stay" or staying:
@@ -921,9 +977,9 @@ def followup_window_s(cfg, result, staying=False, fallback_wake=None):
     elif mode == "answer":
         asks_q = bool(result.get("awaiting_answer")) or _reply_asks_question(text)
         if asks_q:
-            more = max(converse_s, ask_s, reply_s) if reply_listen else converse_s
+            more = max(converse_s, ask_s, reply_s)
         else:
-            more = converse_s
+            more = max(converse_s, reply_s)
         if more <= 0:
             return 0.0, 0, ""
         reading_s = 0.0 if (spoken or not text) else reading_ms(cfg, text) / 1000.0
@@ -952,18 +1008,15 @@ def followup_window_s(cfg, result, staying=False, fallback_wake=None):
 
 
 def answer_reply_window_s(cfg, result):
-    """Compute (window_s, clear_ms, label) for the standalone voice-active reply window
-    when Fogg is explicitly waiting for an answer (confirmation or question) and the
-    always-on wake listener is not running.
+    """Compute (window_s, clear_ms, label) for the standalone Talkback listening window
+    after Fogg replies when the always-on wake listener is not running.
 
-    Returns (0.0, 0, '') when disabled in settings or when Fogg is not waiting for an answer.
+    Returns (0.0, 0, '') when Talkback is disabled or when Fogg did not say anything.
     """
     if not result or result.get("barged_in"):
         return 0.0, 0, ""
-    if not result.get("awaiting_answer"):
-        return 0.0, 0, ""
     sp = speech_settings(cfg)
-    if not sp["reply_listen"]:
+    if not sp["talkback"]:
         return 0.0, 0, ""
     base_s = float(sp["reply_window_s"])
     if base_s <= 0:
@@ -980,14 +1033,12 @@ def answer_reply_window_s(cfg, result):
 
     if mode == "confirm":
         return window_s, 0, "Say yes to confirm"
-    if mode == "answer":
+    if mode == "answer" and text:
         if keep_caption:
             clear_ms = 0
-        elif text:
+        else:
             clear_ms = (min(max(done_ms + 2000, 3500), 6000) if spoken
                         else int(reading_s * 1000))
-        else:
-            clear_ms = 0
         if clear_ms >= int(window_s * 1000):
             clear_ms = 0
         return window_s, clear_ms, "Listening"
@@ -995,11 +1046,11 @@ def answer_reply_window_s(cfg, result):
 
 
 def can_reply_listen(cfg):
-    """True when Fogg can run a standalone voice reply window via parec + local STT."""
+    """True when Fogg can run a standalone Talkback reply window via parec + local STT."""
     import shutil
     return bool(
         isinstance(cfg, dict)
-        and speech_settings(cfg)["reply_listen"]
+        and speech_settings(cfg)["talkback"]
         and shutil.which("parec")
         and subtitles_endpoint(cfg) is not None
     )
@@ -1053,7 +1104,8 @@ def _prepare_followup_audio_hold(cfg, event):
         return ""
     win_s, _, _ = answer_reply_window_s(cfg, fo)
     if win_s > 0 and can_reply_listen(cfg):
-        if is_confirm or (has_media and audio_settings(cfg)["followup_pause"]):
+        expect_reply = bool(fo.get("expect_reply"))
+        if is_confirm or (expect_reply and has_media and audio_settings(cfg)["followup_pause"]):
             audio_hold(cfg, "fogg-reply")
             return "fogg-reply"
     return ""
@@ -1125,6 +1177,11 @@ def _handoff_followup_from_key(cfg, event, will_resume_mpris=False, keep_audio=F
     if not listener_alive():
         window_s, clear_ms, f_label = answer_reply_window_s(cfg, res)
         if window_s <= 0 or not can_reply_listen(cfg):
+            return False
+        is_confirm = bool(res.get("confirm"))
+        expect_reply = bool(res.get("expect_reply"))
+        media_playing = (not is_confirm) and (will_resume_mpris or keep_audio or other_audio_playing(cfg))
+        if media_playing and not is_confirm and not expect_reply:
             return False
         return _spawn_reply_window(cfg, event, res, window_s, clear_ms, f_label, keep_audio=keep_audio)
     stay = os.path.exists(path("stay"))
@@ -3264,7 +3321,7 @@ def cmd_check(cfg):
     sf = safety_settings(cfg)
     line(True, f"spoken confirmation ({'on' if sf['confirm_destructive'] else 'off'}, timeout {sf['confirm_timeout_s']}s)")
     sp = speech_settings(cfg)
-    line(True, f"answer reply window ({'on, ' + str(sp['reply_window_s']) + 's' if sp['reply_listen'] else 'off'})")
+    line(True, f"talkback ({'on, ' + str(sp['reply_window_s']) + 's' if sp['talkback'] else 'off'})")
     if vision_enabled(cfg):
         vs = vision_settings(cfg)
         line(bool(shutil.which("grim")),

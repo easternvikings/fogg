@@ -1943,6 +1943,7 @@ _DEPRECATED_KEYS = frozenset({
     ("subtitles", "language"),
     ("wake", "language"),
     ("voice", "language"),
+    ("speech", "reply_listen"),
 })
 
 
