@@ -2545,6 +2545,55 @@ def return_to(target):
         raise Problem("The window you spoke into is gone")
 
 
+_ESCAPE_PAUSE_LUA = (
+    "_G.__fogg_esc = _G.__fogg_esc or { kbs = {}, closed = {} }; "
+    "local st = _G.__fogg_esc; "
+    "st.typing = (st.typing or 0) + 1; "
+    "for _, kb in pairs(st.kbs or {}) do "
+    "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
+    "end"
+)
+
+_ESCAPE_RESUME_LUA = (
+    "local st = _G.__fogg_esc; "
+    "if not st then return end; "
+    "st.typing = math.max(0, (st.typing or 0) - 1); "
+    "if st.typing == 0 and st.armed then "
+    "for _, kb in pairs(st.kbs or {}) do "
+    "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(true) end "
+    "end end"
+)
+
+
+def _pause_escape_bind():
+    """Temporarily disable Fogg's dynamic Hyprland Escape bind while `wtype` runs.
+
+    `wtype` assigns its temporary virtual keymap starting at XKB keycode 9
+    (evdev 1 = KEY_ESC), so Hyprland's Escape bind would otherwise intercept
+    the first typed character and cancel Fogg / the orb tour.
+    """
+    import subprocess
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    try:
+        r = subprocess.run(["hyprctl", "eval", _ESCAPE_PAUSE_LUA],
+                           capture_output=True, text=True, timeout=2)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _resume_escape_bind(paused):
+    import subprocess
+    if not paused:
+        return
+    try:
+        subprocess.run(["hyprctl", "eval", _ESCAPE_RESUME_LUA],
+                       capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def type_text(cfg, text, target=None):
     import subprocess
     t = cfg.get("typing", {})
@@ -2558,11 +2607,14 @@ def type_text(cfg, text, target=None):
         except (OSError, subprocess.TimeoutExpired):
             raise Problem("The window you spoke into is gone") from None
         raise Problem("Window gone · text copied to clipboard") from None
+    paused_esc = _pause_escape_bind()
     try:
         r = subprocess.run(["wtype", "-d", str(int(t.get("delay_ms", 1))), "--", text],
                            capture_output=True, text=True, timeout=120)
     except FileNotFoundError:
         raise Problem("wtype is not installed") from None
+    finally:
+        _resume_escape_bind(paused_esc)
     if r.returncode != 0:
         raise Problem("Could not type: " + (r.stderr.strip() or "wtype failed"))
 

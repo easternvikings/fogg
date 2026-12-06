@@ -16242,6 +16242,63 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 fogg.cmd_overlay()
         self.assertEqual(captured_env["FOGG_RUNTIME_DIR"], fogg.RUN)
         self.assertEqual(captured_env["FOGG_BIN"], os.path.join(fogg.HERE, "fogg"))
+        self.assertIn("st.armed = true;", qml)
+        self.assertIn("st.armed = false;", qml)
+        self.assertIn("local active = (st.typing or 0) <= 0;", qml)
+        self.assertIn("st.kbs[key]:set_enabled(active)", qml)
+
+    def test_type_text_pauses_escape_bind_around_wtype(self):
+        # 1. Under Hyprland, `type_text()` pauses `_G.__fogg_esc` synchronously before `wtype`
+        #    and resumes it right after so wtype's virtual keycode 1 (KEY_ESC) never cancels Fogg.
+        calls = []
+
+        def _fake_run(argv, **_kw):
+            calls.append(list(argv))
+            return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig-test"}, clear=False), \
+             mock.patch.object(fogg, "key_released"), \
+             mock.patch.object(fogg, "return_to"), \
+             mock.patch("subprocess.run", side_effect=_fake_run):
+            fogg.type_text({"typing": {"delay_ms": 2}}, "Hello world")
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][:2], ["hyprctl", "eval"])
+        self.assertIn("st.typing = (st.typing or 0) + 1", calls[0][2])
+        self.assertIn("kb:set_enabled(false)", calls[0][2])
+        self.assertEqual(calls[1], ["wtype", "-d", "2", "--", "Hello world"])
+        self.assertEqual(calls[2][:2], ["hyprctl", "eval"])
+        self.assertIn("st.typing = math.max(0, (st.typing or 0) - 1)", calls[2][2])
+        self.assertIn("if st.typing == 0 and st.armed then", calls[2][2])
+
+        # 2. Even if `wtype` is missing or fails, Escape bind is always resumed.
+        calls.clear()
+
+        def _fake_run_missing(argv, **_kw):
+            calls.append(list(argv))
+            if argv[0] == "wtype":
+                raise FileNotFoundError("wtype")
+            return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig-test"}, clear=False), \
+             mock.patch.object(fogg, "key_released"), \
+             mock.patch.object(fogg, "return_to"), \
+             mock.patch("subprocess.run", side_effect=_fake_run_missing):
+            with self.assertRaises(fogg.Problem):
+                fogg.type_text({}, "Hi")
+
+        self.assertEqual([c[0] for c in calls], ["hyprctl", "wtype", "hyprctl"])
+
+        # 3. Outside Hyprland, `type_text()` skips `hyprctl eval`.
+        calls.clear()
+        env_no_hypr = {k: v for k, v in os.environ.items() if k != "HYPRLAND_INSTANCE_SIGNATURE"}
+        with mock.patch.dict(os.environ, env_no_hypr, clear=True), \
+             mock.patch.object(fogg, "key_released"), \
+             mock.patch.object(fogg, "return_to"), \
+             mock.patch("subprocess.run", side_effect=_fake_run):
+            fogg.type_text({}, "Plain")
+
+        self.assertEqual(calls, [["wtype", "-d", "1", "--", "Plain"]])
 
 
 if __name__ == "__main__":

@@ -202,6 +202,7 @@ Item {
                 + "local st = _G.__fogg_esc; "
                 + "st.closed[" + owner + "] = true; "
                 + "if st.owner == " + owner + " then "
+                + "st.armed = false; "
                 + "for _, kb in pairs(st.kbs) do "
                 + "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
                 + "end end";
@@ -209,6 +210,7 @@ Item {
         if (!enable) {
             return "local st = _G.__fogg_esc; "
                 + "if not st or st.owner ~= " + owner + " then return end; "
+                + "st.armed = false; "
                 + "for _, kb in pairs(st.kbs) do "
                 + "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
                 + "end";
@@ -218,22 +220,25 @@ Item {
             + "if st.closed[" + owner + "] then return end; "
             + "local function alive(kb) return kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' end; "
             + "local function disable() "
+            + "st.armed = false; "
             + "for _, kb in pairs(st.kbs) do if alive(kb) then kb:set_enabled(false) end end "
             + "end; "
             + "st.owner = " + owner + "; "
             + "st.target = " + target + "; "
+            + "st.armed = true; "
             + "if not st.hooked then "
             + "st.hooked = true; "
             + "hl.on('layer.closed', function(layer) "
             + "if layer and layer.namespace == 'fogg' then disable() end "
             + "end) end; "
+            + "local active = (st.typing or 0) <= 0; "
             + "for _, key in ipairs({'ESCAPE', 'ALT + ESCAPE'}) do "
             + "if not alive(st.kbs[key]) then "
             + "st.kbs[key] = hl.bind(key, function() "
             + "disable(); "
             + "if st.target then hl.dispatch(hl.dsp.global(st.target)) end "
             + "end) end; "
-            + "st.kbs[key]:set_enabled(true) end";
+            + "st.kbs[key]:set_enabled(active) end";
     }
 
     function syncEscapeBind(force) {
