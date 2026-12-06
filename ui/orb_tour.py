@@ -6,10 +6,10 @@ and walks the user through push-to-talk, hands-free latch, plain dictation,
 quick-mute, and voice customization using spoken prompts, live captions, and a
 live Kokoro installation progress bar when TTS is installing in the background.
 
-While Kokoro is still downloading the tour opens with a soundcheck instead: one
-recorded line ("Prep your gear for a soundcheck"), and a microphone and a
-speaker on the orb's bubble to click and test, the arrow moving from one to the
-other as each is confirmed to work.
+While Kokoro is still downloading the tour opens with a soundcheck instead: a
+recorded opening line ("Prep your gear for a soundcheck"), a microphone test, and
+a speaker test ("You are good") on the orb's bubble to click and test, the arrow
+moving from one to the other as each is confirmed to work.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from ui.onboarding import (  # noqa: E402
 from ui.onboarding_wizard import (  # noqa: E402
     SOUNDCHECK_LISTENING_PROMPT,
     SOUNDCHECK_PROMPT,
+    SOUNDCHECK_SPEAKER_PROMPT,
     LogTail,
     OrbTourGuide,
     WizardIPC,
@@ -47,8 +48,9 @@ KEEPALIVE_S = 75.0
 IDLE_TIMEOUT_S = 300.0
 POLL_S = 0.12
 
-# The soundcheck's one spoken line is a recording: the local voice is still downloading.
+# The soundcheck's spoken lines are recordings: the local voice is still downloading.
 SOUNDCHECK_CLIP = os.path.join(HERE, "assets", "sounds", "soundcheck.wav")
+SOUNDCHECK_SPEAKER_CLIP = os.path.join(HERE, "assets", "sounds", "soundcheck_speaker.wav")
 MIC_TEST_S = 6.0            # how long a microphone test waits for a voice
 MIC_LINGER_S = 0.6          # and how long it goes on listening once it has heard one
 MIC_FRAME_BYTES = 640 * 2   # 40 ms of 16 kHz 16-bit mono
@@ -607,7 +609,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
         elif res.get("advanced"):
             fogg.overlay(
                 "speaking",
-                text=SOUNDCHECK_PROMPT,
+                text=SOUNDCHECK_SPEAKER_PROMPT if which == "speaker" else SOUNDCHECK_PROMPT,
                 kind="answer",
                 style=fogg.style_of(cfg),
                 hold=STEP_HOLD_MS,
@@ -644,7 +646,7 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
             # Played to the end on an output that is neither muted nor at zero.
             vol, muted, _ = fogg._default_sink_state()
             audible = not muted and (vol is None or vol > 0.005)
-            if not (audible and speaker.play_clip(cfg, SOUNDCHECK_CLIP, SOUNDCHECK_PROMPT, tour_meta=meta, progress=prog)):
+            if not (audible and speaker.play_clip(cfg, SOUNDCHECK_SPEAKER_CLIP, SOUNDCHECK_SPEAKER_PROMPT, tour_meta=meta, progress=prog)):
                 _end_gear_test(which, "fail")
                 return
         gear_test = which

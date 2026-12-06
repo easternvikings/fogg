@@ -10756,8 +10756,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertEqual(mic_listen[0]["text"], "Say something…")
         self.assertTrue(mic_listen[0]["native_levels"])
         self.assertEqual(mic_listen[0]["tour"]["soundcheck"]["mic"], "testing")
-        # The speaker test plays the recording, on an output that is neither muted nor at zero.
-        self.assertEqual(clip_calls[1]["file"], ui_tour.SOUNDCHECK_CLIP)
+        # The speaker test plays the speaker recording ("You are good"), on an output that is neither muted nor at zero.
+        self.assertEqual(clip_calls[1]["file"], ui_tour.SOUNDCHECK_SPEAKER_CLIP)
+        self.assertEqual(clip_calls[1]["text"], "You are good")
         self.assertEqual(clip_calls[1]["extra_overlay"]["tour"]["soundcheck"], {"mic": "ok", "speaker": "testing", "target": "speaker"})
         # In order: the speaker fails, the microphone is confirmed and the arrow turns, then both are lit.
         order = [g for _s, _t, g in gear_seen]
@@ -10773,16 +10774,21 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertNotIn("soundcheck", after[0]["tour"])
         both_lit = next(m for m in sent_msgs
                         if (m.get("tour") or {}).get("soundcheck") == {"mic": "ok", "speaker": "ok", "target": ""})
+        self.assertEqual(both_lit["text"], "You are good")
         self.assertLess(sent_msgs.index(both_lit), sent_msgs.index(after[0]))
         with open(os.path.join(tour_state, "onboarding.json"), encoding="utf-8") as fh:
             self.assertIn("soundcheck", json.load(fh)["tutorial"]["done"])
 
-        # 7. The recording ships with Fogg: a short 16-bit mono WAV that speak_wav can play.
-        self.assertTrue(os.path.isfile(ui_tour.SOUNDCHECK_CLIP))
-        self.assertTrue(ui_tour.SOUNDCHECK_CLIP.startswith(os.path.join(HERE, "assets") + os.sep))
-        with wave.open(ui_tour.SOUNDCHECK_CLIP, "rb") as w:
-            self.assertEqual((w.getsampwidth(), w.getnchannels()), (2, 1))
-            self.assertTrue(0.8 < w.getnframes() / w.getframerate() < 3.0)
+        # 7. The recordings ship with Fogg: short 16-bit mono WAVs that speak_wav can play.
+        for clip_path, min_s, max_s in (
+            (ui_tour.SOUNDCHECK_CLIP, 0.8, 3.0),
+            (ui_tour.SOUNDCHECK_SPEAKER_CLIP, 0.3, 3.0),
+        ):
+            self.assertTrue(os.path.isfile(clip_path))
+            self.assertTrue(clip_path.startswith(os.path.join(HERE, "assets") + os.sep))
+            with wave.open(clip_path, "rb") as w:
+                self.assertEqual((w.getsampwidth(), w.getnchannels()), (2, 1))
+                self.assertTrue(min_s < w.getnframes() / w.getframerate() < max_s)
         with open(os.path.join(HERE, "pkgbuild", "PKGBUILD"), encoding="utf-8") as fh:
             self.assertIn("for dir in fogg_core ui overlay voice pipewire assets; do", fh.read())
 

@@ -975,6 +975,7 @@ class OrbTourStep:
 # microphone and a speaker on the orb to click and test, one after the other.
 SOUNDCHECK_PROMPT = "Prep your gear for a soundcheck"
 SOUNDCHECK_LISTENING_PROMPT = "Say something…"
+SOUNDCHECK_SPEAKER_PROMPT = "You are good"
 SOUNDCHECK_GEAR: tuple[str, ...] = ("mic", "speaker")
 SOUNDCHECK_STATUSES: tuple[str, ...] = ("idle", "testing", "ok", "fail")
 SOUNDCHECK_FAIL_PROMPTS: dict[str, str] = {
