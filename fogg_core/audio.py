@@ -1777,9 +1777,139 @@ def _tcp_open(host, port, timeout=0.08):
         return False
 
 
-def subtitles_endpoint(cfg):
-    """Return the URL for the warmest reachable local STT server, or None."""
+def _ensure_private_run_dir():
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(RUN, 0o700)
+    except OSError:
+        pass
+
+
+def _stt_unix_socket_path():
+    return os.path.join(RUN, "stt.sock")
+
+
+def _stt_token_path():
+    return os.path.join(RUN, "stt.token")
+
+
+def _stt_meta_path():
+    return os.path.join(RUN, "stt_server.json")
+
+
+def stt_userspace_endpoint_url():
+    return f"unix://{_stt_unix_socket_path()}"
+
+
+def _read_stt_token(token_path=None):
+    import stat
+    path = token_path or _stt_token_path()
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+            return ""
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _write_stt_token(token, token_path=None):
+    _ensure_private_run_dir()
+    path = token_path or _stt_token_path()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _unix_socket_private(sock_path):
+    import stat
+    try:
+        st = os.lstat(sock_path)
+        return bool(stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0)
+    except OSError:
+        return False
+
+
+def _unix_http_request(sock_path, method, path, *, body=None, headers=None, timeout=4.0, token=""):
+    import http.client
+    import socket
+
+    if not _unix_socket_private(sock_path):
+        raise OSError(f"Insecure or missing STT socket: {sock_path}")
+
+    class _UnixConn(http.client.HTTPConnection):
+        def connect(self):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            s.connect(sock_path)
+            self.sock = s
+
+    req_headers = dict(headers or {})
+    if token:
+        req_headers["Authorization"] = f"Bearer {token}"
+    conn = _UnixConn("localhost", timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def _stt_unix_healthy(sock_path=None, *, timeout=0.35, token_path=None):
+    import json
+    sock = sock_path or _stt_unix_socket_path()
+    tok = _read_stt_token(token_path)
+    if not tok or not _unix_socket_private(sock):
+        return False
+    try:
+        status, raw = _unix_http_request(sock, "GET", "/health", timeout=timeout, token=tok)
+        if status != 200:
+            return False
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        return bool(isinstance(data, dict) and data.get("ready") is True and data.get("service") == "fogg-stt")
+    except (OSError, ValueError):
+        return False
+
+
+def _stt_http_healthy(url, timeout=0.25):
+    """Verify an HTTP STT URL serves a real whisper.cpp / Fogg /health response (never a blind TCP open)."""
+    import json
     import urllib.parse
+    import urllib.request
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname or not p.port:
+        return False
+    health_url = f"{p.scheme}://{p.netloc}/health"
+    try:
+        with urllib.request.urlopen(health_url, timeout=timeout) as r:
+            if getattr(r, "status", 200) != 200:
+                return False
+            data = json.loads(r.read(4096).decode("utf-8", errors="replace"))
+            if not isinstance(data, dict) or data.get("status") != "ok":
+                return False
+            server_hdr = str(r.headers.get("Server") or "").lower()
+            return ("whisper.cpp" in server_hdr) or (data.get("service") == "fogg-stt")
+    except Exception:
+        return False
+
+
+def subtitles_endpoint(cfg):
+    """Return the URL for the warmest verified local STT server, or None."""
+    import urllib.parse
+    if _stt_unix_healthy():
+        return stt_userspace_endpoint_url()
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
     sub_url = str(s.get("url") or "http://127.0.0.1:8179/inference").strip()
     candidates = []
@@ -1791,13 +1921,13 @@ def subtitles_endpoint(cfg):
     for url in candidates:
         p = urllib.parse.urlsplit(url)
         if p.scheme in ("http", "https") and p.hostname and p.port:
-            if _tcp_open(p.hostname, p.port):
+            if _stt_http_healthy(url):
                 return url
     return None
 
 
 def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15):
-    """POST 16 kHz mono s16le PCM to a whisper.cpp / OpenAI-compatible HTTP endpoint."""
+    """POST 16 kHz mono s16le PCM to a verified whisper.cpp or private authenticated Unix STT endpoint."""
     import io
     import json
     import re
@@ -1816,9 +1946,22 @@ def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15):
     body = b"".join(f'--{mark}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{v}\r\n'.encode() for n, v in fields)
     body += (f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
              "Content-Type: audio/wav\r\n\r\n").encode() + buf.getvalue() + f"\r\n--{mark}--\r\n".encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={mark}"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        text = json.load(r).get("text") or ""
+    headers = {"Content-Type": f"multipart/form-data; boundary={mark}"}
+    if str(url or "").startswith("unix://"):
+        sock_path = str(url)[len("unix://"):]
+        tok = _read_stt_token()
+        if not tok:
+            raise Problem("Missing local STT authentication token")
+        status, raw = _unix_http_request(
+            sock_path, "POST", "/inference", body=body, headers=headers, timeout=timeout, token=tok,
+        )
+        if status != 200:
+            raise Problem(f"Local STT inference failed (HTTP {status})")
+        text = (json.loads(raw.decode("utf-8", errors="replace")).get("text") or "")
+    else:
+        req = urllib.request.Request(url, data=body, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = json.load(r).get("text") or ""
     return " ".join(re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text).split())
 
 
@@ -2071,12 +2214,15 @@ def stt_userspace_server_script():
     return os.path.join(HERE, "voice", "stt_server.py")
 
 
+def stt_userspace_ready_marker():
+    return os.path.join(stt_userspace_venv_dir(), ".fogg-stt-ready.json")
+
+
 def stt_userspace_installed():
-    return os.path.isfile(stt_userspace_server_script()) and os.path.isfile(stt_userspace_python())
-
-
-def _stt_child_pid_path():
-    return os.path.join(RUN, "stt_server.pid")
+    if not (os.path.isfile(stt_userspace_server_script()) and os.path.isfile(stt_userspace_python())):
+        return False
+    marker = _read_json(stt_userspace_ready_marker(), default={})
+    return isinstance(marker, dict) and marker.get("packages") == list(STT_UV_PACKAGES)
 
 
 def _stt_install_progress_path():
@@ -2135,40 +2281,109 @@ def read_stt_install_progress():
     }
 
 
-def _read_stt_child_pid():
+def _proc_starttime(pid):
+    """Return kernel boot starttime (field 22 of /proc/<pid>/stat) to defeat PID reuse, or ''."""
     try:
-        with open(_stt_child_pid_path(), encoding="utf-8") as fh:
-            pid = int(fh.read().strip())
-            return pid if pid > 1 else 0
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+        rp = raw.rfind(")")
+        if rp < 0:
+            return ""
+        fields = raw[rp + 2:].split()
+        # After '(comm) ', field 3 (state) is index 0 -> field 22 (starttime) is index 19.
+        return fields[19] if len(fields) > 19 else ""
     except (OSError, ValueError):
-        return 0
+        return ""
+
+
+def _proc_matches_stt_identity(meta):
+    """Verify `/proc/<pid>` matches the exact UID, boot starttime, script, and socket of our STT server."""
+    if not isinstance(meta, dict):
+        return False
+    try:
+        pid = int(meta.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    expected_start = str(meta.get("starttime") or "").strip()
+    expected_script = str(meta.get("script") or "").strip()
+    expected_sock = str(meta.get("socket") or "").strip()
+    if pid <= 1 or not expected_start or not expected_script or not expected_sock:
+        return False
+    proc_dir = f"/proc/{pid}"
+    try:
+        if os.stat(proc_dir).st_uid != os.getuid():
+            return False
+        if _proc_starttime(pid) != expected_start:
+            return False
+        with open(f"{proc_dir}/cmdline", "rb") as fh:
+            argv = [part.decode("utf-8", errors="replace") for part in fh.read().split(b"\x00") if part]
+    except OSError:
+        return False
+    if expected_script not in argv:
+        return False
+    try:
+        idx = argv.index("--socket")
+    except ValueError:
+        return False
+    return idx + 1 < len(argv) and argv[idx + 1] == expected_sock
+
+
+def _read_stt_meta():
+    import stat
+    path = _stt_meta_path()
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+            return {}
+    except OSError:
+        return {}
+    data = _read_json(path, default={})
+    return data if isinstance(data, dict) else {}
 
 
 def stt_userspace_running():
-    pid = _read_stt_child_pid()
-    return bool(pid and _pid_alive(pid))
+    meta = _read_stt_meta()
+    return bool(_proc_matches_stt_identity(meta) or _stt_unix_healthy())
 
 
 def stop_userspace_stt():
-    """Stop the user-space STT child server (if managed by Fogg)."""
+    """Stop our authenticated user-space STT server cleanly (authenticated /shutdown, then verified identity)."""
     import signal
-    pid = _read_stt_child_pid()
+    sock_path = _stt_unix_socket_path()
+    tok = _read_stt_token()
+    meta = _read_stt_meta()
     stopped = False
-    if pid and _pid_alive(pid):
+
+    if tok and _unix_socket_private(sock_path):
+        try:
+            status, _ = _unix_http_request(sock_path, "POST", "/shutdown", timeout=1.5, token=tok)
+            if status == 200:
+                stopped = True
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and (_proc_matches_stt_identity(meta) or _unix_socket_private(sock_path)):
+                    time.sleep(0.05)
+        except OSError:
+            pass
+
+    if _proc_matches_stt_identity(meta):
+        pid = int(meta["pid"])
         try:
             os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and _pid_alive(pid):
+            while time.monotonic() < deadline and _proc_matches_stt_identity(meta):
                 time.sleep(0.05)
-            if _pid_alive(pid):
+            if _proc_matches_stt_identity(meta):
                 os.kill(pid, signal.SIGKILL)
             stopped = True
         except OSError:
             pass
-    try:
-        os.unlink(_stt_child_pid_path())
-    except OSError:
-        pass
+
+    for path in (_stt_meta_path(), _stt_unix_socket_path(), _stt_token_path(), os.path.join(RUN, "stt_server.pid")):
+        try:
+            if os.path.lexists(path):
+                os.unlink(path)
+        except OSError:
+            pass
     return stopped
 
 
@@ -2210,13 +2425,23 @@ def _run_userspace_stt_step(argv, err_prefix, *, stage, label, pct_start, pct_en
 
 
 def install_userspace_stt():
-    """Provision pinned local faster-whisper runtime in ~/.local/share/fogg/stt-venv (zero sudo)."""
+    """Provision pinned local faster-whisper runtime in ~/.local/share/fogg/stt-venv (zero sudo).
+
+    Records readiness ONLY after `faster_whisper` and `numpy` actually import cleanly.
+    """
     import shutil
     venv_dir = stt_userspace_venv_dir()
     py_path = stt_userspace_python()
     server_script = stt_userspace_server_script()
+    marker_path = stt_userspace_ready_marker()
     if not os.path.isfile(server_script):
         raise Problem(f"Missing user-space STT server script: {server_script}")
+
+    try:
+        if os.path.lexists(marker_path):
+            os.unlink(marker_path)
+    except OSError:
+        pass
 
     uv_bin = _find_uv_bin()
     os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
@@ -2248,7 +2473,18 @@ def install_userspace_stt():
         cmd,
         "Could not install faster-whisper",
         stage="packages", label="Installing local Whisper…",
-        pct_start=24, pct_end=72,
+        pct_start=24, pct_end=68,
+    )
+    _run_userspace_stt_step(
+        [py_path, "-c", "import faster_whisper, numpy"],
+        "Local Whisper dependencies failed to load",
+        stage="verify", label="Verifying local Whisper runtime…",
+        pct_start=68, pct_end=74,
+    )
+    _write_json_atomic(
+        marker_path,
+        {"packages": list(STT_UV_PACKAGES), "verified_at": int(time.time())},
+        mode=0o600,
     )
     return py_path
 
@@ -2271,31 +2507,34 @@ def _userspace_stt_model_name(cfg):
 
 
 def start_userspace_stt(cfg, *, wait_s=90.0):
-    """Launch `voice/stt_server.py` as a detached user-space child process and wait until ready."""
+    """Launch `voice/stt_server.py` on a private authenticated Unix socket and wait for verified health."""
+    import secrets
     import subprocess
     ep = subtitles_endpoint(cfg)
     if ep:
         return ep
-    py_path = stt_userspace_python()
-    server_script = stt_userspace_server_script()
-    if not (os.path.isfile(py_path) and os.path.isfile(server_script)):
+    if not stt_userspace_installed():
         raise Problem("User-space STT runtime is not installed")
+    py_path = stt_userspace_python()
+    server_script = os.path.realpath(stt_userspace_server_script())
 
     ss = subtitles_settings(cfg)
     model_name = _userspace_stt_model_name(cfg)
     cache_dir = os.path.expanduser("~/.local/share/fogg/models/faster-whisper")
     threads = ss["threads"] if ss["threads"] > 0 else min(6, max(2, (os.cpu_count() or 4) // 2))
-    os.makedirs(RUN, exist_ok=True)
+    _ensure_private_run_dir()
+    sock_path = _stt_unix_socket_path()
     log_path = os.path.join(RUN, "stt_server.log")
 
-    # Avoid spawning a duplicate child if one is already warming up.
-    existing_pid = _read_stt_child_pid()
+    # Avoid spawning a duplicate child if our verified STT process is already warming up.
+    meta = _read_stt_meta()
     proc = None
-    if not (existing_pid and _pid_alive(existing_pid)):
+    if not _proc_matches_stt_identity(meta):
+        token_path = _write_stt_token(secrets.token_urlsafe(32))
         argv = [
             py_path, server_script,
-            "--host", str(ss["host"]),
-            "--port", str(ss["port"]),
+            "--socket", sock_path,
+            "--token-file", token_path,
             "--model", model_name,
             "--device", "cpu",
             "--compute-type", "int8",
@@ -2315,16 +2554,22 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
             log_fh.close()
         except OSError as exc:
             raise Problem(f"Could not start local STT server: {exc}") from exc
-        try:
-            with open(_stt_child_pid_path(), "w", encoding="utf-8") as fh:
-                fh.write(str(proc.pid))
-        except OSError:
-            pass
+        _write_json_atomic(
+            _stt_meta_path(),
+            {
+                "pid": proc.pid,
+                "starttime": _proc_starttime(proc.pid),
+                "uid": os.getuid(),
+                "script": server_script,
+                "socket": sock_path,
+            },
+            mode=0o600,
+        )
 
     deadline = time.monotonic() + max(5.0, float(wait_s))
     while time.monotonic() < deadline:
-        if _tcp_open(ss["host"], ss["port"]):
-            return ss["url"]
+        if _stt_unix_healthy(sock_path):
+            return stt_userspace_endpoint_url()
         if proc is not None and proc.poll() is not None:
             detail = ""
             try:
@@ -2334,6 +2579,12 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
                     detail = lines[-1][:160]
             except OSError:
                 pass
+            if "ModuleNotFoundError" in detail or "ImportError" in detail:
+                try:
+                    if os.path.lexists(stt_userspace_ready_marker()):
+                        os.unlink(stt_userspace_ready_marker())
+                except OSError:
+                    pass
             raise Problem(f"Local STT server exited ({detail})" if detail else "Local STT server exited unexpectedly")
         time.sleep(0.2)
     raise Problem("Local STT server timed out starting up")

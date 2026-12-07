@@ -20,7 +20,7 @@ omarchy plugin add https://github.com/easternvikings/fogg --enable
 
 That's it for standard installation:
 - Mounts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell process) and adds the **Fogg** widget to your bar.
-- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if neither `whisper-server` nor `voxtype` is already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`) on `127.0.0.1:8179`.
+- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if neither `whisper-server` nor `voxtype` is already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`) on a private owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt.sock`).
 - **Both modes work straight from the Fogg bar widget** once local Whisper finishes warming up: click **Dictate** (`D`) or **Speak** (`S`) — or right-click the Fogg bar icon to speak.
 
 ---

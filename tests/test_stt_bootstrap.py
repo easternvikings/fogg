@@ -1,16 +1,16 @@
-"""Offline unit tests for zero-setup user-space STT auto-provisioning and HTTP contract."""
+"""Offline unit tests for zero-setup user-space STT auto-provisioning, private auth socket, and verified teardown."""
 
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
 import types
 import unittest
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
-import urllib.request
 import wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,32 +80,82 @@ def _load_stt_server_module():
 
 
 class TestUserspaceSTTServer(unittest.TestCase):
-    def test_health_and_inference_contract(self):
+    def test_private_unix_socket_auth_inference_and_shutdown(self):
         srv_mod = _load_stt_server_module()
         fogg = _load_fogg_module()
 
-        state = srv_mod._STTState("base.en", "cpu", "int8", tempfile.gettempdir(), 2)
-        state.load()
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv_mod._make_handler(state))
+        with tempfile.TemporaryDirectory() as td:
+            os.chmod(td, 0o700)
+            sock_path = os.path.join(td, "stt.sock")
+            token = "test-secret-token-12345"
+            state = srv_mod._STTState("base.en", "cpu", "int8", td, 2, auth_token=token)
+            state.load()
+            httpd = srv_mod._ThreadingUnixHTTPServer(sock_path, srv_mod._make_handler(state))
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                # Socket must be owner-only 0600.
+                st = os.lstat(sock_path)
+                self.assertTrue(stat.S_ISSOCK(st.st_mode))
+                self.assertEqual(st.st_mode & 0o077, 0)
+
+                # Missing or wrong token must be rejected with 401.
+                code_no_tok, _ = fogg._unix_http_request(sock_path, "GET", "/health", timeout=2.0, token="")
+                self.assertEqual(code_no_tok, 401)
+                code_bad_tok, _ = fogg._unix_http_request(sock_path, "GET", "/health", timeout=2.0, token="wrong")
+                self.assertEqual(code_bad_tok, 401)
+                code_bad_shut, _ = fogg._unix_http_request(sock_path, "POST", "/shutdown", timeout=2.0, token="wrong")
+                self.assertEqual(code_bad_shut, 401)
+
+                with mock.patch.object(fogg, "RUN", td):
+                    fogg._write_stt_token(token)
+                    self.assertTrue(fogg._stt_unix_healthy(sock_path))
+                    self.assertEqual(fogg.subtitles_endpoint({}), f"unix://{sock_path}")
+
+                    # Round-trip inference over private authenticated Unix socket.
+                    pcm = b"\x00\x01" * 1600
+                    text = fogg.whisper_infer_url(
+                        f"unix://{sock_path}",
+                        pcm,
+                        hint="Omarchy",
+                        timeout=3.0,
+                    )
+                    self.assertEqual(text, "fix bluetooth now")
+
+                    # Authenticated shutdown cleanly stops the server.
+                    code_shut, _ = fogg._unix_http_request(sock_path, "POST", "/shutdown", timeout=2.0, token=token)
+                    self.assertEqual(code_shut, 200)
+                th.join(timeout=3.0)
+                self.assertFalse(th.is_alive())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_arbitrary_tcp_listener_is_rejected(self):
+        fogg = _load_fogg_module()
+
+        class _DummyHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                raw = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _DummyHandler)
         port = httpd.server_address[1]
         th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         th.start()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
-                health = json.loads(r.read().decode("utf-8"))
-            self.assertTrue(health["ready"])
-            self.assertEqual(health["backend"], "faster-whisper")
-            self.assertEqual(health["model"], "base.en")
-
-            # Verify exact round-trip with Fogg's own `whisper_infer_url`.
-            pcm = b"\x00\x01" * 1600
-            text = fogg.whisper_infer_url(
-                f"http://127.0.0.1:{port}/inference",
-                pcm,
-                hint="Omarchy",
-                timeout=3.0,
-            )
-            self.assertEqual(text, "fix bluetooth now")
+            with tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(fogg, "RUN", td):
+                cfg = {"subtitles": {"url": f"http://127.0.0.1:{port}/inference"}}
+                # Random TCP HTTP listener without whisper.cpp / fogg-stt identity must NOT be accepted.
+                self.assertIsNone(fogg.subtitles_endpoint(cfg))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -131,30 +181,73 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
         self.assertEqual(fogg._userspace_stt_model_name({"subtitles": {"model": "ggml-small.en-q5_1.bin"}}), "small.en")
         self.assertEqual(fogg._userspace_stt_model_name({"subtitles": {"model": "tiny.en"}}), "tiny.en")
 
-    def test_install_userspace_stt_uses_pinned_uv_packages(self):
+    def test_failed_package_install_does_not_mark_venv_ready_and_retry_repairs(self):
         fogg = _load_fogg_module()
-        calls = []
         with tempfile.TemporaryDirectory() as td:
             venv_dir = os.path.join(td, "stt-venv")
             py_path = os.path.join(venv_dir, "bin", "python")
 
-            def _fake_step(argv, err_prefix, **kwargs):
-                calls.append(list(argv))
+            # Attempt 1: venv creates bin/python, but package install fails.
+            def _failing_step(argv, err_prefix, **kwargs):
                 if len(argv) >= 2 and argv[1] == "venv":
                     os.makedirs(os.path.dirname(py_path), exist_ok=True)
                     with open(py_path, "w", encoding="utf-8") as fh:
                         fh.write("#!/bin/sh\n")
+                    return
+                if kwargs.get("stage") == "packages":
+                    raise fogg.Problem("network dropped")
 
             with mock.patch.object(fogg, "stt_userspace_venv_dir", return_value=venv_dir), \
                  mock.patch.object(fogg, "_find_uv_bin", return_value="/usr/bin/uv"), \
-                 mock.patch.object(fogg, "_run_userspace_stt_step", side_effect=_fake_step):
+                 mock.patch.object(fogg, "_run_userspace_stt_step", side_effect=_failing_step):
+                with self.assertRaises(fogg.Problem):
+                    fogg.install_userspace_stt()
+                # Python exists on disk, yet readiness MUST still be False.
+                self.assertTrue(os.path.isfile(py_path))
+                self.assertFalse(fogg.stt_userspace_installed())
+
+            # Attempt 2: repair succeeds AND import verification passes -> now ready.
+            calls = []
+
+            def _repair_step(argv, err_prefix, **kwargs):
+                calls.append((kwargs.get("stage"), list(argv)))
+
+            with mock.patch.object(fogg, "stt_userspace_venv_dir", return_value=venv_dir), \
+                 mock.patch.object(fogg, "_find_uv_bin", return_value="/usr/bin/uv"), \
+                 mock.patch.object(fogg, "_run_userspace_stt_step", side_effect=_repair_step):
                 got = fogg.install_userspace_stt()
-            self.assertEqual(got, py_path)
-            self.assertEqual(calls[0][:4], ["/usr/bin/uv", "venv", "--python", "3.12"])
-            self.assertEqual(calls[1][:4], ["/usr/bin/uv", "pip", "install", "--python"])
+                self.assertEqual(got, py_path)
+                self.assertTrue(fogg.stt_userspace_installed())
+
+            stages = [s for s, _ in calls]
+            self.assertEqual(stages, ["packages", "verify"])
+            pkg_argv = calls[0][1]
             for pkg in fogg.STT_UV_PACKAGES:
                 self.assertIn("==", pkg)
-                self.assertIn(pkg, calls[1])
+                self.assertIn(pkg, pkg_argv)
+            self.assertEqual(calls[1][1], [py_path, "-c", "import faster_whisper, numpy"])
+
+    def test_teardown_refuses_to_signal_unverified_pid(self):
+        fogg = _load_fogg_module()
+        with tempfile.TemporaryDirectory() as td:
+            os.chmod(td, 0o700)
+            with mock.patch.object(fogg, "RUN", td), \
+                 mock.patch("os.kill") as m_kill:
+                # Write metadata with our own PID but a bogus starttime (simulates PID reuse).
+                fogg._write_json_atomic(
+                    fogg._stt_meta_path(),
+                    {
+                        "pid": os.getpid(),
+                        "starttime": "999999999999",
+                        "uid": os.getuid(),
+                        "script": os.path.realpath(fogg.stt_userspace_server_script()),
+                        "socket": fogg._stt_unix_socket_path(),
+                    },
+                    mode=0o600,
+                )
+                self.assertFalse(fogg._proc_matches_stt_identity(fogg._read_stt_meta()))
+                fogg.stop_userspace_stt()
+                m_kill.assert_not_called()
 
     def test_status_snapshot_does_not_require_optional_hotkeys_or_flag_installing(self):
         fogg = _load_fogg_module()

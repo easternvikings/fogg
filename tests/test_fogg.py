@@ -3587,11 +3587,13 @@ class TestLiveSubtitles(unittest.TestCase):
 
     def test_subtitles_endpoint_prefers_configured_then_wake(self):
         cfg = {"subtitles": {"url": "http://127.0.0.1:8179/inference"}}
-        with mock.patch.object(fogg, "_tcp_open", side_effect=lambda h, p, **kw: p == 8179):
+        with mock.patch.object(fogg, "_stt_unix_healthy", return_value=False), \
+             mock.patch.object(fogg, "_stt_http_healthy", side_effect=lambda u, **kw: ":8179/" in u):
             self.assertEqual(fogg.subtitles_endpoint(cfg), "http://127.0.0.1:8179/inference")
 
         fogg.write("whisper_port", "45123")
-        with mock.patch.object(fogg, "_tcp_open", side_effect=lambda h, p, **kw: p == 45123):
+        with mock.patch.object(fogg, "_stt_unix_healthy", return_value=False), \
+             mock.patch.object(fogg, "_stt_http_healthy", side_effect=lambda u, **kw: ":45123/" in u):
             self.assertEqual(fogg.subtitles_endpoint(cfg), "http://127.0.0.1:45123/inference")
 
     def test_stt_server_argv_gpu_cpu_and_vad(self):
@@ -3616,9 +3618,20 @@ class TestLiveSubtitles(unittest.TestCase):
 
         class FakeWhisper(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            server_version = "whisper.cpp"
+            sys_version = ""
 
             def log_message(self, *a):
                 pass
+
+            def do_GET(self):
+                out = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
@@ -14650,8 +14663,18 @@ class TestDictationMode(unittest.TestCase):
 
         class FakeWhisper(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            server_version = "whisper.cpp"
+            sys_version = ""
             def log_message(self, *a):
                 pass
+            def do_GET(self):
+                out = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 self.rfile.read(length)
