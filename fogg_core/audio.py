@@ -2051,6 +2051,368 @@ def _stt_unit_path():
     return _unit_path(STT_UNIT)
 
 
+STT_UV_PACKAGES = (
+    "faster-whisper==1.2.1",
+    "numpy==2.2.6",
+)
+STT_DEFAULT_USERSPACE_MODEL = "base.en"
+STT_AUTO_RETRY_COOLDOWN_S = 300
+
+
+def stt_userspace_venv_dir():
+    return os.path.expanduser("~/.local/share/fogg/stt-venv")
+
+
+def stt_userspace_python():
+    return os.path.join(stt_userspace_venv_dir(), "bin", "python")
+
+
+def stt_userspace_server_script():
+    return os.path.join(HERE, "voice", "stt_server.py")
+
+
+def stt_userspace_installed():
+    return os.path.isfile(stt_userspace_server_script()) and os.path.isfile(stt_userspace_python())
+
+
+def _stt_child_pid_path():
+    return os.path.join(RUN, "stt_server.pid")
+
+
+def _stt_install_progress_path():
+    return os.path.join(RUN, "stt_install.json")
+
+
+def _write_stt_install_progress(active, percent, *, stage="", label="", detail="", error="", pid=None):
+    data = {
+        "active": bool(active),
+        "percent": max(0, min(100, int(round(percent)))),
+        "stage": str(stage or ""),
+        "label": str(label or "")[:80],
+        "detail": str(detail or "")[:80],
+        "error": str(error or "")[:160],
+        "pid": int(pid) if pid else os.getpid(),
+        "updated_at": int(time.time()),
+    }
+    try:
+        _write_json_atomic(_stt_install_progress_path(), data)
+    except OSError:
+        pass
+
+
+def read_stt_install_progress():
+    """Return current user-space STT auto-provision progress (clears stale active flags)."""
+    data = _read_json(_stt_install_progress_path(), default={})
+    if not isinstance(data, dict) or not data:
+        return {"active": False, "percent": 0, "stage": "", "label": "", "detail": "", "error": "", "updated_at": 0}
+    pid = data.get("pid")
+    alive = isinstance(pid, int) and pid > 1 and _pid_alive(pid)
+    updated_at = int(data.get("updated_at") or 0)
+    if data.get("active") and alive:
+        return {
+            "active": True,
+            "percent": max(0, min(100, int(data.get("percent") or 0))),
+            "stage": str(data.get("stage") or "").strip(),
+            "label": str(data.get("label") or "Preparing local speech recognition…").strip(),
+            "detail": str(data.get("detail") or "").strip(),
+            "error": str(data.get("error") or "").strip(),
+            "updated_at": updated_at,
+        }
+    if data.get("active") and not alive:
+        err = str(data.get("error") or "")
+        _write_stt_install_progress(False, 0, stage="error" if err else "", label="", detail="", error=err)
+        return {"active": False, "percent": 0, "stage": "error" if err else "", "label": "", "detail": "", "error": err, "updated_at": updated_at}
+    stage = str(data.get("stage") or "").strip()
+    pct = max(0, min(100, int(data.get("percent") or 0))) if stage == "ready" else 0
+    return {
+        "active": False,
+        "percent": pct,
+        "stage": stage,
+        "label": str(data.get("label") or "").strip(),
+        "detail": str(data.get("detail") or "").strip(),
+        "error": str(data.get("error") or "").strip(),
+        "updated_at": updated_at,
+    }
+
+
+def _read_stt_child_pid():
+    try:
+        with open(_stt_child_pid_path(), encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+            return pid if pid > 1 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def stt_userspace_running():
+    pid = _read_stt_child_pid()
+    return bool(pid and _pid_alive(pid))
+
+
+def stop_userspace_stt():
+    """Stop the user-space STT child server (if managed by Fogg)."""
+    import signal
+    pid = _read_stt_child_pid()
+    stopped = False
+    if pid and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and _pid_alive(pid):
+                time.sleep(0.05)
+            if _pid_alive(pid):
+                os.kill(pid, signal.SIGKILL)
+            stopped = True
+        except OSError:
+            pass
+    try:
+        os.unlink(_stt_child_pid_path())
+    except OSError:
+        pass
+    return stopped
+
+
+def _run_userspace_stt_step(argv, err_prefix, *, stage, label, pct_start, pct_end):
+    import subprocess
+    _write_stt_install_progress(True, pct_start, stage=stage, label=label)
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        raise Problem(f"{err_prefix}: {exc}") from exc
+    tail = []
+    span = max(1, pct_end - pct_start)
+    last_pct = pct_start
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        clean = line.strip()
+        if clean:
+            tail.append(clean)
+            if len(tail) > 12:
+                del tail[:-12]
+        frac, detail = _parse_install_progress_line(line)
+        if frac is not None:
+            pct = max(last_pct, min(pct_end, int(round(pct_start + span * frac))))
+            if pct != last_pct or detail:
+                last_pct = pct
+                _write_stt_install_progress(True, pct, stage=stage, label=label, detail=detail)
+    rc = proc.wait()
+    if rc != 0:
+        msg = tail[-1][:160] if tail else f"exit {rc}"
+        raise Problem(f"{err_prefix}: {msg}")
+    _write_stt_install_progress(True, pct_end, stage=stage, label=label)
+
+
+def install_userspace_stt():
+    """Provision pinned local faster-whisper runtime in ~/.local/share/fogg/stt-venv (zero sudo)."""
+    import shutil
+    venv_dir = stt_userspace_venv_dir()
+    py_path = stt_userspace_python()
+    server_script = stt_userspace_server_script()
+    if not os.path.isfile(server_script):
+        raise Problem(f"Missing user-space STT server script: {server_script}")
+
+    uv_bin = _find_uv_bin()
+    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+    if not os.path.isfile(py_path):
+        if uv_bin:
+            _run_userspace_stt_step(
+                [uv_bin, "venv", "--python", "3.12", venv_dir],
+                "Could not create local STT runtime",
+                stage="venv", label="Preparing local Whisper runtime…",
+                pct_start=6, pct_end=22,
+            )
+        else:
+            py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
+            _run_userspace_stt_step(
+                [py_exe, "-m", "venv", venv_dir],
+                "Could not create local STT runtime",
+                stage="venv", label="Preparing local Whisper runtime…",
+                pct_start=6, pct_end=22,
+            )
+
+    if not os.path.isfile(py_path):
+        raise Problem(f"STT runtime python missing after venv creation: {py_path}")
+
+    if uv_bin:
+        cmd = [uv_bin, "pip", "install", "--python", py_path, *STT_UV_PACKAGES]
+    else:
+        cmd = [py_path, "-m", "pip", "install", *STT_UV_PACKAGES]
+    _run_userspace_stt_step(
+        cmd,
+        "Could not install faster-whisper",
+        stage="packages", label="Installing local Whisper…",
+        pct_start=24, pct_end=72,
+    )
+    return py_path
+
+
+def _userspace_stt_model_name(cfg):
+    ss = subtitles_settings(cfg)
+    spec = str(ss.get("model_spec") or "").strip().lower()
+    if spec in ("", "auto"):
+        return STT_DEFAULT_USERSPACE_MODEL
+    # Map common ggml filenames (e.g. ggml-small.en.bin) to faster-whisper model names.
+    base = os.path.basename(spec)
+    if base.startswith("ggml-"):
+        base = base[5:]
+    for suffix in (".bin", "-q5_1", "-q5_0", "-q8_0"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+    if base in ("tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en", "large-v3", "large-v3-turbo", "turbo"):
+        return base
+    return STT_DEFAULT_USERSPACE_MODEL
+
+
+def start_userspace_stt(cfg, *, wait_s=90.0):
+    """Launch `voice/stt_server.py` as a detached user-space child process and wait until ready."""
+    import subprocess
+    ep = subtitles_endpoint(cfg)
+    if ep:
+        return ep
+    py_path = stt_userspace_python()
+    server_script = stt_userspace_server_script()
+    if not (os.path.isfile(py_path) and os.path.isfile(server_script)):
+        raise Problem("User-space STT runtime is not installed")
+
+    ss = subtitles_settings(cfg)
+    model_name = _userspace_stt_model_name(cfg)
+    cache_dir = os.path.expanduser("~/.local/share/fogg/models/faster-whisper")
+    threads = ss["threads"] if ss["threads"] > 0 else min(6, max(2, (os.cpu_count() or 4) // 2))
+    os.makedirs(RUN, exist_ok=True)
+    log_path = os.path.join(RUN, "stt_server.log")
+
+    # Avoid spawning a duplicate child if one is already warming up.
+    existing_pid = _read_stt_child_pid()
+    proc = None
+    if not (existing_pid and _pid_alive(existing_pid)):
+        argv = [
+            py_path, server_script,
+            "--host", str(ss["host"]),
+            "--port", str(ss["port"]),
+            "--model", model_name,
+            "--device", "cpu",
+            "--compute-type", "int8",
+            "--threads", str(threads),
+            "--cache-dir", cache_dir,
+        ]
+        try:
+            log_fh = open(log_path, "ab")
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+                close_fds=True,
+            )
+            log_fh.close()
+        except OSError as exc:
+            raise Problem(f"Could not start local STT server: {exc}") from exc
+        try:
+            with open(_stt_child_pid_path(), "w", encoding="utf-8") as fh:
+                fh.write(str(proc.pid))
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + max(5.0, float(wait_s))
+    while time.monotonic() < deadline:
+        if _tcp_open(ss["host"], ss["port"]):
+            return ss["url"]
+        if proc is not None and proc.poll() is not None:
+            detail = ""
+            try:
+                with open(log_path, encoding="utf-8", errors="replace") as lf:
+                    lines = [ln.strip() for ln in lf.readlines() if ln.strip()]
+                if lines:
+                    detail = lines[-1][:160]
+            except OSError:
+                pass
+            raise Problem(f"Local STT server exited ({detail})" if detail else "Local STT server exited unexpectedly")
+        time.sleep(0.2)
+    raise Problem("Local STT server timed out starting up")
+
+
+def ensure_stt_ready(cfg):
+    """Ensure a local STT endpoint is reachable — zero sudo, pure user-space auto-provisioning."""
+    import shutil
+    ep = subtitles_endpoint(cfg)
+    if ep:
+        _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
+        return ep
+    if voxtype_state():
+        return None
+    with locked("stt_ensure", wait=False) as lk:
+        if not lk.held:
+            return subtitles_endpoint(cfg)
+        ep = subtitles_endpoint(cfg)
+        if ep:
+            return ep
+        try:
+            # Prefer an already-installed native whisper-server + model if the user set it up.
+            ss = subtitles_settings(cfg)
+            if shutil.which("whisper-server") and os.path.exists(ss["model"]) and os.path.isfile(_stt_unit_path()):
+                _write_stt_install_progress(True, 60, stage="start", label="Starting whisper-server…")
+                cmd_subtitles(cfg, ["start"])
+                ep = subtitles_endpoint(cfg)
+                if ep:
+                    _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
+                    return ep
+            if not stt_userspace_installed():
+                _write_stt_install_progress(True, 4, stage="starting", label="Preparing local Whisper…")
+                install_userspace_stt()
+            _write_stt_install_progress(True, 78, stage="model", label="Loading local Whisper model…")
+            ep = start_userspace_stt(cfg, wait_s=120.0)
+            _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
+            return ep
+        except Problem as exc:
+            _write_stt_install_progress(False, 0, stage="error", label="Local STT setup failed", error=str(exc))
+            raise
+        except Exception as exc:
+            _write_stt_install_progress(False, 0, stage="error", label="Local STT setup failed", error=str(exc))
+            raise Problem(f"Local STT setup failed: {exc}") from exc
+
+
+def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
+    """Non-blocking background trigger for zero-setup user-space STT provisioning."""
+    import subprocess
+    if IS_DEV_SANDBOX and not allow_dev:
+        return False
+    if subtitles_endpoint(cfg) or voxtype_state():
+        return False
+    prog = read_stt_install_progress()
+    if prog.get("active"):
+        return False
+    if not force and prog.get("error") and (time.time() - int(prog.get("updated_at") or 0)) < STT_AUTO_RETRY_COOLDOWN_S:
+        return False
+    fogg_bin = os.path.join(HERE, "fogg")
+    if not os.path.isfile(fogg_bin):
+        return False
+    os.makedirs(RUN, exist_ok=True)
+    log_path = os.path.join(RUN, "stt_install.log")
+    try:
+        log_fh = open(log_path, "ab")
+        proc = subprocess.Popen(
+            [fogg_bin, "subtitles", "ensure"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            close_fds=True,
+        )
+        log_fh.close()
+        _write_stt_install_progress(True, 3, stage="starting", label="Preparing local Whisper…", pid=proc.pid)
+        return True
+    except OSError:
+        return False
+
+
 def _stt_server_argv(cfg):
     import shlex
     import shutil
@@ -2128,22 +2490,38 @@ def install_stt(cfg, *, model_name="", start=True):
 
 
 def cmd_subtitles(cfg, argv):
-    """fogg subtitles on | off | install | start | stop | restart | status"""
+    """fogg subtitles on | off | ensure | install | start | stop | restart | status"""
+    import shutil
     what = argv[0] if argv else "status"
     if what in ("on", "off"):
         set_subtitles(what == "on")
         print(f"Live subtitles: {what}")
+    elif what == "ensure":
+        ep = ensure_stt_ready(cfg)
+        if ep:
+            print(f"Local STT ready: {ep}")
+        else:
+            print("Local STT ready")
+        return 0
     elif what == "install":
         model_arg = argv[1].strip() if len(argv) > 1 and not argv[1].startswith("-") else ""
         return install_stt(cfg, model_name=model_arg, start="--no-start" not in argv)
     elif what in ("start", "restart"):
+        ss = subtitles_settings(cfg)
+        use_native = bool(shutil.which("whisper-server") and os.path.exists(ss["model"]))
+        if not use_native and stt_userspace_installed():
+            if what == "restart":
+                stop_userspace_stt()
+            ep = start_userspace_stt(cfg, wait_s=90.0)
+            print(f"Live subtitles server ready: {ep} (user-space faster-whisper)")
+            return 0
         _, exec_cmd = _stt_server_argv(cfg)
+        stop_userspace_stt()
         _install_and_start_unit(
             STT_UNIT, _stt_unit_path(), "Fogg subtitles: local streaming whisper-server",
             exec_cmd, restart=(what == "restart"), err_label="subtitles server",
         )
         print("Starting subtitles server…", flush=True)
-        ss = subtitles_settings(cfg)
         started_t = time.monotonic()
         deadline = started_t + 20
         while time.monotonic() < deadline:
@@ -2158,14 +2536,17 @@ def cmd_subtitles(cfg, argv):
         raise Problem(f"Subtitles server did not come up (check: journalctl --user -u {STT_UNIT})")
     elif what == "stop":
         _systemctl("disable", "--now", STT_UNIT)
+        stop_userspace_stt()
         print("Live subtitles server stopped.")
     elif what == "status":
         ss, ep = subtitles_settings(cfg), subtitles_endpoint(cfg)
         active = _svc_state(STT_UNIT)
+        if not active and stt_userspace_running():
+            active = "active (user-space)"
         extra = f" · ready ({ep})" if ep else f" · server {active or 'stopped'}"
         print(f'Live subtitles: {"on" if subtitles_enabled(cfg) else "off"} ({_stt_hw_summary(ss)}){extra}')
     else:
-        print("Usage: fogg subtitles on|off|install|start|stop|restart|status", file=sys.stderr)
+        print("Usage: fogg subtitles on|off|ensure|install|start|stop|restart|status", file=sys.stderr)
         return 1
     return 0
 

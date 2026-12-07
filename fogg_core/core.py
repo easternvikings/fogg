@@ -1355,9 +1355,13 @@ def start_recording(session, cfg=None):
     elif shutil.which("voxtype"):
         _start_voxtype_recording(err_fallback="Speech backend not running — run: fogg subtitles start")
     else:
-        ss_cur = subtitles_settings(eff_cfg)
-        hint = "fogg subtitles start" if (shutil.which("whisper-server") and os.path.exists(ss_cur["model"])) else "fogg subtitles install"
-        raise Problem(f"Speech recognition not running — run: {hint}")
+        ensure_stt_ready_background(eff_cfg, force=True)
+        prog = read_stt_install_progress()
+        if prog.get("active"):
+            pct = int(prog.get("percent") or 0)
+            label = prog.get("label") or "Preparing local Whisper…"
+            raise Problem(f"{label} ({pct}%)" if pct > 0 else label)
+        raise Problem("Starting local Whisper — try again in a moment")
     write("recording", session)
 
 

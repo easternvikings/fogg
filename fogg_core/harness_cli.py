@@ -4225,17 +4225,16 @@ def status_snapshot(cfg):
     open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
     raw_wake = str(wake_cfg.get("word") or (wake_cfg.get("words") or ["Fogg"])[0] or "Fogg").strip() or "Fogg"
     wake_word_display = "Fogg" if raw_wake.lower() == "fogg" else raw_wake
-    stt_active = _svc_active(STT_UNIT)
+    stt_active = bool(_svc_active(STT_UNIT) or stt_userspace_running())
     stt_ready = bool(stt_active or subtitles_endpoint(cfg) or voxtype_state())
+    stt_prog = read_stt_install_progress()
     broken_binds = diagnose_hyprland_fogg_bindings()
     setup_missing = []
-    if not stt_ready:
+    if not stt_ready and not stt_prog.get("active") and stt_prog.get("error"):
         setup_missing.append("Speech recognition")
     if broken_binds:
         b0 = broken_binds[0]
         setup_missing.append(f"Talk key ({b0['target']} missing in {os.path.basename(b0['file'])})")
-    elif not act_keys:
-        setup_missing.append("Talk key")
     voice_prog = read_voice_install_progress()
     return {
         "wake_active": _svc_active(WAKE_UNIT),
@@ -4257,6 +4256,12 @@ def status_snapshot(cfg):
         "talkback_enabled": bool(sp["talkback"]),
         "talkback_window_s": int(sp["reply_window_s"]),
         "stt_ready": stt_ready,
+        "stt_installing": bool(stt_prog.get("active")),
+        "stt_install_percent": int(stt_prog.get("percent") or 0),
+        "stt_install_stage": str(stt_prog.get("stage") or ""),
+        "stt_install_label": str(stt_prog.get("label") or ""),
+        "stt_install_detail": str(stt_prog.get("detail") or ""),
+        "stt_install_error": str(stt_prog.get("error") or ""),
         "setup_needed": bool(setup_missing),
         "setup_missing": setup_missing,
         "broken_key_bindings": broken_binds,
@@ -4319,6 +4324,14 @@ def cmd_status(cfg, argv):
     _ensure_plugin_integration_once()
     snap = status_snapshot(cfg)
     if "--json" in argv:
+        if not snap["stt_ready"] and not snap["stt_installing"]:
+            if ensure_stt_ready_background(cfg):
+                prog = read_stt_install_progress()
+                snap["stt_installing"] = bool(prog.get("active"))
+                snap["stt_install_percent"] = int(prog.get("percent") or 0)
+                snap["stt_install_stage"] = str(prog.get("stage") or "")
+                snap["stt_install_label"] = str(prog.get("label") or "")
+                snap["stt_install_detail"] = str(prog.get("detail") or "")
         print(json.dumps(snap), flush=True)
         notify_setup_needed_once(snap)
         return 0

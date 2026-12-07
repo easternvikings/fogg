@@ -258,7 +258,13 @@ def _start_dictation_session_locked(cfg, session, now):
         _start_voxtype_recording()
         backend = "voxtype"
     else:
-        raise Problem("Dictation STT not running — run: fogg subtitles start")
+        ensure_stt_ready_background(cfg, force=True)
+        prog = read_stt_install_progress()
+        if prog.get("active"):
+            pct = int(prog.get("percent") or 0)
+            label = prog.get("label") or "Preparing local Whisper…"
+            raise Problem(f"{label} ({pct}%)" if pct > 0 else label)
+        raise Problem("Starting local Whisper — try again in a moment")
 
     remove("heard.txt")
     remove("release")

@@ -39,6 +39,15 @@ for unit in "${UNITS[@]}"; do
 done
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
+# Stop any user-space local STT child server (owner-only XDG_RUNTIME_DIR).
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -f "$XDG_RUNTIME_DIR/fogg/stt_server.pid" ]]; then
+  stt_pid="$(cat "$XDG_RUNTIME_DIR/fogg/stt_server.pid" 2>/dev/null || true)"
+  if [[ "$stt_pid" =~ ^[0-9]+$ ]] && kill -0 "$stt_pid" 2>/dev/null; then
+    kill "$stt_pid" 2>/dev/null || true
+  fi
+  rm -f "$XDG_RUNTIME_DIR/fogg/stt_server.pid"
+fi
+
 if [[ -L "$HOME/.local/bin/fogg" ]]; then
   rm -f "$HOME/.local/bin/fogg"
 fi
@@ -86,8 +95,8 @@ elif [[ -e "$HOME/.config/omarchy/plugins/suns.fogg" || -L "$HOME/.config/omarch
 fi
 
 if (( PURGE )); then
-  rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg"
-  echo "Removed Fogg services, launchers, config (~/.config/fogg), and state (~/.local/state/fogg)."
+  rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg" "$HOME/.local/share/fogg/stt-venv" "$HOME/.local/share/fogg/voice-venv" "$HOME/.local/share/fogg/models"
+  echo "Removed Fogg services, launchers, config (~/.config/fogg), state (~/.local/state/fogg), and local runtimes (~/.local/share/fogg)."
 else
   # Clear ephemeral mute toggle so a later reinstall does not inherit a stale silent state.
   rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/fogg/voice"

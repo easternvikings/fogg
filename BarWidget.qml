@@ -35,6 +35,10 @@ BarWidget {
   readonly property bool talkbackEnabled: foggService ? foggService.talkbackEnabled : false
   readonly property int talkbackWindowSec: foggService ? Number(foggService.talkbackWindowSec) || 6 : 6
   readonly property bool sttReady: foggService ? foggService.sttReady : true
+  readonly property bool sttInstalling: foggService ? foggService.sttInstalling : false
+  readonly property int sttInstallPercent: foggService ? Number(foggService.sttInstallPercent) || 0 : 0
+  readonly property string sttInstallLabel: foggService && foggService.sttInstallLabel ? String(foggService.sttInstallLabel) : ""
+  readonly property string sttInstallDetail: foggService && foggService.sttInstallDetail ? String(foggService.sttInstallDetail) : ""
   readonly property bool setupNeeded: foggService ? foggService.setupNeeded : false
   readonly property var setupMissing: foggService && foggService.setupMissing ? foggService.setupMissing : []
   readonly property bool pauseOther: foggService ? foggService.pauseOther : true
@@ -141,6 +145,7 @@ BarWidget {
       return runningTaskCount === 1 ? "1 task" : (runningTaskCount + " tasks")
     }
     if (setupNeeded) return "Setup needed"
+    if (sttInstalling) return sttInstallPercent > 0 ? ("STT · " + sttInstallPercent + "%") : "Preparing STT…"
     if (voiceInstalling) return voiceInstallPercent > 0 ? ("Voice · " + voiceInstallPercent + "%") : "Voice…"
     if (!voiceEnabled) return "Muted"
     return wakeActive ? "Hands-free" : "Ready"
@@ -281,6 +286,12 @@ BarWidget {
     root.close()
     if (root.foggService) root.foggService.toggleListen()
     else root.runFallback(["toggle"])
+  }
+
+  function triggerDictate() {
+    root.close()
+    if (root.foggService) root.foggService.toggleDictate()
+    else root.runFallback(["dictate", "toggle"])
   }
 
   function triggerToggleWake() {
@@ -427,7 +438,7 @@ BarWidget {
     }
 
     // Main view
-    rows.push([{ kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
+    rows.push([{ kind: "hero", id: "dictate" }, { kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
     if (setupNeeded) rows.push([{ kind: "setup", id: "init" }])
     if (modelLabel !== "") rows.push([{ kind: "model", id: "model" }])
     rows.push([{ kind: "keys", id: "keys" }])
@@ -509,7 +520,8 @@ BarWidget {
     } else if (t.kind === "doubleTap") {
       triggerSetDoubleTapAction(t.id)
     } else if (t.kind === "hero") {
-      if (t.id === "speak") triggerSpeak()
+      if (t.id === "dictate") triggerDictate()
+      else if (t.id === "speak") triggerSpeak()
       else if (t.id === "mute") triggerToggleVoice()
     } else if (t.kind === "setup") {
       triggerRunInit()
@@ -685,6 +697,7 @@ BarWidget {
           return
         }
         if (t === "s" || t === "S") root.triggerSpeak()
+        else if (t === "d" || t === "D") root.triggerDictate()
         else if (t === "m" || t === "M") root.triggerToggleVoice()
         else if (t === "w" || t === "W") root.triggerToggleWake()
         else if (t === "t" || t === "T") root.triggerToggleTalkback()
@@ -775,6 +788,19 @@ BarWidget {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
+
+            HeroActionButton {
+              glyph: "󰌌"
+              tooltip: {
+                var dictSuffix = root.dictationKey !== "" ? (" · " + root.dictationKey) : ""
+                return "Dictate at cursor (D" + dictSuffix + ")"
+              }
+              emphasized: false
+              active: false
+              hasCursor: root.hasKey("hero", "dictate")
+              onHovered: root.pointAt("hero", "dictate")
+              onClicked: root.triggerDictate()
+            }
 
             HeroActionButton {
               glyph: root.isActivePhase ? "󰓛" : "󰍬"
@@ -950,6 +976,81 @@ BarWidget {
                 font.family: root.widgetFontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
+              }
+            }
+          }
+        }
+
+        // ---------- Live local Whisper STT auto-provisioning progress bar ----------
+        Rectangle {
+          id: sttInstallCard
+          visible: root.sttInstalling
+          width: parent.width
+          implicitHeight: sttInstallCol.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius > 0 ? Math.min(Style.space(10), Style.cornerRadius) : 0
+          color: root.alpha(Commons.Color.accent, 0.10)
+          border.width: 1
+          border.color: root.alpha(Commons.Color.accent, 0.30)
+
+          Column {
+            id: sttInstallCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(11)
+            anchors.rightMargin: Style.space(11)
+            spacing: Style.space(6)
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(sttInstallTitle.implicitHeight, sttInstallPct.implicitHeight)
+
+              Text {
+                id: sttInstallTitle
+                anchors.left: parent.left
+                anchors.right: sttInstallPct.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: root.sttInstallLabel !== "" ? root.sttInstallLabel : "Preparing local Whisper…"
+                color: root.popupForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: sttInstallPct
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: Math.max(0, Math.min(100, root.sttInstallPercent)) + "%"
+                color: Commons.Color.accent
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+
+            Rectangle {
+              width: parent.width
+              height: Style.space(5)
+              radius: height / 2
+              color: root.alpha(root.popupForeground, 0.14)
+              clip: true
+
+              Rectangle {
+                height: parent.height
+                radius: parent.radius
+                width: root.sttInstallPercent > 0
+                  ? Math.max(Style.space(6), parent.width * Math.max(0, Math.min(100, root.sttInstallPercent)) / 100.0)
+                  : 0
+                color: Commons.Color.accent
+
+                Behavior on width {
+                  NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic }
+                }
               }
             }
           }

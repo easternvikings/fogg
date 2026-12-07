@@ -9924,18 +9924,25 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         m_bgv_no.assert_not_called()
         self.assertTrue(any("Skipped keybinding" in ln for ln in declined_out))
 
-        # 4. status_snapshot accurately reports setup_needed / setup_missing / stt_ready / voice_installing.
+        # 4. status_snapshot accurately reports setup_needed / setup_missing / stt_ready / voice_installing:
+        # optional hotkeys never block setup, while an STT auto-provision error surfaces Speech recognition.
         with mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
              mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
              mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
              mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
+             mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \
+             mock.patch.object(fogg, "read_stt_install_progress", return_value={
+                 "active": False, "percent": 0, "stage": "error", "label": "Local STT setup failed",
+                 "detail": "", "error": "offline", "updated_at": 1,
+             }), \
              mock.patch.object(fogg, "is_voice_installing", return_value=True):
             snap_missing = fogg.status_snapshot({})
         self.assertFalse(snap_missing["stt_ready"])
         self.assertTrue(snap_missing["setup_needed"])
-        self.assertEqual(snap_missing["setup_missing"], ["Speech recognition", "Talk key"])
+        self.assertEqual(snap_missing["setup_missing"], ["Speech recognition"])
         self.assertTrue(snap_missing["voice_installing"])
 
         # 5. TutorialTracker observes talk, control, dictation (from log.jsonl), mute, and customize live.

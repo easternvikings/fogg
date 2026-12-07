@@ -6,7 +6,7 @@
   "author": "Eastern Vikings",
   "license": "MIT",
   "homepage": "https://github.com/easternvikings/fogg",
-  "description": "Push-to-talk local dictation and screen-aware Omarchy agent. Fix OS issues, tweak configs, and glue apps together by voice—without opening a terminal.",
+  "description": "Local Whisper dictation + screen-aware Omarchy voice agent for OS fixes & cross-app glue. Uses your Claude subscription (no API key) or API/local, with per-action approval.",
   "kinds": [
     "service",
     "bar-widget"

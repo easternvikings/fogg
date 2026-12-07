@@ -58,6 +58,11 @@ Item {
   property bool talkbackEnabled: false
   property int talkbackWindowSec: 6
   property bool sttReady: true
+  property bool sttInstalling: false
+  property int sttInstallPercent: 0
+  property string sttInstallLabel: ""
+  property string sttInstallDetail: ""
+  property string sttInstallError: ""
   property bool setupNeeded: false
   property var setupMissing: []
   property bool pauseOther: true
@@ -106,6 +111,10 @@ Item {
 
   function toggleListen() {
     Quickshell.execDetached([root.foggBin, "toggle"])
+  }
+
+  function toggleDictate() {
+    Quickshell.execDetached([root.foggBin, "dictate", "toggle"])
   }
 
   function cancelTask(taskId) {
@@ -340,6 +349,12 @@ Item {
         if (isFinite(parsedTalkbackS) && parsedTalkbackS >= 1 && parsedTalkbackS <= 60)
           root.talkbackWindowSec = parsedTalkbackS
         root.sttReady = data.stt_ready !== undefined ? Boolean(data.stt_ready) : true
+        root.sttInstalling = Boolean(data.stt_installing)
+        const parsedSttPct = parseInt(String(data.stt_install_percent), 10)
+        root.sttInstallPercent = isFinite(parsedSttPct) ? Math.max(0, Math.min(100, parsedSttPct)) : 0
+        root.sttInstallLabel = String(data.stt_install_label || "").slice(0, 80)
+        root.sttInstallDetail = String(data.stt_install_detail || "").slice(0, 80)
+        root.sttInstallError = String(data.stt_install_error || "").slice(0, 160)
         root.setupNeeded = Boolean(data.setup_needed)
         const rawMissing = Array.isArray(data.setup_missing) ? data.setup_missing : []
         const boundedMissing = []
@@ -468,7 +483,7 @@ Item {
 
   Timer {
     id: pollTimer
-    interval: (root.runningTaskCount > 0 || root.voiceInstalling) ? 2000 : 15000
+    interval: (root.runningTaskCount > 0 || root.voiceInstalling || root.sttInstalling) ? 2000 : 15000
     repeat: true
     running: true
     onTriggered: root.refreshStatus()
