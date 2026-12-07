@@ -1785,16 +1785,15 @@ def _ensure_private_run_dir():
         pass
 
 
+DEFAULT_HTTP_STT_URL = "http://127.0.0.1:8179/inference"
+
+
 def _stt_unix_socket_path():
     return os.path.join(RUN, "stt.sock")
 
 
 def _stt_token_path():
     return os.path.join(RUN, "stt.token")
-
-
-def _stt_meta_path():
-    return os.path.join(RUN, "stt_server.json")
 
 
 def stt_userspace_endpoint_url():
@@ -1905,18 +1904,35 @@ def _stt_http_healthy(url, timeout=0.25):
         return False
 
 
+def _external_http_stt_allowed(cfg, url):
+    """Require explicit selection (or active Fogg systemd unit) before using an external HTTP STT URL."""
+    s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    backend = str(s.get("backend") or "").strip().lower()
+    if backend in ("http", "whisper-server", "external"):
+        return True
+    if url and url != DEFAULT_HTTP_STT_URL:
+        return True
+    return bool(_svc_active(STT_UNIT))
+
+
 def subtitles_endpoint(cfg):
-    """Return the URL for the warmest verified local STT server, or None."""
+    """Return the URL for the warmest verified local STT server, or None.
+
+    Automatic discovery uses the private authenticated Unix socket (`stt.sock`).
+    External HTTP listeners are only probed when explicitly selected in config
+    (`subtitles.backend = "http"` or a non-default `subtitles.url`) or when
+    Fogg's own `fogg-stt.service` / `fogg-listen.service` unit is active.
+    """
     import urllib.parse
     if _stt_unix_healthy():
         return stt_userspace_endpoint_url()
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
-    sub_url = str(s.get("url") or "http://127.0.0.1:8179/inference").strip()
+    sub_url = str(s.get("url") or DEFAULT_HTTP_STT_URL).strip()
     candidates = []
-    if sub_url:
+    if sub_url and _external_http_stt_allowed(cfg, sub_url):
         candidates.append(sub_url)
     wake_port = read("whisper_port")
-    if wake_port.isdigit():
+    if wake_port.isdigit() and _svc_active(WAKE_UNIT):
         candidates.append(f"http://127.0.0.1:{wake_port}/inference")
     for url in candidates:
         p = urllib.parse.urlsplit(url)
@@ -2281,77 +2297,14 @@ def read_stt_install_progress():
     }
 
 
-def _proc_starttime(pid):
-    """Return kernel boot starttime (field 22 of /proc/<pid>/stat) to defeat PID reuse, or ''."""
-    try:
-        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-        rp = raw.rfind(")")
-        if rp < 0:
-            return ""
-        fields = raw[rp + 2:].split()
-        # After '(comm) ', field 3 (state) is index 0 -> field 22 (starttime) is index 19.
-        return fields[19] if len(fields) > 19 else ""
-    except (OSError, ValueError):
-        return ""
-
-
-def _proc_matches_stt_identity(meta):
-    """Verify `/proc/<pid>` matches the exact UID, boot starttime, script, and socket of our STT server."""
-    if not isinstance(meta, dict):
-        return False
-    try:
-        pid = int(meta.get("pid") or 0)
-    except (TypeError, ValueError):
-        return False
-    expected_start = str(meta.get("starttime") or "").strip()
-    expected_script = str(meta.get("script") or "").strip()
-    expected_sock = str(meta.get("socket") or "").strip()
-    if pid <= 1 or not expected_start or not expected_script or not expected_sock:
-        return False
-    proc_dir = f"/proc/{pid}"
-    try:
-        if os.stat(proc_dir).st_uid != os.getuid():
-            return False
-        if _proc_starttime(pid) != expected_start:
-            return False
-        with open(f"{proc_dir}/cmdline", "rb") as fh:
-            argv = [part.decode("utf-8", errors="replace") for part in fh.read().split(b"\x00") if part]
-    except OSError:
-        return False
-    if expected_script not in argv:
-        return False
-    try:
-        idx = argv.index("--socket")
-    except ValueError:
-        return False
-    return idx + 1 < len(argv) and argv[idx + 1] == expected_sock
-
-
-def _read_stt_meta():
-    import stat
-    path = _stt_meta_path()
-    try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
-            return {}
-    except OSError:
-        return {}
-    data = _read_json(path, default={})
-    return data if isinstance(data, dict) else {}
-
-
 def stt_userspace_running():
-    meta = _read_stt_meta()
-    return bool(_proc_matches_stt_identity(meta) or _stt_unix_healthy())
+    return _stt_unix_healthy()
 
 
 def stop_userspace_stt():
-    """Stop our authenticated user-space STT server cleanly (authenticated /shutdown, then verified identity)."""
-    import signal
+    """Stop our private user-space STT server via authenticated `/shutdown`; fail closed otherwise."""
     sock_path = _stt_unix_socket_path()
     tok = _read_stt_token()
-    meta = _read_stt_meta()
     stopped = False
 
     if tok and _unix_socket_private(sock_path):
@@ -2360,25 +2313,12 @@ def stop_userspace_stt():
             if status == 200:
                 stopped = True
                 deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and (_proc_matches_stt_identity(meta) or _unix_socket_private(sock_path)):
+                while time.monotonic() < deadline and os.path.lexists(sock_path):
                     time.sleep(0.05)
         except OSError:
             pass
 
-    if _proc_matches_stt_identity(meta):
-        pid = int(meta["pid"])
-        try:
-            os.kill(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and _proc_matches_stt_identity(meta):
-                time.sleep(0.05)
-            if _proc_matches_stt_identity(meta):
-                os.kill(pid, signal.SIGKILL)
-            stopped = True
-        except OSError:
-            pass
-
-    for path in (_stt_meta_path(), _stt_unix_socket_path(), _stt_token_path(), os.path.join(RUN, "stt_server.pid")):
+    for path in (sock_path, _stt_token_path()):
         try:
             if os.path.lexists(path):
                 os.unlink(path)
@@ -2526,10 +2466,9 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
     sock_path = _stt_unix_socket_path()
     log_path = os.path.join(RUN, "stt_server.log")
 
-    # Avoid spawning a duplicate child if our verified STT process is already warming up.
-    meta = _read_stt_meta()
-    proc = None
-    if not _proc_matches_stt_identity(meta):
+    with locked("stt_start", wait=True):
+        if _stt_unix_healthy(sock_path):
+            return stt_userspace_endpoint_url()
         token_path = _write_stt_token(secrets.token_urlsafe(32))
         argv = [
             py_path, server_script,
@@ -2554,45 +2493,37 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
             log_fh.close()
         except OSError as exc:
             raise Problem(f"Could not start local STT server: {exc}") from exc
-        _write_json_atomic(
-            _stt_meta_path(),
-            {
-                "pid": proc.pid,
-                "starttime": _proc_starttime(proc.pid),
-                "uid": os.getuid(),
-                "script": server_script,
-                "socket": sock_path,
-            },
-            mode=0o600,
-        )
 
-    deadline = time.monotonic() + max(5.0, float(wait_s))
-    while time.monotonic() < deadline:
-        if _stt_unix_healthy(sock_path):
-            return stt_userspace_endpoint_url()
-        if proc is not None and proc.poll() is not None:
-            detail = ""
-            try:
-                with open(log_path, encoding="utf-8", errors="replace") as lf:
-                    lines = [ln.strip() for ln in lf.readlines() if ln.strip()]
-                if lines:
-                    detail = lines[-1][:160]
-            except OSError:
-                pass
-            if "ModuleNotFoundError" in detail or "ImportError" in detail:
+        deadline = time.monotonic() + max(5.0, float(wait_s))
+        while time.monotonic() < deadline:
+            if _stt_unix_healthy(sock_path):
+                return stt_userspace_endpoint_url()
+            if proc.poll() is not None:
+                detail = ""
                 try:
-                    if os.path.lexists(stt_userspace_ready_marker()):
-                        os.unlink(stt_userspace_ready_marker())
+                    with open(log_path, encoding="utf-8", errors="replace") as lf:
+                        lines = [ln.strip() for ln in lf.readlines() if ln.strip()]
+                    if lines:
+                        detail = lines[-1][:160]
                 except OSError:
                     pass
-            raise Problem(f"Local STT server exited ({detail})" if detail else "Local STT server exited unexpectedly")
-        time.sleep(0.2)
-    raise Problem("Local STT server timed out starting up")
+                if "ModuleNotFoundError" in detail or "ImportError" in detail:
+                    try:
+                        if os.path.lexists(stt_userspace_ready_marker()):
+                            os.unlink(stt_userspace_ready_marker())
+                    except OSError:
+                        pass
+                raise Problem(f"Local STT server exited ({detail})" if detail else "Local STT server exited unexpectedly")
+            time.sleep(0.2)
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        raise Problem("Local STT server timed out starting up")
 
 
 def ensure_stt_ready(cfg):
-    """Ensure a local STT endpoint is reachable — zero sudo, pure user-space auto-provisioning."""
-    import shutil
+    """Ensure a local STT endpoint is ready — automatic setup always uses the private authenticated Unix socket."""
     ep = subtitles_endpoint(cfg)
     if ep:
         _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
@@ -2606,15 +2537,6 @@ def ensure_stt_ready(cfg):
         if ep:
             return ep
         try:
-            # Prefer an already-installed native whisper-server + model if the user set it up.
-            ss = subtitles_settings(cfg)
-            if shutil.which("whisper-server") and os.path.exists(ss["model"]) and os.path.isfile(_stt_unit_path()):
-                _write_stt_install_progress(True, 60, stage="start", label="Starting whisper-server…")
-                cmd_subtitles(cfg, ["start"])
-                ep = subtitles_endpoint(cfg)
-                if ep:
-                    _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
-                    return ep
             if not stt_userspace_installed():
                 _write_stt_install_progress(True, 4, stage="starting", label="Preparing local Whisper…")
                 install_userspace_stt()

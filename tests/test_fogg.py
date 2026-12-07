@@ -3586,13 +3586,15 @@ class TestLiveSubtitles(unittest.TestCase):
         self.assertEqual(long_msg["mode"], "dictate")
 
     def test_subtitles_endpoint_prefers_configured_then_wake(self):
-        cfg = {"subtitles": {"url": "http://127.0.0.1:8179/inference"}}
+        cfg = {"subtitles": {"url": "http://127.0.0.1:8179/inference", "backend": "http"}}
         with mock.patch.object(fogg, "_stt_unix_healthy", return_value=False), \
+             mock.patch.object(fogg, "_svc_active", return_value=True), \
              mock.patch.object(fogg, "_stt_http_healthy", side_effect=lambda u, **kw: ":8179/" in u):
             self.assertEqual(fogg.subtitles_endpoint(cfg), "http://127.0.0.1:8179/inference")
 
         fogg.write("whisper_port", "45123")
         with mock.patch.object(fogg, "_stt_unix_healthy", return_value=False), \
+             mock.patch.object(fogg, "_svc_active", return_value=True), \
              mock.patch.object(fogg, "_stt_http_healthy", side_effect=lambda u, **kw: ":45123/" in u):
             self.assertEqual(fogg.subtitles_endpoint(cfg), "http://127.0.0.1:45123/inference")
 

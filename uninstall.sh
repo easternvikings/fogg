@@ -39,73 +39,25 @@ for unit in "${UNITS[@]}"; do
 done
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
-# Stop any Fogg-managed user-space local STT server using authenticated shutdown
-# over its private 0600 Unix socket, falling back only to a verified /proc identity.
+# Stop any Fogg-managed user-space local STT server via authenticated POST /shutdown
+# over its private 0600 Unix socket; fail closed without signaling numeric PIDs.
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR/fogg" ]]; then
   python3 - "$XDG_RUNTIME_DIR/fogg" <<'PY' || true
-import http.client, json, os, signal, socket, stat, sys, time
+import http.client, os, socket, stat, sys, time
 
 run_dir = sys.argv[1]
 sock_path = os.path.join(run_dir, "stt.sock")
 tok_path = os.path.join(run_dir, "stt.token")
-meta_path = os.path.join(run_dir, "stt_server.json")
 uid = os.getuid()
 
-def _private_file(path, check_fn):
+def _private(path, check_fn):
     try:
         st = os.lstat(path)
         return bool(check_fn(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o077) == 0)
     except OSError:
         return False
 
-def _proc_starttime(pid):
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-        rp = raw.rfind(")")
-        if rp < 0:
-            return ""
-        fields = raw[rp + 2:].split()
-        return fields[19] if len(fields) > 19 else ""
-    except OSError:
-        return ""
-
-def _matches_identity(meta):
-    if not isinstance(meta, dict):
-        return False
-    try:
-        pid = int(meta.get("pid") or 0)
-    except (TypeError, ValueError):
-        return False
-    start = str(meta.get("starttime") or "").strip()
-    script = str(meta.get("script") or "").strip()
-    sock = str(meta.get("socket") or "").strip()
-    if pid <= 1 or not start or not script or not sock:
-        return False
-    try:
-        if os.stat(f"/proc/{pid}").st_uid != uid or _proc_starttime(pid) != start:
-            return False
-        with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            argv = [p.decode("utf-8", errors="replace") for p in fh.read().split(b"\x00") if p]
-    except OSError:
-        return False
-    if script not in argv:
-        return False
-    try:
-        idx = argv.index("--socket")
-    except ValueError:
-        return False
-    return idx + 1 < len(argv) and argv[idx + 1] == sock
-
-meta = {}
-if _private_file(meta_path, stat.S_ISREG):
-    try:
-        with open(meta_path, encoding="utf-8") as fh:
-            meta = json.load(fh)
-    except (OSError, ValueError):
-        meta = {}
-
-if _private_file(sock_path, stat.S_ISSOCK) and _private_file(tok_path, stat.S_ISREG):
+if _private(sock_path, stat.S_ISSOCK) and _private(tok_path, stat.S_ISREG):
     try:
         with open(tok_path, encoding="utf-8") as fh:
             token = fh.read().strip()
@@ -123,24 +75,12 @@ if _private_file(sock_path, stat.S_ISSOCK) and _private_file(tok_path, stat.S_IS
             finally:
                 conn.close()
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and (_matches_identity(meta) or os.path.lexists(sock_path)):
+            while time.monotonic() < deadline and os.path.lexists(sock_path):
                 time.sleep(0.05)
     except OSError:
         pass
 
-if _matches_identity(meta):
-    pid = int(meta["pid"])
-    try:
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and _matches_identity(meta):
-            time.sleep(0.05)
-        if _matches_identity(meta):
-            os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-
-for stale in (sock_path, tok_path, meta_path, os.path.join(run_dir, "stt_server.pid")):
+for stale in (sock_path, tok_path):
     try:
         if os.path.lexists(stale):
             os.unlink(stale)

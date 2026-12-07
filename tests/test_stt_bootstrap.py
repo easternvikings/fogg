@@ -227,27 +227,30 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
                 self.assertIn(pkg, pkg_argv)
             self.assertEqual(calls[1][1], [py_path, "-c", "import faster_whisper, numpy"])
 
-    def test_teardown_refuses_to_signal_unverified_pid(self):
+    def test_default_http_listener_rejected_without_explicit_selection(self):
+        fogg = _load_fogg_module()
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(fogg, "RUN", td), \
+             mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "_stt_http_healthy", return_value=True):
+            # Default HTTP URL must NOT be auto-adopted even if an unauthenticated listener claims whisper.cpp!
+            self.assertIsNone(fogg.subtitles_endpoint({"subtitles": {"url": fogg.DEFAULT_HTTP_STT_URL}}))
+            # Explicit backend opt-in allows it.
+            self.assertEqual(
+                fogg.subtitles_endpoint({"subtitles": {"url": fogg.DEFAULT_HTTP_STT_URL, "backend": "http"}}),
+                fogg.DEFAULT_HTTP_STT_URL,
+            )
+
+    def test_teardown_fails_closed_without_signaling_numeric_pids(self):
         fogg = _load_fogg_module()
         with tempfile.TemporaryDirectory() as td:
             os.chmod(td, 0o700)
             with mock.patch.object(fogg, "RUN", td), \
                  mock.patch("os.kill") as m_kill:
-                # Write metadata with our own PID but a bogus starttime (simulates PID reuse).
-                fogg._write_json_atomic(
-                    fogg._stt_meta_path(),
-                    {
-                        "pid": os.getpid(),
-                        "starttime": "999999999999",
-                        "uid": os.getuid(),
-                        "script": os.path.realpath(fogg.stt_userspace_server_script()),
-                        "socket": fogg._stt_unix_socket_path(),
-                    },
-                    mode=0o600,
-                )
-                self.assertFalse(fogg._proc_matches_stt_identity(fogg._read_stt_meta()))
-                fogg.stop_userspace_stt()
+                fogg._write_stt_token("orphan-token")
+                self.assertFalse(fogg.stop_userspace_stt())
                 m_kill.assert_not_called()
+                self.assertFalse(os.path.exists(fogg._stt_token_path()))
 
     def test_status_snapshot_does_not_require_optional_hotkeys_or_flag_installing(self):
         fogg = _load_fogg_module()
