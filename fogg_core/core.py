@@ -132,7 +132,7 @@ SETTING_RULES = {
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
         ("wake", "enabled"), ("wake", "gpu"),
-        ("harness", "enabled"), ("harness", "confirm_destructive"),
+        ("harness", "enabled"), ("harness", "confirm_destructive"), ("harness", "allow_bypass_permissions"),
         ("vision", "enabled"), ("vision", "include_cursor"),
         ("dictation", "enabled"),
     )},
@@ -194,6 +194,7 @@ SETTING_RULES = {
     ("wake", "ask_s"): ("int", 0, 600, None),
     ("wake", "stay_s"): ("int", 5, 3600, None),
     ("wake", "max_check_s"): ("float", 1.0, 30.0, 2),
+    ("harness", "permission_mode"): ("harness_permission_mode", None, None, None),
     ("harness", "timeout_s"): ("int", 5, 1800, None),
     ("harness", "session_ttl_s"): ("int", 0, 86400, None),
     ("harness", "max_steps"): ("int", 1, 50, None),
@@ -280,6 +281,8 @@ def normalize_setting(section, key, value):
         return _parse_active_press(value)
     if kind == "double_tap_action":
         return _parse_double_tap_action(value)
+    if kind == "harness_permission_mode":
+        return _parse_harness_permission_mode(value)
     if kind == "harness_on_interrupt":
         return _parse_harness_on_interrupt(value)
     if kind == "dictation_output":

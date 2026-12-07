@@ -64,6 +64,21 @@ def harness_enabled(cfg):
     return _cfg_enabled(cfg, "harness", True)
 
 
+HARNESS_DEFAULT_PERMISSION_MODE = "manual"
+HARNESS_PERMISSION_MODES = ("manual", "dontAsk", "plan", "acceptEdits", "auto", "bypassPermissions")
+
+
+def _parse_harness_permission_mode(raw):
+    """Validate harness.permission_mode against supported Claude Code modes."""
+    s = str(raw or "").strip()
+    if s in HARNESS_PERMISSION_MODES:
+        return s
+    raise Problem(
+        f"Invalid harness permission_mode: {raw!r} "
+        f"(expected one of: {', '.join(HARNESS_PERMISSION_MODES)})."
+    )
+
+
 def _parse_harness_on_interrupt(raw):
     """Normalize harness.on_interrupt to 'background' or 'abort'."""
     s = str(raw or "").strip().lower()
@@ -82,8 +97,17 @@ def harness_settings(cfg):
     tools = (",".join(str(t).strip() for t in raw_tools if str(t).strip()) or "default") if isinstance(raw_tools, list) else str(raw_tools or "default").strip()
     cwd = os.path.expanduser(str(h.get("cwd") or "~"))
     cwd = cwd if os.path.isdir(cwd) else os.path.expanduser("~")
-    perm = str(h.get("permission_mode") or "bypassPermissions").strip()
-    perm = perm if perm in ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan") else "bypassPermissions"
+    allow_bypass = h.get("allow_bypass_permissions") is True
+    raw_perm = str(h.get("permission_mode") or "").strip()
+    if not raw_perm:
+        requested_perm = HARNESS_DEFAULT_PERMISSION_MODE
+    else:
+        try:
+            requested_perm = _parse_harness_permission_mode(raw_perm)
+        except Problem:
+            requested_perm = HARNESS_DEFAULT_PERMISSION_MODE
+    bypass_blocked = requested_perm == "bypassPermissions" and not allow_bypass
+    perm = HARNESS_DEFAULT_PERMISSION_MODE if bypass_blocked else requested_perm
     default_model = provider_default_model(cfg, prov)
     try:
         on_interrupt = _parse_harness_on_interrupt(h.get("on_interrupt", "background"))
@@ -97,7 +121,11 @@ def harness_settings(cfg):
         "enabled": bool(h.get("enabled", True)), "provider": prov,
         "model": str(h.get("model") or default_model).strip(),
         "effort": str(h.get("effort") or "medium").strip(),
-        "permission_mode": perm, "tools": tools,
+        "permission_mode": perm,
+        "requested_permission_mode": requested_perm,
+        "allow_bypass_permissions": allow_bypass,
+        "bypass_blocked": bypass_blocked,
+        "tools": tools,
         "disallowed_tools": _as_str_list(h.get("disallowed_tools") or []),
         "cwd": cwd, "timeout_s": max(10.0, float(h.get("timeout_s", 120))),
         "session_ttl_s": max(0.0, float(h.get("session_ttl_s", 600))),
@@ -388,15 +416,19 @@ def _harness_claude_timeouts(base_s):
 def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=None, on_delta=None,
                         on_tool_reset=None, state_out=None):
     hs = harness_settings(cfg)
+    allow_bypass = hs.get("allow_bypass_permissions") is True
+    perm = hs["permission_mode"]
+    if perm not in HARNESS_PERMISSION_MODES or (perm == "bypassPermissions" and not allow_bypass):
+        perm = HARNESS_DEFAULT_PERMISSION_MODE
     argv = claude_command(cfg) + [
         "--print", "--model", hs["model"], "--effort", hs["effort"],
         "--system-prompt", _harness_system_prompt(cfg),
-        "--tools", hs["tools"], "--permission-mode", hs["permission_mode"],
+        "--tools", hs["tools"], "--permission-mode", perm,
         "--permission-prompts", "none", "--strict-mcp-config", "--setting-sources", "",
         "--disable-slash-commands", "--no-chrome",
         "--output-format", "stream-json", "--include-partial-messages", "--verbose",
     ]
-    if hs["permission_mode"] == "bypassPermissions":
+    if perm == "bypassPermissions" and allow_bypass:
         argv.append("--allow-dangerously-skip-permissions")
     if hs["session_ttl_s"] <= 0:
         argv.append("--no-session-persistence")
@@ -805,8 +837,13 @@ def cmd_harness(cfg, argv):
     if what == "status":
         hs = harness_settings(cfg)
         saved = _harness_load_session(cfg)
+        mode_desc = (
+            f"{hs['permission_mode']} (bypassPermissions requires harness.allow_bypass_permissions = true)"
+            if hs.get("bypass_blocked")
+            else hs["permission_mode"]
+        )
         print(f"Voice harness: {'on' if hs['enabled'] else 'off'} "
-              f"(provider={hs['provider']}, model={hs['model']}, mode={hs['permission_mode']}, cwd={hs['cwd']})")
+              f"(provider={hs['provider']}, model={hs['model']}, mode={mode_desc}, cwd={hs['cwd']})")
         idle_s, hard_s = _harness_claude_timeouts(hs["timeout_s"])
         timeout_desc = (
             f"{int(hs['timeout_s'])}s (idle {int(idle_s)}s / active max {int(hard_s)}s)"
@@ -3178,6 +3215,10 @@ def cmd_config(cfg, argv):
             val = raw
         applied = apply_setting(section, key, val)
         print(f"{section}.{key} = {_toml_format_value(applied)}")
+        if section == "harness" and key == "permission_mode" and applied == "bypassPermissions":
+            if not harness_settings(load_config())["allow_bypass_permissions"]:
+                print("Note: bypassPermissions stays inactive until you also opt in with: "
+                      "fogg config set harness.allow_bypass_permissions true")
         return 0
     print("Usage: fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset", file=sys.stderr)
     return 1

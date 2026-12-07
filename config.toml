@@ -214,7 +214,8 @@ enabled = true
 provider = ""
 model = ""
 effort = "medium"
-permission_mode = "bypassPermissions"
+permission_mode = "manual"
+allow_bypass_permissions = false   # explicit opt-in required before permission_mode = "bypassPermissions" takes effect
 tools = "default"
 disallowed_tools = []
 cwd = "~"

@@ -1829,10 +1829,12 @@ def run_app(argv: list[str]) -> int:
                 ("combo", "Harness Provider", "Inherit follows the main provider", "harness", "provider", provider_combo_options(include_inherit=True), "", {"shortcut": "Alt+Shift+1"}),
                 ("entry", "Harness Model Override", "harness", "model", "", {"shortcut": "Alt+Shift+2"}),
                 ("combo", "Harness Reasoning Effort", "", "harness", "effort", EFFORT_OPTS, "medium", {"shortcut": "Alt+Shift+3"}),
-                ("combo", "Permission Mode", "Claude Code tool permission policy", "harness", "permission_mode", [
-                    ("Bypass Permissions", "bypassPermissions"), ("Auto", "auto"),
-                    ("Accept Edits", "acceptEdits"), ("Don't Ask", "dontAsk"), ("Plan Only", "plan"),
-                ], "bypassPermissions", {"shortcut": "Alt+Shift+4"}),
+                ("combo", "Permission Mode", "Claude Code tool permission policy (defaults to Manual)", "harness", "permission_mode", [
+                    ("Manual (Approval Preserving)", "manual"), ("Don't Ask", "dontAsk"),
+                    ("Plan Only", "plan"), ("Accept Edits", "acceptEdits"), ("Auto", "auto"),
+                    ("Bypass Permissions (requires opt-in)", "bypassPermissions"),
+                ], "manual", {"shortcut": "Alt+Shift+4"}),
+                ("switch", "Allow Bypass Permissions", "Explicit opt-in required before Bypass Permissions takes effect", "harness", "allow_bypass_permissions", False, {"initial": self._get("harness", "allow_bypass_permissions", False) is True}),
                 ("entry", "Working Directory", "harness", "cwd", "~", {"shortcut": "Alt+Shift+5"}),
                 ("spin", "Task Timeout (s)", "", "harness", "timeout_s", 120, 15, 600, 15, {"shortcut": "Alt+Shift+6"}),
                 ("spin", "Session Keep-Alive (s)", "", "harness", "session_ttl_s", 600, 0, 3600, 30, {"shortcut": "Alt+Shift+7"}),

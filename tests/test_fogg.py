@@ -7135,6 +7135,10 @@ class TestDesktopSkills(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "assert 'WebSearch,WebFetch' in sys.argv\n"
+                "assert '--allowed-tools' in sys.argv\n"
+                "assert 'dontAsk' in sys.argv\n"
+                "assert 'bypassPermissions' not in sys.argv\n"
+                "assert '--allow-dangerously-skip-permissions' not in sys.argv\n"
                 "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', "
                 "'delta': {'type': 'text_delta', 'text': 'Python 3.14 is the latest release.'}}}), flush=True)\n"
                 "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
@@ -15146,6 +15150,100 @@ class TestLiveWorkVisibility(unittest.TestCase):
         res = fogg.harness_run(cfg, "check vm", on_progress=prog.append)
         self.assertEqual(res["answer"], "All set.")
         self.assertEqual(prog, ["Thinking…", "Inspecting VM", "Analyzing result…", "Thinking next step…"])
+
+    def test_harness_permission_mode_defaults_validation_and_bypass_opt_in(self):
+        import io
+        import sys
+        import tomllib
+        from contextlib import redirect_stdout
+
+        # 1) Shipped config.toml defaults to approval-preserving mode without bypass opt-in.
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        self.assertEqual(shipped["harness"]["permission_mode"], "manual")
+        self.assertIs(shipped["harness"]["allow_bypass_permissions"], False)
+        hs_shipped = fogg.harness_settings(shipped)
+        self.assertEqual(hs_shipped["permission_mode"], "manual")
+        self.assertFalse(hs_shipped["allow_bypass_permissions"])
+        self.assertFalse(hs_shipped["bypass_blocked"])
+
+        # 2) Missing or invalid permission_mode falls back conservatively to "manual".
+        self.assertEqual(fogg.harness_settings({})["permission_mode"], "manual")
+        self.assertEqual(fogg.harness_settings({"harness": {"permission_mode": ""}})["permission_mode"], "manual")
+        self.assertEqual(fogg.harness_settings({"harness": {"permission_mode": "notARealMode"}})["permission_mode"], "manual")
+
+        # 3) Setting validation rejects invalid permission_mode and parses allow_bypass_permissions.
+        for valid_mode in ("manual", "dontAsk", "plan", "acceptEdits", "auto", "bypassPermissions"):
+            self.assertEqual(fogg.normalize_setting("harness", "permission_mode", valid_mode), valid_mode)
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_setting("harness", "permission_mode", "bogus")
+        self.assertIs(fogg.normalize_setting("harness", "allow_bypass_permissions", "true"), True)
+        self.assertIs(fogg.normalize_setting("harness", "allow_bypass_permissions", "false"), False)
+
+        # 4) bypassPermissions requires separate explicit boolean opt-in (allow_bypass_permissions = True).
+        for bad_opt_in in (None, False, "true", 1):
+            h_cfg = {"permission_mode": "bypassPermissions"}
+            if bad_opt_in is not None:
+                h_cfg["allow_bypass_permissions"] = bad_opt_in
+            hs = fogg.harness_settings({"harness": h_cfg})
+            self.assertEqual(hs["permission_mode"], "manual", f"unexpected bypass for opt-in {bad_opt_in!r}")
+            self.assertFalse(hs["allow_bypass_permissions"])
+            self.assertTrue(hs["bypass_blocked"])
+
+        # allow_bypass_permissions = True alone does not switch mode away from manual.
+        hs_opt_only = fogg.harness_settings({"harness": {"allow_bypass_permissions": True}})
+        self.assertEqual(hs_opt_only["permission_mode"], "manual")
+        self.assertTrue(hs_opt_only["allow_bypass_permissions"])
+        self.assertFalse(hs_opt_only["bypass_blocked"])
+
+        # Both permission_mode = "bypassPermissions" AND allow_bypass_permissions = True enables bypass.
+        hs_bypass = fogg.harness_settings({
+            "harness": {"permission_mode": "bypassPermissions", "allow_bypass_permissions": True},
+        })
+        self.assertEqual(hs_bypass["permission_mode"], "bypassPermissions")
+        self.assertTrue(hs_bypass["allow_bypass_permissions"])
+        self.assertFalse(hs_bypass["bypass_blocked"])
+
+        # 5) _harness_run_claude passes conservative argv by default and gates --allow-dangerously-skip-permissions.
+        captured_argvs = []
+        fake_claude = (
+            "import json, sys\n"
+            "print(json.dumps({'type':'result','subtype':'success','is_error':False,"
+            "'result':json.dumps(sys.argv[1:]),'session_id':'sid-perm','num_turns':1}), flush=True)\n"
+        )
+
+        def run_with_harness(h_cfg):
+            cfg_run = {
+                "model": {"provider": "claude", "claude": {"command": [sys.executable, "-c", fake_claude]}},
+                "harness": {"enabled": True, "cwd": self.tmp.name, "timeout_s": 10, **h_cfg},
+            }
+            res_run = fogg._harness_run_claude(cfg_run, "say hi")
+            argv = json.loads(res_run["answer"])
+            captured_argvs.append(argv)
+            return argv
+
+        argv_default = run_with_harness({})
+        self.assertEqual(argv_default[argv_default.index("--permission-mode") + 1], "manual")
+        self.assertNotIn("--allow-dangerously-skip-permissions", argv_default)
+
+        argv_invalid = run_with_harness({"permission_mode": "invalidMode"})
+        self.assertEqual(argv_invalid[argv_invalid.index("--permission-mode") + 1], "manual")
+        self.assertNotIn("--allow-dangerously-skip-permissions", argv_invalid)
+
+        argv_blocked = run_with_harness({"permission_mode": "bypassPermissions"})
+        self.assertEqual(argv_blocked[argv_blocked.index("--permission-mode") + 1], "manual")
+        self.assertNotIn("--allow-dangerously-skip-permissions", argv_blocked)
+
+        argv_allowed = run_with_harness({"permission_mode": "bypassPermissions", "allow_bypass_permissions": True})
+        self.assertEqual(argv_allowed[argv_allowed.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertIn("--allow-dangerously-skip-permissions", argv_allowed)
+
+        # 6) cmd_harness status reports when bypassPermissions is blocked pending opt-in.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fogg.cmd_harness({"harness": {"permission_mode": "bypassPermissions"}}, ["status"])
+        self.assertEqual(rc, 0)
+        self.assertIn("mode=manual (bypassPermissions requires harness.allow_bypass_permissions = true)", buf.getvalue())
 
     def test_task_notify_ui_includes_live_progress_and_qml_wires_live_status(self):
         sent = []

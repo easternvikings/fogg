@@ -1116,8 +1116,8 @@ def _ddg_search(query, max_results=5, timeout=6.0):
 def _web_lookup_claude(cfg, ws, sys_prompt, user_prompt, stop=None, on_delta=None):
     argv = claude_command(cfg) + [
         "--print", "--model", ws["model"], "--effort", ws["effort"], "--system-prompt", sys_prompt,
-        "--tools", "WebSearch,WebFetch", "--permission-mode", "bypassPermissions",
-        "--allow-dangerously-skip-permissions", "--permission-prompts", "none",
+        "--tools", "WebSearch,WebFetch", "--allowed-tools", "WebSearch,WebFetch",
+        "--permission-mode", "dontAsk", "--permission-prompts", "none",
         "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
         "--no-session-persistence", "--no-chrome", "--output-format", "stream-json",
         "--include-partial-messages", "--verbose", user_prompt,
