@@ -252,9 +252,10 @@ def main(argv=None):
 
     auth_token = _read_auth_token(args.token_file)
     state = _STTState(args.model, args.device, args.compute_type, args.cache_dir, max(1, args.threads), auth_token=auth_token)
-    # Load model synchronously before binding so socket readiness == inference readiness.
-    state.load()
 
+    # Bind the private control socket BEFORE loading the model so authenticated
+    # POST /shutdown works immediately even during model warmup (GET /health
+    # reports HTTP 503 loading until ready, then HTTP 200 ready: true).
     if args.socket:
         httpd = _ThreadingUnixHTTPServer(args.socket, _make_handler(state))
         where = f"unix://{args.socket}"
@@ -269,9 +270,18 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    print(f"Fogg user-space STT ready on {where} ({args.model}, {args.device}/{args.compute_type})", flush=True)
+    def _warmup():
+        try:
+            state.load()
+            print(f"Fogg user-space STT ready on {where} ({args.model}, {args.device}/{args.compute_type})", flush=True)
+        except Exception:
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    loader = threading.Thread(target=_warmup, daemon=True)
+    loader.start()
+
     try:
-        httpd.serve_forever(poll_interval=0.5)
+        httpd.serve_forever(poll_interval=0.1)
     finally:
         httpd.server_close()
         if args.socket:
@@ -280,6 +290,10 @@ def main(argv=None):
                     os.unlink(args.socket)
             except OSError:
                 pass
+    if state.error and not state.ready:
+        return 1
+    if loader.is_alive():
+        os._exit(0)
     return 0
 
 

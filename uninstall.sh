@@ -40,12 +40,14 @@ done
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
 # Stop any Fogg-managed user-space local STT server via authenticated POST /shutdown
-# over its private 0600 Unix socket; fail closed without signaling numeric PIDs.
+# over its private 0600 Unix socket, serialized on $XDG_RUNTIME_DIR/fogg/stt_start.
+# Retains socket/token credentials if shutdown is not confirmed (fail closed, zero PID kills).
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR/fogg" ]]; then
   python3 - "$XDG_RUNTIME_DIR/fogg" <<'PY' || true
-import http.client, os, socket, stat, sys, time
+import fcntl, http.client, os, socket, stat, sys, time
 
 run_dir = sys.argv[1]
+lock_path = os.path.join(run_dir, "stt_start")
 sock_path = os.path.join(run_dir, "stt.sock")
 tok_path = os.path.join(run_dir, "stt.token")
 uid = os.getuid()
@@ -57,35 +59,60 @@ def _private(path, check_fn):
     except OSError:
         return False
 
-if _private(sock_path, stat.S_ISSOCK) and _private(tok_path, stat.S_ISREG):
+def _connectable(path):
+    if not _private(path, stat.S_ISSOCK):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.25)
     try:
-        with open(tok_path, encoding="utf-8") as fh:
-            token = fh.read().strip()
-        if token:
-            class _UnixConn(http.client.HTTPConnection):
-                def connect(self):
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.settimeout(self.timeout)
-                    s.connect(sock_path)
-                    self.sock = s
-            conn = _UnixConn("localhost", timeout=1.5)
-            try:
-                conn.request("POST", "/shutdown", headers={"Authorization": f"Bearer {token}"})
-                conn.getresponse().read()
-            finally:
-                conn.close()
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and os.path.lexists(sock_path):
-                time.sleep(0.05)
+        s.connect(path)
+        return True
     except OSError:
-        pass
+        return False
+    finally:
+        s.close()
 
-for stale in (sock_path, tok_path):
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    if _private(sock_path, stat.S_ISSOCK) and _private(tok_path, stat.S_ISREG):
+        try:
+            with open(tok_path, encoding="utf-8") as fh:
+                token = fh.read().strip()
+            if token:
+                class _UnixConn(http.client.HTTPConnection):
+                    def connect(self):
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s.settimeout(self.timeout)
+                        s.connect(sock_path)
+                        self.sock = s
+                conn = _UnixConn("localhost", timeout=1.5)
+                try:
+                    conn.request("POST", "/shutdown", headers={"Authorization": f"Bearer {token}"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    if resp.status == 200:
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and _connectable(sock_path):
+                            time.sleep(0.05)
+                finally:
+                    conn.close()
+        except OSError:
+            pass
+
+    # Only delete control state once no live server is listening on stt.sock.
+    if not _connectable(sock_path):
+        for stale in (sock_path, tok_path):
+            try:
+                if os.path.lexists(stale):
+                    os.unlink(stale)
+            except OSError:
+                pass
+finally:
     try:
-        if os.path.lexists(stale):
-            os.unlink(stale)
-    except OSError:
-        pass
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
 PY
 fi
 

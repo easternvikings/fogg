@@ -2297,34 +2297,68 @@ def read_stt_install_progress():
     }
 
 
+def _unix_socket_connectable(sock_path, timeout=0.25):
+    import socket
+    if not _unix_socket_private(sock_path):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def stt_userspace_running():
     return _stt_unix_healthy()
 
 
 def stop_userspace_stt():
-    """Stop our private user-space STT server via authenticated `/shutdown`; fail closed otherwise."""
+    """Stop our private user-space STT server via authenticated `/shutdown`.
+
+    Serialized with `start_userspace_stt()` on `RUN/stt_start`. Retains the socket
+    and token files unless shutdown is confirmed (or no listener is active).
+    """
+    _ensure_private_run_dir()
     sock_path = _stt_unix_socket_path()
-    tok = _read_stt_token()
-    stopped = False
+    tok_path = _stt_token_path()
+    with locked("stt_start", wait=True):
+        if not os.path.lexists(sock_path):
+            # Serialized under `stt_start`, no startup is running and no socket exists.
+            try:
+                if os.path.lexists(tok_path):
+                    os.unlink(tok_path)
+            except OSError:
+                pass
+            return False
 
-    if tok and _unix_socket_private(sock_path):
-        try:
-            status, _ = _unix_http_request(sock_path, "POST", "/shutdown", timeout=1.5, token=tok)
-            if status == 200:
-                stopped = True
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and os.path.lexists(sock_path):
-                    time.sleep(0.05)
-        except OSError:
-            pass
+        stopped = False
+        tok = _read_stt_token()
+        if tok and _unix_socket_private(sock_path):
+            try:
+                status, _ = _unix_http_request(sock_path, "POST", "/shutdown", timeout=1.5, token=tok)
+                if status == 200:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and _unix_socket_connectable(sock_path):
+                        time.sleep(0.05)
+                    stopped = not _unix_socket_connectable(sock_path)
+            except OSError:
+                pass
 
-    for path in (sock_path, _stt_token_path()):
-        try:
-            if os.path.lexists(path):
-                os.unlink(path)
-        except OSError:
-            pass
-    return stopped
+        # Retain control credentials if a live server is still listening (fail closed).
+        if _unix_socket_connectable(sock_path):
+            return False
+
+        for path in (sock_path, tok_path):
+            try:
+                if os.path.lexists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        return stopped
 
 
 def _run_userspace_stt_step(argv, err_prefix, *, stage, label, pct_start, pct_end):
@@ -2517,8 +2551,20 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
             time.sleep(0.2)
         try:
             proc.terminate()
-        except OSError:
-            pass
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        if proc.poll() is not None:
+            for p in (sock_path, token_path):
+                try:
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                except OSError:
+                    pass
         raise Problem("Local STT server timed out starting up")
 
 

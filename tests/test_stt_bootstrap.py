@@ -241,16 +241,43 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
                 fogg.DEFAULT_HTTP_STT_URL,
             )
 
-    def test_teardown_fails_closed_without_signaling_numeric_pids(self):
+    def test_teardown_retains_credentials_until_shutdown_confirmed(self):
+        srv_mod = _load_stt_server_module()
         fogg = _load_fogg_module()
+
         with tempfile.TemporaryDirectory() as td:
             os.chmod(td, 0o700)
-            with mock.patch.object(fogg, "RUN", td), \
-                 mock.patch("os.kill") as m_kill:
-                fogg._write_stt_token("orphan-token")
-                self.assertFalse(fogg.stop_userspace_stt())
-                m_kill.assert_not_called()
-                self.assertFalse(os.path.exists(fogg._stt_token_path()))
+            sock_path = os.path.join(td, "stt.sock")
+            token = "real-server-token"
+            # Server starts with ready=False (simulating model warmup) — /shutdown MUST still work.
+            state = srv_mod._STTState("base.en", "cpu", "int8", td, 2, auth_token=token)
+            httpd = srv_mod._ThreadingUnixHTTPServer(sock_path, srv_mod._make_handler(state))
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(fogg, "RUN", td), \
+                     mock.patch("os.kill") as m_kill:
+                    # During warmup /health returns 503 (not ready yet).
+                    code_h, _ = fogg._unix_http_request(sock_path, "GET", "/health", timeout=2.0, token=token)
+                    self.assertEqual(code_h, 503)
+
+                    # Wrong token -> shutdown fails -> MUST retain socket and token (fail closed).
+                    fogg._write_stt_token("wrong-token")
+                    self.assertFalse(fogg.stop_userspace_stt())
+                    m_kill.assert_not_called()
+                    self.assertTrue(os.path.lexists(sock_path))
+                    self.assertTrue(os.path.exists(fogg._stt_token_path()))
+
+                    # Correct token -> authenticated shutdown succeeds even during warmup -> cleans up state.
+                    fogg._write_stt_token(token)
+                    self.assertTrue(fogg.stop_userspace_stt())
+                    m_kill.assert_not_called()
+                    th.join(timeout=3.0)
+                    self.assertFalse(th.is_alive())
+                    self.assertFalse(os.path.exists(fogg._stt_token_path()))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_status_snapshot_does_not_require_optional_hotkeys_or_flag_installing(self):
         fogg = _load_fogg_module()
