@@ -1,10 +1,46 @@
 # Fogg
 
-A native voice layer plugin for **Omarchy** and **Hyprland** (`easternvikings.fogg`). Press your talk key or say **Fogg**, speak, and it replies aloud, launches apps, controls windows and hardware, inspects your screen or clipboard, checks live web/weather info, runs timers or background watchers, inspects logs, or delegates multi-step tasks to a voice agent.
+**Push-to-talk local dictation + a screen-aware Omarchy agent** (`easternvikings.fogg`).
 
-Fogg is its own voice layer: what you say is **never** typed into the focused window unless you ask it to type or draft text.
+Hold **Left Alt** to dictate cleanly at your cursor with 100% local Whisper (zero LLM calls). Hold **Right Alt** to talk to an agent that sees your active Hyprland window, screen, and clipboard—so you can fix OS/Omarchy annoyances and glue apps together without opening a terminal or losing flow.
 
 ![Fogg preview](preview.png)
+
+---
+
+## Two Keys, Two Jobs
+
+| Key | Mode | What it does |
+| :--- | :--- | :--- |
+| **Hold / tap `Left Alt`** | **Instant local dictation** | Fast local `whisper-cpp` speech-to-text typed straight at your cursor (0 LLM calls, never logged) |
+| **Hold `Right Alt`** | **Omarchy OS & cross-app agent** | Push-to-talk (or barge-in while speaking) into a screen-, window-, and clipboard-aware voice agent |
+| **Tap `Right Alt`** | **Latch / dismiss** | Latch listening from idle, or dismiss an active reply |
+| **Double-tap `Right Alt`** | **Mute voice** | Toggle spoken Kokoro TTS replies on/off (captions stay live) |
+| **Click the orb** | **Settings** | Open Fogg Settings (`fogg settings`) |
+
+Fogg's assistant layer (`Right Alt`) never injects words into your focused window unless you explicitly ask it to type or draft text.
+
+---
+
+## What People Actually Use It For on Omarchy
+
+### 1. Voice Sysadmin for OS & Omarchy Tweaks
+Fix system and desktop annoyances while keeping your hands on what you're doing:
+- *"Waybar is frozen at 100% CPU — check what's wrong and restart it."*
+- *"My external monitor looks blurry, check the Hyprland scaling."*
+- *"Check why the last Omarchy update failed and clear the stale pacman lock."*
+- *"Switch Fogg from DuckDuckGo to Google"* / *"Bind push-to-talk to Right Alt."*
+- *"Check what's eating RAM right now"* / *"Inspect the last systemd journal errors."*
+
+### 2. Cross-App Desktop Glue (Without Leaving Your Window)
+Bridge apps that don't talk to each other—no dragging screenshot boxes, switching windows, or hunting through `~/Pictures`:
+- *"Take a screenshot of just the terminal, drop it into my T3 Code thread, then delete the file."*
+- *"Save the selected text into an Obsidian note about Fogg launching, keeping the formatting."*
+- *"Look at the traceback on my screen and explain what broke."*
+- *"Commit and push these changes."*
+
+### 3. Fast Everyday Local Dictation
+- Hold or tap **Left Alt** in any editor, terminal, browser, or chat box for low-latency local Whisper dictation.
 
 ---
 
@@ -24,39 +60,32 @@ Finish setup by clicking **Set up** in the Fogg bar widget, or running the bundl
 ~/.config/omarchy/plugins/easternvikings.fogg/install.sh
 ```
 
-Setup links `~/.local/bin/fogg`, configures local `whisper-cpp` STT with a hardware-matched model (`fogg-stt.service`), offers to bind **Right Alt** (Fogg) and **Left Alt** (plain dictation) with confirmation, auto-detects your LLM provider, optionally installs local Kokoro voice replies in the background, and launches the interactive **Fogg Tutorial** (`fogg tutorial`).
-
-### Default Controls
-
-| Trigger | Action |
-| :--- | :--- |
-| **Hold `Right Alt`** | Push-to-talk (or barge-in while Fogg is speaking) |
-| **Tap `Right Alt`** | Latch listening from idle; dismiss while active |
-| **Double-tap `Right Alt`** | Mute / unmute spoken voice |
-| **Hold or tap `Left Alt`** | Plain local STT dictation typed at cursor (0 LLM calls, no transcript logged) |
-| **Say `"Fogg, ..."`** | Optional hands-free wake word (`fogg wake on` or bar widget) |
-| **Click the orb** | Open Fogg Settings (`fogg settings`) |
+Setup links `~/.local/bin/fogg`, configures local `whisper-cpp` STT with a hardware-matched model (`fogg-stt.service`), offers to bind **Right Alt** (agent) and **Left Alt** (plain dictation) with confirmation, auto-detects your LLM provider (`claude`, Anthropic, Gemini, OpenAI, OpenRouter, or local), optionally installs local Kokoro voice replies in the background, and launches the interactive **Fogg Tutorial** (`fogg tutorial`).
 
 ---
 
-## Capabilities
+## Core Architecture & Safety
 
 - **Native Omarchy shell integration**: theme-aware `BarWidget.qml` (horizontal & vertical bars) + `Service.qml` hosting the reactive spark overlay with live subtitles, word-by-word captions, and click-to-copy bubbles.
 - **Local streaming STT & TTS**: warm `whisper-server` (`fogg-stt.service`, with `voxtype` fallback) + local Kokoro-82M neural TTS (`fogg-voice.service`) with graceful caption-only fallback and PipeWire barge-in.
-- **Hands-free wake word**: optional `fogg-listen.service` (off by default) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`), follow-up listening window (`converse_s`), and `"Fogg, stay with me"` mode.
-- **Custom vocabulary & safety**: deterministic word bias/replacements (`fogg vocab`) and mandatory spoken `"yes"` confirmations before risky commands or agent tasks.
+- **Active desktop context**: on-demand Hyprland window/monitor capture (`grim`), Wayland clipboard/selection (`wl-clipboard`), focused window metadata, and systemd/app log inspection.
+- **Explicit safety by default**: interactive GTK4 tool-approval cards and spoken confirmations guard risky shell/agent actions; custom vocabulary (`fogg vocab`) handles technical terms deterministically.
 
-### Built-in Skills
+<details>
+<summary>Additional built-in skills & optional features (wake word, timers, weather, media, self-evolve)</summary>
 
-| Skill | What it does |
+| Feature / Skill | What it does |
 | :--- | :--- |
-| `vision` | On-demand Hyprland window/monitor capture (`grim`) to answer visual questions or draft/copy/type text from screen |
-| `clipboard` / `fogg copy` | Read, explain, translate, rewrite, copy, or type Wayland clipboard/selection; click bubble or say *"copy that"* |
-| `web_answer` | Live spoken weather (Open-Meteo / Omarchy) and factual web lookup |
+| `vision` | On-demand Hyprland window/monitor capture (`grim`) to inspect your screen or draft/copy/type from it |
+| `clipboard` / `fogg copy` | Read, explain, translate, rewrite, copy, or type Wayland clipboard/selection; click any bubble or say *"copy that"* |
 | `windows` / `device` | Focus/list/move/close Hyprland windows; audio outputs, mic mute, brightness, DND, Bluetooth |
-| `notes` / `timer` / `watch` | Scratchpad notes, spoken countdown timers, and background process/port/file watchers (`fogg announce`) |
-| `logs` / `harness` | Inspect Steam/Proton, systemd journal, and Fogg logs; run multi-step tasks with live progress above the spark |
+| `logs` / `harness` | Inspect systemd journal, Steam/Proton, and Fogg logs; run multi-step agent tasks with live progress above the orb |
 | `evolve` | Voice self-upgrades dispatched to [T3 Code](https://t3.codes) (`omarchy-pkg-add t3code-bin`) or your terminal coding agent (`claude`, `codex`, `opencode`) |
+| `web_answer` | Live spoken weather (Open-Meteo / Omarchy) and factual web lookup |
+| `notes` / `timer` / `watch` | Scratchpad notes, spoken countdown timers, and background process/port/file watchers (`fogg announce`) |
+| **Hands-free wake word** | Optional `fogg-listen.service` (off by default, `fogg wake on`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`) and follow-up listening window (`converse_s`) |
+
+</details>
 
 ---
 
