@@ -2598,10 +2598,39 @@ def ensure_stt_ready(cfg):
             raise Problem(f"Local STT setup failed: {exc}") from exc
 
 
+def _stt_stopped_marker_path():
+    return os.path.join(STATE_DIR, "stt_stopped")
+
+
+def stt_explicitly_stopped():
+    return os.path.isfile(_stt_stopped_marker_path())
+
+
+def set_stt_explicitly_stopped(stopped):
+    marker = _stt_stopped_marker_path()
+    if stopped:
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("1\n")
+        except OSError:
+            pass
+    else:
+        try:
+            if os.path.lexists(marker):
+                os.unlink(marker)
+        except OSError:
+            pass
+
+
 def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
     """Non-blocking background trigger for zero-setup user-space STT provisioning."""
     import subprocess
     if IS_DEV_SANDBOX and not allow_dev:
+        return False
+    if force:
+        set_stt_explicitly_stopped(False)
+    elif stt_explicitly_stopped():
         return False
     if subtitles_endpoint(cfg) or voxtype_state():
         return False
@@ -2613,7 +2642,7 @@ def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
     fogg_bin = os.path.join(HERE, "fogg")
     if not os.path.isfile(fogg_bin):
         return False
-    os.makedirs(RUN, exist_ok=True)
+    _ensure_private_run_dir()
     log_path = os.path.join(RUN, "stt_install.log")
     try:
         log_fh = open(log_path, "ab")
@@ -2716,6 +2745,7 @@ def cmd_subtitles(cfg, argv):
         set_subtitles(what == "on")
         print(f"Live subtitles: {what}")
     elif what == "ensure":
+        set_stt_explicitly_stopped(False)
         ep = ensure_stt_ready(cfg)
         if ep:
             print(f"Local STT ready: {ep}")
@@ -2723,9 +2753,11 @@ def cmd_subtitles(cfg, argv):
             print("Local STT ready")
         return 0
     elif what == "install":
+        set_stt_explicitly_stopped(False)
         model_arg = argv[1].strip() if len(argv) > 1 and not argv[1].startswith("-") else ""
         return install_stt(cfg, model_name=model_arg, start="--no-start" not in argv)
     elif what in ("start", "restart"):
+        set_stt_explicitly_stopped(False)
         ss = subtitles_settings(cfg)
         use_native = bool(shutil.which("whisper-server") and os.path.exists(ss["model"]))
         if not use_native and stt_userspace_installed():
@@ -2754,6 +2786,7 @@ def cmd_subtitles(cfg, argv):
             time.sleep(0.15)
         raise Problem(f"Subtitles server did not come up (check: journalctl --user -u {STT_UNIT})")
     elif what == "stop":
+        set_stt_explicitly_stopped(True)
         _systemctl("disable", "--now", STT_UNIT)
         stop_userspace_stt()
         print("Live subtitles server stopped.")

@@ -279,6 +279,33 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_explicit_stop_persists_across_status_polls_until_user_starts_speech(self):
+        fogg = _load_fogg_module()
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir, mode=0o700)
+            os.makedirs(state_dir, mode=0o700)
+            fake_proc = mock.MagicMock(pid=424242)
+            with mock.patch.object(fogg, "RUN", run_dir), \
+                 mock.patch.object(fogg, "STATE_DIR", state_dir), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
+                 mock.patch.object(fogg, "voxtype_state", return_value=""), \
+                 mock.patch.object(fogg, "_systemctl"), \
+                 mock.patch("subprocess.Popen", return_value=fake_proc) as m_popen:
+                # Explicit `fogg subtitles stop` records stopped state.
+                self.assertEqual(fogg.cmd_subtitles({}, ["stop"]), 0)
+                self.assertTrue(fogg.stt_explicitly_stopped())
+
+                # Passive status poll must NOT restart STT.
+                self.assertFalse(fogg.ensure_stt_ready_background({}, allow_dev=True, force=False))
+                m_popen.assert_not_called()
+
+                # Explicit user speech trigger (force=True) clears stopped state and starts STT.
+                self.assertTrue(fogg.ensure_stt_ready_background({}, allow_dev=True, force=True))
+                self.assertFalse(fogg.stt_explicitly_stopped())
+                m_popen.assert_called_once()
+
     def test_status_snapshot_does_not_require_optional_hotkeys_or_flag_installing(self):
         fogg = _load_fogg_module()
         with mock.patch.object(fogg, "_svc_active", return_value=False), \
