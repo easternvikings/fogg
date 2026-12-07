@@ -23,33 +23,70 @@ def _run_checked(argv, err, *, timeout=4, require_bin=None):
 
 
 def _run_claude_stream(argv, *, cwd, log_name, timeout_s, stop=None, timeout_label, on_event,
-                       env=None, idle_timeout_s=None, idle_timeout_msg=None, on_wait=None):
-    """Run a one-shot Claude stream-json subprocess, yielding events to `on_event`.
-    Returns `(result_text, last_text)` or whatever `on_event` returns on `result`."""
+                       env=None, idle_timeout_s=None, idle_timeout_msg=None, on_wait=None,
+                       stdin_messages=None, on_control_request=None):
+    """Run a Claude stream-json subprocess, yielding events to `on_event`.
+    When `stdin_messages` or `on_control_request` is provided, keeps stdin open
+    for bidirectional stream-json messages (such as `control_response`)."""
+    import json
     import subprocess
     os.makedirs(STATE_DIR, exist_ok=True)
     log_path = os.path.join(STATE_DIR, log_name)
     log_file = open(log_path, "ab")
+    use_stdin = stdin_messages is not None or on_control_request is not None
     try:
-        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(argv, cwd=cwd,
+                                stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=log_file, start_new_session=True,
                                 env=env)
     except OSError:
         log_file.close()
         raise
+
+    def _send_json(obj):
+        if not proc.stdin:
+            return False
+        try:
+            proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
     try:
+        if stdin_messages:
+            for msg in stdin_messages:
+                _send_json(msg)
         for ev in _iter_stream_json(proc, timeout_s, stop=stop,
                                     timeout_msg=f"{timeout_label} timed out after {int(timeout_s)} s",
                                     idle_timeout=idle_timeout_s, idle_timeout_msg=idle_timeout_msg,
                                     on_wait=on_wait):
+            if ev.get("type") == "control_request" and on_control_request is not None:
+                on_control_request(ev, _send_json)
+                continue
             res = on_event(ev)
             if res is not None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
                 return res
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         rc = proc.wait(timeout=3)
         if rc != 0:
             raise RuntimeError(_tail_last_line(log_path, default=f"exit code {rc}"))
         return None
     finally:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         _kill_pg(proc, wait=True, sigterm_timeout=2)
         if proc.stdout:
             try:

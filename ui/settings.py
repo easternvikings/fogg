@@ -1829,7 +1829,7 @@ def run_app(argv: list[str]) -> int:
                 ("combo", "Harness Provider", "Inherit follows the main provider", "harness", "provider", provider_combo_options(include_inherit=True), "", {"shortcut": "Alt+Shift+1"}),
                 ("entry", "Harness Model Override", "harness", "model", "", {"shortcut": "Alt+Shift+2"}),
                 ("combo", "Harness Reasoning Effort", "", "harness", "effort", EFFORT_OPTS, "medium", {"shortcut": "Alt+Shift+3"}),
-                ("combo", "Permission Mode", "Claude Code tool permission policy (defaults to Manual)", "harness", "permission_mode", [
+                ("combo", "Permission Mode", "Claude Code tool permission policy (Manual prompts before running commands)", "harness", "permission_mode", [
                     ("Manual (Approval Preserving)", "manual"), ("Don't Ask", "dontAsk"),
                     ("Plan Only", "plan"), ("Accept Edits", "acceptEdits"), ("Auto", "auto"),
                     ("Bypass Permissions (requires opt-in)", "bypassPermissions"),

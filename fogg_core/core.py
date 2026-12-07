@@ -1111,8 +1111,13 @@ def _iter_stream_json(proc, timeout, stop=None, timeout_msg=None, poll_s=0.25,
             except ValueError:
                 continue
             if isinstance(ev, dict):
-                last_event_at = time.monotonic()
+                t_yield = time.monotonic()
+                last_event_at = t_yield
                 yield ev
+                paused = time.monotonic() - t_yield
+                if paused > 0.2:
+                    hard_deadline += paused
+                last_event_at = time.monotonic()
 
 
 # ---------------------------------------------------------------- overlay --

@@ -413,21 +413,211 @@ def _harness_claude_timeouts(base_s):
     return base_s, base_s
 
 
+HARNESS_APPROVAL_TIMEOUT_S = 60
+
+
+def _harness_can_prompt_gui():
+    """Return True when the interactive GTK4 approval card can be shown on this session."""
+    override = str(os.environ.get("FOGG_APPROVAL_UI") or "").strip().lower()
+    if override in ("0", "false", "no", "off", "none"):
+        return False
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+    return os.path.isfile(os.path.join(HERE, "ui", "approval.py"))
+
+
+def _harness_build_approval_payload(cfg, req, *, cwd="", heard="", allow_task_option=True,
+                                    timeout_s=HARNESS_APPROVAL_TIMEOUT_S):
+    """Normalize a Claude `can_use_tool` control_request into a UI approval card payload."""
+    import json
+    req = req if isinstance(req, dict) else {}
+    inp = req.get("input") if isinstance(req.get("input"), dict) else {}
+    tool_name = str(req.get("tool_name") or req.get("display_name") or "Tool").strip() or "Tool"
+    description = str(req.get("description") or inp.get("description") or "").strip()
+    command = str(inp.get("command") or "").strip()
+    path = str(req.get("blocked_path") or inp.get("file_path") or inp.get("path") or "").strip()
+
+    low = tool_name.lower()
+    if low == "bash" and command:
+        detail = command
+    elif low in ("edit", "write", "multiedit", "notebookedit"):
+        lines = []
+        if path:
+            lines.append(path)
+        if inp.get("old_string") or inp.get("new_string"):
+            old_s = str(inp.get("old_string") or "")
+            new_s = str(inp.get("new_string") or "")
+            if old_s:
+                lines.append("--- remove ---\n" + old_s[:1500])
+            if new_s:
+                lines.append("+++ write +++\n" + new_s[:1500])
+        elif inp.get("content") is not None:
+            lines.append(str(inp.get("content") or "")[:3000])
+        detail = "\n".join(lines).strip() or json.dumps(inp, indent=2, ensure_ascii=False)[:3000]
+    else:
+        detail = command or path or (json.dumps(inp, indent=2, ensure_ascii=False)[:3000] if inp else tool_name)
+
+    destructive = bool(
+        low == "bash"
+        and command
+        and _matches_deletion_shell(cfg, command)
+    )
+    return {
+        "tool_name": tool_name,
+        "description": description,
+        "command": command,
+        "detail": detail[:4000],
+        "path": path,
+        "cwd": str(cwd or ""),
+        "heard": str(heard or ""),
+        "destructive": destructive,
+        "allow_task_option": bool(allow_task_option) and not destructive,
+        "timeout_s": max(5, min(300, int(timeout_s))),
+    }
+
+
+def _harness_prompt_approval(payload, *, stop=None, timeout_s=HARNESS_APPROVAL_TIMEOUT_S):
+    """Launch `ui/approval.py` via stdin JSON and fail closed to deny on any error/timeout."""
+    import json
+    import subprocess
+    script = os.path.join(HERE, "ui", "approval.py")
+    if not os.path.isfile(script):
+        return {"decision": "deny", "reason": "Approval UI is unavailable."}
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as e:
+        return {"decision": "deny", "reason": f"Could not open approval card: {e}"}
+
+    try:
+        if proc.stdin:
+            try:
+                proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + max(5.0, float(timeout_s)) + 2.0
+        while proc.poll() is None:
+            if stop and stop():
+                _kill_pg(proc, wait=True, sigterm_timeout=1)
+                raise TalkedOn()
+            if time.monotonic() >= deadline:
+                _kill_pg(proc, wait=True, sigterm_timeout=1)
+                return {"decision": "deny", "reason": "Approval timed out."}
+            time.sleep(0.05)
+        raw_out = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
+    finally:
+        _kill_pg(proc, wait=True, sigterm_timeout=1)
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    for line in reversed(raw_out.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            decision = str(obj.get("decision") or "").strip()
+            reason = str(obj.get("reason") or "").strip()
+            if decision == "allow":
+                return {"decision": "allow", "reason": reason}
+            if decision == "allow_task" and payload.get("allow_task_option") and not payload.get("destructive"):
+                return {"decision": "allow_task", "reason": reason}
+            return {"decision": "deny", "reason": reason or "Denied by user."}
+    return {"decision": "deny", "reason": "Approval card closed without approval."}
+
+
+def _harness_handle_control_request(cfg, ev, send_json, *, state, cwd="", heard="",
+                                    on_progress=None, stop=None, prompt_fn=None):
+    """Answer a Claude CLI stdio `control_request` (fail-closed by default)."""
+    request_id = str(ev.get("request_id") or "")
+    req = ev.get("request") if isinstance(ev.get("request"), dict) else {}
+    subtype = str(req.get("subtype") or "")
+
+    def _reply(body):
+        send_json({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": body,
+            },
+        })
+
+    if subtype != "can_use_tool":
+        _reply({"behavior": "deny", "message": f"Unsupported control request: {subtype or 'unknown'}"})
+        return "deny"
+
+    orig_input = req.get("input") if isinstance(req.get("input"), dict) else {}
+    payload = _harness_build_approval_payload(cfg, req, cwd=cwd, heard=heard)
+
+    if state.get("task_approved") is True and not payload["destructive"]:
+        _reply({"behavior": "allow", "updatedInput": orig_input})
+        return "allow_task_cached"
+
+    if on_progress:
+        label = payload["description"] or payload["tool_name"]
+        on_progress(f"Waiting for approval: {label}")
+
+    ask = prompt_fn or _harness_prompt_approval
+    ans = ask(payload, stop=stop, timeout_s=payload["timeout_s"])
+    decision = str((ans or {}).get("decision") or "deny") if isinstance(ans, dict) else "deny"
+    reason = str((ans or {}).get("reason") or "").strip() if isinstance(ans, dict) else ""
+
+    if decision == "allow_task" and payload["allow_task_option"] and not payload["destructive"]:
+        state["task_approved"] = True
+        _reply({"behavior": "allow", "updatedInput": orig_input})
+        if on_progress:
+            on_progress(f"Approved for task: {payload['tool_name']}")
+        return "allow_task"
+    if decision == "allow":
+        _reply({"behavior": "allow", "updatedInput": orig_input})
+        if on_progress:
+            on_progress(f"Approved: {payload['tool_name']}")
+        return "allow"
+
+    _reply({"behavior": "deny", "message": reason or "Denied by user."})
+    if on_progress:
+        on_progress(f"Denied: {payload['tool_name']}")
+    return "deny"
+
+
 def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=None, on_delta=None,
-                        on_tool_reset=None, state_out=None):
+                        on_tool_reset=None, state_out=None, heard=""):
     hs = harness_settings(cfg)
     allow_bypass = hs.get("allow_bypass_permissions") is True
     perm = hs["permission_mode"]
     if perm not in HARNESS_PERMISSION_MODES or (perm == "bypassPermissions" and not allow_bypass):
         perm = HARNESS_DEFAULT_PERMISSION_MODE
+    interactive_approvals = (perm not in ("bypassPermissions", "dontAsk")) and _harness_can_prompt_gui()
     argv = claude_command(cfg) + [
         "--print", "--model", hs["model"], "--effort", hs["effort"],
         "--system-prompt", _harness_system_prompt(cfg),
         "--tools", hs["tools"], "--permission-mode", perm,
-        "--permission-prompts", "none", "--strict-mcp-config", "--setting-sources", "",
+        "--strict-mcp-config", "--setting-sources", "",
         "--disable-slash-commands", "--no-chrome",
         "--output-format", "stream-json", "--include-partial-messages", "--verbose",
     ]
+    if interactive_approvals:
+        argv += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"]
+    else:
+        argv += ["--permission-prompts", "none"]
     if perm == "bypassPermissions" and allow_bypass:
         argv.append("--allow-dangerously-skip-permissions")
     if hs["session_ttl_s"] <= 0:
@@ -436,7 +626,8 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
         argv += ["--disallowed-tools", *hs["disallowed_tools"]]
     if resume_id:
         argv += ["--resume", resume_id]
-    argv.append(user_prompt)
+    if not interactive_approvals:
+        argv.append(user_prompt)
 
     now0 = time.monotonic()
     st = state_out if isinstance(state_out, dict) else {}
@@ -552,11 +743,29 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
     base_s = hs["timeout_s"]
     idle_s, hard_s = _harness_claude_timeouts(base_s)
 
+    approval_state = {"task_approved": False}
+    stdin_msgs = (
+        [{"type": "user", "message": {"role": "user", "content": user_prompt}}]
+        if interactive_approvals else None
+    )
+
+    def _on_ctrl(ev, send_json):
+        st["prog_at"] = time.monotonic()
+        st["hb_step"] = 0
+        _harness_handle_control_request(
+            cfg, ev, send_json, state=approval_state, cwd=hs["cwd"], heard=heard,
+            on_progress=_set_phase_prog if on_progress else None, stop=stop,
+        )
+        st["prog_at"] = time.monotonic()
+        st["hb_step"] = 0
+
     res = _run_claude_stream(argv, cwd=hs["cwd"], log_name="harness.stderr.log", timeout_s=hard_s,
                              stop=stop, timeout_label="Voice harness", on_event=_on_ev,
                              env=_harness_claude_env(base_s), idle_timeout_s=idle_s,
                              idle_timeout_msg=f"Voice harness timed out (no progress for {int(idle_s)} s)",
-                             on_wait=_on_wait)
+                             on_wait=_on_wait,
+                             stdin_messages=stdin_msgs,
+                             on_control_request=_on_ctrl if interactive_approvals else None)
     if res is not None:
         return res
     if st["last"] and _is_silent_reply(st["last"]):
@@ -761,7 +970,7 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
             try:
                 res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
                                           on_progress=on_progress, on_delta=delta_cb,
-                                          on_tool_reset=tool_reset_cb, state_out=run_state)
+                                          on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
             except RuntimeError:
                 if resume_id:
                     # Saved session may have been purged or belong to another dir: retry fresh once.
@@ -771,7 +980,7 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
                     run_state.clear()
                     res = _harness_run_claude(cfg, user_prompt, resume_id="", stop=stop,
                                               on_progress=on_progress, on_delta=delta_cb,
-                                              on_tool_reset=tool_reset_cb, state_out=run_state)
+                                              on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
                 else:
                     raise
         else:

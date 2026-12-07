@@ -4857,12 +4857,13 @@ class TestLogInspectionAndVoiceHarness(unittest.TestCase):
         fake_claude = (
             "import json, sys, time\n"
             "args = sys.argv[1:]\n"
+            "prompt = json.loads(sys.stdin.readline())['message']['content'] if '--input-format' in args else args[-1]\n"
             "resumed = '--resume' in args\n"
             "sid = args[args.index('--resume') + 1] if resumed else 'sess-abc-123'\n"
             "if sid == 'stale-sid':\n"
             "    print(json.dumps({'type':'result','subtype':'error','is_error':True,'result':'session not found'}), flush=True)\n"
             "    sys.exit(0)\n"
-            "if 'SLEEP_TEST' in args[-1]:\n"
+            "if 'SLEEP_TEST' in prompt:\n"
             "    print(json.dumps({'type':'system','subtype':'init','session_id':sid}), flush=True)\n"
             "    time.sleep(30)\n"
             "print(json.dumps({'type':'system','subtype':'init','session_id':sid}), flush=True)\n"
@@ -7511,7 +7512,7 @@ class TestDesktopSkills(unittest.TestCase):
         # Fake Claude CLI that can return [SILENT] or bare "Done." depending on task.
         fake_claude = (
             "import json, sys\n"
-            "prompt = sys.argv[-1]\n"
+            "prompt = json.loads(sys.stdin.readline())['message']['content'] if '--input-format' in sys.argv else sys.argv[-1]\n"
             "print(json.dumps({'type':'system','subtype':'init','session_id':'sid-vis'}), flush=True)\n"
             "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Bash','input':{'command':'xdg-open obsidian://open'}}]}}), flush=True)\n"
             "if 'Task: OPEN_SILENT' in prompt:\n"
@@ -15244,6 +15245,164 @@ class TestLiveWorkVisibility(unittest.TestCase):
             rc = fogg.cmd_harness({"harness": {"permission_mode": "bypassPermissions"}}, ["status"])
         self.assertEqual(rc, 0)
         self.assertIn("mode=manual (bypassPermissions requires harness.allow_bypass_permissions = true)", buf.getvalue())
+
+    def test_harness_stdio_approval_card_protocol_and_ui_helpers(self):
+        import subprocess
+        import sys
+        import ui.approval as approval_ui
+
+        # 1) ui.approval pure-Python helpers work headlessly, escape controls, and fail closed.
+        norm = approval_ui.normalize_request({
+            "tool_name": "Bash",
+            "description": "Run check",
+            "command": "echo hi\x1b[31m\x00",
+            "heard": "run check",
+            "timeout_s": 999,
+        })
+        self.assertEqual(norm["tool_name"], "Bash")
+        self.assertIn("\u241b", norm["detail"])
+        self.assertIn("\u2400", norm["detail"])
+        self.assertEqual(norm["timeout_s"], 300.0)
+        self.assertTrue(norm["allow_task_option"])
+
+        norm_destr = approval_ui.normalize_request({
+            "tool_name": "Bash",
+            "detail": "rm -rf /tmp/foo",
+            "destructive": True,
+            "allow_task_option": True,
+        })
+        self.assertTrue(norm_destr["destructive"])
+        self.assertFalse(norm_destr["allow_task_option"])
+
+        self.assertEqual(json.loads(approval_ui.format_decision("allow", "ok"))["decision"], "allow")
+        self.assertEqual(json.loads(approval_ui.format_decision("bogus", "nope"))["decision"], "deny")
+        self.assertIn(".fogg-approval-warning", approval_ui.build_approval_css({}, destructive=True))
+        self.assertIn(".fogg-approval-allow", approval_ui.build_approval_css({"mode": "light"}, destructive=False))
+
+        # Running ui/approval.py with invalid JSON / bad args fails closed to deny.
+        r_bad = subprocess.run(
+            [sys.executable, os.path.join(HERE, "ui", "approval.py")],
+            input="not json", text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(r_bad.returncode, 0)
+        self.assertEqual(json.loads(r_bad.stdout.strip())["decision"], "deny")
+
+        # 2) _harness_build_approval_payload flags deletion commands as destructive and disables task-wide allow.
+        cfg_base = {"safety": {"confirm_destructive": True}, "harness": {"confirm_destructive": True}}
+        p_safe = fogg._harness_build_approval_payload(
+            cfg_base,
+            {"tool_name": "Bash", "input": {"command": "playerctl pause", "description": "Pause music"}},
+            cwd="/home/teo", heard="pause music",
+        )
+        self.assertFalse(p_safe["destructive"])
+        self.assertTrue(p_safe["allow_task_option"])
+        self.assertEqual(p_safe["detail"], "playerctl pause")
+        self.assertEqual(p_safe["heard"], "pause music")
+
+        p_del = fogg._harness_build_approval_payload(
+            cfg_base,
+            {"tool_name": "Bash", "input": {"command": "rm -rf ~/Downloads/old"}},
+            cwd="/home/teo", heard="delete old downloads",
+        )
+        self.assertTrue(p_del["destructive"])
+        self.assertFalse(p_del["allow_task_option"])
+
+        # 3) _harness_handle_control_request: allow_task caches non-destructive calls, still prompts destructive.
+        sent = []
+        prompts = []
+        state = {"task_approved": False}
+
+        def fake_prompt(payload, **_kw):
+            prompts.append(payload)
+            return {"decision": "allow_task" if not payload["destructive"] else "deny", "reason": "test"}
+
+        ev1 = {
+            "type": "control_request", "request_id": "req-1",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "playerctl pause"}},
+        }
+        res1 = fogg._harness_handle_control_request(cfg_base, ev1, sent.append, state=state, prompt_fn=fake_prompt)
+        self.assertEqual(res1, "allow_task")
+        self.assertTrue(state["task_approved"])
+        self.assertEqual(sent[-1]["response"]["response"]["behavior"], "allow")
+        self.assertEqual(len(prompts), 1)
+
+        # Second non-destructive call in same task reuses task approval without re-prompting.
+        ev2 = {
+            "type": "control_request", "request_id": "req-2",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "playerctl status"}},
+        }
+        res2 = fogg._harness_handle_control_request(cfg_base, ev2, sent.append, state=state, prompt_fn=fake_prompt)
+        self.assertEqual(res2, "allow_task_cached")
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(sent[-1]["response"]["response"]["behavior"], "allow")
+
+        # Destructive call STILL prompts even after allow_task!
+        ev3 = {
+            "type": "control_request", "request_id": "req-3",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /tmp/x"}},
+        }
+        res3 = fogg._harness_handle_control_request(cfg_base, ev3, sent.append, state=state, prompt_fn=fake_prompt)
+        self.assertEqual(res3, "deny")
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(sent[-1]["response"]["response"]["behavior"], "deny")
+
+        # Unknown control_request subtype fails closed to deny without prompting.
+        ev_unk = {"type": "control_request", "request_id": "req-4", "request": {"subtype": "unknown_op"}}
+        res_unk = fogg._harness_handle_control_request(cfg_base, ev_unk, sent.append, state=state, prompt_fn=fake_prompt)
+        self.assertEqual(res_unk, "deny")
+        self.assertEqual(sent[-1]["response"]["response"]["behavior"], "deny")
+
+        # 4) End-to-end bidirectional stdio control_request / control_response in _harness_run_claude.
+        fake_stdio_claude = (
+            "import json, sys\n"
+            "assert '--permission-prompt-tool' in sys.argv and 'stdio' in sys.argv\n"
+            "assert '--input-format' in sys.argv and 'stream-json' in sys.argv\n"
+            "first = json.loads(sys.stdin.readline())\n"
+            "assert first['type'] == 'user'\n"
+            "print(json.dumps({'type':'control_request','request_id':'r-99','request':{'subtype':'can_use_tool',"
+            "'tool_name':'Bash','input':{'command':'echo approved_ok','description':'Echo test'}}}), flush=True)\n"
+            "reply = json.loads(sys.stdin.readline())\n"
+            "beh = reply['response']['response']['behavior']\n"
+            "print(json.dumps({'type':'result','subtype':'success','is_error':False,"
+            "'result':f'beh={beh}','session_id':'sid-stdio','num_turns':1}), flush=True)\n"
+        )
+        cfg_stdio = {
+            "model": {"provider": "claude", "claude": {"command": [sys.executable, "-c", fake_stdio_claude]}},
+            "harness": {"enabled": True, "cwd": self.tmp.name, "timeout_s": 10},
+        }
+        with mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=True), \
+             mock.patch.object(fogg, "_harness_prompt_approval", return_value={"decision": "allow", "reason": "ok"}):
+            out_allow = fogg._harness_run_claude(cfg_stdio, "echo test", heard="echo test")
+        self.assertEqual(out_allow["answer"], "beh=allow")
+
+        with mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=True), \
+             mock.patch.object(fogg, "_harness_prompt_approval", return_value={"decision": "deny", "reason": "nope"}):
+            out_deny = fogg._harness_run_claude(cfg_stdio, "echo test", heard="echo test")
+        self.assertEqual(out_deny["answer"], "beh=deny")
+
+        # 5) Headless (no GUI) and dontAsk mode fall back to --permission-prompts none.
+        fake_argv_claude = (
+            "import json, sys\n"
+            "print(json.dumps({'type':'result','subtype':'success','is_error':False,"
+            "'result':json.dumps(sys.argv[1:]),'session_id':'sid-hl','num_turns':1}), flush=True)\n"
+        )
+        cfg_hl = {
+            "model": {"provider": "claude", "claude": {"command": [sys.executable, "-c", fake_argv_claude]}},
+            "harness": {"enabled": True, "cwd": self.tmp.name, "timeout_s": 10},
+        }
+        with mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=False):
+            argv_hl = json.loads(fogg._harness_run_claude(cfg_hl, "hi")["answer"])
+        self.assertIn("--permission-prompts", argv_hl)
+        self.assertNotIn("--permission-prompt-tool", argv_hl)
+
+        cfg_dontask = {
+            "model": {"provider": "claude", "claude": {"command": [sys.executable, "-c", fake_argv_claude]}},
+            "harness": {"enabled": True, "cwd": self.tmp.name, "timeout_s": 10, "permission_mode": "dontAsk"},
+        }
+        with mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=True):
+            argv_da = json.loads(fogg._harness_run_claude(cfg_dontask, "hi")["answer"])
+        self.assertIn("--permission-prompts", argv_da)
+        self.assertNotIn("--permission-prompt-tool", argv_da)
 
     def test_task_notify_ui_includes_live_progress_and_qml_wires_live_status(self):
         sent = []
