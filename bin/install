@@ -323,7 +323,7 @@ for old in (os.path.expanduser("~/.local/share/fogg/live"), repo):
     if old and old in new_text:
         new_text = new_text.replace(old, "/usr/lib/fogg")
 new_text = re.sub(r"(ExecStart=)(?:[^\s]+)(/fogg(?:\s|$))", r"\1/usr/lib/fogg\2", new_text)
-new_text = re.sub(r"(ExecStart=[^\n]*?\s)(?:[^\s]+)(/voice/server\.py(?:\s|$))", r"\1/usr/lib/fogg\2", new_text)
+new_text = re.sub(r"(ExecStart=[^\n]*?\s)(?:[^\s]+)(/voice/(?:server|stt_server)\.py(?:\s|$))", r"\1/usr/lib/fogg\2", new_text)
 if new_text != text:
     with open(ufile, "w", encoding="utf-8") as f:
         f.write(new_text)
@@ -362,6 +362,14 @@ if (( ! NO_RESTART )); then
       elif [[ "$u" == "fogg-tray.service" ]] && (( OMARCHY_SHELL_HOSTING )); then
         ui_note "Stopping & disabling $u (omarchy-shell hosts the bar widget)"
         systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+      elif [[ "$u" == "fogg-stt.service" ]] && [[ -f "$HOME/.config/systemd/user/fogg-stt.service" ]] \
+          && ! grep -q "stt_server\.py" "$HOME/.config/systemd/user/fogg-stt.service"; then
+        ui_step "Upgrading $u to idle-unloading STT proxy"
+        /usr/bin/fogg subtitles restart >/dev/null 2>&1 || systemctl --user restart "$u"
+      elif [[ "$u" == "fogg-voice.service" ]] && [[ -f "$HOME/.config/systemd/user/fogg-voice.service" ]] \
+          && ! grep -q -- "--log-file" "$HOME/.config/systemd/user/fogg-voice.service"; then
+        ui_step "Upgrading $u with idle-unload config & runtime logging"
+        /usr/bin/fogg voice restart >/dev/null 2>&1 || systemctl --user restart "$u"
       else
         ui_step "Restarting $u"
         systemctl --user restart "$u"

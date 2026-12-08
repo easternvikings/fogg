@@ -2,11 +2,13 @@
 
 **Local Whisper dictation + a screen-aware Omarchy voice agent** (`easternvikings.fogg`).
 
-Uses your existing **Claude Code subscription (no API key required)** — or Anthropic, Gemini, OpenAI, OpenRouter, or a local LLM — with **per-action approval cards** before risky commands run.
+**Works with your existing coding subscription — no API key required:** **Claude Code** is enabled by default, with first-class **Codex CLI (`codex`)**, **OpenCode (`opencode`)**, and **Antigravity (`agy`)** CLI subscription support built in, plus **Google Gemini** (Gemini 2.5 Flash / Pro / Flash-Lite with native JSON routing, vision, and Google Search grounding), Anthropic, OpenAI, OpenRouter, and 100% local models. Every risky shell or agent action goes through a **per-action approval card** by default.
 
 Trigger **Dictate** (bar widget or `Left Alt`) to type cleanly at your cursor with 100% local Whisper (zero LLM calls). Trigger **Speak** (bar widget or `Right Alt`) to talk to an agent that sees your active Hyprland window, screen, and clipboard—fixing OS/Omarchy annoyances and gluing apps together without leaving your window.
 
-![Fogg preview](preview.png)
+![Fogg local dictation and screen-aware Omarchy voice agent](docs/preview.gif)
+
+[Quick Start](#quick-start) · [Models (Subscriptions, Gemini & Local)](#models-subscriptions-gemini--local) · [Two Modes](#two-modes-two-jobs) · [Real Workflows](#what-people-actually-use-it-for-on-omarchy) · [Safety & Privacy](#core-architecture--safety) · [CLI Reference](#cli-reference)
 
 ---
 
@@ -22,6 +24,51 @@ That's it for standard installation:
 - Mounts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell process) and adds the **Fogg** widget to your bar.
 - **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if neither `whisper-server` nor `voxtype` is already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`) on a private owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt.sock`).
 - **Both modes work straight from the Fogg bar widget** once local Whisper finishes warming up: click **Dictate** (`D`) or **Speak** (`S`) — or right-click the Fogg bar icon to speak.
+
+---
+
+## Models: Subscriptions, Gemini & Local
+
+Fogg uses your signed-in **Claude Code CLI (`claude`) by default** — zero API keys needed — and auto-detects signed-in **Codex**, **OpenCode**, **Antigravity (`agy`)**, configured API keys, or local servers. Switch anytime from the CLI, by voice (*"use Codex"*, *"use Gemini"*, *"use Antigravity"*), or in `fogg settings --page model` (config reloads fresh on every press, no restart):
+
+| Provider | Auth | Highlights |
+| :--- | :--- | :--- |
+| **`claude` (default)** | Signed-in `claude` CLI — **no API key** | Claude Code subscription (`opus`, `sonnet`, `haiku`) |
+| **`codex`** | Signed-in `codex` CLI — **no API key** | ChatGPT / Codex subscription (`default`, `gpt-5.4`, `gpt-5.3-codex`, `o4-mini`) |
+| **`opencode`** | Local `opencode` CLI — **no API key** | Uses your configured OpenCode providers/models (`default` or `provider/model`) |
+| **`antigravity`** | Signed-in `agy` CLI — **no API key** | Google Antigravity subscription (`default`, `gemini-4-neon`, `gemini-3-pro`, `claude-sonnet`) |
+| **`gemini`** | `GEMINI_API_KEY` / `GOOGLE_API_KEY` or saved key | Native **Gemini 2.5 Flash / Pro / Flash-Lite** with JSON routing, screen **vision**, and **Google Search grounding** |
+| **`anthropic`** | `ANTHROPIC_API_KEY` or saved key | Direct Anthropic Messages API (`claude-opus-4-5`, `claude-sonnet-4-5`, `claude-haiku-4-5`) |
+| **`openai`** | `OPENAI_API_KEY` or saved key | GPT-4.1 / GPT-4o / o4-mini or custom OpenAI-compatible endpoints |
+| **`openrouter`** | `OPENROUTER_API_KEY` or saved key | 200+ models (Claude, Gemini, GPT, DeepSeek, Llama) via one key |
+| **`local`** | None required | 100% offline with Ollama, llama.cpp, vLLM, or LM Studio (`http://127.0.0.1:11434/v1`) |
+
+### Use Codex, OpenCode, or Antigravity (no API key)
+
+```bash
+fogg model use codex                         # signed-in `codex` CLI (sign in with `fogg model login codex`)
+fogg model use opencode                      # local `opencode` CLI (or `fogg model use opencode provider/model`)
+fogg model use antigravity                   # signed-in `agy` CLI (sign in with `fogg model login antigravity`)
+fogg model test                              # verify end-to-end connectivity
+```
+
+### Use Google Gemini
+
+```bash
+fogg model key set gemini                    # prompts securely; saves to ~/.config/fogg/keys/gemini.key (0600)
+fogg model use gemini gemini-2.5-flash       # or gemini-2.5-pro / gemini-2.5-flash-lite
+fogg model test                              # verify end-to-end connectivity
+```
+
+*(If `GEMINI_API_KEY` or `GOOGLE_API_KEY` is already exported in your environment, `fogg init` detects it automatically and you only need `fogg model use gemini` — or pick **Google Gemini** in `fogg settings --page model`.)*
+
+### Switch back to Claude Code or Local anytime
+
+```bash
+fogg model use claude sonnet                 # back to your Claude Code subscription (no API key)
+fogg model use local llama3.2                # 100% local Ollama / OpenAI-compatible server
+fogg model list                              # inspect all providers, keys, and presets
+```
 
 ---
 
@@ -87,9 +134,9 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
 
 - **Native Omarchy shell integration**: theme-aware `BarWidget.qml` (horizontal & vertical bars) + `Service.qml` hosting the reactive spark overlay with live subtitles, word-by-word captions, and click-to-copy bubbles.
 - **Zero-sudo local STT**: auto-provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` via `uv` (`voice/stt_server.py`) on first load when neither `whisper-server` nor `voxtype` is running; automatically uses native `whisper-server` (`fogg-stt.service`) or `voxtype` if already installed.
-- **Claude Code subscription first**: uses your existing `claude` CLI login by default (no API key required), or Anthropic, Gemini, OpenAI, OpenRouter, or a local OpenAI-compatible server.
+- **Subscription CLIs + Gemini & multi-provider**: uses your signed-in `claude` CLI by default (no API key required), plus first-class `codex`, `opencode`, and `agy` (Antigravity) CLI subscriptions, native Google Gemini (JSON routing, vision, Google Search grounding), Anthropic, OpenAI, OpenRouter, or a 100% local server.
 - **Active desktop context**: on-demand Hyprland window/monitor capture (`grim`), Wayland clipboard/selection (`wl-clipboard`), focused window metadata, and systemd/app log inspection.
-- **Explicit safety by default**: interactive GTK4 tool-approval cards and spoken confirmations guard risky shell/agent actions; custom vocabulary (`fogg vocab`) handles technical terms deterministically.
+- **Explicit safety by default**: interactive GTK4 tool-approval cards and spoken confirmations guard risky shell/agent actions (never silent bypass flags); API keys live in `~/.config/fogg/keys/` (`0600`); `~/.config/hypr/bindings.lua` is never edited without confirmation; custom vocabulary (`fogg vocab`) handles technical terms deterministically.
 
 <details>
 <summary>Additional built-in skills & optional features (wake word, timers, weather, media, self-evolve)</summary>
@@ -145,7 +192,7 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 | **`grim`** | On-demand Hyprland screen/window capture for `vision` (included in stock Omarchy) |
 | **GTK4 + Libadwaita + `python-gobject`** | Graphical `fogg settings`, approval cards, and `fogg tutorial` (`fogg config` and `fogg setup --cli` work without GTK) |
 | **`playerctl`** | MPRIS media control and auto-pause while speaking |
-| **LLM provider** | `claude` CLI (no API key), API key for Anthropic / Gemini / OpenAI / OpenRouter, or local OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio) |
+| **LLM provider** | `claude`, `codex`, `opencode`, or `agy` CLI (no API key), API key for Gemini / Anthropic / OpenAI / OpenRouter, or local OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio) |
 | **T3 Code** (`t3code-bin`) | Optional companion for background `fogg evolve` self-upgrade threads |
 
 ---
@@ -154,7 +201,7 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 
 Settings live in `~/.config/fogg/config.toml` and reload fresh on every press. Edit via `fogg settings`, `fogg config set SECTION.KEY VALUE`, or directly in the file.
 
-- **Providers (`[model]`)**: `"claude"`, `"anthropic"`, `"gemini"`, `"openai"`, `"openrouter"`, or `"local"`. API keys are stored locally in `~/.config/fogg/keys/` (`0600`). Switch anytime with `fogg model use PROVIDER [MODEL]` or `fogg settings --page model`.
+- **Providers (`[model]`)**: `"claude"`, `"codex"`, `"opencode"`, `"antigravity"`, `"gemini"`, `"anthropic"`, `"openai"`, `"openrouter"`, or `"local"`. API keys are stored locally in `~/.config/fogg/keys/` (`0600`). Switch anytime with `fogg model use PROVIDER [MODEL]` or `fogg settings --page model`.
 - **Custom routes (`[[route]]`)**: define in `config.toml` or drop `.toml` files into `~/.config/fogg/routes.d/`.
 - **Echo cancellation (hands-free over speakers)**: copy `pipewire/99-fogg-echo-cancel.conf` to `~/.config/pipewire/pipewire.conf.d/` and restart PipeWire.
 
@@ -170,7 +217,7 @@ fogg status [--json]                       # live status snapshot
 fogg settings [--page NAME]                # GTK4/Adwaita settings window
 fogg tutorial [--window|--reset|--status]  # interactive orb voice tour
 fogg say [-n] TEXT...                      # dry-run (-n) or run a spoken phrase
-fogg model status | list | use PROVIDER [MODEL] | test
+fogg model status | list | use PROVIDER [MODEL] | login [PROVIDER] | test
 fogg wake on | off | status                # hands-free wake word service
 fogg voice on | off | mute | unmute | test # local Kokoro TTS controls
 fogg copy [N | --list]                     # copy recent reply to clipboard
@@ -203,7 +250,7 @@ fogg tray [run|start|stop|restart|status]
 # Config, vocabulary, models & routing
 fogg vocab list | add | remove | replace | unreplace | test
 fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset
-fogg model status | list | use PROVIDER [MODEL] | key status|set|clear | test
+fogg model status | list | use PROVIDER [MODEL] | login [PROVIDER] | key status|set|clear | test
 fogg say [-n] TEXT...
 fogg do [-n] ROUTE [KEY=VAL ...]
 fogg routes | log [N]
@@ -262,7 +309,8 @@ Build and install Fogg as an immutable system package in `/usr/lib/fogg` + `/usr
 manifest.json        Omarchy shell plugin manifest (id: easternvikings.fogg)
 Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
-preview.png          Marketplace preview screenshot
+preview.png          Marketplace preview screenshot (1600x900)
+docs/preview.gif     Animated README hero preview generated from preview.png
 fogg                 Main CLI entry point (bytecode-cached loader for fogg_core/)
 fogg_core/           Modular Python implementation (core, wake, voice, audio, evolve_logs, skills, harness_cli)
 providers.py         Provider-agnostic ModelClient and per-provider LLM adapters
@@ -318,7 +366,7 @@ If you added keybindings in `~/.config/hypr/bindings.lua` or copied `pipewire/99
 
 ## Privacy
 
-Speech recognition (`voice/stt_server.py`, `whisper-server`, or `voxtype`) and TTS (`voice/server.py`) run locally. With a cloud provider (`claude`, `anthropic`, `gemini`, `openai`, `openrouter`), only the transcribed text, focused window title, recent memory, and explicitly requested screen/clipboard/log context are sent to your chosen provider. With `provider = "local"` (Ollama, llama.cpp, vLLM, LM Studio), nothing leaves the machine.
+Speech recognition (`voice/stt_server.py`, `whisper-server`, or `voxtype`) and TTS (`voice/server.py`) run locally. With a cloud or CLI subscription provider (`claude`, `codex`, `opencode`, `antigravity`, `gemini`, `anthropic`, `openai`, `openrouter`), only the transcribed text, focused window title, recent memory, and explicitly requested screen/clipboard/log context are sent to your chosen provider. With `provider = "local"` (Ollama, llama.cpp, vLLM, LM Studio), nothing leaves the machine.
 
 ## License
 

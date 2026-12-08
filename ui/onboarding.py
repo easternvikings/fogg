@@ -86,18 +86,69 @@ def hyprland_binding_snippet() -> str:
 
 
 def hyprland_lua_binding_snippet() -> str:
-    """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua."""
+    """Recommended Hyprland Lua keybinding snippet for Omarchy's bindings.lua.
+
+    Matches `/usr/share/omarchy/default/hypr/bindings/dictation.lua`: on AltGr
+    (non-US) keyboard layouts, enables `long_press` + `non_consuming` and binds
+    both `ALT + Alt_R` and `ISO_Level3_Shift` so AltGr characters are never
+    swallowed and Omarchy's built-in dictation bind never collides with Fogg.
+    """
     return (
         f"{FOGG_LUA_MARKER_START}\n"
         "-- Fogg voice layer (Right Alt = Fogg, Left Alt = plain STT dictation)\n"
         f"local fogg_bin = {FOGG_LUA_BIN_EXPR}\n"
-        'hl.unbind("ALT + Alt_R")\n'
-        'o.bind_hold("ALT + Alt_R", "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)",\n'
-        '            fogg_bin .. " down", "Fogg: Right Alt released", fogg_bin .. " up", { ignore_mods = true })\n'
+        "local fogg_hold = { ignore_mods = true }\n"
+        'local fogg_talk_keys = { "ALT + Alt_R" }\n'
+        'local _fogg_ok_kb, _fogg_kb = pcall(require, "default.hypr.keyboard")\n'
+        "if _fogg_ok_kb and _fogg_kb and _fogg_kb.altgr and _fogg_kb.altgr() then\n"
+        "  fogg_hold.long_press = true\n"
+        "  fogg_hold.non_consuming = true\n"
+        '  table.insert(fogg_talk_keys, "ISO_Level3_Shift")\n'
+        "end\n"
+        "for _, _fogg_key in ipairs(fogg_talk_keys) do\n"
+        "  hl.unbind(_fogg_key)\n"
+        '  o.bind_hold(_fogg_key, "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)",\n'
+        '              fogg_bin .. " down", "Fogg: Right Alt released", fogg_bin .. " up", fogg_hold)\n'
+        "end\n"
         'o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (tap: latch, hold: push-to-talk)",\n'
         '            fogg_bin .. " dictate down", "Fogg: Left Alt released", fogg_bin .. " dictate up", { ignore_mods = true, non_consuming = true })\n'
         f"{FOGG_LUA_MARKER_END}\n"
     )
+
+
+def diagnose_hyprland_dictation_conflicts(binds: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Detect collisions on Right Alt / ISO_Level3_Shift between Fogg and Omarchy dictation."""
+    if binds is None:
+        binds = read_hyprland_binds()
+    issues: list[dict[str, Any]] = []
+    fogg_keys: set[str] = set()
+    omarchy_dict_keys: set[str] = set()
+    for b in binds or ():
+        if not isinstance(b, dict) or b.get("release"):
+            continue
+        key = str(b.get("key") or "").strip().lower()
+        if key not in ("alt_r", "iso_level3_shift"):
+            continue
+        arg = str(b.get("arg") or "").lower()
+        desc = str(b.get("description") or "").lower()
+        if "fogg" in arg or "fogg" in desc:
+            fogg_keys.add(key)
+        elif "omarchy-dictation" in arg or "superwhisper" in arg or "start dictation" in desc:
+            omarchy_dict_keys.add(key)
+    overlap = sorted(fogg_keys & omarchy_dict_keys)
+    for k in overlap:
+        issues.append({
+            "kind": "dictation_collision",
+            "key": k,
+            "message": f"Right Alt ({k}) is bound by both Fogg and Omarchy dictation; reinstall Fogg keybindings to unbind both Alt_R and ISO_Level3_Shift.",
+        })
+    if "alt_r" in fogg_keys and "iso_level3_shift" in omarchy_dict_keys and "iso_level3_shift" not in fogg_keys:
+        issues.append({
+            "kind": "altgr_split_collision",
+            "key": "iso_level3_shift",
+            "message": "AltGr (ISO_Level3_Shift) is still bound to Omarchy dictation while Fogg only bound Alt_R; reinstall Fogg keybindings for AltGr layouts.",
+        })
+    return issues
 
 
 def repair_broken_hyprland_binding(

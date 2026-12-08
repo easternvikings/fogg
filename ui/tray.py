@@ -267,14 +267,21 @@ def build_menu_spec(state: dict) -> list[dict]:
 
     running_tasks = list(state.get("running_tasks") or ())
     if running_tasks:
-        task_children = [
-            {
+        task_children = []
+        for idx, t in enumerate(running_tasks[:5]):
+            is_t3 = bool(t.get("t3_thread_id") or t.get("backend") == "t3")
+            prefix = "[T3] " if is_t3 else ""
+            if is_t3:
+                task_children.append({
+                    "id": 350 + idx,
+                    "action": f"open_task:{t.get('id', '')}",
+                    "label": f"Open in T3: {_preview_reply(str(t.get('label') or 'Task'), 32)}",
+                })
+            task_children.append({
                 "id": 300 + idx,
                 "action": f"cancel_task:{t.get('id', '')}",
-                "label": f"Stop: {_preview_reply(str(t.get('label') or 'Task'), 36)} ({int(t.get('elapsed_s') or 0)}s)",
-            }
-            for idx, t in enumerate(running_tasks[:5])
-        ]
+                "label": f"Stop: {prefix}{_preview_reply(str(t.get('label') or 'Task'), 34)} ({int(t.get('elapsed_s') or 0)}s)",
+            })
         if len(running_tasks) > 1:
             task_children.append({"id": 398, "type": "separator"})
             task_children.append({"id": 399, "action": "cancel_task:all", "label": "Stop All Tasks"})
@@ -392,12 +399,19 @@ class FoggTrayDaemon:
             has_open_bug = False
         try:
             running_tasks = tuple(
-                (t.get("id", ""), t.get("label", ""), t.get("progress", ""), int(t.get("elapsed_s") or 0))
+                (
+                    t.get("id", ""),
+                    t.get("label", ""),
+                    t.get("progress", ""),
+                    int(t.get("elapsed_s") or 0),
+                    t.get("backend", "local"),
+                    t.get("t3_thread_id", ""),
+                )
                 for t in self.fogg.tasks_snapshot()
             )
             running_tasks_dicts = tuple(
-                {"id": a, "label": b, "progress": c, "elapsed_s": d}
-                for a, b, c, d in running_tasks
+                {"id": a, "label": b, "progress": c, "elapsed_s": d, "backend": e, "t3_thread_id": f}
+                for a, b, c, d, e, f in running_tasks
             )
         except Exception:
             running_tasks_dicts = ()
@@ -619,6 +633,15 @@ class FoggTrayDaemon:
                 except Exception:
                     pass
             threading.Thread(target=_copy, daemon=True).start()
+        elif action.startswith("open_task:"):
+            target = action.split(":", 1)[1].strip()
+            def _open_t():
+                try:
+                    cfg = self.fogg.load_config()
+                    self.fogg.task_run(cfg, op="open", target=target)
+                except Exception:
+                    pass
+            threading.Thread(target=_open_t, daemon=True).start()
         elif action.startswith("cancel_task:"):
             target = action.split(":", 1)[1].strip()
             def _cancel():

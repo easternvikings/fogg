@@ -23,6 +23,7 @@ from ui import (  # noqa: E402
     detect_hyprland_hotkeys,
     disable_scroll_wheel,
     float_center_on_hyprland,
+    format_t3_connect_summary,
     format_t3_status_summary,
     load_fogg,
     open_url,
@@ -39,7 +40,34 @@ VOICE_SPEAKERS = [
     )
     for s in load_fogg().VOICE_SPEAKER_CATALOG
 ]
+VOICE_BACKENDS = [
+    ("Auto (ONNX on CPU if installed)", "auto"),
+    ("ONNX (CPU, fast & 0 VRAM)", "onnx"),
+    ("PyTorch (CUDA / CPU)", "pytorch"),
+]
 EFFORT_OPTS = [("Low", "low"), ("Medium", "medium"), ("High", "high")]
+GPU_IDLE_UNLOAD_OPTIONS = [
+    ("1 minute", 60),
+    ("2 minutes", 120),
+    ("5 minutes", 300),
+    ("10 minutes", 600),
+    ("15 minutes", 900),
+    ("30 minutes", 1800),
+    ("Never", 0),
+]
+
+
+def format_gpu_idle_label(seconds: int) -> str:
+    sec = max(0, int(round(float(seconds))))
+    if sec == 0:
+        return "Never"
+    if sec % 3600 == 0:
+        h = sec // 3600
+        return f"{h} hour" if h == 1 else f"{h} hours"
+    if sec % 60 == 0:
+        m = sec // 60
+        return f"{m} minute" if m == 1 else f"{m} minutes"
+    return f"{sec} seconds"
 
 SETTINGS_DEFAULT_SIZE = (880, 620)
 SETTINGS_MIN_SIZE = (320, 360)
@@ -72,6 +100,7 @@ PAGE_ALIASES = {
     "model": "model", "models": "model", "ai": "model", "llm": "model",
     "provider": "model", "harness": "model", "agent": "model", "tools": "model",
     "safety": "model", "confirm": "model", "confirmation": "model",
+    "permissions": "model", "permission": "model", "permissionless": "model",
     "conversation": "model", "memory": "model", "followup": "model",
     "overlay": "overlay", "spark": "overlay", "bubble": "overlay",
     "appearance": "overlay", "keys": "overlay", "hotkeys": "overlay", "shortcuts": "overlay",
@@ -190,6 +219,22 @@ def format_runtime_env_summary(env_info: dict) -> dict[str, str]:
         return {"badge": "Dev Sandbox", "subtitle": sub}
     sub = f"{install_dir} · config {config_dir}" if config_dir else install_dir
     return {"badge": "Prod", "subtitle": sub}
+
+
+def format_command_permissions_state(hs: dict) -> tuple[bool, str]:
+    """Return (ask_permissions_active, subtitle) for the top-level command permissions toggle."""
+    hs = hs if isinstance(hs, dict) else {}
+    perm = str(hs.get("permission_mode") or "manual")
+    permissionless = bool(hs.get("permissionless")) or (
+        perm == "bypassPermissions" and hs.get("allow_bypass_permissions") is True
+    )
+    if permissionless:
+        return (False, "Permissionless — commands run automatically without approval prompts")
+    if hs.get("bypass_blocked"):
+        return (True, "Asking for approval (enable Allow Bypass or turn off to go permissionless)")
+    if perm != "manual":
+        return (True, f"Using {perm} mode (turn off to go permissionless)")
+    return (True, "Prompt for approval before running commands (turn off to go permissionless)")
 
 
 def _parse_page_arg(argv: list[str]) -> str:
@@ -540,6 +585,8 @@ def run_app(argv: list[str]) -> int:
                 cur[key] = applied
                 if section == "speech" and key == "reply_window_s":
                     self._sync_reply_listen_subtitle()
+                elif section == "harness" and key in ("permission_mode", "allow_bypass_permissions"):
+                    self._sync_harness_permission_widgets()
                 self._flash_saved(f"Saved · {section}.{key}")
             except Exception as e:
                 self._flash_saved(f"Error: {e}", is_error=True)
@@ -944,12 +991,13 @@ def run_app(argv: list[str]) -> int:
             self._bound_syncers[(section, key)] = _sync_cmd
             return row
 
-        def _combo_row(self, title, subtitle, section, key, options, default, shortcut=None, expander=None):
+        def _combo_row(self, title, subtitle, section, key, options, default, shortcut=None, expander=None, custom_label_fn=None):
             cur = self._get(section, key, default)
             opts = list(options)
             match_idx = next((i for i, (_, v) in enumerate(opts) if v == cur or str(v).lower() == str(cur).lower()), -1)
             if match_idx < 0:
-                opts.append((str(cur), cur))
+                lbl = custom_label_fn(cur) if callable(custom_label_fn) else str(cur)
+                opts.append((lbl, cur))
                 match_idx = len(opts) - 1
             labels = [lbl for lbl, _ in opts]
             row = self._dropdown_row(title, subtitle or "", labels, selected_idx=match_idx, shortcut=shortcut, expander=expander)
@@ -958,6 +1006,13 @@ def run_app(argv: list[str]) -> int:
 
             def _sync_dd(new_val, d=dd, options_list=opts):
                 idx = next((i for i, (_, v) in enumerate(options_list) if v == new_val or str(v).lower() == str(new_val).lower()), -1)
+                if idx < 0:
+                    lbl = custom_label_fn(new_val) if callable(custom_label_fn) else str(new_val)
+                    options_list.append((lbl, new_val))
+                    model = d.get_model()
+                    if hasattr(model, "append"):
+                        model.append(lbl)
+                    idx = len(options_list) - 1
                 if idx >= 0 and d.get_selected() != idx:
                     d.set_selected(idx)
 
@@ -1258,9 +1313,15 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+S",
             )
             speaker_row = self._combo_row("Speaker", "", "voice", "speaker", VOICE_SPEAKERS, "af_bella", shortcut="Alt+K")
+            backend_row = self._combo_row(
+                "TTS Backend",
+                "Auto prefers fast zero-VRAM ONNX on CPU when installed, falling back to PyTorch",
+                "voice", "backend", VOICE_BACKENDS, "auto",
+                shortcut="Alt+B",
+            )
 
             def _sync_voice_deps(on: bool):
-                for w in (speed_row, speaker_row, test_btn):
+                for w in (speed_row, speaker_row, backend_row, test_btn):
                     w.set_sensitive(bool(on))
                 self._sync_voice_mute_ui(bool(on))
 
@@ -1273,6 +1334,13 @@ def run_app(argv: list[str]) -> int:
             g_voice.add(self._voice_switch_row)
             g_voice.add(speed_row)
             g_voice.add(speaker_row)
+            g_voice.add(backend_row)
+            g_voice.add(self._combo_row(
+                "GPU Idle Unload",
+                "Unload Whisper & Kokoro from GPU after inactivity to save power (reloads on demand)",
+                "speech", "idle_unload_s", GPU_IDLE_UNLOAD_OPTIONS, 300,
+                shortcut="Alt+G", custom_label_fn=format_gpu_idle_label,
+            ))
             _sync_voice_deps(voice_on)
             page.add(g_voice)
 
@@ -1464,7 +1532,7 @@ def run_app(argv: list[str]) -> int:
             ))
             self._external_reload_hooks.append(self._sync_reply_listen_subtitle)
             self._add_rows(g_wake, [
-                ("combo", "Voice Barge-In", "Speak over Fogg to interrupt", "wake", "barge_in", [
+                ("combo", "Voice Barge-In", "Speak over Fogg while it talks to interrupt (works even with Wake Word off; never listens while idle)", "wake", "barge_in", [
                     ("Auto (AEC mic or headphones)", "auto"),
                     ("Always On", True),
                     ("Off (talk key only)", False),
@@ -1563,6 +1631,7 @@ def run_app(argv: list[str]) -> int:
                 ("switch", "Stream Speech Recognition", "Finalize transcripts from local Whisper", "speech", "stream", True, {"shortcut": "Alt+1"}),
                 ("switch", "Stream Replies Live", "Show answer words as the model writes", "speech", "stream_replies", True, {"shortcut": "Alt+2"}),
                 ("switch", "Early Clause Streaming", "Start speaking long opening clauses early", "speech", "stream_clauses", True, {"shortcut": "Alt+3"}),
+                ("switch", "Local Command Fast-Path", "Handle unambiguous media, volume, workspace, and mute commands instantly with 0 LLM tokens", "speech", "fast_path", True, {"shortcut": "Alt+9"}),
                 ("switch", "GPU Acceleration", "Restart Whisper after changing", "subtitles", "gpu", True, {"shortcut": "Alt+4"}),
                 ("slider", "Refresh Interval", "", "subtitles", "interval_ms", 75, 50, 500, 25, lambda v: f"{int(v)} ms", True, [(50, "50"), (150, "150"), (300, "300"), (500, "500 ms")], {"shortcut": "Alt+5"}),
                 ("slider", "Minimum Audio Length", "", "subtitles", "min_audio_ms", 160, 120, 800, 20, lambda v: f"{int(v)} ms", True, {"shortcut": "Alt+6"}),
@@ -1768,11 +1837,42 @@ def run_app(argv: list[str]) -> int:
             g_main.add(self._model_effort_row)
             page.add(g_main)
 
+            self._perm_syncing = False
             g_agent = Adw.PreferencesGroup(title="Agent &amp; Safety")
             g_agent.add(self._switch_row(
                 "Voice Agent Harness", "Handle open-ended shell, file, and system tasks",
                 "harness", "enabled", True, shortcut="Alt+H",
             ))
+            self._t3_conn_status = (
+                self.fogg.t3_connection_status(self.cfg, check_live=False)
+                if hasattr(self.fogg, "t3_connection_status") else {}
+            )
+            self._t3_conn_badge = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+            self._t3_conn_badge.add_css_class("fogg-value-pill")
+            self._t3_conn_open_btn = Gtk.Button(
+                label="Open", valign=Gtk.Align.CENTER,
+                tooltip_text="Open the connected Fogg project in T3 Code",
+            )
+            self._t3_conn_open_btn.connect("clicked", self._on_t3_connect_open)
+            self._t3_conn_btn = Gtk.Button(
+                label="Connect T3 Code", valign=Gtk.Align.CENTER,
+                tooltip_text="Connect or disconnect T3 Code for live, steerable voice tasks (Alt+3)",
+            )
+            self._t3_conn_btn.connect("clicked", self._on_t3_connect_toggle)
+            self._t3_conn_row = self._status_action_row(
+                "Run Tasks in T3 Code", "Checking…",
+                self._t3_conn_badge, [self._t3_conn_open_btn, self._t3_conn_btn],
+                shortcut="Alt+3",
+            )
+            self._bind_shortcut("Alt+3", self._t3_conn_btn)
+            g_agent.add(self._t3_conn_row)
+            self._ask_permissions_row = Adw.SwitchRow(
+                title=format_title_with_shortcut("Ask Before Running Commands", "Alt+B"),
+                subtitle="",
+            )
+            self._ask_permissions_row.connect("notify::active", self._on_ask_permissions_toggled)
+            self._bind_shortcut("Alt+B", self._ask_permissions_row)
+            g_agent.add(self._ask_permissions_row)
             g_agent.add(self._switch_row(
                 "Confirm Risky Actions", 'Require spoken "yes" before destructive commands',
                 "safety", "confirm_destructive", True,
@@ -1826,10 +1926,10 @@ def run_app(argv: list[str]) -> int:
 
             exp_agent = self._expander_row("Harness &amp; Safety Rules", "Overrides, permissions, and protected actions", shortcut="Alt+R", already_escaped=True)
             self._add_rows(exp_agent, [
-                ("combo", "Harness Provider", "Inherit follows the main provider", "harness", "provider", provider_combo_options(include_inherit=True), "", {"shortcut": "Alt+Shift+1"}),
-                ("entry", "Harness Model Override", "harness", "model", "", {"shortcut": "Alt+Shift+2"}),
+                ("combo", "Harness Provider", "Inherit follows the main router provider; override here to pair a fast router with a heavier agent", "harness", "provider", provider_combo_options(include_inherit=True), "", {"shortcut": "Alt+Shift+1"}),
+                ("entry", "Harness Model Override", "harness", "model", "", False, "Empty inherits router model (e.g. set Opus here while routing on Haiku/Sonnet)", {"shortcut": "Alt+Shift+2"}),
                 ("combo", "Harness Reasoning Effort", "", "harness", "effort", EFFORT_OPTS, "medium", {"shortcut": "Alt+Shift+3"}),
-                ("combo", "Permission Mode", "Claude Code tool permission policy (Manual prompts before running commands)", "harness", "permission_mode", [
+                ("combo", "Permission Mode", "Agent tool permission policy (Manual prompts before running commands)", "harness", "permission_mode", [
                     ("Manual (Approval Preserving)", "manual"), ("Don't Ask", "dontAsk"),
                     ("Plan Only", "plan"), ("Accept Edits", "acceptEdits"), ("Auto", "auto"),
                     ("Bypass Permissions (requires opt-in)", "bypassPermissions"),
@@ -1844,6 +1944,11 @@ def run_app(argv: list[str]) -> int:
                     ("Abort running task", "abort"),
                 ], "background", {}),
                 ("spin", "Max Concurrent Tasks", "Maximum simultaneous background harness tasks", "harness", "max_concurrent", 3, 1, 5, 1, {}),
+                ("entry", "T3 Code Project", "t3", "project", "", False, "Auto-created Fogg workspace when empty", {}),
+                ("entry", "T3 Code Provider Override", "t3", "provider", "", False, "Leave empty for T3 Code default", {}),
+                ("entry", "T3 Code Model Override", "t3", "model", "", False, "Leave empty for T3 Code default", {}),
+                ("switch", "Open T3 Code On Task Start", "Focus T3 Code automatically when a voice task starts", "t3", "open_on_start", False, {}),
+                ("switch", "Local Harness Fallback", "Run locally if T3 Code is closed or unreachable", "t3", "fallback_to_local", True, {}),
                 ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")], {"shortcut": "Alt+Shift+9"}),
                 ("entry", "Always-Confirm Routes", "safety", "confirm_routes", "lock", True, "Comma-separated", {"shortcut": "Alt+Shift+R"}),
                 ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close", True, "Comma-separated route:arg entries", {"shortcut": "Alt+Shift+A"}),
@@ -1853,8 +1958,116 @@ def run_app(argv: list[str]) -> int:
             page.add(g_adv)
 
             self._sync_model_provider_widgets(self._active_model_prov)
+            self._sync_harness_permission_widgets()
+            self._apply_t3_connect_status(self._t3_conn_status)
             self._external_reload_hooks.append(self._sync_model_page_from_cfg)
             return page
+
+        def _apply_t3_connect_status(self, st: dict | None) -> None:
+            if not hasattr(self, "_t3_conn_row"):
+                return
+            self._t3_conn_status = st if isinstance(st, dict) else {}
+            fmt = format_t3_connect_summary(self._t3_conn_status)
+            self._t3_conn_row._title_lbl.set_markup(
+                format_title_with_shortcut(fmt["title"], getattr(self._t3_conn_row, "_shortcut", None))
+            )
+            self._t3_conn_row._sub_lbl.set_text(fmt["subtitle"])
+            self._t3_conn_badge.set_text(fmt["badge"])
+            self._t3_conn_btn.set_label(fmt["action_label"])
+            self._t3_conn_btn.set_sensitive(True)
+            self._t3_conn_open_btn.set_visible(bool(fmt.get("show_open")))
+
+        def _on_t3_connect_open(self, _btn) -> None:
+            try:
+                self.fogg.t3_open(self.cfg)
+                self._toast("Opening T3 Code…")
+            except Exception as e:
+                self._flash_saved(f"Error: {e}", is_error=True)
+
+        def _on_t3_connect_toggle(self, _btn) -> None:
+            st = self._t3_conn_status or {}
+            if st.get("connected"):
+                try:
+                    self.fogg.t3_disconnect(self.cfg)
+                    new_st = self.fogg.t3_connection_status(self.cfg, check_live=False)
+                    self._apply_t3_connect_status(new_st)
+                    self._flash_saved("Disconnected · using local harness")
+                    self._refresh_server_statuses_async()
+                except Exception as e:
+                    self._flash_saved(f"Error: {e}", is_error=True)
+                return
+            if not (st.get("cli_installed") or st.get("installed")):
+                kind, argv = build_t3_action_argv(st)
+                if argv:
+                    run_bg(argv)
+                    self._toast("Launching T3 Code installer…")
+                else:
+                    open_url(st.get("url") or "https://t3.codes")
+                return
+            self._t3_conn_btn.set_sensitive(False)
+            self._t3_conn_btn.set_label("Connecting…")
+
+            def _worker():
+                try:
+                    res = self.fogg.t3_connect(self.cfg)
+                    live_st = self.fogg.t3_connection_status(self.cfg, check_live=True)
+                    GLib.idle_add(self._on_t3_connect_done, res, live_st, "")
+                except Exception as e:
+                    live_st = self.fogg.t3_connection_status(self.cfg, check_live=True)
+                    GLib.idle_add(self._on_t3_connect_done, None, live_st, str(e))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_t3_connect_done(self, res, live_st, err: str) -> bool:
+            self._apply_t3_connect_status(live_st)
+            if err:
+                self._flash_saved(err, is_error=True)
+            else:
+                proj_title = (res or {}).get("project_title") or "Fogg"
+                self._flash_saved(f"Connected to T3 Code · {proj_title}")
+                proj_sync = self._bound_syncers.get(("t3", "project"))
+                if proj_sync and (res or {}).get("project"):
+                    proj_sync(res["project"])
+            return False
+
+        def _sync_harness_permission_widgets(self) -> None:
+            if not hasattr(self, "_ask_permissions_row"):
+                return
+            hs = self.fogg.harness_settings(self.cfg)
+            ask_active, subtitle = format_command_permissions_state(hs)
+            self._perm_syncing = True
+            prev_loading = self._loading
+            self._loading = True
+            try:
+                if self._ask_permissions_row.get_active() != ask_active:
+                    self._ask_permissions_row.set_active(ask_active)
+                self._ask_permissions_row.set_subtitle(GLib.markup_escape_text(subtitle))
+                perm_sync = self._bound_syncers.get(("harness", "permission_mode"))
+                if perm_sync:
+                    perm_sync(hs["requested_permission_mode"])
+                bypass_sync = self._bound_syncers.get(("harness", "allow_bypass_permissions"))
+                if bypass_sync:
+                    bypass_sync(bool(hs["allow_bypass_permissions"]))
+            finally:
+                self._loading = prev_loading
+                self._perm_syncing = False
+
+        def _on_ask_permissions_toggled(self, row, _param) -> None:
+            if self._loading or self._perm_syncing:
+                return
+            ask = bool(row.get_active())
+            try:
+                applied = self.fogg.set_harness_ask_permissions(ask)
+                h_cfg = self.cfg.setdefault("harness", {})
+                h_cfg["permission_mode"] = applied[("harness", "permission_mode")]
+                h_cfg["allow_bypass_permissions"] = applied[("harness", "allow_bypass_permissions")]
+                self._sync_harness_permission_widgets()
+                self._flash_saved(
+                    "Saved · Ask before running commands" if ask else "Saved · Permissionless mode"
+                )
+            except Exception as e:
+                self._sync_harness_permission_widgets()
+                self._flash_saved(f"Error: {e}", is_error=True)
 
         def _sync_model_page_from_cfg(self) -> None:
             new_prov = self.fogg.provider_of(self.cfg)
@@ -1866,6 +2079,9 @@ def run_app(argv: list[str]) -> int:
             finally:
                 self._model_syncing = False
             self._sync_model_provider_widgets(new_prov)
+            self._sync_harness_permission_widgets()
+            if hasattr(self.fogg, "t3_connection_status"):
+                self._apply_t3_connect_status(self.fogg.t3_connection_status(self.cfg, check_live=False))
 
         def _sync_model_provider_widgets(self, prov: str) -> None:
             self._model_syncing = True
@@ -1886,7 +2102,7 @@ def run_app(argv: list[str]) -> int:
                 self._model_id_row._entry.set_text(cur_model)
                 self._model_id_row.set_visible(is_custom)
 
-                show_key = prov != "claude"
+                show_key = not bool(spec.get("is_cli"))
                 self._model_key_row.set_visible(show_key)
                 if show_key:
                     self._model_key_title.set_markup(format_title_with_shortcut(f"{spec['short_label']} API Key", "Alt+K"))
@@ -1917,7 +2133,7 @@ def run_app(argv: list[str]) -> int:
                 self._model_syncing = False
 
         def _refresh_active_api_key_badge(self) -> None:
-            if not hasattr(self, "_model_key_badge") or self._active_model_prov == "claude":
+            if not hasattr(self, "_model_key_badge") or bool(self.fogg.provider_spec(self._active_model_prov).get("is_cli")):
                 return
             ks = self.fogg.provider_key_status(self.cfg, self._active_model_prov)
             txt, tip = format_key_status(ks)
@@ -2113,7 +2329,7 @@ def run_app(argv: list[str]) -> int:
                 ("slider", "Voice Reactivity", "", "overlay", "sensitivity", 1.0, 0.2, 3.0, 0.1, lambda v: f"{float(v):.1f}x", {"shortcut": "Alt+6"}),
                 ("spin", "Result Hold Duration (ms)", "", "overlay", "done_ms", 1300, 300, 10000, 100, {"shortcut": "Alt+7"}),
                 ("spin", "Reading Time per Char (ms)", "", "overlay", "answer_ms_per_char", 55, 10, 200, 5, {"shortcut": "Alt+8"}),
-                ("switch", "Software Rendering (CPU)", "Restart overlay after changing", "overlay", "software", False, {"shortcut": "Alt+9"}),
+                ("switch", "Software Rendering (CPU)", "Standalone overlay only (fogg-overlay.service) · restart overlay after changing", "overlay", "software", False, {"shortcut": "Alt+9"}),
                 ("spin", "Typing Character Delay (ms)", "", "typing", "delay_ms", 1, 0, 50, 1, {"shortcut": "Alt+0"}),
             ])
             g_more.add(exp_adv)
@@ -2471,12 +2687,21 @@ def run_app(argv: list[str]) -> int:
                         evolve_st = self.fogg.evolve_thread_status(self.cfg, check_live=True)
                     except Exception:
                         evolve_st = None
+                ov_unit = service_active(self.fogg.UNIT)
+                ov_plugin = False
+                if not ov_unit and hasattr(self.fogg, "overlay_send"):
+                    try:
+                        ov_plugin = bool(self.fogg.overlay_send({"state": "ping"}))
+                    except Exception:
+                        ov_plugin = False
+                ov_mode = "standalone" if ov_unit else ("plugin" if ov_plugin else "stopped")
                 GLib.idle_add(
                     self._apply_server_statuses,
                     self.fogg.voice_health(self.cfg, timeout=1.0),
                     self.fogg.subtitles_endpoint(self.cfg),
+                    self.fogg.stt_health(self.cfg, timeout=1.0) if hasattr(self.fogg, "stt_health") else None,
                     service_active(self.fogg.WAKE_UNIT),
-                    service_active(self.fogg.UNIT),
+                    ov_mode,
                     self.fogg.t3_code_status(self.cfg, check_running=True),
                     self.fogg.system_audio_muted() if hasattr(self.fogg, "system_audio_muted") else False,
                     self.fogg.mic_is_muted() if hasattr(self.fogg, "mic_is_muted") else False,
@@ -2487,12 +2712,18 @@ def run_app(argv: list[str]) -> int:
             return False
 
         def _apply_server_statuses(
-            self, voice_info, stt_ep, wake_active: bool, overlay_active: bool,
+            self, voice_info, stt_ep, stt_info=None, wake_active: bool = False, overlay_state: object = False,
             t3_status=None, sys_audio_muted: bool = False, mic_muted: bool = False,
             evolve_thread_status=None,
         ) -> bool:
             voice_ready = bool(voice_info and voice_info.get("ready"))
             stt_ready = bool(stt_ep)
+            if isinstance(overlay_state, str):
+                overlay_mode = overlay_state
+                overlay_active = overlay_state != "stopped"
+            else:
+                overlay_active = bool(overlay_state)
+                overlay_mode = "standalone" if overlay_active else "stopped"
             self._sync_voice_mute_ui(bool(self.fogg.voice_enabled(self.cfg)))
             if hasattr(self, "_sys_mute_switch"):
                 self._sys_mute_syncing = True
@@ -2518,19 +2749,36 @@ def run_app(argv: list[str]) -> int:
                 )
             if hasattr(self, "_voice_status_row"):
                 if voice_ready:
-                    self._voice_status_row.set_subtitle(
-                        GLib.markup_escape_text(f"Ready · {voice_info.get('backend') or 'kokoro'} · {voice_info.get('speaker', '')}")
-                    )
+                    if voice_info.get("status") == "standby" or voice_info.get("loaded") is False:
+                        self._voice_status_row.set_subtitle(
+                            GLib.markup_escape_text(f"Standby (GPU idle) · {voice_info.get('backend') or 'kokoro'}")
+                        )
+                    else:
+                        self._voice_status_row.set_subtitle(
+                            GLib.markup_escape_text(f"Ready · {voice_info.get('backend') or 'kokoro'} · {voice_info.get('speaker', '')}")
+                        )
                 elif voice_info:
                     self._voice_status_row.set_subtitle(GLib.markup_escape_text(f"Status: {voice_info.get('status', 'starting')}"))
                 else:
                     self._voice_status_row.set_subtitle("Stopped")
             if hasattr(self, "_stt_status_row"):
-                self._stt_status_row.set_subtitle(GLib.markup_escape_text(f"Running · {stt_ep[0]}") if stt_ready else "Stopped")
+                if stt_ready:
+                    if isinstance(stt_info, dict) and (stt_info.get("state") == "standby" or stt_info.get("loaded") is False):
+                        self._stt_status_row.set_subtitle(GLib.markup_escape_text(f"Standby (GPU idle) · {stt_ep}"))
+                    else:
+                        self._stt_status_row.set_subtitle(GLib.markup_escape_text(f"Ready · {stt_ep}"))
+                else:
+                    self._stt_status_row.set_subtitle("Stopped")
             if hasattr(self, "_wake_status_row"):
                 self._wake_status_row.set_subtitle("Active" if wake_active else "Stopped")
             if hasattr(self, "_overlay_status_row"):
-                self._overlay_status_row.set_subtitle("Running" if overlay_active else "Stopped")
+                if overlay_mode == "plugin":
+                    ov_txt = "Running (Omarchy shell plugin)"
+                elif overlay_mode == "standalone":
+                    ov_txt = "Running (standalone)"
+                else:
+                    ov_txt = "Stopped"
+                self._overlay_status_row.set_subtitle(ov_txt)
             if hasattr(self, "_wake_switch"):
                 prev, self._loading = self._loading, True
                 self._wake_switch.set_active(wake_active)
@@ -2538,6 +2786,20 @@ def run_app(argv: list[str]) -> int:
                 self._loading = prev
             if t3_status is not None:
                 self._apply_t3_status(t3_status)
+                if hasattr(self.fogg, "t3_connection_status"):
+                    ts = self.fogg.t3_settings(self.cfg)
+                    merged = {
+                        **t3_status,
+                        "connected": bool(ts["connected"]),
+                        "project": ts["project"],
+                        "effective_project": ts["project"] or self.fogg.t3_default_workspace(),
+                        "project_title": ts["project_title"],
+                        "provider": ts["provider"],
+                        "model": ts["model"],
+                        "open_on_start": ts["open_on_start"],
+                        "fallback_to_local": ts["fallback_to_local"],
+                    }
+                    self._apply_t3_connect_status(merged)
             if evolve_thread_status is not None:
                 self._apply_evolve_thread_status(evolve_thread_status)
             return False

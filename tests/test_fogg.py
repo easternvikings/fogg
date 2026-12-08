@@ -36,6 +36,8 @@ for _stub_name in ("qs", "omarchy", "omarchy-shell", "pw-play", "paplay", "parec
         _stub.write("#!/bin/sh\nexit 0\n")
     os.chmod(_stub_path, 0o755)
 os.environ["PATH"] = _STUB_BIN + os.pathsep + os.environ.get("PATH", "")
+# Never spawn a real GTK4 approval card on the user's desktop during unit tests.
+os.environ["FOGG_APPROVAL_UI"] = "0"
 
 
 def load_fogg_module():
@@ -193,15 +195,17 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("model", routes)
             self.assertIn("harness", routes)
             self.assertIn("task", routes)
+            self.assertIn("memory", routes)
             self.assertIn("bug_report", routes)
             self.assertIn("setup_wizard", routes)
             self.assertIn("tray_icon", routes)
             self.assertIn("audio_enhance", routes)
             self.assertIn("dictation", routes)
             self.assertIn("talkback", routes)
+            self.assertIn("gpu_idle_timeout", routes)
             self.assertNotIn("evolve", routes)
             self.assertNotIn("learn", routes)
-            self.assertEqual(len(routes), 43)
+            self.assertEqual(len(routes), 46)
 
     def test_routes_d_dropins_append_override_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,11 +302,12 @@ class TestConfigAndRoutes(unittest.TestCase):
 
         with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
              mock.patch.object(fogg, "output_is_headphones", return_value=False), \
-             mock.patch("os.path.exists", return_value=False):
+             mock.patch("os.path.exists", return_value=False), \
+             mock.patch("os.path.isfile", return_value=False):
             fallback = fogg.wake_settings({})
-        self.assertTrue(fallback["model"].endswith("ggml-large-v3-turbo.bin"))
-        self.assertTrue(fallback["gpu"])
-        self.assertEqual(fallback["threads"], 0)
+        self.assertTrue(fallback["model"].endswith("ggml-base.en.bin"))
+        self.assertFalse(fallback["gpu"])
+        self.assertEqual(fallback["threads"], 8)
         self.assertEqual(fallback["device"], "@DEFAULT_SOURCE@")
         self.assertEqual(fallback["min_level"], 0.001)
         self.assertFalse(fallback["barge_in"])
@@ -1438,15 +1443,22 @@ class TestWhisperAndWakeCLI(unittest.TestCase):
     def test_wake_whisper_url_reuses_compatible_stt_and_respects_overrides(self):
         with mock.patch("os.path.exists", return_value=True), \
              mock.patch.object(fogg, "aec_device", return_value="fogg-echo-cancel-source"):
-            cfg = {"subtitles": {"url": "http://127.0.0.1:8179/inference"}}
+            # With default GPU idle-unload enabled (>0), wake stays on its own CPU server.
+            cfg_default = {"subtitles": {"url": "http://127.0.0.1:8179/inference"}}
+            w_default = fogg.wake_settings(cfg_default)
+            with mock.patch.object(fogg, "_tcp_open", return_value=True):
+                self.assertIsNone(fogg.wake_whisper_url(cfg_default, w_default))
+
+            # With GPU idle-unload disabled (0 = never), wake reuses warm GPU subtitles server.
+            cfg = {"speech": {"idle_unload_s": 0}, "subtitles": {"url": "http://127.0.0.1:8179/inference"}}
             w = fogg.wake_settings(cfg)
             with mock.patch.object(fogg, "_tcp_open", return_value=True):
                 self.assertEqual(fogg.wake_whisper_url(cfg, w), "http://127.0.0.1:8179/inference")
             with mock.patch.object(fogg, "_tcp_open", return_value=False):
                 self.assertIsNone(fogg.wake_whisper_url(cfg, w))
 
-            # Explicit gpu=False disables shared GPU STT reuse.
-            cfg_cpu = {"wake": {"gpu": False}, "subtitles": {"url": "http://127.0.0.1:8179/inference"}}
+            # Explicit gpu=False disables shared GPU STT reuse even when idle_unload_s=0.
+            cfg_cpu = {"speech": {"idle_unload_s": 0}, "wake": {"gpu": False}, "subtitles": {"url": "http://127.0.0.1:8179/inference"}}
             w_cpu = fogg.wake_settings(cfg_cpu)
             with mock.patch.object(fogg, "_tcp_open", return_value=True):
                 self.assertIsNone(fogg.wake_whisper_url(cfg_cpu, w_cpu))
@@ -2342,6 +2354,7 @@ class TestVoiceSupport(unittest.TestCase):
                 return proc
 
             with mock.patch("shutil.which", return_value="/usr/bin/pw-play"), \
+                 mock.patch.object(fogg, "start_playback_barge_in", return_value=None), \
                  mock.patch("subprocess.Popen", side_effect=fake_popen):
                 facts = fogg.speak_answer(cfg, "First sentence here. Second sentence here.")
             self.assertTrue(facts["spoken"])
@@ -2361,6 +2374,7 @@ class TestVoiceSupport(unittest.TestCase):
 
             threading.Thread(target=trigger_stop, daemon=True).start()
             with mock.patch("shutil.which", return_value="/usr/bin/pw-play"), \
+                 mock.patch.object(fogg, "start_playback_barge_in", return_value=None), \
                  mock.patch("subprocess.Popen", side_effect=fake_popen):
                 facts2 = fogg.speak_answer(cfg, "One two three four five. Six seven eight nine ten.")
             self.assertTrue(facts2.get("barged_in"))
@@ -2368,6 +2382,7 @@ class TestVoiceSupport(unittest.TestCase):
 
             # Server error on sentence 1 raises Problem.
             with mock.patch("shutil.which", return_value="/usr/bin/pw-play"), \
+                 mock.patch.object(fogg, "start_playback_barge_in", return_value=None), \
                  mock.patch("subprocess.Popen", side_effect=fake_popen):
                 with self.assertRaises(fogg.Problem):
                     fogg.speak_answer(cfg, "FAIL")
@@ -2457,7 +2472,7 @@ class TestVoiceSupport(unittest.TestCase):
         with open(os.path.join(HERE, "config.toml"), "rb") as f:
             repo_cfg = tomllib.load(f)
         vs = fogg.voice_settings(repo_cfg)
-        self.assertEqual(vs["backend"], "kokoro")
+        self.assertEqual(vs["backend"], "auto")
         self.assertAlmostEqual(vs["speed"], 1.1, places=2)
         self.assertTrue(vs["trim_silence"])
         self.assertAlmostEqual(vs["max_pause_ms"], 70.0, places=1)
@@ -2591,13 +2606,14 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
             repo_cfg = tomllib.load(f)
         vs = fogg.voice_settings(repo_cfg)
         self.assertEqual(set(vs.keys()), {
-            "url", "command", "host", "port", "backend", "model", "speaker",
+            "url", "command", "host", "port", "backend", "model", "onnx_dir", "speaker",
             "speed", "volume", "trim_silence", "max_pause_ms", "device",
-            "timeout_s", "python",
+            "timeout_s", "idle_unload_s", "python",
         })
-        self.assertEqual(vs["backend"], "kokoro")
+        self.assertEqual(vs["backend"], "auto")
         self.assertEqual(vs["model"], "hexgrad/Kokoro-82M")
         self.assertEqual(vs["speaker"], "af_bella")
+        self.assertEqual(vs["idle_unload_s"], 300)
 
         hdrs = fogg.voice_headers(repo_cfg)
         self.assertEqual(hdrs["X-Voice-Speaker"], "af_bella")
@@ -2608,11 +2624,14 @@ assert len(trimmed) > len(tone) * 3, f"speech clipped: {{len(trimmed)/sr:.3f}}s"
 
         with mock.patch("os.path.exists", return_value=True):
             argv, _ = fogg._voice_server_argv(repo_cfg)
-        self.assertEqual(argv[2:], [
+        self.assertEqual(argv[2:19], [
             "--host", "127.0.0.1", "--port", "8177",
+            "--backend", "auto",
             "--model", "hexgrad/Kokoro-82M", "--speaker", "af_bella",
             "--speed", "1.1", "--max-pause-ms", "70", "--trim-silence", "--device", "cuda",
         ])
+        self.assertIn("--config", argv)
+        self.assertIn("--log-file", argv)
 
         # Settings UI exposes English Kokoro voices in (label, voice_id) pairs.
         self.assertTrue(ui_settings.VOICE_SPEAKERS)
@@ -8027,7 +8046,7 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
 
         # Settings & Onboarding UI helpers expose all 6 providers and clean key status badges.
         opts = ui_settings.provider_combo_options(include_inherit=False)
-        self.assertEqual([pid for _, pid in opts], ["claude", "anthropic", "gemini", "openai", "openrouter", "local"])
+        self.assertEqual([pid for _, pid in opts], ["claude", "codex", "opencode", "antigravity", "gemini", "anthropic", "openai", "openrouter", "local"])
         inh = ui_settings.provider_combo_options(include_inherit=True)
         self.assertEqual(inh[0][1], "")
         badge_saved, _ = ui_settings.format_key_status({"configured": True, "source": "saved", "masked": "AIza••••1234"})
@@ -8264,6 +8283,160 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
             self.assertIn("Neon", ev_unk["did"][0]["answer"])
             self.assertIn("Claude Code", ev_unk["did"][0]["answer"])
             self.assertEqual(fogg.provider_of(fogg.load_config()), "claude")
+
+    def test_subscription_cli_providers_codex_opencode_antigravity(self):
+        import contextlib
+        import io
+        import providers as fp
+
+        # 1) Normalization, spoken aliases, and zero-API-key specs.
+        for raw, expected in (
+            ("codex", "codex"),
+            ("codex-cli", "codex"),
+            ("openai-codex", "codex"),
+            ("opencode", "opencode"),
+            ("open-code", "opencode"),
+            ("agy", "antigravity"),
+            ("antigravity", "antigravity"),
+            ("google-antigravity", "antigravity"),
+        ):
+            self.assertEqual(fp.normalize_provider(raw), expected)
+
+        for pid in ("claude", "codex", "opencode", "antigravity"):
+            spec = fp.provider_spec(pid)
+            self.assertTrue(spec.get("is_cli"))
+            self.assertFalse(spec.get("needs_api_key"))
+            self.assertFalse(spec.get("supports_endpoint"))
+
+        cfg = fogg.load_config()
+        self.assertEqual(fp.resolve_provider_and_model(cfg, "open code")["provider"], "opencode")
+        self.assertEqual(fp.resolve_provider_and_model(cfg, "anti gravity")["provider"], "antigravity")
+        self.assertEqual(fp.resolve_provider_and_model(cfg, "codex cli", "gpt 5.4")["effective_model"], "gpt-5.4")
+
+        # 2) Fake executable CLI scripts verifying real subprocess invocation, JSON/JSONL parsing, and image passing.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log_file = os.path.join(tmp.name, "calls.log")
+
+        def make_script(name, body):
+            path = os.path.join(tmp.name, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env python3\n" + body)
+            os.chmod(path, 0o755)
+            return path
+
+        codex_bin = make_script("fake-codex", f"""
+import json, sys
+with open({log_file!r}, "a") as f:
+    f.write("codex:" + " ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1:3] == ["login", "status"]:
+    print("Logged in via ChatGPT")
+    sys.exit(0)
+_prompt = sys.stdin.read()
+print(json.dumps({{"type": "item.completed", "item": {{"id": "1", "type": "agent_message", "text": '{{"route":"answer","args":{{"text":"Codex ready"}}}}'}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 12, "output_tokens": 8}}}}))
+""")
+        opencode_bin = make_script("fake-opencode", f"""
+import json, sys
+with open({log_file!r}, "a") as f:
+    f.write("opencode:" + " ".join(sys.argv[1:]) + "\\n")
+print(json.dumps({{"type": "text", "part": {{"text": "OpenCode "}}}}))
+print(json.dumps({{"type": "text", "part": {{"text": "ready"}}}}))
+print(json.dumps({{"type": "step_finish", "part": {{"tokens": {{"input": 10, "output": 5}}}}}}))
+""")
+        agy_bin = make_script("fake-agy", f"""
+import json, sys
+with open({log_file!r}, "a") as f:
+    f.write("agy:" + " ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1:2] == ["models"]:
+    print("gemini-4-neon")
+    sys.exit(0)
+print(json.dumps({{"status": "SUCCESS", "response": "Antigravity ready", "usage": {{"input_tokens": 20, "output_tokens": 6}}}}))
+""")
+        agy_unauth_bin = make_script("fake-agy-unauth", """
+import sys, time
+if sys.argv[1:2] == ["models"]:
+    print("Error: Please sign in to view available models.")
+    sys.exit(1)
+print("Authentication required. Please visit the URL to log in:", flush=True)
+time.sleep(10)
+""")
+
+        test_cfg = {
+            "model": {
+                "timeout_s": 10,
+                "codex": {"command": [codex_bin], "model": "gpt-5.4", "effort": "low"},
+                "opencode": {"command": [opencode_bin], "model": "anthropic/claude-sonnet-4-5"},
+                "antigravity": {"command": [agy_bin], "model": "gemini-4-neon", "effort": "low"},
+            }
+        }
+
+        # Codex: route JSON, token usage, image attachment, check()
+        deltas = []
+        c_codex = fp.ModelClient(test_cfg, provider="codex")
+        txt, facts = c_codex.ask_text(
+            "sys", "check screen",
+            images=[{"media_type": "image/png", "data": b"PNGDATA"}],
+            on_delta=deltas.append,
+        )
+        self.assertIn("Codex ready", txt)
+        self.assertEqual(facts.get("tokens"), [12, 8])
+        self.assertEqual(deltas, [txt])
+        ok, desc, _ = c_codex.check()
+        self.assertTrue(ok)
+        self.assertIn("Codex CLI", desc)
+
+        # OpenCode: streaming text reconstruction + token usage + check()
+        c_oc = fp.ModelClient(test_cfg, provider="opencode")
+        txt_oc, facts_oc = c_oc.ask_text("sys", "hello")
+        self.assertEqual(txt_oc, "OpenCode ready")
+        self.assertEqual(facts_oc.get("tokens"), [10, 5])
+        ok_oc, _, _ = c_oc.check()
+        self.assertTrue(ok_oc)
+
+        # Antigravity: JSON envelope + token usage + check()
+        c_agy = fp.ModelClient(test_cfg, provider="antigravity")
+        txt_agy, facts_agy = c_agy.ask_text("sys", "hello")
+        self.assertEqual(txt_agy, "Antigravity ready")
+        self.assertEqual(facts_agy.get("tokens"), [20, 6])
+        ok_agy, _, _ = c_agy.check()
+        self.assertTrue(ok_agy)
+
+        # Antigravity unauthenticated: fails fast without waiting 10s, check() returns False
+        unauth_cfg = {"model": {"timeout_s": 10, "antigravity": {"command": [agy_unauth_bin], "model": "default"}}}
+        c_unauth = fp.ModelClient(unauth_cfg, provider="antigravity")
+        ok_u, _, hint_u = c_unauth.check()
+        self.assertFalse(ok_u)
+        self.assertIn("agy", hint_u)
+        with self.assertRaises(RuntimeError) as ctx_u:
+            c_unauth.ask_text("sys", "hello")
+        self.assertIn("not signed in", str(ctx_u.exception).lower())
+
+        # Verify CLI invocations included expected flags (-i for codex image, --model for opencode, --output-format json for agy)
+        with open(log_file, encoding="utf-8") as fh:
+            logged = fh.read()
+        self.assertIn("codex:exec", logged)
+        self.assertIn(" -i ", logged)
+        self.assertIn("opencode:run --format json --model anthropic/claude-sonnet-4-5", logged)
+        self.assertIn("agy:-p ", logged)
+        self.assertIn("--output-format json", logged)
+
+        # 3) detect_ready_provider detects signed-in codex when claude is not signed in.
+        with mock.patch.object(fogg, "claude_auth_status", return_value={"installed": False, "logged_in": False, "auth_method": "", "error": "missing"}):
+            det_prov, det_detail = fogg.detect_ready_provider(test_cfg)
+        self.assertEqual(det_prov, "codex")
+        self.assertIn("Codex", det_detail)
+
+        # 4) `fogg model key set` rejects subscription CLI providers cleanly.
+        for cli_p in ("codex", "opencode", "antigravity"):
+            with self.assertRaises(fogg.Problem):
+                fogg.cmd_model(test_cfg, ["key", "set", cli_p, "sk-not-needed"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fogg.cmd_model(test_cfg, ["key", "status"]), 0)
+        out = buf.getvalue()
+        for cli_p in ("claude", "codex", "opencode", "antigravity"):
+            self.assertNotIn(f"\n{cli_p}", "\n" + out)
 
     def test_speaking_info_and_kind_tagging(self):
         # Supports both tagged "{pid} {kind}\n{words}" and legacy "{pid}\n{words}".
@@ -8678,6 +8851,204 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
         )
         self.assertEqual(hushes_ce, ["pause", "go"])
         self.assertEqual(handled_ce, [])
+
+    def test_standalone_playback_barge_in_gating_echo_and_handoff(self):
+        # Playback-only barge-in works when wake word is off (never while inactive),
+        # rejects Fogg's own echo via silence-after-pause and echo_of(), and hands
+        # real user speech straight into handle() with zero dropped audio.
+        def tone_frames(n, amp, freq=1600.0):
+            total = n * fogg.FRAME
+            return array.array(
+                "h",
+                (int(amp * math.sin(2.0 * math.pi * freq * i / fogg.RATE)) for i in range(total)),
+            ).tobytes()
+
+        base_cfg = {
+            "wake": {
+                "enabled": False,
+                "words": ["fogg", "fog"],
+                "barge_in": "auto",
+                "device": "auto",
+                "loudness": 2.0,
+                "min_level": 0.0003,
+                "pause_s": 0.30,
+                "unfinished_s": 0.90,
+                "check_s": 0.36,
+                "max_s": 10.0,
+            },
+            "speech": {"stream": False, "talkback": False},
+            "subtitles": {"enabled": True, "url": "http://127.0.0.1:8179/inference"},
+            "overlay": {"show_heard": True},
+        }
+
+        # 1) Gating checks: never active when wake listener is running, disabled, or speakers without AEC.
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "best_mic_device", return_value=fogg.AEC_SOURCE), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=False):
+            with mock.patch.object(fogg, "listener_alive", return_value=True):
+                self.assertFalse(fogg.can_playback_barge_in(base_cfg))
+            with mock.patch.object(fogg, "listener_alive", return_value=False):
+                self.assertTrue(fogg.can_playback_barge_in(base_cfg))
+                off_cfg = {**base_cfg, "wake": {**base_cfg["wake"], "barge_in": False}}
+                self.assertFalse(fogg.can_playback_barge_in(off_cfg))
+
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "listener_alive", return_value=False), \
+             mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"):
+            with mock.patch.object(fogg, "output_is_headphones", return_value=False):
+                self.assertFalse(fogg.can_playback_barge_in(base_cfg))
+                on_cfg = {**base_cfg, "wake": {**base_cfg["wake"], "barge_in": True}}
+                self.assertTrue(fogg.can_playback_barge_in(on_cfg))
+            with mock.patch.object(fogg, "output_is_headphones", return_value=True):
+                self.assertTrue(fogg.can_playback_barge_in(base_cfg))
+
+        def make_fake_parec(pcm_bytes):
+            proc = mock.MagicMock()
+            proc.stdout = io.BytesIO(pcm_bytes)
+            proc.poll.return_value = None
+            return proc
+
+        pid = os.getpid()
+
+        # 2) Silence-after-pause echo gate: sound stops once hush='pause' cuts speakers -> hush='go', no barge-in.
+        echo_bleed_audio = (
+            tone_frames(8, 2)       # settle (6 frames AEC) + baseline
+            + tone_frames(10, 220)  # loud speaker bleed triggers pause
+            + tone_frames(18, 2)    # immediately quiet after pause -> classified as echo
+        )
+        hushes_echo = []
+        orig_write = fogg.write
+
+        def spy_echo(name, value=""):
+            if name == "hush":
+                hushes_echo.append(str(value))
+            return orig_write(name, value)
+
+        fake_echo_proc = make_fake_parec(echo_bleed_audio)
+        fogg.clear_pending_playback_barge_in()
+        try:
+            with mock.patch.object(fogg, "listener_alive", return_value=False), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch.object(fogg, "best_mic_device", return_value=fogg.AEC_SOURCE), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=False), \
+                 mock.patch.object(fogg, "whisper_infer_url", return_value=""), \
+                 mock.patch.object(fogg, "write", side_effect=spy_echo), \
+                 mock.patch("subprocess.Popen", return_value=fake_echo_proc):
+                orig_write("speaking", f"{pid} answer\nThe moon orbits the Earth every twenty seven days.")
+                fogg.remove("hush")
+                mon = fogg.start_playback_barge_in(base_cfg)
+                self.assertIsNotNone(mon)
+                mon._thread.join(timeout=2.0)
+                mon.stop()
+        finally:
+            fogg.remove("speaking")
+            fogg.remove("hush")
+        self.assertEqual(hushes_echo, ["pause", "go"])
+        self.assertFalse(fogg.has_pending_playback_barge_in())
+        self.assertTrue(fake_echo_proc.terminate.called)
+
+        # 3) echo_of() transcript gate: residual speech matching Fogg's own spoken words -> hush='go'.
+        echo_words_audio = (
+            tone_frames(8, 2)       # 6 settle + 2 quiet in `over`
+            + tone_frames(6, 220)   # 6 loud frames -> triggers pause right at end of this slice
+            + tone_frames(4, 150)   # drain window (hush_frames 1..4)
+            + tone_frames(2, 160)   # 2 frames loud_after_pause (passes pause gate, < 4 so echo_of runs)
+            + tone_frames(16, 2)    # quiet -> Whisper runs and matches speaking_words()
+        )
+        hushes_txt_echo = []
+
+        def spy_txt_echo(name, value=""):
+            if name == "hush":
+                hushes_txt_echo.append(str(value))
+            return orig_write(name, value)
+
+        fake_txt_proc = make_fake_parec(echo_words_audio)
+        fogg.clear_pending_playback_barge_in()
+        try:
+            with mock.patch.object(fogg, "listener_alive", return_value=False), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch.object(fogg, "best_mic_device", return_value=fogg.AEC_SOURCE), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=False), \
+                 mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+                 mock.patch.object(fogg, "audio_will_resume_mpris", return_value=False), \
+                 mock.patch.object(fogg, "whisper_infer_url", return_value="the moon orbits the earth"), \
+                 mock.patch.object(fogg, "write", side_effect=spy_txt_echo), \
+                 mock.patch("subprocess.Popen", return_value=fake_txt_proc):
+                orig_write("speaking", f"{pid} answer\nThe moon orbits the Earth every twenty seven days.")
+                fogg.remove("hush")
+                mon = fogg.start_playback_barge_in(base_cfg)
+                self.assertIsNotNone(mon)
+                mon._thread.join(timeout=2.0)
+                mon.stop()
+        finally:
+            fogg.remove("speaking")
+            fogg.remove("hush")
+        self.assertEqual(hushes_txt_echo, ["pause", "go"])
+        self.assertFalse(fogg.has_pending_playback_barge_in())
+
+        # 4) Real user speech over Fogg's voice -> hush='pause', then 'stop', zero-drop handoff
+        #    into run_playback_barge_in() -> handle() called with via='barge_in', then parec closed.
+        real_barge_audio = (
+            tone_frames(8, 2)       # settle + baseline
+            + tone_frames(8, 240)   # user starts speaking -> pause
+            + tone_frames(10, 240)  # user keeps speaking while Fogg is paused
+            + tone_frames(20, 2)    # user finishes speaking
+        )
+        hushes_real = []
+        handled_turns = []
+
+        def spy_real(name, value=""):
+            if name == "hush":
+                hushes_real.append(str(value))
+            return orig_write(name, value)
+
+        def fake_handle(cfg_h, text, dry=False, facts=None, **kw):
+            handled_turns.append((text, dict(facts or {})))
+            return {"heard": text, "did": [{"route": "answer", "args": {"text": "Mars is the fourth planet."}}], "spoken": True}
+
+        fake_real_proc = make_fake_parec(real_barge_audio)
+        fogg.clear_pending_playback_barge_in()
+        try:
+            with mock.patch.object(fogg, "listener_alive", return_value=False), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch.object(fogg, "best_mic_device", return_value=fogg.AEC_SOURCE), \
+                 mock.patch.object(fogg, "output_is_headphones", return_value=False), \
+                 mock.patch.object(fogg, "other_audio_playing", return_value=False), \
+                 mock.patch.object(fogg, "audio_will_resume_mpris", return_value=False), \
+                 mock.patch.object(fogg, "whisper_infer_url", return_value="Wait, tell me about Mars"), \
+                 mock.patch.object(fogg, "audio_hold"), \
+                 mock.patch.object(fogg, "audio_release"), \
+                 mock.patch.object(fogg, "ready_brain", return_value=None), \
+                 mock.patch.object(fogg, "handle", side_effect=fake_handle), \
+                 mock.patch.object(fogg, "write", side_effect=spy_real), \
+                 mock.patch("subprocess.Popen", return_value=fake_real_proc):
+                orig_write("speaking", f"{pid} answer\nThe moon orbits the Earth every twenty seven days.")
+                fogg.remove("hush")
+                mon = fogg.start_playback_barge_in(base_cfg)
+                self.assertIsNotNone(mon)
+                mon._thread.join(timeout=2.0)
+                mon.stop(force=False)
+                # Voice finished with hush='stop' -> clear speaking marker before handoff.
+                fogg.remove("speaking")
+                self.assertTrue(fogg.has_pending_playback_barge_in())
+                self.assertFalse(fake_real_proc.terminate.called)
+                ran = fogg.run_playback_barge_in(base_cfg)
+        finally:
+            fogg.remove("speaking")
+            fogg.remove("hush")
+            fogg.clear_pending_playback_barge_in()
+        self.assertTrue(ran)
+        self.assertEqual(hushes_real, ["pause", "stop"])
+        self.assertEqual(len(handled_turns), 1)
+        self.assertEqual(handled_turns[0][0], "Wait, tell me about Mars")
+        self.assertEqual(handled_turns[0][1].get("via"), "barge_in")
+        self.assertTrue(fake_real_proc.terminate.called)
+        self.assertFalse(fogg.has_pending_playback_barge_in())
 
     def test_sink_looks_like_headphones_classification(self):
         self.assertFalse(fogg._sink_looks_like_headphones({
@@ -14769,11 +15140,11 @@ class TestDictationMode(unittest.TestCase):
             svc_qml = fh.read()
         with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
             bar_qml = fh.read()
-        self.assertIn("float dictate;", frag)
-        # Dictation is fogg's own orb with the colour taken out, nothing drawn in its place.
-        self.assertIn("rgb = mix(rgb, ICE * grey, dictate);", frag)
-        self.assertEqual(frag.count("dictate"), 2)
-        self.assertIn('property real dictate: root.isDictate ? 1 : 0', ov_qml)
+        self.assertIn("vec4 vibeA;", frag)
+        # Dictation molds the orb into an ice lens with the colour taken out, nothing added around it.
+        self.assertIn("ICE * grey(", frag)
+        self.assertIn("float lensW =", frag)
+        self.assertIn("readonly property bool isDictate:", ov_qml)
         self.assertNotIn('id: dictatePill', ov_qml)
         self.assertNotIn('id: latchBar', ov_qml)
         self.assertIn('running: root.phase === "listening" && !root.isDictate', ov_qml)
@@ -14789,9 +15160,9 @@ class TestDictationMode(unittest.TestCase):
                          "ggml-large-v3-turbo-q5_0.bin", "ggml-large-v3-turbo.bin", "ggml-silero-vad.bin"):
                 open(os.path.join(mdir, name), "wb").close()
 
-            # High-VRAM GPU (>= 6 GB) -> full large-v3-turbo + 180 ms live partial pacing.
+            # High-VRAM GPU (>= 6 GB) -> quantized large-v3-turbo-q5_0 (~2x less VRAM, faster load, equal accuracy) + 180 ms pacing.
             m_high = fogg.resolve_stt_model("auto", gpu=True, vram_mb=12288, dirs=(mdir,))
-            self.assertEqual(os.path.basename(m_high), "ggml-large-v3-turbo.bin")
+            self.assertEqual(os.path.basename(m_high), "ggml-large-v3-turbo-q5_0.bin")
             self.assertEqual(fogg._effective_stt_interval_ms({"interval_ms": 75, "gpu": True, "model": m_high}, vram_mb=12288), 180)
 
             # Mid-VRAM GPU (2-6 GB) -> quantized turbo-q5_0 (~574 MB) instead of full 1.6 GB model.
@@ -14819,13 +15190,13 @@ class TestDictationMode(unittest.TestCase):
             self.assertIn("-t", argv_cpu_auto)
             self.assertTrue(argv_cpu_auto[argv_cpu_auto.index("-m") + 1].endswith("ggml-base.en.bin"))
 
-            # On a high-VRAM GPU with model='auto', keeps GPU enabled and selects large-v3-turbo.
+            # On a high-VRAM GPU with model='auto', keeps GPU enabled and selects large-v3-turbo-q5_0.
             with mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
                  mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=24564), \
                  mock.patch.object(fogg, "_stt_model_dirs", return_value=(mdir,)):
                 argv_gpu_auto, _ = fogg._stt_server_argv({"subtitles": {"model": "auto", "gpu": True}})
             self.assertNotIn("--no-gpu", argv_gpu_auto)
-            self.assertTrue(argv_gpu_auto[argv_gpu_auto.index("-m") + 1].endswith("ggml-large-v3-turbo.bin"))
+            self.assertTrue(argv_gpu_auto[argv_gpu_auto.index("-m") + 1].endswith("ggml-large-v3-turbo-q5_0.bin"))
 
     def test_onboarding_installers_claude_auth_and_fail_fast(self):
         from ui import onboarding as ui_onb
@@ -14833,7 +15204,7 @@ class TestDictationMode(unittest.TestCase):
         # 1. Hardware-matched STT model recommendation
         self.assertEqual(fogg.recommended_stt_model(gpu=True, vram_mb=0)[0], "ggml-base.en.bin")
         self.assertEqual(fogg.recommended_stt_model(gpu=True, vram_mb=4096)[0], "ggml-large-v3-turbo-q5_0.bin")
-        self.assertEqual(fogg.recommended_stt_model(gpu=True, vram_mb=12288)[0], "ggml-large-v3-turbo.bin")
+        self.assertEqual(fogg.recommended_stt_model(gpu=True, vram_mb=12288)[0], "ggml-large-v3-turbo-q5_0.bin")
 
         # 2. Claude auth detection distinguishes missing CLI, logged out, and logged in
         with mock.patch("shutil.which", return_value=None):
@@ -14893,7 +15264,7 @@ class TestDictationMode(unittest.TestCase):
                 fogg.cmd_subtitles({}, ["start"])
         self.assertIn("missing shared lib", str(ctx.exception))
 
-        # 5. install_voice uses CPU torch index on VM/CPU, creates venv via uv, and unmutes voice
+        # 5. install_voice provisions lean kokoro-onnx by default and CPU torch index on VM/CPU for pytorch backend
         with tempfile.TemporaryDirectory() as home:
             steps = []
             cfg_dir = os.path.join(home, ".config", "fogg")
@@ -14919,9 +15290,21 @@ class TestDictationMode(unittest.TestCase):
                 self.assertTrue(fogg.voice_enabled(fogg.load_config()))
             self.assertEqual(rc, 0)
             self.assertEqual(steps[0][:4], ["/usr/bin/uv", "venv", "--python", "3.12"])
-            self.assertTrue(any("whl/cpu" in " ".join(s) for s in steps))
-            self.assertTrue(any("kokoro>=0.9.4" in s for s in steps))
+            self.assertTrue(any("kokoro-onnx" in s for s in steps))
             m_vstart.assert_called_once()
+
+            steps_pt = []
+            with mock.patch.dict(os.environ, {"HOME": home}), \
+                 mock.patch.object(fogg, "CONFIG_DIR", cfg_dir), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "_find_uv_bin", return_value="/usr/bin/uv"), \
+                 mock.patch.object(fogg, "_has_nvidia_gpu", return_value=False), \
+                 mock.patch.object(fogg, "_run_install_step", side_effect=lambda argv, ep: steps_pt.append(argv)), \
+                 mock.patch.object(fogg, "cmd_voice", return_value=0):
+                rc_pt = fogg.install_voice({"voice": {"python": py_target, "backend": "pytorch"}}, start=True)
+            self.assertEqual(rc_pt, 0)
+            self.assertTrue(any("whl/cpu" in " ".join(s) for s in steps_pt))
+            self.assertTrue(any("kokoro>=0.9.4" in s for s in steps_pt))
 
         # 6. cmd_voice start fails fast when systemd unit enters failed state
         with mock.patch.object(fogg, "_voice_server_argv", return_value=(["python"], "python")), \
@@ -15436,6 +15819,172 @@ class TestLiveWorkVisibility(unittest.TestCase):
         self.assertIn("--permission-prompts", argv_da)
         self.assertNotIn("--permission-prompt-tool", argv_da)
 
+    def test_command_permissions_toggle_settings_cli_and_tool_loop(self):
+        import io
+        from contextlib import redirect_stdout
+        from ui import settings as ui_settings
+
+        cfg_path = os.path.join(self.tmp.name, "perm_toggle.toml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write('[harness]\npermission_mode = "manual"\nallow_bypass_permissions = false\n')
+
+        # 1) Atomic toggle helper switches cleanly between permissionless and ask-for-permissions.
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}):
+            cfg0 = fogg.load_config()
+            hs0 = fogg.harness_settings(cfg0)
+            self.assertFalse(hs0["permissionless"])
+            self.assertEqual(ui_settings.format_command_permissions_state(hs0)[0], True)
+
+            applied_off = fogg.set_harness_ask_permissions(False, path=cfg_path)
+            self.assertEqual(applied_off[("harness", "permission_mode")], "bypassPermissions")
+            self.assertIs(applied_off[("harness", "allow_bypass_permissions")], True)
+            cfg_off = fogg.load_config()
+            hs_off = fogg.harness_settings(cfg_off)
+            self.assertEqual(hs_off["permission_mode"], "bypassPermissions")
+            self.assertTrue(hs_off["allow_bypass_permissions"])
+            self.assertTrue(hs_off["permissionless"])
+            ask_off, sub_off = ui_settings.format_command_permissions_state(hs_off)
+            self.assertFalse(ask_off)
+            self.assertIn("Permissionless", sub_off)
+
+            applied_on = fogg.set_harness_ask_permissions(True, path=cfg_path)
+            self.assertEqual(applied_on[("harness", "permission_mode")], "manual")
+            self.assertIs(applied_on[("harness", "allow_bypass_permissions")], False)
+            cfg_on = fogg.load_config()
+            hs_on = fogg.harness_settings(cfg_on)
+            self.assertEqual(hs_on["permission_mode"], "manual")
+            self.assertFalse(hs_on["allow_bypass_permissions"])
+            self.assertFalse(hs_on["permissionless"])
+            ask_on, sub_on = ui_settings.format_command_permissions_state(hs_on)
+            self.assertTrue(ask_on)
+            self.assertIn("permissionless", sub_on.lower())
+
+            # Blocked bypass state keeps toggle ON with explanatory subtitle.
+            hs_blocked = fogg.harness_settings({"harness": {"permission_mode": "bypassPermissions", "allow_bypass_permissions": False}})
+            ask_blk, sub_blk = ui_settings.format_command_permissions_state(hs_blocked)
+            self.assertTrue(ask_blk)
+            self.assertIn("Allow Bypass", sub_blk)
+
+            # Page aliases open Model & Agent settings.
+            self.assertEqual(ui_settings.resolve_page_id("permissions"), "model")
+            self.assertEqual(ui_settings.resolve_page_id("permissionless"), "model")
+
+            # 2) CLI `fogg harness permissions` toggles and reports status.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(fogg.cmd_harness(fogg.load_config(), ["permissions", "permissionless"]), 0)
+            self.assertIn("permissionless", buf.getvalue().lower())
+            self.assertTrue(fogg.harness_settings(fogg.load_config())["permissionless"])
+
+            buf_st = io.StringIO()
+            with redirect_stdout(buf_st):
+                self.assertEqual(fogg.cmd_harness(fogg.load_config(), ["permissions", "status"]), 0)
+            self.assertIn("permissionless", buf_st.getvalue().lower())
+
+            buf_ask = io.StringIO()
+            with redirect_stdout(buf_ask):
+                self.assertEqual(fogg.cmd_harness(fogg.load_config(), ["permissions", "ask"]), 0)
+            self.assertIn("ask", buf_ask.getvalue().lower())
+            self.assertFalse(fogg.harness_settings(fogg.load_config())["permissionless"])
+
+        # 3) Non-Claude tool loop honors ask-permissions vs permissionless when GUI is available.
+        prompts = []
+
+        def fake_prompt(payload, **_kw):
+            prompts.append(payload)
+            if "deny_me" in payload.get("detail", ""):
+                return {"decision": "deny", "reason": "blocked in test"}
+            return {"decision": "allow_task" if payload.get("allow_task_option") else "allow", "reason": "ok"}
+
+        cfg_manual = {"harness": {"permission_mode": "manual", "allow_bypass_permissions": False}}
+        cfg_bypass = {"harness": {"permission_mode": "bypassPermissions", "allow_bypass_permissions": True}}
+        cfg_plan = {"harness": {"permission_mode": "plan"}}
+        cfg_accept = {"harness": {"permission_mode": "acceptEdits"}}
+
+        state = {"task_approved": False}
+        # Read-only tool never prompts.
+        ok, msg, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_manual, "read_file", {"path": "/etc/hosts"}, state=state, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")
+        self.assertEqual(len(prompts), 0)
+
+        # Manual mode prompts for shell and caches allow_task for subsequent non-destructive commands.
+        ok1, _, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_manual, "shell", {"command": "echo hi"}, state=state, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok1)
+        self.assertTrue(state["task_approved"])
+        self.assertEqual(len(prompts), 1)
+        ok2, _, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_manual, "shell", {"command": "echo hi2"}, state=state, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(len(prompts), 1)
+
+        # Destructive command still prompts even after allow_task.
+        ok3, _, appr3 = fogg._harness_authorize_tool_loop_call(
+            cfg_manual, "shell", {"command": "rm -rf /tmp/foo"}, state=state, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok3)
+        self.assertTrue(appr3)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[-1]["destructive"])
+
+        # Denial returns an error string and blocks execution.
+        ok_deny, deny_msg, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_manual, "shell", {"command": "echo deny_me"}, state={"task_approved": False}, prompt_fn=fake_prompt,
+        )
+        self.assertFalse(ok_deny)
+        self.assertIn("blocked in test", deny_msg)
+
+        # Permissionless mode skips prompting completely for both shell and write_file.
+        prompts_before = len(prompts)
+        ok_bp1, _, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_bypass, "shell", {"command": "echo bypass_ok"}, state={"task_approved": False}, prompt_fn=fake_prompt,
+        )
+        ok_bp2, _, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_bypass, "write_file", {"path": "/tmp/x", "content": "1"}, state={"task_approved": False}, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok_bp1 and ok_bp2)
+        self.assertEqual(len(prompts), prompts_before)
+
+        # Plan mode blocks mutating calls without prompting; acceptEdits auto-allows write_file only.
+        ok_plan, plan_msg, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_plan, "shell", {"command": "echo nope"}, state={"task_approved": False}, prompt_fn=fake_prompt,
+        )
+        self.assertFalse(ok_plan)
+        self.assertIn("plan mode", plan_msg)
+        ok_ae_w, _, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_accept, "write_file", {"path": "/tmp/x", "content": "1"}, state={"task_approved": False}, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok_ae_w)
+        self.assertEqual(len(prompts), prompts_before)
+        ok_ae_s, _, _ = fogg._harness_authorize_tool_loop_call(
+            cfg_accept, "shell", {"command": "echo shell_still_prompts"}, state={"task_approved": False}, prompt_fn=fake_prompt,
+        )
+        self.assertTrue(ok_ae_s)
+        self.assertEqual(len(prompts), prompts_before + 1)
+
+        # 4) Bar widget & service QML expose the command permissions toggle cleanly.
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        self.assertIn("harnessPermissionless", svc_qml)
+        self.assertIn("setCommandPermissions", svc_qml)
+        self.assertIn("data.harness_permissionless", svc_qml)
+        self.assertIn("triggerSetCommandPermissions", bar_qml)
+        self.assertIn("triggerToggleCommandPermissions", bar_qml)
+        # The toggle lives in the main widget window, not the model sub-view.
+        main_qml, _, sub_qml = bar_qml[bar_qml.index("id: mainView"):].partition("id: modelView")
+        self.assertIn("PermissionSwitch {", main_qml)
+        self.assertIn('{ kind: "tile", id: "permissions" }', bar_qml)
+        self.assertNotIn("PermissionSwitch {", sub_qml.partition("component PermissionSwitch")[0])
+        self.assertNotIn("commandPerm\"", bar_qml)
+        self.assertIn("Command permissions", bar_qml)
+
     def test_task_notify_ui_includes_live_progress_and_qml_wires_live_status(self):
         sent = []
         active = {
@@ -15696,6 +16245,61 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 self.assertEqual(fogg.cmd_talkback(live_cfg, ["on"]), 0)
             self.assertIs(live_cfg["speech"]["talkback"], True)
             self.assertIn("Talkback on", buf.getvalue())
+
+    def test_widget_barge_in_and_dual_shortcuts_wiring(self):
+        # status_snapshot() exposes structured barge_in_mode / active / reason across modes.
+        cfg_auto = {"wake": {"barge_in": "auto", "device": "auto"}}
+        with mock.patch.object(fogg, "aec_device", return_value=fogg.AEC_SOURCE), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=False):
+            snap_aec = fogg.status_snapshot(cfg_auto)
+        self.assertEqual(snap_aec["barge_in_mode"], "auto")
+        self.assertIs(snap_aec["barge_in_active"], True)
+        self.assertEqual(snap_aec["barge_in_reason"], "aec")
+
+        with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=True):
+            snap_hp = fogg.status_snapshot(cfg_auto)
+        self.assertEqual(snap_hp["barge_in_mode"], "auto")
+        self.assertIs(snap_hp["barge_in_active"], True)
+        self.assertEqual(snap_hp["barge_in_reason"], "headphones")
+
+        with mock.patch.object(fogg, "aec_device", return_value="@DEFAULT_SOURCE@"), \
+             mock.patch.object(fogg, "output_is_headphones", return_value=False):
+            snap_no_aec = fogg.status_snapshot(cfg_auto)
+        self.assertEqual(snap_no_aec["barge_in_mode"], "auto")
+        self.assertIs(snap_no_aec["barge_in_active"], False)
+        self.assertEqual(snap_no_aec["barge_in_reason"], "no_aec")
+
+        snap_off = fogg.status_snapshot({"wake": {"barge_in": False}})
+        self.assertEqual(snap_off["barge_in_mode"], "off")
+        self.assertIs(snap_off["barge_in_active"], False)
+        self.assertEqual(snap_off["barge_in_reason"], "off")
+
+        snap_on = fogg.status_snapshot({"wake": {"barge_in": True}})
+        self.assertEqual(snap_on["barge_in_mode"], "on")
+        self.assertIs(snap_on["barge_in_active"], True)
+        self.assertEqual(snap_on["barge_in_reason"], "always")
+
+        # Service.qml & BarWidget.qml wire Interrupt (barge-in) toggle and equal Dictate + Agent shortcuts.
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        self.assertIn('property string bargeInMode: "auto"', svc_qml)
+        self.assertIn("property bool bargeInActive: false", svc_qml)
+        self.assertIn('property string bargeInReason: "off"', svc_qml)
+        self.assertIn("function toggleBargeIn()", svc_qml)
+        self.assertIn("function setBargeInMode(", svc_qml)
+        self.assertIn("data.barge_in_mode", svc_qml)
+        self.assertIn("data.barge_in_active", svc_qml)
+        self.assertIn("data.barge_in_reason", svc_qml)
+
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        self.assertIn('title: "Interrupt"', bar_qml)
+        self.assertIn("bargeInActive", bar_qml)
+        self.assertIn("triggerToggleBargeIn", bar_qml)
+        self.assertIn('title: "Shortcuts"', bar_qml)
+        self.assertIn('label: "Dictate"', bar_qml)
+        self.assertIn('label: "Agent"', bar_qml)
 
     def test_answer_reply_window_classification_and_settings_toggle(self):
         self.assertTrue(fogg._reply_asks_question("Which browser did you want?"))
@@ -16559,10 +17163,11 @@ class TestAnswerReplyWindow(unittest.TestCase):
              mock.patch.object(fogg, "key_released"), \
              mock.patch.object(fogg, "return_to"), \
              mock.patch("subprocess.run", side_effect=_fake_run_missing):
-            with self.assertRaises(fogg.Problem):
+            with self.assertRaises(fogg.Problem) as ctx:
                 fogg.type_text({}, "Hi")
 
-        self.assertEqual([c[0] for c in calls], ["hyprctl", "wtype", "hyprctl"])
+        self.assertIn("copied to clipboard", str(ctx.exception).lower())
+        self.assertEqual([c[0] for c in calls], ["hyprctl", "wtype", "hyprctl", "wl-copy"])
 
         # 3. Outside Hyprland, `type_text()` skips `hyprctl eval`.
         calls.clear()
@@ -16574,6 +17179,2300 @@ class TestAnswerReplyWindow(unittest.TestCase):
             fogg.type_text({}, "Plain")
 
         self.assertEqual(calls, [["wtype", "-d", "1", "--", "Plain"]])
+
+
+class TestThreeTierMemory(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fogg-mem-")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        self.cfg_dir = os.path.join(self.tmp.name, "cfg")
+        os.makedirs(self.state_dir, exist_ok=True)
+        os.makedirs(self.run_dir, exist_ok=True)
+        os.makedirs(self.cfg_dir, exist_ok=True)
+        self.log_path = os.path.join(self.state_dir, "log.jsonl")
+        self.patches = [
+            mock.patch.object(fogg, "STATE_DIR", self.state_dir),
+            mock.patch.object(fogg, "RUN", self.run_dir),
+            mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
+            mock.patch.object(fogg, "LOG", self.log_path),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_tier1_working_state_overwrite_side_command_immunity_and_auto_archive(self):
+        cfg = {
+            "conversation": {"memory_s": 180, "turns": 4},
+            "memory": {"enabled": True, "working_slots": 3, "working_ttl_s": 2700},
+        }
+        s1 = fogg.memory_update_slot(
+            cfg,
+            goal="Fix blurry external monitor scaling in Hyprland",
+            cwd="/home/teo/.config/hypr",
+            provider="claude",
+            session_id="sid-1",
+            files_touched=["monitors.conf"],
+            tools=["Read: Reading monitors.conf…", "Bash: hyprctl monitors"],
+            findings=["DP-2 is 3840x2160 at scale 1.5"],
+            next_step="Switch DP-2 to scale 2",
+            last_answer="DP-2 is currently at scale 1.5. Want me to switch it to 2?",
+        )
+        self.assertEqual(s1["status"], "waiting_user")
+        slot_id = s1["id"]
+
+        # Repeated overwrites on the same slot stay strictly bounded (no append clog).
+        for i in range(15):
+            s_upd = fogg.memory_update_slot(
+                cfg,
+                slot_id=slot_id,
+                tools=[f"Bash: step {i}"],
+                files_touched=[f"file_{i}.conf"],
+                findings=[f"finding {i} " + ("x" * 160)],
+                last_answer=f"Checked step {i}.",
+            )
+        self.assertLessEqual(len(s_upd["files_touched"]), 8)
+        self.assertLessEqual(len(s_upd["recent_actions"]), 6)
+        self.assertLessEqual(len(s_upd["findings"]), 6)
+        rendered = fogg.memory_harness_context(cfg, s_upd)
+        self.assertLessEqual(len(rendered), 1200)
+
+        # Simulate 5 quick side-commands pushing earlier exchanges out of the 4-turn rolling window.
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(self.log_path, "w", encoding="utf-8") as fh:
+            for k in range(5):
+                fh.write(json.dumps({
+                    "time": now_str,
+                    "heard": f"quick command {k}",
+                    "did": [{"route": "answer", "args": {"text": f"ok {k}"}}],
+                }) + "\n")
+        hist = fogg.recent_exchanges(cfg)
+        self.assertNotIn("blurry external monitor", hist)
+
+        # Router prompt STILL sees the active working task despite 5 side-commands.
+        q = fogg.question("yeah switch it to 2", {"class": "foot", "title": "~"}, history=hist, cfg=cfg)
+        self.assertIn("Active tasks", q)
+        self.assertIn("Fix blurry external monitor scaling", q)
+        self.assertIn(slot_id, q)
+
+        # Marking status="done" archives the slot into Tier 3 SQLite FTS5 and removes it from Tier 1.
+        fogg.memory_update_slot(
+            cfg, slot_id=slot_id,
+            state_hint={"status": "done", "findings": ["Switched DP-2 to scale 2"]},
+            last_answer="Switched DP-2 to scale 2.",
+        )
+        self.assertEqual(fogg.memory_working_slots(cfg), [])
+        self.assertEqual(fogg.memory_router_context(cfg), "")
+        hits = fogg.memory_search(cfg, "Hyprland monitor scaling")
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Fix blurry external monitor scaling", hits[0]["goal"])
+        self.assertIn("Switched DP-2 to scale 2", hits[0]["summary"])
+
+    def test_tier1_ttl_expiry_auto_archives(self):
+        cfg = {"memory": {"enabled": True, "working_slots": 3, "working_ttl_s": 60}}
+        slot = fogg.memory_update_slot(cfg, goal="Debug PipeWire echo cancel", last_answer="Checking nodes.")
+        # Backdate updated_at past TTL.
+        data = fogg._memory_load_raw()
+        data["slots"][0]["updated_at"] = time.time() - 120
+        fogg._memory_save_raw(data)
+
+        self.assertEqual(fogg.memory_working_slots(cfg), [])
+        hits = fogg.memory_search(cfg, "PipeWire echo")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["task_id"], slot["id"])
+
+    def test_delta_gate_strips_fogg_state_tag_across_chunks(self):
+        emitted = []
+        gate = fogg._HarnessDeltaGate(emitted.append)
+        chunks = [
+            "DP-2 is at scale 1.5, ",
+            "and x < 5 looks fine.<fogg",
+            "-state>{\"status\":\"waiting_user\",\"findings\":[\"scale 1.5\"],\"next_step\":\"confirm 2\"}</fogg",
+            "-state>",
+        ]
+        for ch in chunks:
+            gate.feed(ch)
+        gate.flush()
+        out = "".join(emitted)
+        self.assertEqual(out, "DP-2 is at scale 1.5, and x < 5 looks fine.")
+        self.assertNotIn("fogg-state", out)
+        self.assertNotIn("waiting_user", out)
+
+        # Also test direct extractor including truncated unclosed footer.
+        clean, st = fogg.memory_extract_state_tag(
+            "Switched to scale 2.\n<fogg-state>{\"status\":\"done\",\"findings\":[\"scale=2\"]}</fogg-state>"
+        )
+        self.assertEqual(clean, "Switched to scale 2.")
+        self.assertEqual(st["status"], "done")
+        clean2, st2 = fogg.memory_extract_state_tag("Checking logs.<fogg-state>{\"status\":\"paus")
+        self.assertEqual(clean2, "Checking logs.")
+        self.assertIsNone(st2)
+
+    def test_claude_resume_rollover_on_turn_cap_and_failed_resume(self):
+        import sys
+        # Fake Claude CLI echoes whether --resume was passed and whether working state was injected.
+        fake_claude = (
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "prompt = json.loads(sys.stdin.readline())['message']['content'] if '--input-format' in args else args[-1]\n"
+            "resumed = '--resume' in args\n"
+            "sid = args[args.index('--resume') + 1] if resumed else f'fresh-{len(prompt) % 97}'\n"
+            "if sid == 'broken-sid':\n"
+            "    print(json.dumps({'type':'result','subtype':'error','is_error':True,'result':'session expired'}), flush=True)\n"
+            "    sys.exit(0)\n"
+            "has_state = 'Active task working state' in prompt\n"
+            "print(json.dumps({'type':'system','subtype':'init','session_id':sid}), flush=True)\n"
+            "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Read','input':{'file_path':'/etc/monitors.conf'}}]}}), flush=True)\n"
+            "reply = f'resumed={resumed} has_state={has_state}'\n"
+            "if not resumed and not has_state:\n"
+            "    reply += '<fogg-state>{\"status\":\"in_progress\",\"findings\":[\"DP-2 is 1.5\"],\"next_step\":\"set scale 2\"}</fogg-state>'\n"
+            "print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':reply,'session_id':sid,'num_turns':1}), flush=True)\n"
+        )
+        cfg = {
+            "model": {"provider": "claude", "claude": {"command": [sys.executable, "-c", fake_claude]}},
+            "harness": {"enabled": True, "cwd": self.tmp.name, "timeout_s": 15, "session_ttl_s": 600},
+            "memory": {"enabled": True, "working_slots": 3, "working_ttl_s": 2700, "session_max_turns": 2},
+            "voice": {"enabled": False},
+        }
+
+        # Turn 1: fresh start, emits <fogg-state> which is stripped from spoken answer and stored in Tier 1.
+        r1 = fogg.harness_run(cfg, "inspect monitor scaling")
+        self.assertEqual(r1["answer"], "resumed=False has_state=False")
+        slots = fogg.memory_working_slots(cfg)
+        self.assertEqual(len(slots), 1)
+        self.assertIn("/etc/monitors.conf", slots[0]["files_touched"])
+        self.assertIn("DP-2 is 1.5", slots[0]["findings"])
+        self.assertEqual(slots[0]["session_turns"], 1)
+
+        # Turn 2: resumes live Claude session (no redundant working-state re-injection).
+        r2 = fogg.harness_run(cfg, "check xwayland too")
+        self.assertEqual(r2["answer"], "resumed=True has_state=False")
+        slots = fogg.memory_working_slots(cfg)
+        self.assertEqual(slots[0]["session_turns"], 2)
+
+        # Turn 3: hits session_max_turns=2 -> rolls over to fresh Claude session WITH compact working state!
+        r3 = fogg.harness_run(cfg, "now switch DP-2 to 2")
+        self.assertEqual(r3["answer"], "resumed=False has_state=True")
+        slots = fogg.memory_working_slots(cfg)
+        self.assertEqual(slots[0]["session_turns"], 1)
+
+        # Failed --resume also rolls over WITH compact working state instead of starting blind.
+        fogg._harness_save_session("broken-sid", self.tmp.name)
+        r4 = fogg.harness_run(cfg, "verify scaling")
+        self.assertEqual(r4["answer"], "resumed=False has_state=True")
+
+    def test_concurrent_slots_stay_isolated_and_do_not_clobber(self):
+        cfg = {"memory": {"enabled": True, "working_slots": 3, "working_ttl_s": 2700}}
+        a = fogg.memory_update_slot(
+            cfg, slot_id="task-aaa", goal="Fix Bluetooth headphones",
+            session_id="sid-a", findings=["bluez paired"], last_answer="Restarting bluetooth.",
+        )
+        b = fogg.memory_update_slot(
+            cfg, slot_id="task-bbb", goal="Diagnose Steam shader cache",
+            session_id="sid-b", findings=["Proton 9 log"], last_answer="Checking shader log.",
+        )
+        self.assertEqual(a["id"], "task-aaa")
+        self.assertEqual(b["id"], "task-bbb")
+        slot_a = fogg.memory_get_slot(cfg, "task-aaa")
+        slot_b = fogg.memory_get_slot(cfg, "task-bbb")
+        self.assertEqual(slot_a["session_id"], "sid-a")
+        self.assertEqual(slot_b["session_id"], "sid-b")
+        self.assertIn("bluez paired", slot_a["findings"])
+        self.assertIn("Proton 9 log", slot_b["findings"])
+
+    def test_tier2_learned_rules_cap_dedupe_and_replace(self):
+        rules_path = os.path.join(self.cfg_dir, "learned.md")
+        cfg = {
+            "self_improve": {"rules_path": rules_path},
+            "memory": {"max_learned_rules": 3, "max_learned_chars": 250},
+        }
+        fogg.learned_apply(cfg, "add", "Use Bun for JS projects")
+        fogg.learned_apply(cfg, "add", "use bun for js projects")  # case-insensitive dedupe
+        self.assertEqual(len(fogg.learned_rules(cfg)), 1)
+
+        fogg.learned_apply(cfg, "add", "Keep replies under one sentence")
+        fogg.learned_apply(cfg, "add", "Prefer ripgrep over grep")
+        fogg.learned_apply(cfg, "add", "Always check journalctl first")
+        rules = fogg.learned_rules(cfg)
+        self.assertEqual(len(rules), 3)
+        self.assertNotIn("Use Bun for JS projects", rules)  # oldest evicted at cap
+
+        fogg.learned_apply(cfg, "replace", "ripgrep => Prefer rg and fd")
+        rules = fogg.learned_rules(cfg)
+        self.assertIn("Prefer rg and fd", rules)
+        self.assertFalse(any("ripgrep" in r for r in rules))
+
+    def test_tier3_fts5_search_pruning_cli_and_voice_route(self):
+        cfg = {"memory": {"enabled": True, "archive_max_entries": 3, "archive_retention_days": 30}}
+        fogg.memory_archive_entry(
+            cfg, task_id="t1", goal="Fix nginx reverse proxy 502",
+            summary="Increased upstream buffer in /etc/nginx/nginx.conf", files=["/etc/nginx/nginx.conf"],
+        )
+        fogg.memory_archive_entry(
+            cfg, task_id="t2", goal="Fix Bluetooth A2DP dropout",
+            summary="Restarted wireplumber and switched codec to LDAC", files=["wireplumber.conf"],
+        )
+        fogg.memory_archive_entry(
+            cfg, task_id="t3", goal="Tune Hyprland monitors.conf scaling",
+            summary="Set DP-2 scale to 2.0", files=["monitors.conf"],
+        )
+        # Punctuation / hyphenated tokens must not trigger FTS5 syntax error.
+        hits = fogg.memory_search(cfg, "monitors.conf -f scaling?")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["task_id"], "t3")
+
+        # Inserting a 4th entry prunes the oldest (max_entries=3).
+        fogg.memory_archive_entry(cfg, task_id="t4", goal="Clean pacman cache", summary="Ran paccache -r")
+        self.assertEqual(fogg.memory_archive_count(), 3)
+        self.assertEqual(fogg.memory_search(cfg, "nginx reverse proxy"), [])
+
+        # Voice route handler covers status, search, and drop.
+        fogg.memory_update_slot(cfg, goal="Check Tailscale exit node", last_answer="Checking nodes.")
+        res_st = fogg.memory_run(cfg, op="status")
+        self.assertIn("Tailscale exit node", res_st["label"])
+        res_q = fogg.memory_run(cfg, op="search", query="Bluetooth LDAC")
+        self.assertIn("Bluetooth A2DP", res_q["label"])
+        res_d = fogg.memory_run(cfg, op="drop", target="latest")
+        self.assertIn("Dropped task", res_d["label"])
+        self.assertEqual(fogg.memory_working_slots(cfg), [])
+
+        # CLI status --json and search work cleanly.
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fogg.cmd_memory(cfg, ["status", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["archive_count"], 3)
+        self.assertEqual(parsed["working_count"], 0)
+
+    def test_tool_loop_continuation_after_max_steps(self):
+        seen_prompts = []
+
+        class FakeClient:
+            def __init__(self, replies):
+                self._it = iter(replies)
+
+            def chat(self, messages, **_kw):
+                seen_prompts.append(messages[0]["content"])
+                return next(self._it), {}
+
+        cfg = {
+            "model": {"provider": "openai"},
+            "harness": {"enabled": True, "provider": "openai", "cwd": self.tmp.name, "max_steps": 1, "permission_mode": "bypassPermissions"},
+            "memory": {"enabled": True, "working_slots": 3, "working_ttl_s": 2700},
+        }
+        # Turn 1 hits max_steps=1 after reading a file.
+        sample = os.path.join(self.tmp.name, "notes.txt")
+        with open(sample, "w", encoding="utf-8") as fh:
+            fh.write("alpha=1\n")
+        c1 = FakeClient([json.dumps({"tool": "read_file", "args": {"path": sample}})])
+        with mock.patch.object(fogg, "model_client", return_value=c1):
+            r1 = fogg.harness_run(cfg, "inspect notes.txt and summarize")
+        self.assertIn("ran out of steps", r1["answer"])
+        slots = fogg.memory_working_slots(cfg)
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(slots[0]["status"], "paused")
+        self.assertIn(sample, slots[0]["files_touched"])
+
+        # Turn 2 ("continue") receives Tier 1 working state so non-Claude tool loop remembers where it left off!
+        c2 = FakeClient([json.dumps({"answer": "notes.txt sets alpha to 1.", "state": {"status": "done"}})])
+        with mock.patch.object(fogg, "model_client", return_value=c2):
+            r2 = fogg.harness_run(cfg, "continue")
+        self.assertEqual(r2["answer"], "notes.txt sets alpha to 1.")
+        self.assertIn("Active task working state", seen_prompts[-1])
+        self.assertIn(sample, seen_prompts[-1])
+        # Marked done -> evicted from Tier 1 and archived in Tier 3.
+        self.assertEqual(fogg.memory_working_slots(cfg), [])
+        self.assertEqual(len(fogg.memory_search(cfg, "notes.txt")), 1)
+
+
+class TestT3CodeTaskConnect(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.orig_run = fogg.RUN
+        self.orig_state = fogg.STATE_DIR
+        self.orig_cfg_dir = fogg.CONFIG_DIR
+        fogg.RUN = os.path.join(self.tmp.name, "run")
+        fogg.STATE_DIR = os.path.join(self.tmp.name, "state")
+        fogg.CONFIG_DIR = os.path.join(self.tmp.name, "config")
+        os.makedirs(fogg.RUN, exist_ok=True)
+        os.makedirs(fogg.STATE_DIR, exist_ok=True)
+        os.makedirs(fogg.CONFIG_DIR, exist_ok=True)
+        self.cfg_path = os.path.join(fogg.CONFIG_DIR, "config.toml")
+        with open(os.path.join(fogg.HERE, "config.toml"), encoding="utf-8") as src:
+            with open(self.cfg_path, "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+
+    def tearDown(self):
+        fogg.RUN = self.orig_run
+        fogg.STATE_DIR = self.orig_state
+        fogg.CONFIG_DIR = self.orig_cfg_dir
+        self.tmp.cleanup()
+
+    def test_connect_flow_registers_project_and_disconnects(self):
+        cfg = fogg.load_config()
+        self.assertFalse(fogg.t3_connected(cfg))
+        calls = []
+
+        def fake_cli(t3_cmd, args, *, stdin_text=None, timeout=15.0):
+            calls.append(list(args))
+            if args[:2] == ["thread", "list"]:
+                if len([c for c in calls if c[:2] == ["thread", "list"]]) == 1:
+                    return 1, "", "Project not found", False
+                return 0, "[]", "", False
+            if args[:2] == ["project", "add"]:
+                return 0, '{"id":"proj-1"}', "", False
+            return 0, "{}", "", False
+
+        proj_dir = os.path.join(self.tmp.name, "my-fogg-ws")
+        with mock.patch("shutil.which", return_value="/usr/bin/t3"), \
+             mock.patch.object(fogg, "_t3_run_cli", side_effect=fake_cli), \
+             mock.patch.object(fogg, "_t3_server_reachable", return_value=True):
+            res = fogg.t3_connect(cfg, project=proj_dir, title="Fogg Tasks", path=self.cfg_path)
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["created_project"])
+        self.assertTrue(os.path.isdir(proj_dir))
+        self.assertTrue(fogg.t3_connected(cfg))
+        self.assertTrue(any(c[:2] == ["project", "add"] and "--title" in c and "Fogg Tasks" in c for c in calls))
+
+        reloaded = fogg.load_config()
+        self.assertTrue(fogg.t3_connected(reloaded))
+        self.assertEqual(fogg.t3_settings(reloaded)["project"], proj_dir)
+        self.assertEqual(fogg.t3_settings(reloaded)["project_title"], "Fogg Tasks")
+
+        fogg.t3_disconnect(reloaded, path=self.cfg_path)
+        self.assertFalse(fogg.t3_connected(reloaded))
+        self.assertFalse(fogg.t3_connected(fogg.load_config()))
+
+    def test_connect_rejects_when_t3_server_is_stopped(self):
+        cfg = fogg.load_config()
+        with mock.patch("shutil.which", return_value="/usr/bin/t3"), \
+             mock.patch.object(fogg, "_t3_run_cli", return_value=(1, "", "connect ECONNREFUSED 127.0.0.1:3773", False)), \
+             mock.patch.object(fogg, "_t3_server_reachable", return_value=False):
+            with self.assertRaises(fogg.Problem) as ctx:
+                fogg.t3_connect(cfg, path=self.cfg_path)
+        self.assertIn("not running", str(ctx.exception).lower())
+        self.assertFalse(fogg.t3_connected(cfg))
+
+    def test_harness_run_uses_t3_when_connected_and_resumes_same_thread(self):
+        cfg = {
+            "model": {"provider": "claude"},
+            "harness": {"enabled": True, "provider": "claude", "cwd": self.tmp.name, "session_ttl_s": 600},
+            "memory": {"enabled": True, "working_slots": 3, "working_ttl_s": 2700},
+            "t3": {"connected": True, "project": self.tmp.name, "project_title": "Fogg", "fallback_to_local": True},
+        }
+        cli_calls = []
+        progress_seen = []
+        deltas_seen = []
+        threads_seen = []
+
+        def fake_cli(t3_cmd, args, *, stdin_text=None, timeout=15.0):
+            cli_calls.append((list(args), stdin_text))
+            if args[:2] == ["thread", "start"]:
+                return 0, json.dumps({
+                    "threadId": "thr-100",
+                    "link": "https://app.t3.codes/threads/env/thr-100",
+                    "runId": "run:1",
+                }), "", False
+            if args[:2] == ["thread", "send"]:
+                return 0, json.dumps({
+                    "threadId": "thr-100",
+                    "link": "https://app.t3.codes/threads/env/thr-100",
+                    "runId": "run:2",
+                }), "", False
+            if args[:2] == ["thread", "show"]:
+                return 0, json.dumps({
+                    "thread": {"threadId": "thr-100", "status": "completed", "latestRunId": "run:1", "link": "https://app.t3.codes/threads/env/thr-100"},
+                    "messages": [{"role": "user", "runId": "run:1", "text": "hi"}, {"role": "assistant", "runId": "run:1", "text": "Disk is 42% full."}],
+                }), "", False
+            return 0, "{}", "", False
+
+        proj_seq_turn1 = iter([
+            [{
+                "_tag": "Success",
+                "value": {
+                    "thread": {"threadId": "thr-100", "status": "running", "activeRunId": "run:1", "latestRunId": "run:1", "runCount": 1},
+                    "runs": [{"id": "run:1", "status": "running"}],
+                    "turnItems": [
+                        {"type": "command_execution", "runId": "run:1", "status": "running", "title": "Checking disk usage", "input": {"command": "df -h"}},
+                    ],
+                    "messages": [{"id": "m1", "role": "assistant", "runId": "run:1", "text": "Disk is ", "streaming": True}],
+                    "runtimeRequests": [],
+                },
+            }],
+            [{
+                "_tag": "Success",
+                "value": {
+                    "thread": {"threadId": "thr-100", "status": "completed", "activeRunId": None, "latestRunId": "run:1", "runCount": 1},
+                    "runs": [{"id": "run:1", "status": "completed"}],
+                    "turnItems": [
+                        {"type": "command_execution", "runId": "run:1", "status": "completed", "title": "Checking disk usage", "input": {"command": "df -h"}},
+                    ],
+                    "messages": [{"id": "m1", "role": "assistant", "runId": "run:1", "text": 'Disk is 42% full.<fogg-state>{"status":"in_progress","next_step":"check home dir"}</fogg-state>', "streaming": False}],
+                    "runtimeRequests": [],
+                },
+            }],
+        ])
+
+        with mock.patch.object(fogg, "_t3_run_cli", side_effect=fake_cli), \
+             mock.patch.object(fogg, "_t3_issue_session", return_value=("tok-1", "sid-1", "")), \
+             mock.patch.object(fogg, "_t3_revoke_session") as rev_mock, \
+             mock.patch.object(fogg, "_t3_ws_rpc", side_effect=lambda *_a, **_kw: next(proj_seq_turn1)), \
+             mock.patch.object(fogg, "_harness_run_claude") as claude_mock, \
+             mock.patch("time.sleep", return_value=None):
+            res1 = fogg.harness_run(
+                cfg, "check disk usage", heard="check disk usage",
+                on_progress=progress_seen.append,
+                on_delta=deltas_seen.append,
+                on_thread=lambda tid, lnk: threads_seen.append((tid, lnk)),
+            )
+
+        claude_mock.assert_not_called()
+        rev_mock.assert_called_once()
+        self.assertEqual(res1["answer"], "Disk is 42% full.")
+        self.assertEqual(res1["backend"], "t3")
+        self.assertEqual(res1["t3_thread_id"], "thr-100")
+        self.assertEqual(threads_seen, [("thr-100", "https://app.t3.codes/threads/env/thr-100")])
+        self.assertIn("Checking disk usage", progress_seen)
+        self.assertTrue("".join(deltas_seen).startswith("Disk is "))
+        # First turn includes system instructions and user home hint.
+        self.assertEqual(cli_calls[0][0][:2], ["thread", "start"])
+        self.assertIn("running inside T3 Code", cli_calls[0][1])
+
+        # Follow-up turn resumes the SAME T3 thread via `t3 thread send`, ignoring the stale run:1 snapshot!
+        proj_seq_turn2 = iter([
+            [{
+                "_tag": "Success",
+                "value": {
+                    "thread": {"threadId": "thr-100", "status": "completed", "activeRunId": None, "latestRunId": "run:1", "runCount": 1},
+                    "runs": [{"id": "run:1", "status": "completed"}],
+                    "turnItems": [],
+                    "messages": [{"id": "m1", "role": "assistant", "runId": "run:1", "text": "Disk is 42% full.", "streaming": False}],
+                    "runtimeRequests": [],
+                },
+            }],
+            [{
+                "_tag": "Success",
+                "value": {
+                    "thread": {"threadId": "thr-100", "status": "completed", "activeRunId": None, "latestRunId": "run:2", "runCount": 2},
+                    "runs": [{"id": "run:1", "status": "completed"}, {"id": "run:2", "status": "completed"}],
+                    "turnItems": [],
+                    "messages": [
+                        {"id": "m1", "role": "assistant", "runId": "run:1", "text": "Disk is 42% full.", "streaming": False},
+                        {"id": "m2", "role": "assistant", "runId": "run:2", "text": "Home uses 18 GB.", "streaming": False},
+                    ],
+                    "runtimeRequests": [],
+                },
+            }],
+        ])
+
+        with mock.patch.object(fogg, "_t3_run_cli", side_effect=fake_cli), \
+             mock.patch.object(fogg, "_t3_show_thread", return_value={"threadId": "thr-100", "latestRunId": "run:1", "link": "https://app.t3.codes/threads/env/thr-100"}), \
+             mock.patch.object(fogg, "_t3_issue_session", return_value=("tok-2", "sid-2", "")), \
+             mock.patch.object(fogg, "_t3_revoke_session"), \
+             mock.patch.object(fogg, "_t3_ws_rpc", side_effect=lambda *_a, **_kw: next(proj_seq_turn2)), \
+             mock.patch("time.sleep", return_value=None):
+            res2 = fogg.harness_run(cfg, "what about home?", heard="what about home?")
+
+        self.assertEqual(res2["answer"], "Home uses 18 GB.")
+        send_calls = [c for c in cli_calls if c[0][:2] == ["thread", "send"]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertIn("thr-100", send_calls[0][0])
+        self.assertNotIn("running inside T3 Code", send_calls[0][1])
+
+    def test_harness_falls_back_to_local_when_disconnected_or_t3_offline(self):
+        # 1. Disconnected -> never touches T3 Code, runs local harness directly.
+        cfg_off = {
+            "model": {"provider": "claude"},
+            "harness": {"enabled": True, "provider": "claude", "cwd": self.tmp.name},
+            "t3": {"connected": False},
+        }
+        with mock.patch.object(fogg, "_harness_run_t3") as t3_mock, \
+             mock.patch.object(fogg, "_harness_run_claude", return_value={"answer": "Local ok.", "tools": [], "session_id": "cs-1"}):
+            res = fogg.harness_run(cfg_off, "check uptime")
+        t3_mock.assert_not_called()
+        self.assertEqual(res["answer"], "Local ok.")
+
+        # 2. Connected, T3 offline, fallback_to_local=True -> seamlessly falls back to local harness.
+        cfg_fb = {
+            "model": {"provider": "claude"},
+            "harness": {"enabled": True, "provider": "claude", "cwd": self.tmp.name},
+            "t3": {"connected": True, "project": self.tmp.name, "fallback_to_local": True},
+        }
+        prog = []
+        with mock.patch.object(fogg, "_harness_run_t3", side_effect=fogg._T3UnavailableError("ECONNREFUSED")), \
+             mock.patch.object(fogg, "_harness_run_claude", return_value={"answer": "Fallback ok.", "tools": [], "session_id": "cs-2"}):
+            res_fb = fogg.harness_run(cfg_fb, "check uptime", on_progress=prog.append)
+        self.assertEqual(res_fb["answer"], "Fallback ok.")
+        self.assertTrue(any("offline" in p.lower() for p in prog))
+
+        # 3. Connected, T3 offline, fallback_to_local=False -> raises Problem.
+        cfg_nofb = {
+            "model": {"provider": "claude"},
+            "harness": {"enabled": True, "provider": "claude", "cwd": self.tmp.name},
+            "t3": {"connected": True, "project": self.tmp.name, "fallback_to_local": False},
+        }
+        with mock.patch.object(fogg, "_harness_run_t3", side_effect=fogg._T3UnavailableError("ECONNREFUSED")):
+            with self.assertRaises(fogg.Problem):
+                fogg.harness_run(cfg_nofb, "check uptime")
+
+    def test_t3_waiting_approval_and_cancel_stops_t3_thread(self):
+        cfg = {
+            "model": {"provider": "claude"},
+            "harness": {"enabled": True, "provider": "claude", "cwd": self.tmp.name},
+            "t3": {"connected": True, "project": self.tmp.name},
+        }
+        # Approval wait -> progress updates then finishes once approved.
+        prog = []
+        seq = iter([
+            [{
+                "_tag": "Success",
+                "value": {
+                    "thread": {"threadId": "thr-200", "status": "waiting", "pendingRequestCount": 1, "activeRunId": "run:1", "latestRunId": "run:1"},
+                    "runs": [{"id": "run:1", "status": "waiting"}],
+                    "turnItems": [],
+                    "messages": [],
+                    "runtimeRequests": [{"kind": "approval", "status": "pending"}],
+                },
+            }],
+            [{
+                "_tag": "Success",
+                "value": {
+                    "thread": {"threadId": "thr-200", "status": "completed", "pendingRequestCount": 0, "activeRunId": None, "latestRunId": "run:1"},
+                    "runs": [{"id": "run:1", "status": "completed"}],
+                    "turnItems": [],
+                    "messages": [{"id": "m1", "role": "assistant", "runId": "run:1", "text": "Approved and done.", "streaming": False}],
+                    "runtimeRequests": [],
+                },
+            }],
+        ])
+        with mock.patch.object(fogg, "_t3_run_cli", return_value=(0, json.dumps({"threadId": "thr-200", "runId": "run:1"}), "", False)), \
+             mock.patch.object(fogg, "_t3_issue_session", return_value=("tok", "sid", "")), \
+             mock.patch.object(fogg, "_t3_revoke_session"), \
+             mock.patch.object(fogg, "_t3_ws_rpc", side_effect=lambda *_a, **_kw: next(seq)), \
+             mock.patch("time.sleep", return_value=None):
+            res = fogg.harness_run(cfg, "restart service", on_progress=prog.append)
+        self.assertEqual(res["answer"], "Approved and done.")
+        self.assertIn("Waiting for approval in T3 Code…", prog)
+
+        # Fogg-side cancel stops the T3 thread via _t3_stop_thread and raises TalkedOn.
+        stop_calls = []
+        with mock.patch.object(fogg, "_t3_run_cli", return_value=(0, json.dumps({"threadId": "thr-201", "runId": "run:1"}), "", False)), \
+             mock.patch.object(fogg, "_t3_issue_session", return_value=("tok", "sid", "")), \
+             mock.patch.object(fogg, "_t3_revoke_session"), \
+             mock.patch.object(fogg, "_t3_stop_thread", side_effect=lambda cmd, tid, **_kw: stop_calls.append(tid) or True):
+            with self.assertRaises(fogg.TalkedOn):
+                fogg.harness_run(cfg, "long build", stop=lambda: True)
+        self.assertEqual(stop_calls, ["thr-201"])
+
+    def test_task_open_and_ui_connect_formatters(self):
+        from ui import format_t3_connect_summary
+        from ui.tray import build_menu_spec
+
+        # Connected & running
+        s1 = format_t3_connect_summary({"connected": True, "cli_installed": True, "running": True, "project_title": "Fogg", "project": "/tmp/ws"})
+        self.assertEqual(s1["badge"], "Connected")
+        self.assertEqual(s1["action_label"], "Disconnect")
+        self.assertEqual(s1["show_open"], "1")
+
+        # Disconnected & installed
+        s2 = format_t3_connect_summary({"connected": False, "cli_installed": True, "running": True})
+        self.assertEqual(s2["badge"], "Local")
+        self.assertEqual(s2["action_label"], "Connect T3 Code")
+        self.assertEqual(s2["show_open"], "")
+
+        # Tray includes Open in T3 for T3-backed running tasks
+        tree = build_menu_spec({
+            "running_tasks": [{"id": "abcd1234", "label": "Fix wifi", "elapsed_s": 5, "backend": "t3", "t3_thread_id": "thr-9"}],
+        })
+        tasks_menu = next(i for i in tree if i.get("id") == 20)
+        actions = [c.get("action") for c in tasks_menu["children"]]
+        self.assertIn("open_task:abcd1234", actions)
+        self.assertIn("cancel_task:abcd1234", actions)
+
+        # `task_run(op="open")` dispatches to t3_open for an active T3 task
+        cfg = {"t3": {"connected": True, "project": self.tmp.name}}
+        fogg._tasks_save([{"id": "abcd1234", "pid": os.getpid(), "label": "Fix wifi", "started_at": time.time(), "backend": "t3", "t3_thread_id": "thr-9", "t3_link": "https://app.t3.codes/threads/e/thr-9"}])
+        with mock.patch.object(fogg, "t3_open", return_value={"ok": True}) as open_mock:
+            out = fogg.task_run(cfg, op="open", target="abcd")
+        open_mock.assert_called_once_with(cfg, thread_id="thr-9", link="https://app.t3.codes/threads/e/thr-9")
+        self.assertTrue(out.get("silent"))
+
+    def test_silent_detection_and_first_task_offer_accept_connects(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        cfg["speech"]["stream_replies"] = False
+
+        # 1. Silent detection at install/first-run records detection without connecting or offering.
+        with mock.patch("shutil.which", return_value="/usr/bin/t3"):
+            self.assertTrue(fogg.t3_detect_silently(cfg))
+        st = fogg._t3_load_offer_state()
+        self.assertTrue(st["detected"])
+        self.assertFalse(st.get("offered"))
+        self.assertFalse(fogg.t3_connected(cfg))
+
+        # 2. Quick non-harness route does NOT trigger the offer.
+        delivered = []
+        with mock.patch.object(fogg, "decide", return_value=([("answer", {"text": "It is 3 PM."})], {})), \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch("shutil.which", return_value="/usr/bin/t3"):
+            ev_quick = fogg.handle(cfg, "what time is it")
+        self.assertFalse(ev_quick.get("t3_connect_offer"))
+        self.assertIsNone(fogg.load_pending_confirmation(cfg))
+
+        # 3. First fitting harness task delivers its reply, then offers T3 Code once.
+        delivered.clear()
+        with mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "check disk usage"})], {})), \
+             mock.patch.object(fogg, "harness_run", return_value={"answer": "Disk is 40% full.", "tools": ["Checking disk"], "session_id": "s1"}), \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch("shutil.which", return_value="/usr/bin/t3"):
+            ev_task = fogg.handle(cfg, "check disk usage")
+        self.assertTrue(ev_task.get("t3_connect_offer"))
+        self.assertEqual(len(delivered), 2)
+        self.assertEqual(delivered[0], "Disk is 40% full.")
+        self.assertIn("T3 Code", delivered[1])
+        pending = fogg.load_pending_confirmation(cfg)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["reason"], "t3_connect")
+
+        # 4. Saying "yes" runs t3_connect on the spot and confirms.
+        delivered.clear()
+        with mock.patch.object(fogg, "t3_connect", return_value={"ok": True, "connected": True, "project": self.tmp.name}) as conn_mock, \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"):
+            ev_yes = fogg.handle(cfg, "yes")
+        conn_mock.assert_called_once()
+        self.assertTrue(ev_yes.get("confirmed_action"))
+        self.assertTrue(any("Connected to T3 Code" in d for d in delivered))
+
+    def test_first_task_offer_decline_and_never_nags_again(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        cfg["speech"]["stream_replies"] = False
+
+        # When T3 Code is NOT installed at first-run detection, never offer.
+        with mock.patch.object(fogg, "_t3_cli_installed", return_value=False):
+            self.assertFalse(fogg.t3_detect_silently(cfg))
+        delivered = []
+        with mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "check logs"})], {})), \
+             mock.patch.object(fogg, "harness_run", return_value={"answer": "All clear.", "tools": ["Reading logs"], "session_id": "s1"}), \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "_t3_cli_installed", return_value=False):
+            ev0 = fogg.handle(cfg, "check logs")
+        self.assertFalse(ev0.get("t3_connect_offer"))
+
+        # Now T3 Code is silently detected -> bare "Done." or Q&A still skips, first substantive task offers once.
+        with mock.patch.object(fogg, "_t3_cli_installed", return_value=True):
+            self.assertTrue(fogg.t3_detect_silently(cfg))
+        delivered.clear()
+        with mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "save note"})], {})), \
+             mock.patch.object(fogg, "harness_run", return_value={"answer": "Done.", "tools": ["Writing note"], "session_id": "s1b"}), \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "_t3_cli_installed", return_value=True):
+            ev_bare = fogg.handle(cfg, "save note")
+        self.assertFalse(ev_bare.get("t3_connect_offer"))
+
+        delivered.clear()
+        with mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "check logs"})], {})), \
+             mock.patch.object(fogg, "harness_run", return_value={"answer": "All clear.", "tools": ["Reading logs"], "session_id": "s2"}), \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "_t3_cli_installed", return_value=True):
+            ev1 = fogg.handle(cfg, "check logs")
+        self.assertTrue(ev1.get("t3_connect_offer"))
+
+        # User says "no" -> marks declined and replies cleanly.
+        delivered.clear()
+        with mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"):
+            fogg.handle(cfg, "no")
+        self.assertEqual(delivered, ["Okay, I'll keep running tasks locally."])
+        self.assertEqual(fogg._t3_load_offer_state().get("outcome"), "declined")
+
+        # Next fitting harness task NEVER nags again.
+        delivered.clear()
+        with mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "check logs again"})], {})), \
+             mock.patch.object(fogg, "harness_run", return_value={"answer": "Still clear.", "tools": ["Reading logs"], "session_id": "s3"}), \
+             mock.patch.object(fogg, "_deliver_answer", side_effect=lambda c, ev, ans, *_a, **_kw: delivered.append(ans)), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "_t3_cli_installed", return_value=True):
+            ev2 = fogg.handle(cfg, "check logs again")
+        self.assertFalse(ev2.get("t3_connect_offer"))
+        self.assertEqual(delivered, ["Still clear."])
+
+        # Accepting when T3 Code is installed but currently closed replies gracefully (no crash).
+        with mock.patch.object(fogg, "t3_connect", side_effect=fogg.Problem("T3 Code is not running. Open T3 Code first.")):
+            closed_res = fogg.t3_connect_offer_run(cfg)
+        self.assertIn("isn't running yet", closed_res["label"])
+
+
+class TestGPUIdleUnload(unittest.TestCase):
+    """Tests for GPU idle unloading, concurrent reload coalescing, pre-warming,
+    CPU wake-word isolation, Settings UI options, and the gpu_idle_timeout route."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg_path = os.path.join(self.tmp.name, "config.toml")
+        with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as fh:
+            self._repo_toml = fh.read()
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(self._repo_toml)
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.run_dir, exist_ok=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+        self._patches = [
+            mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}),
+            mock.patch.object(fogg, "RUN", self.run_dir),
+            mock.patch.object(fogg, "STATE_DIR", self.state_dir),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _load_voice_server_mod():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "fogg_voice_server_idle_test",
+            os.path.join(HERE, "voice", "server.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _load_stt_server_mod():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "fogg_stt_server_idle_test",
+            os.path.join(HERE, "voice", "stt_server.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_voice_supervisor_idle_unload_concurrent_reload_warmup_and_logs(self):
+        import http.server
+        import urllib.request
+
+        vs_mod = self._load_voice_server_mod()
+        log_file = os.path.join(self.state_dir, "models.log")
+
+        spawn_count = 0
+        terminate_count = 0
+        active_children = []
+        load_delay_s = [0.18]
+
+        class _FakeChildProc:
+            def __init__(self, srv, thread, pid):
+                self._srv = srv
+                self._thread = thread
+                self.pid = pid
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                nonlocal terminate_count
+                if self.returncode is None:
+                    terminate_count += 1
+                    self.returncode = 0
+                    threading.Thread(target=self._srv.shutdown, daemon=True).start()
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                self._thread.join(timeout=timeout or 2.0)
+                try:
+                    self._srv.server_close()
+                except Exception:
+                    pass
+                return self.returncode
+
+        def fake_spawn(_args):
+            nonlocal spawn_count
+            spawn_count += 1
+            gen = spawn_count
+            ready_at = time.monotonic() + load_delay_s[0]
+
+            class _FakeWorkerHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, *_a):
+                    return
+
+                def do_GET(self):
+                    is_ready = time.monotonic() >= ready_at
+                    payload = json.dumps({
+                        "ready": is_ready,
+                        "status": "ready" if is_ready else "loading",
+                        "backend": "kokoro",
+                        "model": "hexgrad/Kokoro-82M",
+                        "speaker": "af_bella",
+                        "sample_rate": 24000,
+                    }).encode()
+                    self.send_response(200 if is_ready else 503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def do_POST(self):
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    body = self.rfile.read(ln) if ln > 0 else b""
+                    if self.path == "/cancel":
+                        out = b'{"cancelled":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(out)))
+                        self.end_headers()
+                        self.wfile.write(out)
+                        return
+                    pcm = (f"PCM:{gen}:{body.decode()}".encode("utf-8")).ljust(64, b"\x00")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/pcm; rate=24000; channels=1; format=s16le")
+                    self.send_header("X-Sample-Rate", "24000")
+                    self.send_header("X-Channels", "1")
+                    self.send_header("X-Sample-Width", "2")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(f"{len(pcm):x}\r\n".encode() + pcm + b"\r\n0\r\n\r\n")
+                    self.wfile.flush()
+
+            child_srv = vs_mod.ReusableThreadingHTTPServer(("127.0.0.1", 0), _FakeWorkerHandler)
+            child_port = child_srv.server_address[1]
+            t = threading.Thread(target=child_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            t.start()
+            proc = _FakeChildProc(child_srv, t, pid=40000 + gen)
+            active_children.append(proc)
+            return proc, child_port
+
+        args = vs_mod.parse_args(["--host", "127.0.0.1", "--port", "0", "--idle-unload-s", "0.35"])
+        sup = vs_mod.VoiceWorkerSupervisor(
+            args,
+            idle_unload_s=0.35,
+            explicit_idle_override=True,
+            log_file=log_file,
+            spawn_fn=fake_spawn,
+            poll_interval_s=0.04,
+        )
+        proxy = vs_mod.ReusableThreadingHTTPServer(("127.0.0.1", 0), vs_mod.make_proxy_handler(sup))
+        proxy_port = proxy.server_address[1]
+        proxy_t = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        proxy_t.start()
+        sup.start(eager=True)
+        try:
+            # 1. Wait for eager initial load.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if sup.health().get("loaded"):
+                    break
+                time.sleep(0.03)
+            self.assertTrue(sup.health()["loaded"])
+            self.assertEqual(spawn_count, 1)
+
+            # 2. Polling /health must NOT reset idle timer; worker must unload after 0.35s.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(f"http://127.0.0.1:{proxy_port}/health", timeout=2.0) as r:
+                    info = json.loads(r.read().decode())
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue(info["ready"])
+                if not info["loaded"]:
+                    break
+                time.sleep(0.08)
+            h_idle = sup.health()
+            self.assertFalse(h_idle["loaded"])
+            self.assertEqual(h_idle["status"], "standby")
+            self.assertTrue(h_idle["ready"])
+            self.assertEqual(terminate_count, 1)
+
+            # 3. Three concurrent /stream requests during standby must coalesce into ONE reload, zero drops!
+            results = []
+            errs = []
+
+            def _call_stream(label):
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{proxy_port}/stream",
+                        data=label.encode("utf-8"),
+                        headers={"Content-Type": "text/plain"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        results.append(resp.read())
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_call_stream, args=(f"u{i}",)) for i in range(3)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=6.0)
+            self.assertEqual(errs, [])
+            self.assertEqual(len(results), 3)
+            self.assertEqual(spawn_count, 2)  # Coalesced into single worker reload!
+            for i in range(3):
+                self.assertTrue(any(f"PCM:2:u{i}".encode() in r for r in results))
+
+            # 4. Live config update to 0 ("never") prevents unloading.
+            cfg_req = urllib.request.Request(
+                f"http://127.0.0.1:{proxy_port}/config",
+                data=json.dumps({"idle_unload_s": 0}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(cfg_req, timeout=2.0) as r:
+                self.assertEqual(json.loads(r.read().decode())["idle_unload_s"], 0.0)
+            time.sleep(0.55)
+            self.assertTrue(sup.health()["loaded"])
+
+            # 5. Manual /unload releases worker immediately, and /warmup reloads non-blocking.
+            with urllib.request.urlopen(
+                urllib.request.Request(f"http://127.0.0.1:{proxy_port}/unload", data=b"", method="POST"),
+                timeout=2.0,
+            ) as r:
+                self.assertTrue(json.loads(r.read().decode())["unloaded"])
+            self.assertEqual(sup.health()["status"], "standby")
+            self.assertEqual(terminate_count, 2)
+
+            with urllib.request.urlopen(
+                urllib.request.Request(f"http://127.0.0.1:{proxy_port}/warmup", data=b"", method="POST"),
+                timeout=2.0,
+            ) as r:
+                w_info = json.loads(r.read().decode())
+                self.assertIn(w_info["status"], ("loading", "ready"))
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and not sup.health()["loaded"]:
+                time.sleep(0.03)
+            self.assertTrue(sup.health()["loaded"])
+            self.assertEqual(spawn_count, 3)
+
+            # 6. Runtime models.log captured load and unload events.
+            with open(log_file, encoding="utf-8") as lf:
+                log_txt = lf.read()
+            self.assertIn("Loading Kokoro TTS worker", log_txt)
+            self.assertIn("Unloading Kokoro TTS worker", log_txt)
+            self.assertIn("CUDA context released", log_txt)
+        finally:
+            sup.stop()
+            proxy.shutdown()
+            proxy.server_close()
+
+    def test_stt_supervisor_idle_unload_concurrent_inference_and_subtitles_health(self):
+        import http.server
+        import urllib.request
+
+        stt_mod = self._load_stt_server_mod()
+        log_file = os.path.join(self.state_dir, "models.log")
+
+        spawn_count = 0
+        terminate_count = 0
+
+        class _FakeChildProc:
+            def __init__(self, srv, thread, pid):
+                self._srv = srv
+                self._thread = thread
+                self.pid = pid
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                nonlocal terminate_count
+                if self.returncode is None:
+                    terminate_count += 1
+                    self.returncode = 0
+                    threading.Thread(target=self._srv.shutdown, daemon=True).start()
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                self._thread.join(timeout=timeout or 2.0)
+                try:
+                    self._srv.server_close()
+                except Exception:
+                    pass
+                return self.returncode
+
+        def fake_spawn(_argv):
+            nonlocal spawn_count
+            spawn_count += 1
+            gen = spawn_count
+            ready_at = time.monotonic() + 0.16
+
+            class _FakeWhisperHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                server_version = "whisper.cpp"
+
+                def log_message(self, *_a):
+                    return
+
+                def do_GET(self):
+                    ok = time.monotonic() >= ready_at
+                    payload = json.dumps({"status": "ok" if ok else "loading"}).encode()
+                    self.send_response(200 if ok else 503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def do_POST(self):
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(ln)
+                    # Echo length + generation so concurrent callers prove no dropped utterances.
+                    out = json.dumps({"text": f"heard gen {gen} len {len(raw)}"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            child_srv = stt_mod._ReusableThreadingHTTPServer(("127.0.0.1", 0), _FakeWhisperHandler)
+            child_port = child_srv.server_address[1]
+            t = threading.Thread(target=child_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            t.start()
+            return _FakeChildProc(child_srv, t, pid=50000 + gen), child_port
+
+        sup = stt_mod.WhisperServerSupervisor(
+            ["/usr/bin/whisper-server", "-m", "/tmp/ggml-large-v3-turbo.bin"],
+            idle_unload_s=0.35,
+            explicit_idle_override=True,
+            log_file=log_file,
+            spawn_fn=fake_spawn,
+            poll_interval_s=0.04,
+        )
+        proxy = stt_mod._ReusableThreadingHTTPServer(("127.0.0.1", 0), stt_mod._make_proxy_handler(sup))
+        proxy_port = proxy.server_address[1]
+        proxy_url = f"http://127.0.0.1:{proxy_port}/inference"
+        proxy_t = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        proxy_t.start()
+        sup.start(eager=True)
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not sup.health()["loaded"]:
+                time.sleep(0.03)
+            self.assertTrue(sup.health()["loaded"])
+            self.assertEqual(spawn_count, 1)
+
+            # Wait for idle unload -> standby still passes _stt_http_healthy / subtitles_endpoint!
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and sup.health()["loaded"]:
+                time.sleep(0.05)
+            self.assertEqual(sup.health()["state"], "standby")
+            self.assertEqual(terminate_count, 1)
+            cfg = {"subtitles": {"url": proxy_url}}
+            self.assertTrue(fogg._stt_http_healthy(proxy_url))
+            self.assertEqual(fogg.subtitles_endpoint(cfg), proxy_url)
+            self.assertEqual(fogg.stt_health(cfg)["state"], "standby")
+
+            # Three concurrent whisper_infer_url calls during cold standby coalesce into ONE spawn, zero drops!
+            heard_list = []
+            errs = []
+
+            def _infer(n_samples):
+                try:
+                    txt = fogg.whisper_infer_url(proxy_url, b"\x01\x00" * n_samples, hint="Fogg", timeout=5.0)
+                    heard_list.append(txt)
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_infer, args=(1600 + i * 320,)) for i in range(3)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=6.0)
+            self.assertEqual(errs, [])
+            self.assertEqual(len(heard_list), 3)
+            self.assertEqual(spawn_count, 2)
+            self.assertTrue(all(h.startswith("heard gen 2 len ") for h in heard_list))
+
+            # Prewarm + sync_idle_unload_timeout + unload_voice_models_now helpers work over HTTP.
+            synced = fogg.sync_idle_unload_timeout(cfg, 0, stt=True, tts=False)
+            self.assertEqual(synced["stt"]["idle_unload_s"], 0.0)
+            unloaded = fogg.unload_voice_models_now(cfg, stt=True, tts=False)
+            self.assertTrue(unloaded["stt"]["unloaded"])
+            self.assertEqual(sup.health()["state"], "standby")
+            self.assertTrue(fogg.prewarm_voice_models(cfg, stt=True, tts=False, blocking=True))
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and not sup.health()["loaded"]:
+                time.sleep(0.03)
+            self.assertTrue(sup.health()["loaded"])
+
+            with open(log_file, encoding="utf-8") as lf:
+                log_txt = lf.read()
+            self.assertIn("Loading whisper-server", log_txt)
+            self.assertIn("Unloading whisper-server", log_txt)
+            self.assertIn("CUDA context released", log_txt)
+
+            # _collect_fogg_logs includes models.log!
+            sections = fogg._collect_fogg_logs(cfg, query="", since="1h")
+            self.assertTrue(any("models.log" in title for title, _ in sections))
+        finally:
+            sup.stop()
+            proxy.shutdown()
+            proxy.server_close()
+
+    def test_gpu_idle_timeout_voice_route_cli_and_settings_ui(self):
+        from ui import settings as ui_settings
+
+        cfg = fogg.load_config()
+        self.assertEqual(fogg.speech_settings(cfg)["idle_unload_s"], 300)
+        self.assertEqual(fogg.subtitles_settings(cfg)["idle_unload_s"], 300)
+        self.assertEqual(fogg.voice_settings(cfg)["idle_unload_s"], 300)
+
+        # Settings UI options include "Never" (0) and default 5 minutes (300).
+        vals = dict((v, lbl) for lbl, v in ui_settings.GPU_IDLE_UNLOAD_OPTIONS)
+        self.assertEqual(vals[0], "Never")
+        self.assertEqual(vals[300], "5 minutes")
+        self.assertEqual(ui_settings.format_gpu_idle_label(0), "Never")
+        self.assertEqual(ui_settings.format_gpu_idle_label(180), "3 minutes")
+        self.assertEqual(ui_settings.format_gpu_idle_label(45), "45 seconds")
+
+        # Voice route: status, set 2m, never, unload, dry-run.
+        with mock.patch.object(fogg, "sync_idle_unload_timeout") as sync_mock, \
+             mock.patch.object(fogg, "unload_voice_models_now", return_value={"stt": {"unloaded": True}, "tts": {"unloaded": True}}) as unload_mock:
+            r_status = fogg.perform(cfg, fogg.routes_of(cfg)["gpu_idle_timeout"], {"op": "status"}, "what is the gpu idle timeout")
+            self.assertIn("5 minutes", r_status["label"])
+
+            r_dry = fogg.perform(cfg, fogg.routes_of(cfg)["gpu_idle_timeout"], {"op": "set", "duration": "2m"}, "set gpu idle timeout to 2 minutes", dry=True)
+            self.assertIn("Would set", r_dry["label"])
+            sync_mock.assert_not_called()
+
+            r_set = fogg.perform(cfg, fogg.routes_of(cfg)["gpu_idle_timeout"], {"op": "set", "duration": "2 minutes"}, "set gpu idle timeout to 2 minutes")
+            self.assertIn("2 minutes", r_set["label"])
+            self.assertEqual(fogg.speech_settings(fogg.load_config())["idle_unload_s"], 120)
+            sync_mock.assert_called_with(cfg, 120, stt=True, tts=True)
+
+            r_never = fogg.perform(cfg, fogg.routes_of(cfg)["gpu_idle_timeout"], {"op": "never"}, "never unload voice models")
+            self.assertIn("disabled", r_never["label"].lower())
+            self.assertEqual(fogg.speech_settings(fogg.load_config())["idle_unload_s"], 0)
+            sync_mock.assert_called_with(cfg, 0, stt=True, tts=True)
+
+            r_unload = fogg.perform(cfg, fogg.routes_of(cfg)["gpu_idle_timeout"], {"op": "unload"}, "unload voice models now")
+            self.assertIn("STT and TTS", r_unload["label"])
+            unload_mock.assert_called_once()
+
+            # CLI `fogg gpu-idle 90s` and `fogg gpu-idle never`
+            import contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fogg.cmd_gpu_idle(fogg.load_config(), ["90s"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(fogg.speech_settings(fogg.load_config())["idle_unload_s"], 90)
+
+
+class TestEfficiencyOptimizations(unittest.TestCase):
+    """Offline unit tests covering Phases 1-5 efficiency optimizations:
+    idle polling & status batching/caching, Kokoro ONNX + HF offline load,
+    local fast-path + slim prompt + model split + warm router + HTTP keep-alive,
+    Whisper sliding partials + silence skipping + chunked finalize + early warmup,
+    and hot-keypress lazy CLI startup."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg_path = os.path.join(self.tmp.name, "config.toml")
+        with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as fh:
+            self._repo_toml = fh.read()
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(self._repo_toml)
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.run_dir, exist_ok=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+        self._patches = [
+            mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}),
+            mock.patch.object(fogg, "RUN", self.run_dir),
+            mock.patch.object(fogg, "STATE_DIR", self.state_dir),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _load_voice_server_mod():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "fogg_voice_server_eff_test",
+            os.path.join(HERE, "voice", "server.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_status_snapshot_single_hyprctl_batched_systemctl_light_cache_and_barge_in(self):
+        import subprocess
+        cfg = fogg.load_config()
+        cmds = []
+
+        def fake_run(argv, *a, **kw):
+            cmds.append(list(argv))
+            if argv[:2] == ["hyprctl", "binds"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                    {"modmask": 64, "key": "F8", "dispatcher": "exec", "arg": "fogg down"},
+                    {"modmask": 64, "key": "F9", "dispatcher": "exec", "arg": "fogg dictate down"},
+                ]), stderr="")
+            if argv[:3] == ["systemctl", "--user", "is-active"]:
+                units = argv[3:]
+                return subprocess.CompletedProcess(argv, 0, stdout="\n".join("active" for _ in units) + "\n", stderr="")
+            if argv and argv[0] == "pactl":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(fogg, "stt_health", return_value={"status": "ok", "ready": True, "loaded": True, "state": "ready"}), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True, "loaded": True, "status": "ready", "backend": "kokoro-onnx"}):
+            snap_full = fogg.status_snapshot(cfg, light=False)
+
+        hypr_calls = [c for c in cmds if c[:2] == ["hyprctl", "binds"]]
+        sys_calls = [c for c in cmds if c[:3] == ["systemctl", "--user", "is-active"]]
+        self.assertEqual(len(hypr_calls), 1, f"expected 1 hyprctl call, got {hypr_calls}")
+        self.assertEqual(len(sys_calls), 1, f"expected 1 batched systemctl call, got {sys_calls}")
+        self.assertGreaterEqual(len(sys_calls[0]), 6)  # batched STT + WAKE + VOICE + VOICE_INSTALL
+        self.assertEqual(snap_full["voice_backend"], "auto")
+        self.assertTrue(os.path.isfile(os.path.join(self.run_dir, "status_cache.json")))
+
+        # Second call with light=True hits status_cache.json with 0 hyprctl calls and 1 batched systemctl call.
+        cmds.clear()
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(fogg, "stt_health", return_value={"status": "ok", "ready": True, "loaded": True, "state": "ready"}), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True, "loaded": True, "status": "ready", "backend": "kokoro-onnx"}):
+            snap_light = fogg.status_snapshot(cfg, light=True)
+        self.assertEqual([c for c in cmds if c[:2] == ["hyprctl", "binds"]], [])
+        self.assertEqual(len([c for c in cmds if c[:3] == ["systemctl", "--user", "is-active"]]), 1)
+        self.assertEqual(snap_light["activation_key"], snap_full["activation_key"])
+        self.assertEqual(snap_light["dictation_key"], snap_full["dictation_key"])
+
+        # Editing config.toml invalidates the light cache cleanly.
+        fogg.update_config({("speech", "fast_path"): False})
+        cfg2 = fogg.load_config()
+        cmds.clear()
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(fogg, "stt_health", return_value={"status": "ok", "ready": True, "loaded": True, "state": "ready"}), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True, "loaded": True, "status": "ready", "backend": "kokoro-onnx"}):
+            fogg.status_snapshot(cfg2, light=True)
+        self.assertEqual(len([c for c in cmds if c[:2] == ["hyprctl", "binds"]]), 1)
+
+        # barge_in_status_info skips pactl subprocesses completely when explicitly True or False.
+        with mock.patch("subprocess.run", side_effect=AssertionError("pactl should not be invoked")):
+            on_info = fogg.barge_in_status_info({"wake": {"barge_in": True}})
+            off_info = fogg.barge_in_status_info({"wake": {"barge_in": False}})
+        self.assertEqual((on_info["mode"], on_info["active"]), ("on", True))
+        self.assertEqual((off_info["mode"], off_info["active"]), ("off", False))
+
+    def test_service_qml_event_driven_no_15s_idle_poll(self):
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            ov_qml = fh.read()
+
+        self.assertIn("signal statusChanged()", ov_qml)
+        self.assertIn('m.state === "status_changed"', ov_qml)
+        self.assertIn("onStatusChanged:", svc_qml)
+        self.assertIn("needsFastPoll", svc_qml)
+        self.assertIn("idleFallbackTimer", svc_qml)
+        self.assertIn("300000", svc_qml)
+        self.assertIn("--light", svc_qml)
+        self.assertNotIn("interval: 15000", svc_qml)
+        self.assertIn("refreshStatus(true)", bar_qml)
+
+    def test_kokoro_onnx_engine_contract_and_hf_offline_preload(self):
+        import importlib.util
+        import subprocess
+        import sys
+
+        vs_mod = self._load_voice_server_mod()
+
+        # resolve_voice_backend honors explicit onnx/pytorch and auto fallback.
+        with mock.patch.object(importlib.util, "find_spec", return_value=object()):
+            self.assertEqual(vs_mod.resolve_voice_backend("auto"), "onnx")
+            self.assertEqual(vs_mod.resolve_voice_backend("onnx"), "onnx")
+            self.assertEqual(vs_mod.resolve_voice_backend("pytorch"), "pytorch")
+            self.assertEqual(vs_mod.resolve_voice_backend("kokoro"), "pytorch")
+        with mock.patch.object(importlib.util, "find_spec", return_value=None):
+            self.assertEqual(vs_mod.resolve_voice_backend("auto"), "pytorch")
+
+        # _hf_model_cached detects cached snapshots so HF_HUB_OFFLINE=1 is set pre-import.
+        hf_hub = os.path.join(self.tmp.name, "hf_hub")
+        snap_dir = os.path.join(hf_hub, "models--hexgrad--Kokoro-82M", "snapshots", "abc123")
+        os.makedirs(os.path.join(snap_dir, "voices"), exist_ok=True)
+        with open(os.path.join(snap_dir, "config.json"), "w") as fh:
+            fh.write("{}")
+        with open(os.path.join(snap_dir, "kokoro-v1_0.pth"), "wb") as fh:
+            fh.write(b"x")
+        with open(os.path.join(snap_dir, "voices", "af_bella.pt"), "wb") as fh:
+            fh.write(b"v")
+        with mock.patch.dict(os.environ, {"HF_HUB_CACHE": hf_hub}):
+            self.assertTrue(vs_mod._hf_model_cached("hexgrad/Kokoro-82M", "af_bella"))
+            self.assertFalse(vs_mod._hf_model_cached("hexgrad/Kokoro-82M", "am_missing"))
+
+        # _split_onnx_chunks splits multi-sentence text cleanly for low TTFA streaming.
+        chunks = vs_mod._split_onnx_chunks("First sentence! Second sentence? Third one.")
+        self.assertEqual(chunks, ["First sentence!", "Second sentence?", "Third one."])
+
+        # KokoroOnnxVoiceEngine matches the KokoroVoiceEngine streaming/health/cancel contract.
+        py = os.path.expanduser("~/.local/share/fogg/voice-venv/bin/python")
+        if not os.path.exists(py):
+            py = sys.executable
+        if subprocess.run([py, "-c", "import numpy"], capture_output=True).returncode == 0:
+            script = f"""
+import importlib.util, os, sys, tempfile, types, numpy as np
+spec = importlib.util.spec_from_file_location("vs_onnx_test", {os.path.join(HERE, "voice", "server.py")!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+sr = 24000
+t = np.arange(int(sr * 0.12), dtype=np.float32) / sr
+tone = (0.3 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+calls = []
+
+class FakeKokoro:
+    def __init__(self, sess, voices_path):
+        self.sess = sess
+        self.voices_path = voices_path
+    @classmethod
+    def from_session(cls, sess, voices_path, espeak_config=None):
+        return cls(sess, voices_path)
+    def get_voices(self):
+        return ["af_bella", "af_heart", "bf_emma"]
+    def get_voice_style(self, name):
+        return np.ones((4,), dtype=np.float32) * (1.0 if name == "af_bella" else 3.0)
+    def create(self, text, voice=None, speed=1.0, lang="en-us", trim=False):
+        calls.append((text, type(voice).__name__, speed, lang, trim))
+        return tone, sr
+
+class FakeEspeakConfig:
+    def __init__(self, **kw):
+        self.kw = kw
+
+class FakeSessionOptions:
+    pass
+
+class FakeGraphOpt:
+    ORT_ENABLE_ALL = 99
+
+fake_ort = types.ModuleType("onnxruntime")
+fake_ort.SessionOptions = FakeSessionOptions
+fake_ort.GraphOptimizationLevel = FakeGraphOpt
+fake_ort.InferenceSession = lambda mp, sess_options=None, providers=None: (mp, providers)
+sys.modules["onnxruntime"] = fake_ort
+
+fake_ko = types.ModuleType("kokoro_onnx")
+fake_ko.Kokoro = FakeKokoro
+fake_ko.EspeakConfig = FakeEspeakConfig
+sys.modules["kokoro_onnx"] = fake_ko
+
+with tempfile.TemporaryDirectory() as td:
+    mp = os.path.join(td, "kokoro-v1.0.int8.onnx")
+    vp = os.path.join(td, "voices-v1.0.bin")
+    open(mp, "wb").write(b"m")
+    open(vp, "wb").write(b"v")
+    eng = mod.KokoroOnnxVoiceEngine(onnx_dir=td, speaker="af_bella", speed=1.15, trim_silence=False, warmup=False)
+    eng.load()
+    assert eng.ready.is_set()
+    h = eng.health()
+    assert h["backend"] == "kokoro-onnx"
+    assert h["model_type"] == "kokoro-onnx"
+    assert h["native_speed"] is True
+    assert set(h.keys()) == {{
+        "ready", "status", "error", "backend", "native_speed", "model",
+        "model_type", "speaker", "language", "sample_rate", "speed",
+        "trim_silence", "max_pause_ms",
+    }}
+    out1 = list(eng.stream_pcm("Hello world. Second part.", speaker="bf_emma", speed=1.25))
+    assert out1 and sum(len(b) for b, _ in out1) == len(tone) * 2 * 2
+    assert calls[0][3] == "en-gb" and calls[0][2] == 1.25
+    # Blended voice passes averaged ndarray style.
+    calls.clear()
+    out2 = list(eng.stream_pcm("Blended.", speaker="af_bella,af_heart"))
+    assert out2 and calls[0][1] == "ndarray"
+    # cancel_active works cleanly without error.
+    eng.cancel_active()
+"""
+            r = subprocess.run([py, "-c", script], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+
+    def test_voice_backend_setting_voice_route_ui_and_migration(self):
+        from ui import settings as ui_settings
+
+        # Settings UI exposes Auto / ONNX / PyTorch choices.
+        vals = [v for _, v in ui_settings.VOICE_BACKENDS]
+        self.assertEqual(vals, ["auto", "onnx", "pytorch"])
+
+        # Voice route switches backend and validates aliases.
+        cfg = fogg.load_config()
+        with mock.patch.object(fogg, "_svc_active", return_value=False):
+            r_dry = fogg.voice_run(cfg, backend="onnx", dry=True)
+            self.assertIn("ONNX", r_dry["label"])
+            self.assertEqual(fogg.voice_settings(fogg.load_config())["backend"], "auto")
+
+            r_onnx = fogg.voice_run(cfg, backend="onnx")
+            self.assertIn("ONNX", r_onnx["label"])
+            self.assertEqual(fogg.voice_settings(fogg.load_config())["backend"], "onnx")
+
+            r_pt = fogg.voice_run(fogg.load_config(), backend="kokoro")
+            self.assertIn("PyTorch", r_pt["label"])
+            self.assertEqual(fogg.voice_settings(fogg.load_config())["backend"], "pytorch")
+
+            r_auto = fogg.voice_run(fogg.load_config(), backend="auto")
+            self.assertIn("auto", r_auto["label"].lower())
+            self.assertEqual(fogg.voice_settings(fogg.load_config())["backend"], "auto")
+
+        # sync_config_defaults migrates an older config lacking voice.backend & voice.args.backend.
+        old_cfg = self._repo_toml.replace('backend = "auto"\n', "").replace('backend = "auto | onnx | pytorch"\n', "")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(old_cfg)
+        fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), self.cfg_path)
+        migrated = fogg.load_config()
+        self.assertEqual(migrated["voice"]["backend"], "auto")
+        voice_rt = fogg.routes_of(migrated)["voice"]
+        self.assertIn("backend", voice_rt.get("args", {}))
+
+    def test_local_fast_path_matches_guards_voice_route_and_migration(self):
+        cfg = fogg.load_config()
+        routes = fogg.routes_of(cfg)
+
+        # Positive matches (unambiguous short commands).
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "pause"), [("media", {"action": "play_pause"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "Play"), [("media", {"action": "play_pause"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "next track!"), [("media", {"action": "next"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "previous track"), [("media", {"action": "previous"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "volume up"), [("volume", {"change": "up"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "quieter"), [("volume", {"change": "down"})])
+        # Bare "mute" is ALWAYS system speaker volume, whereas "mute fogg" is Fogg's voice!
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "mute"), [("volume", {"change": "mute"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "mute fogg"), [("voice", {"state": "off"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "unmute fogg"), [("voice", {"state": "on"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "workspace 4"), [("workspace", {"number": "4"})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "go to workspace three"), [("workspace", {"number": "3"})])
+        # "cancel" / "never mind" respect running tasks.
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "never mind", has_running_tasks=False), [("ignore", {})])
+        self.assertEqual(fogg.match_local_fast_path(cfg, routes, "cancel", has_running_tasks=True), [("task", {"op": "cancel"})])
+
+        # Strict guardrails: questions, conjunctions, long utterances, or disabled flag MUST return None.
+        for phrase in (
+            "pause?",
+            "what is the volume",
+            "why did it pause",
+            "how do I mute",
+            "pause and open firefox",
+            "volume up then skip",
+            "please go to workspace number one right now please",
+            "workspace 11",
+        ):
+            self.assertIsNone(fogg.match_local_fast_path(cfg, routes, phrase), f"should not fast-path: {phrase!r}")
+
+        disabled_cfg = {**cfg, "speech": {**cfg.get("speech", {}), "fast_path": False}}
+        self.assertIsNone(fogg.match_local_fast_path(disabled_cfg, routes, "pause"))
+
+        # decide() short-circuits with fast_path=True, model_ms=0, closes prewarmed brain, and skips LLM.
+        fake_brain = mock.MagicMock()
+        with mock.patch.object(fogg, "model_client", side_effect=AssertionError("LLM must not be called")):
+            calls, facts = fogg.decide(cfg, routes, "pause", {}, brain=fake_brain)
+        self.assertEqual(calls, [("media", {"action": "play_pause"})])
+        self.assertTrue(facts["fast_path"])
+        self.assertEqual(facts["model_ms"], 0)
+        fake_brain.close.assert_called_once()
+
+        # Voice command `fast_path` toggles [speech] fast_path and Settings UI exposes it.
+        r_off = fogg.fast_path_run(cfg, state="off")
+        self.assertIn("disabled", r_off["label"].lower())
+        self.assertFalse(fogg.speech_settings(fogg.load_config())["fast_path"])
+        r_on = fogg.fast_path_run(fogg.load_config(), state="on")
+        self.assertIn("enabled", r_on["label"].lower())
+        self.assertTrue(fogg.speech_settings(fogg.load_config())["fast_path"])
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            settings_src = fh.read()
+        self.assertIn('"fast_path"', settings_src)
+        self.assertIn("Local Command Fast-Path", settings_src)
+
+        # sync_config_defaults migrates missing fast_path setting and route.
+        old_cfg = self._repo_toml.replace("fast_path = true\n", "")
+        cut = old_cfg.find('\n[[route]]\nname = "fast_path"')
+        self.assertGreater(cut, 0)
+        end = old_cfg.find("\n[[route]]", cut + 10)
+        old_cfg = old_cfg[:cut] + (old_cfg[end:] if end > 0 else "")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(old_cfg)
+        fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), self.cfg_path)
+        migrated = fogg.load_config()
+        self.assertTrue(migrated["speech"]["fast_path"])
+        self.assertIn("fast_path", fogg.routes_of(migrated))
+
+    def test_slim_router_prompt_model_split_warm_router_and_http_pool(self):
+        import http.server
+        import providers as prov
+
+        cfg = fogg.load_config()
+        routes = fogg.routes_of(cfg)
+        prompt = fogg.instructions(cfg, routes)
+        # Baseline was 21,612 chars (~5,403 tokens); slimmed prompt stays >40% smaller (<13,000 chars).
+        self.assertLess(len(prompt), 13000, f"router prompt regressed in size: {len(prompt)} chars")
+        for rname in ("answer", "type", "media", "volume", "workspace", "voice", "fast_path", "harness", "vision", "web_answer"):
+            self.assertIn(f"- {rname}", prompt)
+        for rule in fogg.CORE_BEHAVIOR_RULES:
+            self.assertIn(rule, prompt)
+
+        # model_run target=router vs target=harness keeps router and harness models independent.
+        with mock.patch.object(fogg, "provider_key_status", return_value={"needs_key": False, "configured": True, "source": "cli"}):
+            r_rt = fogg.model_run(cfg, op="set", provider="claude", model="sonnet", target="router")
+            self.assertIn("sonnet", r_rt["label"])
+            c1 = fogg.load_config()
+            self.assertEqual(c1["model"]["claude"]["model"], "sonnet")
+            self.assertEqual(c1["harness"].get("model", ""), "")
+
+            r_hr = fogg.model_run(c1, op="set", provider="claude", model="opus", target="harness")
+            self.assertIn("agent tasks", r_hr["label"].lower())
+            c2 = fogg.load_config()
+            self.assertEqual(c2["model"]["claude"]["model"], "sonnet")
+            self.assertEqual(c2["harness"]["model"], "opus")
+
+            r_both = fogg.model_run(c2, op="set", provider="claude", model="haiku", target="both")
+            self.assertIn("haiku", r_both["label"])
+            c3 = fogg.load_config()
+            self.assertEqual(c3["model"]["claude"]["model"], "haiku")
+            self.assertEqual(fogg.harness_settings(c3)["model"], "haiku")
+
+        # ClaudeRouterPool reuses a warm unused standby on matching key and discards on prompt change.
+        created = []
+
+        class _FakeClaude:
+            def __init__(self, _cfg, system_prompt=None):
+                self.system_prompt = system_prompt
+                self.asked = False
+                self.closed = False
+                self.proc = mock.MagicMock()
+                self.proc.poll.return_value = None
+                created.append(self)
+
+            def close(self):
+                self.closed = True
+
+        pool = fogg.ClaudeRouterPool(idle_s=30.0)
+        try:
+            with mock.patch.object(fogg, "Claude", _FakeClaude), \
+                 mock.patch.object(fogg, "_ORIG_CLAUDE_CLS", _FakeClaude):
+                pool.warm(cfg, "sys-prompt-A")
+                self.assertEqual(len(created), 1)
+                b1 = pool.acquire(cfg, "sys-prompt-A")
+                self.assertIs(b1, created[0])
+                # Pool is now empty; warming again and acquiring with different prompt replaces & closes stale.
+                pool.warm(cfg, "sys-prompt-A")
+                self.assertEqual(len(created), 2)
+                b2 = pool.acquire(cfg, "sys-prompt-B")
+                self.assertTrue(created[1].closed)
+                self.assertIs(b2, created[2])
+        finally:
+            pool.close()
+
+        # _HTTPKeepAlivePool reuses a keep-alive TCP connection across requests on the same host.
+        conns_seen = set()
+        req_count = [0]
+
+        class _KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self):
+                req_count[0] += 1
+                conns_seen.add(self.client_address)
+                ln = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(ln)
+                body = json.dumps({"n": req_count[0]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        hp = prov._HTTPKeepAlivePool(idle_s=30.0)
+        try:
+            import urllib.request
+            url = f"http://127.0.0.1:{port}/v1/test"
+            with hp.open(urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5) as resp1:
+                r1 = json.loads(resp1.read().decode())
+            with hp.open(urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5) as resp2:
+                r2 = json.loads(resp2.read().decode())
+            self.assertEqual((r1["n"], r2["n"]), (1, 2))
+            self.assertEqual(len(conns_seen), 1, f"expected keep-alive reuse on 1 socket, got {conns_seen}")
+        finally:
+            hp.close_all()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_whisper_silence_skip_chunked_finalize_early_warmup_and_q5_tier(self):
+        import http.server
+        import struct
+
+        # 1. recommended_stt_model prefers q5_0 on high-VRAM GPU (~1 GB vs ~2 GB VRAM).
+        with mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=12288):
+            fname, approx_mb = fogg.recommended_stt_model(gpu=True)
+        self.assertEqual(fname, "ggml-large-v3-turbo-q5_0.bin")
+        self.assertLessEqual(approx_mb, 600)
+
+        # 2. _split_pcm_chunks splits >30s audio cleanly at silence valleys without dropping bytes.
+        bps = fogg.RATE * 2
+        loud_blk = struct.pack("<h", 8000) * (fogg.RATE * 20)
+        quiet_blk = b"\x00\x00" * (fogg.RATE * 2)
+        long_pcm = loud_blk + quiet_blk + loud_blk  # 42 seconds
+        chunks = fogg._split_pcm_chunks(long_pcm)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(b"".join(chunks), long_pcm)
+        self.assertTrue(all(len(c) <= int(bps * 28.0) for c in chunks))
+
+        # 3. LiveSubtitles skips /inference during silence and runs finalize() over chunked >30s audio.
+        class _ChunkedPipeProc:
+            def __init__(self, payloads):
+                self._it = iter(payloads)
+                self._done = False
+                self.stdout = self
+
+            def read(self, _n):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    self._done = True
+                    return b""
+
+            def poll(self):
+                return 0 if self._done else None
+
+            def terminate(self):
+                self._done = True
+
+            def wait(self, timeout=None):
+                self._done = True
+                return 0
+
+            def kill(self):
+                self._done = True
+
+        cfg = fogg.load_config()
+        sess = "sil-skip-1"
+        fogg.write("recording", sess)
+        silent_pcm = b"\x00\x00" * (fogg.RATE // 2)  # 500ms pure silence
+        infer_calls = []
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch("subprocess.Popen", return_value=_ChunkedPipeProc([silent_pcm])), \
+             mock.patch.object(fogg, "whisper_infer_url", side_effect=lambda *a, **kw: (infer_calls.append(len(a[1])), "")[1]):
+            live = fogg.LiveSubtitles(cfg, sess, emit_partials=False)
+            self.assertTrue(live.start())
+            time.sleep(0.35)
+            self.assertEqual(infer_calls, [], "pure silence must trigger 0 live /inference calls")
+            live.finalize()
+
+        # 4. _fire_warmup_socket / prewarm_endpoint_now sends POST /warmup over loopback with 0 subprocesses.
+        warmed = threading.Event()
+
+        class _WarmHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self):
+                if self.path == "/warmup":
+                    warmed.set()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WarmHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch("subprocess.Popen", side_effect=AssertionError("no subprocess")), \
+                 mock.patch("subprocess.run", side_effect=AssertionError("no subprocess")):
+                ok = fogg.prewarm_endpoint_now(f"http://127.0.0.1:{port}/inference")
+            self.assertTrue(ok)
+            self.assertTrue(warmed.wait(timeout=2.0))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_hot_keypress_lazy_loading_and_config_without_routes(self):
+        import socket
+        import subprocess
+        import sys
+
+        # 1. _fogg_is_hot_keypress classifies hot keypress subcommands cleanly.
+        for argv in (["down"], ["up"], ["toggle"], ["cancel"], ["dictate", "down"], ["dictate", "up"], ["dictate", "toggle"]):
+            self.assertTrue(fogg._fogg_is_hot_keypress(argv), argv)
+        for argv in ([], ["status"], ["status", "--json"], ["settings"], ["_worker", "1"], ["dictate", "status"]):
+            self.assertFalse(fogg._fogg_is_hot_keypress(argv), argv)
+
+        # 2. load_config(include_routes=False) omits routes while keeping all settings intact.
+        cfg_light = fogg.load_config(include_routes=False)
+        self.assertEqual(cfg_light.get("route", []), [])
+        self.assertIn("speech", cfg_light)
+        self.assertIn("voice", cfg_light)
+        self.assertEqual(len(fogg.routes_of(fogg.load_config(include_routes=True))), 46)
+
+        # 3. Importing `fogg` as a module loads all _FOGG_PARTS.
+        self.assertEqual(set(fogg._FOGG_LOADED_PARTS), set(fogg._FOGG_PARTS))
+
+        # 4. Hot CLI keypresses (`up`, `cancel`, `dictate up`, `down`) run cleanly via subprocess without loading cold parts.
+        ov_sock = os.path.join(self.run_dir, "overlay.sock")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(ov_sock)
+        sock.listen(8)
+
+        def _ov_drain():
+            while True:
+                try:
+                    conn, _ = sock.accept()
+                    conn.recv(4096)
+                    conn.close()
+                except OSError:
+                    break
+
+        threading.Thread(target=_ov_drain, daemon=True).start()
+        env = dict(os.environ, FOGG_CONFIG=self.cfg_path, FOGG_RUN=self.run_dir, FOGG_STATE=self.state_dir)
+        try:
+            for args in (["up"], ["cancel"], ["dictate", "up"]):
+                p = subprocess.run([os.path.join(HERE, "fogg"), *args], env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(p.returncode, 0, f"{args} failed: {p.stderr}")
+                self.assertEqual(p.stderr.strip(), "", f"{args} stderr: {p.stderr}")
+            check_code = (
+                f"import sys\n"
+                f"p = {os.path.join(HERE, 'fogg')!r}\n"
+                f"sys.argv = [p, 'up']\n"
+                f"ns = {{'__file__': p, '__name__': '__main__'}}\n"
+                f"try:\n"
+                f"    exec(compile(open(p).read(), p, 'exec'), ns)\n"
+                f"except SystemExit as e:\n"
+                f"    assert e.code == 0, e.code\n"
+                f"loaded = set(ns['_FOGG_LOADED_PARTS'])\n"
+                f"assert 'skills.py' not in loaded and 'evolve_logs.py' not in loaded and 'harness_cli.py' not in loaded, loaded\n"
+            )
+            p2 = subprocess.run([sys.executable, "-c", check_code], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(p2.returncode, 0, p2.stderr or p2.stdout)
+        finally:
+            sock.close()
+
+
+class TestMultiTaskFocusAndNonInterruptingDictation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_dir = os.path.join(self.tmp.name, "cfg")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        os.makedirs(self.cfg_dir, exist_ok=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+        os.makedirs(self.run_dir, exist_ok=True)
+        self.cfg_path = os.path.join(self.cfg_dir, "config.toml")
+        with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as src, \
+                open(self.cfg_path, "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+        self.overlay_calls = []
+        self.overlay_msgs = []
+        self.patchers = [
+            mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
+            mock.patch.object(fogg, "STATE_DIR", self.state_dir),
+            mock.patch.object(fogg, "RUN", self.run_dir),
+            mock.patch.object(fogg, "HEARD", os.path.join(self.run_dir, "heard.txt")),
+            mock.patch.object(fogg, "SOCK", os.path.join(self.run_dir, "overlay.sock")),
+            mock.patch.object(fogg, "LOG", os.path.join(self.state_dir, "log.jsonl")),
+            mock.patch.object(fogg, "VOXTYPE_STATE", os.path.join(self.run_dir, "voxtype_state")),
+            mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: (self.overlay_calls.append((st, kw)) or True)),
+            mock.patch.object(fogg, "overlay_send", side_effect=lambda msg: (self.overlay_msgs.append(dict(msg)) or True)),
+            mock.patch.object(fogg, "overlay_start", return_value=True),
+            mock.patch.object(fogg, "cue", lambda *a, **kw: None),
+            mock.patch.object(fogg, "audio_hold", lambda *a, **kw: None),
+            mock.patch.object(fogg, "audio_release", lambda *a, **kw: None),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patchers):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _seed_tasks(self, entries, focused_id=""):
+        now = time.time()
+        items = []
+        for idx, e in enumerate(entries):
+            items.append({
+                "id": e["id"],
+                "pid": os.getpid(),
+                "seat": e.get("seat", idx),
+                "task": e.get("task", e["label"]),
+                "heard": e.get("heard", e["label"]),
+                "label": e["label"],
+                "mode": e.get("mode", "background"),
+                "state": e.get("state", "running"),
+                "vibe": e.get("vibe", ""),
+                "queue": list(e.get("queue", [])),
+                "slot_id": e.get("slot_id", ""),
+                "progress": e.get("progress", "Working on it…"),
+                "started_at": now - (len(entries) - idx) * 10,
+            })
+        with fogg.locked("tasks.lock"):
+            fogg._tasks_save(items)
+            st = {
+                "focused": focused_id or items[-1]["id"],
+                "stack": [t["id"] for t in items],
+                "route_seq": 0,
+                "lingering": [],
+            }
+            fogg._task_focus_save_locked(st)
+
+    def test_vibe_classification_and_focus_stack_switching(self):
+        self.assertEqual(fogg._infer_task_vibe("Editing core.py…"), "code")
+        self.assertEqual(fogg._infer_task_vibe("Running: pytest -q"), "code")
+        self.assertEqual(fogg._infer_task_vibe("Inspecting PipeWire journal…"), "scan")
+        self.assertEqual(fogg._infer_task_vibe("Searching: auth"), "scan")
+        self.assertEqual(fogg._infer_task_vibe("Waiting for approval: Bash"), "ask")
+        self.assertEqual(fogg._infer_task_vibe("Thinking…"), "")
+
+        cfg = fogg.load_config()
+        # Seed two Tier-1 slots and two running tasks bound to those slots.
+        fogg.memory_update_slot(cfg, slot_id="slotA", goal="Refactor auth", status="in_progress")
+        fogg.memory_update_slot(cfg, slot_id="slotB", goal="Check Bluetooth", status="in_progress")
+        self._seed_tasks([
+            {"id": "taskA", "label": "Refactor auth", "progress": "Editing core.py…", "vibe": "code", "slot_id": "slotA"},
+            {"id": "taskB", "label": "Check Bluetooth", "progress": "Inspecting Bluetooth logs", "vibe": "scan", "slot_id": "slotB"},
+        ], focused_id="taskB")
+
+        self.assertEqual(fogg._task_focused_id(), "taskB")
+        ctx = fogg.running_tasks_context()
+        self.assertIn("#1 [taskA]", ctx)
+        self.assertIn("#2 [taskB] [FOCUSED]", ctx)
+
+        # Switch focus back to first task via ordinal ("1") -> updates focused_task_id, pins slotA, sends focus route_fx & overlay thinking.
+        self.overlay_calls.clear()
+        self.overlay_msgs.clear()
+        chosen = fogg.task_focus(cfg, "1")
+        self.assertEqual(chosen["id"], "taskA")
+        self.assertEqual(fogg._task_focused_id(), "taskA")
+        self.assertEqual(fogg.memory_focused_slot_id(), "slotA")
+        self.assertEqual(fogg.memory_select_slot(cfg)["id"], "slotA")
+
+        tc = [m for m in self.overlay_msgs if m.get("state") == "tasks_changed"]
+        self.assertTrue(tc)
+        self.assertEqual(tc[-1]["focused_task_id"], "taskA")
+        self.assertEqual(tc[-1]["route_fx"]["kind"], "focus")
+        self.assertEqual(tc[-1]["route_fx"]["task_id"], "taskA")
+        self.assertEqual(self.overlay_calls[-1][0], "thinking")
+        self.assertEqual(self.overlay_calls[-1][1].get("task_id"), "taskA")
+        self.assertEqual(self.overlay_calls[-1][1].get("vibe"), "code")
+
+        # Cycle with "next" wraps cleanly to taskB.
+        nxt = fogg.task_focus(cfg, "next")
+        self.assertEqual(nxt["id"], "taskB")
+        self.assertEqual(fogg._task_focused_id(), "taskB")
+
+    def test_left_alt_dictation_does_not_interrupt_running_agent_task_and_restores_on_cancel(self):
+        cfg = fogg.load_config()
+        self._seed_tasks([
+            {"id": "taskA", "label": "Refactor auth", "mode": "foreground", "progress": "Editing core.py…", "vibe": "code"},
+        ], focused_id="taskA")
+        fogg.write("stage", "acting 999999")
+
+        # Hold `busy` to simulate an in-flight foreground harness turn.
+        with fogg.locked("busy", wait=False):
+            with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch.object(fogg, "focused_window", return_value={"address": "0x1", "class": "foot"}), \
+                 mock.patch.object(fogg, "spawn"):
+                rc = fogg.cmd_dictate_down(cfg)
+            self.assertEqual(rc, 0)
+            # Crucially, Left Alt did NOT write an interrupt marker for the running task!
+            self.assertEqual(fogg.read("interrupt"), "")
+            self.assertEqual(fogg.read("rec_kind"), "dictate")
+
+        # Finishing dictation while a task is alive uses snappier 450ms hold so Spark melts right back to Task A.
+        sess = fogg.read("recording")
+        self.overlay_calls.clear()
+        with mock.patch.object(fogg, "type_text"):
+            fogg._finish_dictation(cfg, session=sess, text="hello world", backend="native")
+        self.assertEqual(self.overlay_calls[-1][0], "done")
+        self.assertEqual(self.overlay_calls[-1][1].get("mode"), "dictate")
+        self.assertEqual(self.overlay_calls[-1][1].get("hold"), 450)
+
+        # Cancelling dictation immediately restores Task A on the Spark instead of going idle.
+        fogg.write("recording", "12345")
+        fogg.write("rec_kind", "dictate")
+        self.overlay_calls.clear()
+        fogg.cmd_dictate_cancel(cfg)
+        self.assertEqual(self.overlay_calls[-1][0], "thinking")
+        self.assertEqual(self.overlay_calls[-1][1].get("task_id"), "taskA")
+
+    def test_task_queue_and_steer_emit_route_fx_and_persist_state(self):
+        cfg = fogg.load_config()
+        self._seed_tasks([
+            {"id": "taskA", "label": "Refactor auth", "progress": "Editing core.py…", "vibe": "code"},
+        ], focused_id="taskA")
+
+        # Queue a follow-up onto focused task.
+        self.overlay_msgs.clear()
+        res_q = fogg.task_run(cfg, op="queue", message="Also run pytest")
+        self.assertIn("Queued", res_q["label"])
+        snap = fogg.tasks_snapshot()
+        self.assertEqual(snap[0]["queued"], 1)
+        tc_q = [m for m in self.overlay_msgs if m.get("state") == "tasks_changed"]
+        self.assertEqual(tc_q[-1]["route_fx"]["kind"], "queue")
+        self.assertEqual(tc_q[-1]["route_fx"]["task_id"], "taskA")
+        self.assertEqual(fogg._task_pop_queue("taskA"), "Also run pytest")
+        self.assertEqual(fogg.tasks_snapshot()[0]["queued"], 0)
+
+        # Steer redirects task and emits steer route_fx (mock os.kill so we don't signal test runner).
+        import signal
+        self.overlay_msgs.clear()
+        with mock.patch("os.kill") as m_kill:
+            res_s = fogg.task_run(cfg, op="steer", target="taskA", message="Use port 8080 instead")
+        self.assertIn("Redirected", res_s["label"])
+        sigusr1_calls = [c for c in m_kill.call_args_list if c.args == (os.getpid(), signal.SIGUSR1)]
+        self.assertEqual(len(sigusr1_calls), 1)
+        tc_s = [m for m in self.overlay_msgs if m.get("state") == "tasks_changed"]
+        self.assertEqual(tc_s[-1]["route_fx"]["kind"], "steer")
+        self.assertEqual(tc_s[-1]["route_fx"]["task_id"], "taskA")
+        self.assertEqual(fogg._task_pop_steer("taskA"), "Use port 8080 instead")
+
+    def test_config_task_route_supports_focus_queue_steer(self):
+        cfg = fogg.load_config()
+        routes = fogg.routes_of(cfg)
+        task_route = routes["task"]
+        op_map = task_route["args"]["op"]["map"]
+        self.assertEqual(op_map["focus"], "focus")
+        self.assertEqual(op_map["queue"], "queue")
+        self.assertEqual(op_map["steer"], "steer")
+        self.assertIn("message", task_route["args"])
+
+
+class TestHybridLatchAndSlidingWindow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.run_dir, exist_ok=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+        self.sock_path = os.path.join(self.run_dir, "overlay.sock")
+        self.server = FakeOverlayServer(self.sock_path)
+        self.patcher = mock.patch.multiple(
+            fogg,
+            RUN=self.run_dir,
+            STATE_DIR=self.state_dir,
+            SOCK=self.sock_path,
+            LOG=os.path.join(self.state_dir, "log.jsonl"),
+            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
+            _mpris_pause_playing=mock.MagicMock(return_value=[]),
+            _mpris_resume=mock.MagicMock(),
+        )
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.server.close()
+        self.tmp.cleanup()
+
+    def _cfg(self, **key_overrides):
+        cfg = fogg.load_config()
+        cfg["keys"].update({
+            "tap_ms": 250,
+            "double_ms": 400,
+            "active_press": "deactivate",
+            "latch_grace_s": 1.2,
+            "latch_gather_s": 2.0,
+            **key_overrides,
+        })
+        return cfg
+
+    def test_live_subtitles_silence_cap_prevents_room_noise_word_erasure_and_eviction(self):
+        """Realistic room noise (rms ~0.0022 > old 0.0003) during a 35s pause must not
+        re-trigger Whisper, slide/erase words, or bloat/evict earlier speech from _pcm."""
+        bps = fogg.RATE * 2
+        chunk_samples = 320  # 20ms per read
+        room_noise = array.array(
+            "h", (int(100 * math.sin(2 * math.pi * 180 * i / fogg.RATE)) for i in range(chunk_samples))
+        ).tobytes()
+        speech = array.array(
+            "h", (int(8000 * math.sin(2 * math.pi * 1000 * i / fogg.RATE)) for i in range(chunk_samples))
+        ).tobytes()
+
+        r_fd, w_fd = os.pipe()
+        stop_feed = threading.Event()
+        stage = {"phase": 0}  # 0: initial speech, 1: 35s room noise, 2: second speech, 3: done
+
+        def write_chunks(chunk, count):
+            for _ in range(count):
+                if stop_feed.is_set():
+                    return
+                os.write(w_fd, chunk)
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = os.fdopen(r_fd, "rb", buffering=0)
+        fake_proc.terminate.side_effect = stop_feed.set
+        fake_proc.wait.return_value = 0
+
+        infer_calls = []
+
+        def fake_infer(url, pcm, hint="", timeout=4.0, pad_s=0.15):
+            infer_calls.append(len(pcm))
+            if stage["phase"] < 2:
+                return "Switch T3 Code back to Ocean"
+            # Pause-committed segment 2 sends only the new clause (~0.6-0.9s); finalize() sends full audio (>2.5s).
+            if len(pcm) < int(bps * 2.0):
+                return "and keep it"
+            return "Switch T3 Code back to Ocean and keep it"
+
+        sess = "sil-cap-1"
+        fogg.write("recording", sess)
+        cfg = self._cfg()
+        cfg["subtitles"]["interval_ms"] = 60
+        cfg["subtitles"]["min_audio_ms"] = 140
+        cfg["subtitles"]["device"] = "@DEFAULT_SOURCE@"
+
+        try:
+            with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
+                 mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch("subprocess.Popen", return_value=fake_proc), \
+                 mock.patch.object(fogg, "whisper_infer_url", side_effect=fake_infer):
+                live = fogg.LiveSubtitles(cfg, sess, emit_partials=True, max_seconds=35)
+                self.assertTrue(live.start())
+
+                # 1. Calibrate on 200ms room noise, then speak 2.0s.
+                write_chunks(room_noise, 10)
+                write_chunks(speech, 100)
+                deadline = time.monotonic() + 2.0
+                while live.last_text != "Switch T3 Code back to Ocean" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(live.last_text, "Switch T3 Code back to Ocean")
+                self.assertTrue(live.has_speech())
+                self.assertLess(live.silence_seconds(), 0.2)
+
+                # 2. Feed 35s of realistic room noise (enough to have triggered 30s sliding window
+                #    AND 35s ring-buffer eviction before this fix).
+                stage["phase"] = 1
+                write_chunks(room_noise, 35 * 50)
+                deadline = time.monotonic() + 2.0
+                while live.silence_seconds() < 34.0 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(live.silence_seconds(), 34.0)
+                time.sleep(0.25)
+                calls_after_settle = len(infer_calls)
+                time.sleep(0.25)
+                # Zero extra Whisper calls while silent, and buffer stayed capped (~2s speech + 1.6s silence).
+                self.assertEqual(len(infer_calls), calls_after_settle)
+                with live._lock:
+                    pcm_secs = len(live._pcm) / float(bps)
+                self.assertLess(pcm_secs, 5.0, f"silence must not bloat _pcm (got {pcm_secs:.1f}s)")
+                self.assertEqual(live.last_text, "Switch T3 Code back to Ocean")
+
+                # 3. Speak again: silence resets to 0 immediately, pre-roll flushes, new words stream.
+                stage["phase"] = 2
+                write_chunks(speech, 30)
+                deadline = time.monotonic() + 2.0
+                while live.last_text != "Switch T3 Code back to Ocean and keep it" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(live.last_text, "Switch T3 Code back to Ocean and keep it")
+                self.assertLess(live.silence_seconds(), 0.2)
+
+                final = live.finalize()
+                self.assertEqual(final, "Switch T3 Code back to Ocean and keep it")
+        finally:
+            stop_feed.set()
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+
+    def test_worker_hybrid_latched_pause_gathers_resets_on_voice_and_auto_submits(self):
+        """Option 3 Hybrid: latched recording never gathers on empty silence, gathers after
+        latch_grace_s once spoken, resets immediately if speech resumes, and auto-submits
+        after latch_grace_s + latch_gather_s with no tap_send flash."""
+        cfg = self._cfg(latch_grace_s=1.2, latch_gather_s=2.0)
+        sess = "hybrid-1"
+        clock = [700_000]
+        fogg.write("recording", sess)
+        fogg.write("latched", sess)
+        fogg.write("last_tap", 700_000)
+
+        live_state = {"text": "", "silence": 5.0}
+
+        class _FakeLive:
+            def __init__(self, *args, **kwargs):
+                self.final_ok = True
+
+            @property
+            def last_text(self):
+                return live_state["text"]
+
+            def start(self):
+                return True
+
+            def alive(self):
+                return True
+
+            def silence_seconds(self):
+                return live_state["silence"]
+
+            def stop(self):
+                return self.last_text
+
+            def finalize(self):
+                self.final_ok = True
+                return self.last_text
+
+        fin_calls = []
+
+        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+            fin_calls.append({"session": s, "preheard": preheard, "from_latch": from_latch})
+            fogg.remove("recording")
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
+             mock.patch.object(fogg, "ready_brain", return_value=None), \
+             mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
+             mock.patch.object(fogg, "audio_hold"), \
+             mock.patch.object(fogg, "audio_release"), \
+             mock.patch.object(fogg, "finish", side_effect=fake_finish):
+            t = threading.Thread(target=fogg.cmd_worker, args=(cfg, sess), daemon=True)
+            t.start()
+            clock[0] += 450
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("state") == "latched" for m in self.server.messages) and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            # Empty silence (last_text == "") must NEVER start gather or auto-submit.
+            time.sleep(0.08)
+            self.assertEqual(fin_calls, [])
+            self.assertFalse(any("gather_ms" in m for m in self.server.messages if m.get("state") == "latched"))
+
+            # User speaks then pauses past latch_grace_s (1.2s) -> overlay receives gather_ms.
+            live_state["text"] = "Check GPU fans"
+            live_state["silence"] = 1.4
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("gather_ms", 0) > 0 for m in self.server.messages if m.get("state") == "latched") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            gather_msgs = [m for m in self.server.messages if m.get("state") == "latched" and m.get("gather_ms", 0) > 0]
+            self.assertEqual(len(gather_msgs), 1)
+            self.assertEqual(gather_msgs[0]["gather_total_ms"], 2000)
+
+            # User speaks again -> silence drops to 0 -> overlay receives gather_ms: 0 immediately.
+            live_state["text"] = "Check GPU fans after suspend"
+            live_state["silence"] = 0.0
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("gather_ms") == 0 for m in self.server.messages if m.get("state") == "latched") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(any(m.get("gather_ms") == 0 for m in self.server.messages if m.get("state") == "latched"))
+            self.assertEqual(fin_calls, [])
+
+            # Final pause crosses grace + gather (3.2s) -> auto-submits cleanly without tap_send flash.
+            live_state["silence"] = 3.25
+            t.join(timeout=2.0)
+
+        self.assertEqual(len(fin_calls), 1)
+        self.assertTrue(fin_calls[0]["from_latch"])
+        self.assertEqual(fin_calls[0]["preheard"], "Check GPU fans after suspend")
+        thinking_msgs = [m for m in self.server.messages if m.get("state") == "thinking"]
+        self.assertTrue(thinking_msgs)
+        self.assertFalse(thinking_msgs[-1].get("tap_send"))
+
+    def test_worker_hybrid_early_tap_sets_tap_send_and_shader_qml_pure_orb_vibe(self):
+        """Early second tap during gather submits with tap_send=True, dictation stays manual,
+        and SparkOverlay.qml + spark.frag implement pure orb vibes with no outer chrome."""
+        cfg = self._cfg(latch_grace_s=1.2, latch_gather_s=2.0)
+        sess = "hybrid-tap-1"
+        clock = [800_000]
+        fogg.write("recording", sess)
+        fogg.write("latched", sess)
+        fogg.write("last_tap", 800_000)
+
+        class _FakeLive:
+            def __init__(self, *args, **kwargs):
+                self.last_text = "Check GPU fans"
+                self.final_ok = True
+
+            def start(self):
+                return True
+
+            def alive(self):
+                return True
+
+            def silence_seconds(self):
+                return 1.8  # mid-gather (between 1.2s and 3.2s)
+
+            def stop(self):
+                return self.last_text
+
+            def finalize(self):
+                return self.last_text
+
+        fin_calls = []
+
+        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+            fin_calls.append({"session": s, "from_latch": from_latch})
+            fogg.remove("recording")
+
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
+             mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
+             mock.patch.object(fogg, "ready_brain", return_value=None), \
+             mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
+             mock.patch.object(fogg, "audio_hold"), \
+             mock.patch.object(fogg, "audio_release"), \
+             mock.patch.object(fogg, "finish", side_effect=fake_finish):
+            t = threading.Thread(target=fogg.cmd_worker, args=(cfg, sess), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("gather_ms", 0) > 0 for m in self.server.messages if m.get("state") == "latched") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            fogg.write("release", f"{sess} latch")
+            t.join(timeout=2.0)
+
+        self.assertEqual(len(fin_calls), 1)
+        self.assertTrue(fin_calls[0]["from_latch"])
+        thinking_msgs = [m for m in self.server.messages if m.get("state") == "thinking"]
+        self.assertTrue(thinking_msgs and thinking_msgs[-1].get("tap_send") is True)
+
+        # Verify pure orb shader & QML wiring (zero external rings/pills added).
+        with open(os.path.join(HERE, "overlay", "spark.frag"), encoding="utf-8") as fh:
+            frag = fh.read()
+        for sym in ("float poise;", "float gather;", "float spin;", "TWIST", "DRAW"):
+            self.assertIn(sym, frag)
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        for sym in ("property real poise:", "property real gather:", "property real spin:",
+                    "gather_ms", "tapFlashAnim", "m.tap_send"):
+            self.assertIn(sym, qml)
+        self.assertTrue(os.path.isfile(os.path.join(HERE, "overlay", "spark.frag.qsb")))
 
 
 if __name__ == "__main__":

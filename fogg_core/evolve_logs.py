@@ -409,6 +409,11 @@ def t3_code_status(cfg, check_running=False):
                 running = (r.returncode == 0) and any(k in out for k in ("running", "active", "listening", "online"))
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        if not running and cli_path and callable(globals().get("_t3_server_reachable")):
+            try:
+                running = bool(_t3_server_reachable(si["t3_command"], timeout=0.8))
+            except Exception:
+                pass
         if not running:
             pgrep = shutil.which("pgrep")
             if pgrep:
@@ -672,8 +677,35 @@ def evolve_run_in_terminal(cfg, payload, reason=""):
     }
 
 
+def _learned_enforce_caps(cfg, rules):
+    """Deduplicate (keeping first casing) and enforce [memory] max_learned_rules & max_learned_chars."""
+    ms = memory_settings(cfg) if callable(globals().get("memory_settings")) else {
+        "max_learned_rules": 25, "max_learned_chars": 2000,
+    }
+    max_rules = max(1, int(ms.get("max_learned_rules", 25)))
+    max_chars = max(200, int(ms.get("max_learned_chars", 2000)))
+    deduped = []
+    seen = set()
+    for raw in rules or ():
+        clean = " ".join(str(raw or "").split())
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(clean)
+    if len(deduped) > max_rules:
+        deduped = deduped[-max_rules:]
+    while len(deduped) > 1 and sum(len(r) for r in deduped) > max_chars:
+        deduped.pop(0)
+    if len(deduped) == 1 and len(deduped[0]) > max_chars:
+        deduped[0] = deduped[0][:max_chars - 1].rstrip() + "…"
+    return deduped
+
+
 def learned_rules(cfg):
-    """Return active learned behavioral rules from learned.md as a list of strings."""
+    """Return active learned behavioral rules from learned.md as a bounded list of strings."""
     rpath = self_improve_settings(cfg)["rules_path"]
     try:
         with open(rpath, encoding="utf-8") as f:
@@ -689,10 +721,11 @@ def learned_rules(cfg):
             continue
         if s:
             rules.append(s)
-    return rules
+    return _learned_enforce_caps(cfg, rules)
 
 
 def learned_save(cfg, rules):
+    rules = _learned_enforce_caps(cfg, rules)
     rpath = self_improve_settings(cfg)["rules_path"]
     os.makedirs(os.path.dirname(rpath), exist_ok=True)
     header = "# Fogg learned preferences (managed by `fogg evolve` / `learn` route)\n"
@@ -704,7 +737,7 @@ def learned_save(cfg, rules):
 
 
 def learned_apply(cfg, op, rule=""):
-    """Apply add/remove/clear to learned.md. Returns updated list of rules."""
+    """Apply add/replace/remove/clear to learned.md with anti-clog caps. Returns updated list."""
     rules = learned_rules(cfg)
     op = (op or "add").strip().lower()
     clean = " ".join((rule or "").split())
@@ -714,9 +747,21 @@ def learned_apply(cfg, op, rule=""):
         if clean:
             needle = clean.lower()
             rules = [r for r in rules if needle not in r.lower()]
+    elif op == "replace":
+        if clean:
+            sep = "=>" if "=>" in clean else ("->" if "->" in clean else "")
+            if sep:
+                old_part, new_part = (p.strip() for p in clean.split(sep, 1))
+                if old_part:
+                    rules = [r for r in rules if old_part.lower() not in r.lower()]
+                if new_part:
+                    rules.append(new_part)
+            else:
+                rules.append(clean)
     else:
         if clean and not any(r.lower() == clean.lower() for r in rules):
             rules.append(clean)
+    rules = _learned_enforce_caps(cfg, rules)
     learned_save(cfg, rules)
     return rules
 
@@ -1882,8 +1927,13 @@ def _announce_message(cfg, text, *, quiet=False, no_log=False, heard="(Fogg upgr
         keep_for_followup = bool(followup_holder)
         will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
     if allow_followup and event is not None and not read("recording"):
-        if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
+        if run_playback_barge_in(cfg):
+            if followup_holder:
+                audio_release(cfg, followup_holder)
+        elif not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
             audio_release(cfg, followup_holder)
+    else:
+        clear_pending_playback_barge_in()
     return 0
 
 
@@ -2141,7 +2191,7 @@ def _needs_builtin_route_refresh(name, dst_route, src_route):
     desc = str(dst_route.get("description") or "")
     args = dst_route.get("args") if isinstance(dst_route.get("args"), dict) else {}
     if name == "voice" and dst_route.get("action") == "voice":
-        if ("pause" not in args or ("speed" not in args and "speaker" not in args)) and "own spoken voice" in desc.lower():
+        if ("pause" not in args or "backend" not in args or ("speed" not in args and "speaker" not in args)) and "spoken voice" in desc.lower():
             return True
     elif name == "wake_word" and dst_route.get("run") == src_route.get("run"):
         if "turn on the wake word" not in desc.lower() and "so that calling its name does nothing" in desc.lower():
@@ -2155,6 +2205,9 @@ def _needs_builtin_route_refresh(name, dst_route, src_route):
         op_arg = args.get("op") if isinstance(args.get("op"), dict) else {}
         op_map = op_arg.get("map") if isinstance(op_arg.get("map"), dict) else {}
         if "language" in op_map or "lithuanian" in desc.lower():
+            return True
+    elif name == "model" and dst_route.get("action") == "model":
+        if "target" not in args and "active llm provider" in desc.lower():
             return True
     return False
 
@@ -2729,6 +2782,7 @@ def _collect_fogg_logs(cfg, query="", since="1h"):
         ("Fogg claude.log", os.path.join(STATE_DIR, "claude.log")),
         ("Fogg evolve.log", os.path.join(STATE_DIR, "evolve.log")),
         ("Fogg whisper.log", os.path.join(STATE_DIR, "whisper.log")),
+        ("Fogg models.log", os.path.join(STATE_DIR, "models.log")),
         ("Fogg worker.log", os.path.join(STATE_DIR, "worker.log")),
         ("Fogg wake.log", path("wake.log")),
     ):

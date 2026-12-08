@@ -60,6 +60,30 @@
 //
 // With the talk key the voice level comes straight from voxtype's recorder
 // (voxtype-audio-bridge); after the wake word, and in dictation, fogg sends it.
+//
+// Running tasks are lobes of the one spark: the task in focus is the bead in
+// the middle, the next two sit smaller to its left and right, and the three
+// are one surface. fogg says what is running, and what just happened to it:
+//
+//   {"state": "tasks_changed", "count": 2, "focused_task_id": "b7",
+//    "tasks": [{"id": "a3", "seat": 0, "label": "Fix the tests", "state": "running",
+//               "vibe": "code", "queued": 1, "progress": "Editing core.py", "elapsed_s": 74},
+//              {"id": "b7", "seat": 1, "label": "Bluetooth", "state": "waiting_user", ...},
+//              {"id": "c1", "state": "done", "linger_ms": 2400, ...}],
+//    "route_fx": {"kind": "queue", "task_id": "a3", "seq": 12}}
+//
+// "state" is running, waiting_user, or done / failed for a task that has just
+// ended and lingers long enough to bloom and melt back in. "vibe" is the look
+// of its work: code, scan, ask, or none. "route_fx" is what the last thing
+// said did: queue (a follow-up taken in), steer, spawn (the spark divides) or
+// focus (it pours from one lobe into another); each "seq" plays once.
+//
+// A "thinking" that is a task's own carries its "task_id", and "vibe". One
+// without is a quick side command. When a toast or a dictation ends and a task
+// is still running, the spark goes back to the one in focus instead of hiding.
+//
+// A click on a side lobe runs `fogg task focus <id>`; the wheel over the middle
+// one, `fogg task focus prev` or `next`.
 
 import QtQuick
 import Quickshell
@@ -75,6 +99,9 @@ Item {
     property string foggBin: Quickshell.env("FOGG_BIN") || "fogg"
     signal tasksChanged(int count)
     signal taskProgressChanged(int count, string label, string progress, int elapsedSec, string mode)
+    // Every task fogg listed (running ones first, then any just ended), and the one in focus.
+    signal taskListChanged(var tasks, string focusedId)
+    signal statusChanged()
     // Ensure runDir exists and clear a stale socket first, and never bind one that a
     // live overlay still answers on: Quickshell's SocketServer deletes whatever is at
     // its path, which would leave that overlay frozen on what it was showing.
@@ -102,7 +129,33 @@ Item {
                                       && phase !== "error" && !quietNotice && !isDictate
                                       && (kind === "command" || kind === "action")
     readonly property bool runningCommand: isCommand && kind === "command"
+    // The rain is code's, and a plain command's. A search, a question, or a
+    // dictation goes without it.
     readonly property bool matrixActive: isCommand && (phase === "thinking" || phase === "done")
+                                         && (turnVibe === "" || turnVibe === "code")
+    // A search in progress takes the colour of its current instead of terminal green.
+    readonly property bool scanCommand: runningCommand && turnVibe === "scan"
+
+    // fogg's running tasks, oldest first, as of its last "tasks_changed":
+    // [{id, seat, label, state, vibe, queued, progress, elapsed_s, mode}], and
+    // the one in focus.
+    property var liveTasks: []
+    property string focusedTaskId: ""
+    readonly property var focusedTask: taskById(focusedTaskId)
+    // The task the turn on screen belongs to, and the look of its work.
+    // Dictation and quick side commands belong to none.
+    property string turnTaskId: ""
+    property string turnVibe: ""        // code | scan | ask | ""
+    property bool turnRestored: false   // the overlay put this turn up itself, when a toast ended
+    property int routeSeq: -1           // the last "route_fx" played
+    property double wheelFocusAt: 0
+    // The live task in each side seat, for clicks. A lobe that is melting away has none.
+    property string lobeBTask: ""
+    property string lobeCTask: ""
+    // The three lobes of the spark and the two bonds between them: plain
+    // objects, stepped every frame and written to the shader. See newLobe().
+    property var lobes: null
+    property var bonds: null
     readonly property string commandDisplayText: formatCommand(caption)
     property string matrixCommand: ""
     onMatrixActiveChanged: {
@@ -117,6 +170,14 @@ Item {
     property bool followup: false   // follow-up listening window active (no wake word needed)
     property bool confirm: false    // awaiting spoken "yes" confirmation for a risky action
     property bool latched: false    // tap-latched hands-free recording active
+    property bool gatherActive: false
+    property real gatherTotalMs: 0
+    property real gatherRemainingMs: 0
+    property double gatherEndAt: 0
+    readonly property bool gatherCounting: phase === "listening" && latched && !isDictate && gatherActive && gatherTotalMs > 0
+    readonly property real gatherProgress: gatherTotalMs > 0
+                                           ? Math.max(0, Math.min(1, 1 - gatherRemainingMs / gatherTotalMs))
+                                           : 0
     property bool nativeLevels: false // true when fogg streams mic RMS directly (no voxtype bridge needed)
     property real followupTotalMs: 0
     property real followupRemainingMs: 0
@@ -141,9 +202,17 @@ Item {
         const t = Math.max(0, Math.min(1, fadeOut));
         return 1 - (t * t * (3 - 2 * t));
     }
+    // Motion / rendering portability: Service.qml binds reduceMotion to Omarchy's
+    // Style.reduceMotion, and softwareRender activates automatically on CPU/VM GL.
+    property bool reduceMotion: false
+    property bool softwareRender: Quickshell.env("LIBGL_ALWAYS_SOFTWARE") === "1"
+                                  || Quickshell.env("FOGG_SOFTWARE_RENDER") === "1"
+    property bool voxtypeBridgeChecked: false
+    property bool voxtypeBridgeAvailable: false
+
     property real presence: (phase === "idle" && !fadingOut) ? 0 : 1
     Behavior on presence {
-        NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: root.reduceMotion ? 0 : 180; easing.type: Easing.OutCubic }
     }
 
     property bool copiedFeedback: false
@@ -431,6 +500,749 @@ Item {
             mode = m.mode === "dictate" ? "dictate" : "fogg";
     }
 
+    // Round click target over a side lobe. It says where the cursor is, in
+    // pixels from its centre, and nothing else: no label, no chip.
+    component LobeHit: Item {
+        id: hit
+
+        property string taskId: ""
+        property bool interactive: false
+        readonly property bool hovered: hitMouse.containsMouse
+        signal moved(real dx, real dy)
+        signal away()
+        signal dipped()
+        signal chosen()
+
+        visible: interactive
+        z: 6
+
+        MouseArea {
+            id: hitMouse
+
+            function inside(mouse) {
+                const dx = mouse.x - width * 0.5;
+                const dy = mouse.y - height * 0.5;
+                return dx * dx + dy * dy <= (width * 0.5) * (width * 0.5);
+            }
+
+            anchors.fill: parent
+            enabled: hit.interactive
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton
+            cursorShape: Qt.PointingHandCursor
+            onPositionChanged: mouse => hit.moved(mouse.x - width * 0.5, mouse.y - height * 0.5)
+            onContainsMouseChanged: if (!containsMouse) hit.away()
+            onPressed: mouse => { if (inside(mouse)) hit.dipped(); }
+            onClicked: mouse => { if (inside(mouse)) hit.chosen(); }
+        }
+    }
+
+    // ---- Tasks ----
+
+    function taskById(id) {
+        if (!id)
+            return null;
+        const list = liveTasks;
+        for (let i = 0; i < list.length; i++)
+            if (list[i].id === id)
+                return list[i];
+        return null;
+    }
+
+    function taskLive(t) {
+        return Boolean(t) && (t.state === "running" || t.state === "waiting_user");
+    }
+
+    function vibeName(v) {
+        return v === "code" || v === "scan" || v === "ask" ? v : "";
+    }
+
+    // A task waiting on the user is asking, whatever it was doing.
+    function taskVibe(t) {
+        return !t ? "" : t.state === "waiting_user" ? "ask" : t.vibe;
+    }
+
+    // `target` is a task id, or "prev" / "next".
+    function focusTask(target) {
+        const bin = foggBin && foggBin.length > 0 ? foggBin : "fogg";
+        Quickshell.execDetached([bin, "task", "focus", String(target)]);
+    }
+
+    // Put a running task's turn on screen: its step in the bubble, its lobe thinking.
+    function showTaskTurn(t) {
+        hideTimer.stop();
+        clearTimer.stop();
+        orphanTimer.stop();
+        hideDeferred = false;
+        clearDeferred = false;
+        followup = false;
+        followupPaused = false;
+        followupTotalMs = 0;
+        followupRemainingMs = 0;
+        followupEndAt = 0;
+        latched = false;
+        gatherActive = false;
+        gatherTotalMs = 0;
+        gatherRemainingMs = 0;
+        gatherEndAt = 0;
+        nativeLevels = false;
+        quietNotice = false;
+        bugId = "";
+        progressVisible = false;
+        spoken = -1;
+        mode = "fogg";
+        turnTaskId = t.id;
+        turnVibe = taskVibe(t);
+        turnRestored = true;
+        said = t.label;
+        fullCaption = "";
+        caption = t.progress.length > 0 ? t.progress : "Working on it…";
+        kind = "command";
+        // The warmth changes hands with the turn, not a moment after it.
+        spark.swapping = true;
+        confirm = t.state === "waiting_user";
+        spark.swapping = false;
+        thinkingStartedAt = Date.now() - t.elapsed_s * 1000;
+        thinkingElapsedSec = t.elapsed_s;
+        phase = "thinking";
+        fadingOut = false;
+        fadeOut = 0;
+        stuckTimer.interval = 10 * 60 * 1000;
+        stuckTimer.restart();
+    }
+
+    // A toast or a dictation has ended. With a task still running, go back to
+    // the one in focus rather than off the screen.
+    function restoreFocusedTask() {
+        const t = focusedTask;
+        if (!taskLive(t))
+            return false;
+        showTaskTurn(t);
+        return true;
+    }
+
+    function applyTasks(raw, focusedId, fx) {
+        const all = [];
+        const live = [];
+        for (let i = 0; i < raw.length && all.length < 8; i++) {
+            const t = raw[i];
+            if (!t || typeof t.id !== "string" || t.id.length === 0)
+                continue;
+            const state = typeof t.state === "string" && t.state.length > 0 ? t.state : "running";
+            const item = {
+                id: t.id.slice(0, 32),
+                seat: typeof t.seat === "number" ? Math.max(0, Math.floor(t.seat)) : all.length,
+                label: (typeof t.label === "string" && t.label.length > 0 ? t.label : "Task").slice(0, 80),
+                state: state,
+                vibe: vibeName(t.vibe),
+                queued: typeof t.queued === "number" ? Math.max(0, Math.min(3, Math.floor(t.queued))) : 0,
+                progress: typeof t.progress === "string" ? t.progress.slice(0, 100) : "",
+                elapsed_s: typeof t.elapsed_s === "number" ? Math.max(0, Math.floor(t.elapsed_s)) : 0,
+                mode: (typeof t.mode === "string" && t.mode.length > 0 ? t.mode : "background").slice(0, 16),
+                linger_ms: typeof t.linger_ms === "number" ? Math.max(0, t.linger_ms) : 0
+            };
+            all.push(item);
+            if (state !== "done" && state !== "failed")
+                live.push(item);
+        }
+        let focused = typeof focusedId === "string" ? focusedId.slice(0, 32) : "";
+        if (!live.some(t => t.id === focused))
+            focused = live.length > 0 ? live[live.length - 1].id : "";
+        liveTasks = live;
+        focusedTaskId = focused;
+        lobesSync(all, fx);
+
+        // A task's turn on screen follows the focus, and keeps up with its task.
+        if (phase === "thinking" && turnTaskId !== "") {
+            const ft = focusedTask;
+            const mine = taskById(turnTaskId);
+            if (taskLive(ft) && ft.id !== turnTaskId) {
+                showTaskTurn(ft);
+            } else if (mine) {
+                turnVibe = taskVibe(mine);
+                if (turnRestored) {
+                    confirm = mine.state === "waiting_user";
+                    if (mine.progress.length > 0 && kind === "command")
+                        caption = mine.progress;
+                }
+            } else if (turnRestored) {
+                // Its task is gone. fogg will say what came of it; if it does not, go.
+                orphanTimer.restart();
+            }
+        }
+        taskListChanged(all, focused);
+    }
+
+    // ---- The lobes ----
+    //
+    // Three lobes, one body: lobes[0] is A, the task in focus, in the middle;
+    // lobes[1] and lobes[2] are B and C, to its left and right. Each is a
+    // small spring system, stepped every frame, and what the shader draws is
+    // read off it. When the focus moves the two lobes change places in this
+    // list and each goes on from where the other was, so a pour, a division
+    // and a melting back are all the same springs settling.
+
+    function newLobe() {
+        return {
+            id: "", state: "", vibe: "", queued: 0,
+            // Where it is and how big, and where it is going.
+            x: 0, r: 0, vx: 0, vr: 0, tx: 0, tr: 0,
+            // What it is doing, 0..1 each, and what it is turning into.
+            code: 0, scan: 0, ask: 0, think: 0, under: 0, fail: 0, rich: 0,
+            aCode: 0, aScan: 0, aAsk: 0, aThink: 0, aUnder: 0, aFail: 0, aRich: 0, aLens: 0,
+            lens: 0, lensV: 0,
+            swell: 0, swellV: 0, swellTo: 0,
+            // Its current: a phase, and the wind that drives it, +1 or -1.
+            phase: 0, wind: 1, windV: 0, windTo: 1,
+            // Things happening to it, in seconds since they began; -1: not.
+            bloomT: -1, bloomAmp: 0, queueT: -1, steerT: -1, steerFlip: false, inhaleT: -1, bornT: -1,
+            // Its task is over: "done", "failed", or "" for one that was cancelled.
+            lingerT: -1, lingerKind: "", home: false,
+            hover: false, hoverAmt: 0, hx: 0, hy: 0, leanX: 0, leanY: 0
+        };
+    }
+
+    function lobesInit() {
+        const a = newLobe();
+        a.r = 0.5;
+        a.tr = 0.5;
+        lobes = [a, newLobe(), newLobe()];
+        bonds = [null, { spawnT: -1, pourT: -1 }, { spawnT: -1, pourT: -1 }];
+    }
+
+    function seatX(s) {
+        return s === 1 ? -0.74 : 0.74;
+    }
+
+    function unit(x) {
+        return Math.max(0, Math.min(1, x));
+    }
+
+    function ease(a, b, x) {
+        const t = unit((x - a) / (b - a));
+        return t * t * (3 - 2 * t);
+    }
+
+    function bump(x, c, w) {
+        const d = (x - c) / w;
+        return Math.exp(-d * d);
+    }
+
+    function fade(x, tau) {
+        return x < 0 ? 0 : ease(0, 0.05, x) * Math.exp(-x / tau);
+    }
+
+    function glide(v, to, k) {
+        const n = v + (to - v) * k;
+        return Math.abs(to - n) < 0.001 ? to : n;
+    }
+
+    // The shader's heartbeat, so that a lean keeps time with it.
+    function heartAt(t) {
+        const x = (t * 0.70) % 1;
+        const a = (x - 0.10) / 0.06, b = (x - 0.30) / 0.07;
+        return Math.exp(-a * a) + 0.6 * Math.exp(-b * b);
+    }
+
+    // The lobe a live task is drawn as, or -1.
+    function lobeSlot(id) {
+        if (!id || !lobes)
+            return -1;
+        for (let i = 0; i < 3; i++)
+            if (lobes[i].id === id && lobes[i].lingerT < 0)
+                return i;
+        return -1;
+    }
+
+    // A side seat for a new lobe: an empty one, or one whose lobe is melting away.
+    function lobeFreeSeat() {
+        for (let s = 1; s <= 2; s++)
+            if (lobes[s].id === "" && lobes[s].lingerT < 0)
+                return s;
+        for (let s = 1; s <= 2; s++)
+            if (lobes[s].lingerT >= 0)
+                return s;
+        return -1;
+    }
+
+    function lobeSet(b, t) {
+        b.id = t.id;
+        b.state = t.state;
+        b.vibe = taskVibe(t);
+        b.queued = t.queued;
+    }
+
+    // Its task is over: a bloom if it finished, red if it failed, and then it
+    // melts back into the body. One that was cancelled only melts.
+    function lobeRelease(b, how) {
+        b.lingerKind = how;
+        b.lingerT = how === "" ? 0.40 : 0;
+        b.hover = false;
+        if (how !== "") {
+            b.bloomT = 0;
+            b.bloomAmp = how === "failed" ? 0.45 : 1.0;
+        }
+    }
+
+    // A and the lobe in seat `s` change places. Each carries on from what the
+    // other was showing, so nothing jumps.
+    function lobeSwap(s) {
+        const a = lobes[0], c = lobes[s];
+        a.think = spark.think;
+        a.ask = Math.max(a.ask, spark.ask);
+        spark.thinkBias = c.think - spark.thinkPhase;
+        spark.askGate = 0;
+        lobes[0] = c;
+        lobes[s] = a;
+    }
+
+    function lobeSeats() {
+        lobeBTask = lobes[1].lingerT < 0 ? lobes[1].id : "";
+        lobeCTask = lobes[2].lingerT < 0 ? lobes[2].id : "";
+    }
+
+    // Bring the lobes in line with fogg's tasks. `all` also lists the ones
+    // that have just ended; `fx` is what the last thing said did.
+    function lobesSync(all, fx) {
+        if (!lobes)
+            lobesInit();
+        const L = lobes;
+        const live = {};
+        const ended = {};
+        for (let i = 0; i < liveTasks.length; i++)
+            live[liveTasks[i].id] = liveTasks[i];
+        for (let i = 0; i < all.length; i++) {
+            const t = all[i];
+            if ((t.state === "done" || t.state === "failed") && t.linger_ms > 0)
+                ended[t.id] = t.state;
+        }
+        const want = focusedTaskId;
+
+        // A side lobe whose task is over melts back in.
+        for (let s = 1; s <= 2; s++) {
+            const b = L[s];
+            if (b.id !== "" && b.lingerT < 0 && !live[b.id])
+                lobeRelease(b, ended[b.id] || "");
+        }
+
+        // The middle lobe is the task in focus.
+        if (L[0].id !== want) {
+            const was = L[0];
+            const s = lobeSlot(want);
+            if (want === "") {
+                was.id = "";
+                was.state = "";
+                was.vibe = "";
+                was.queued = 0;
+            } else if (s > 0) {
+                // Focus pours across: the two change places, and volumes. If
+                // the one that had it is over, it melts where it stands and
+                // the other flows into its place.
+                lobeSwap(s);
+                bonds[s].pourT = 0;
+                bonds[s].spawnT = -1;
+                if (was.id === "" || !live[was.id]) {
+                    lobeRelease(was, ended[was.id] || "");
+                    was.home = true;
+                }
+            } else if (was.id !== "" && live[was.id] && lobeFreeSeat() > 0) {
+                // A new task: the body divides. The one it had takes in the
+                // words, moves aside and gives up the middle; the new one
+                // swells where it was.
+                const f = lobeFreeSeat();
+                const born = newLobe();
+                born.x = was.x - seatX(f) * 0.16;
+                born.bornT = 0;
+                was.think = spark.think;
+                was.ask = Math.max(was.ask, spark.ask);
+                was.inhaleT = 0;
+                spark.thinkBias = 0;
+                spark.askGate = 0;
+                L[f] = was;
+                L[0] = born;
+                bonds[f].spawnT = 0;
+                bonds[f].pourT = -1;
+            } else if (was.id !== "" && ended[was.id]) {
+                // Nowhere to melt to: it blooms, and is the next task.
+                was.bloomT = 0;
+                was.bloomAmp = ended[was.id] === "failed" ? 0.45 : 1.0;
+            }
+            if (want !== "")
+                lobeSet(L[0], live[want]);
+        } else if (want !== "") {
+            lobeSet(L[0], live[want]);
+        }
+
+        // Tasks with no lobe yet bud from the side of the body.
+        for (let i = 0; i < liveTasks.length; i++) {
+            const t = liveTasks[i];
+            if (t.id === want || lobeSlot(t.id) >= 0)
+                continue;
+            const f = lobeFreeSeat();
+            if (f < 0)
+                break;
+            const nb = newLobe();
+            lobeSet(nb, t);
+            nb.x = seatX(f) * 0.55;
+            nb.think = t.state === "running" ? 1 : 0;
+            L[f] = nb;
+            bonds[f].spawnT = 0;
+            bonds[f].pourT = -1;
+        }
+        for (let s = 1; s <= 2; s++) {
+            const b = L[s];
+            if (b.id !== "" && b.lingerT < 0 && live[b.id])
+                lobeSet(b, live[b.id]);
+        }
+
+        // What was just said, as it lands on its lobe.
+        if (fx && typeof fx === "object" && typeof fx.seq === "number" && fx.seq !== routeSeq) {
+            routeSeq = fx.seq;
+            const k = lobeSlot(typeof fx.task_id === "string" ? fx.task_id.slice(0, 32) : "");
+            if (k >= 0 && win.visible) {
+                if (fx.kind === "queue") {
+                    L[k].queueT = 0;
+                } else if (fx.kind === "steer") {
+                    L[k].steerT = 0;
+                    L[k].steerFlip = true;
+                }
+            }
+        }
+        lobeSeats();
+        if (!win.visible)
+            lobesSettle();
+    }
+
+    // A task's own "thinking" names the look of its work before the list does.
+    function lobeNote(id, vibe, waiting) {
+        const k = lobeSlot(id);
+        if (k < 0)
+            return;
+        lobes[k].vibe = vibe;
+        lobes[k].state = waiting ? "waiting_user" : "running";
+    }
+
+    // Where a lobe is going and what it is turning into.
+    function lobeAim(i, b) {
+        const has = b.id !== "";
+        const going = b.lingerT >= 0;
+        if (i === 0) {
+            b.tx = 0;
+            b.tr = 0.5;
+        } else if (going && b.home) {
+            b.tx = lobes[0].x;
+            b.tr = 0.5;
+        } else if (has) {
+            b.tx = seatX(i);
+            b.tr = 0.30;
+        } else {
+            b.tx = seatX(i) * 0.6;
+            b.tr = 0;
+        }
+        const v = has ? b.vibe : "";
+        b.aCode = v === "code" ? 1 : 0;
+        b.aScan = v === "scan" ? 1 : 0;
+        b.aAsk = v === "ask" ? 1 : 0;
+        b.aThink = has && !going && b.state === "running" ? 1 : 0;
+        b.aFail = going && b.lingerKind === "failed" ? 1 : 0;
+        b.aRich = has && !going ? [0, 0.6, 0.85, 1][Math.max(0, Math.min(3, b.queued))] : 0;
+        // Dictation is the turn's, so the lens is the middle lobe's; a plain
+        // task running beneath it keeps its ring going under the ice.
+        b.aLens = i === 0 && isDictate ? 1 : 0;
+        b.aUnder = i === 0 && isDictate && has && b.state === "running" && v !== "code" && v !== "scan" ? 1 : 0;
+    }
+
+    // Everything at rest where it belongs: for a spark that is off the screen,
+    // or only now coming onto it.
+    function lobesSettle() {
+        if (!lobes)
+            lobesInit();
+        for (let i = 0; i < 3; i++) {
+            let b = lobes[i];
+            if (i > 0 && (b.lingerT >= 0 || b.id === ""))
+                lobes[i] = b = newLobe();
+            lobeAim(i, b);
+            b.x = b.tx;
+            b.r = b.tr;
+            b.vx = 0;
+            b.vr = 0;
+            b.code = b.aCode;
+            b.scan = b.aScan;
+            b.ask = b.aAsk;
+            b.think = b.aThink;
+            b.under = b.aUnder;
+            b.fail = b.aFail;
+            b.rich = b.aRich;
+            b.lens = b.aLens;
+            b.lensV = 0;
+            b.swellTo = 0.05 * b.aRich;
+            b.swell = b.swellTo;
+            b.swellV = 0;
+            b.wind = b.windTo;
+            b.windV = 0;
+            b.bloomT = -1;
+            b.queueT = -1;
+            b.steerT = -1;
+            b.steerFlip = false;
+            b.inhaleT = -1;
+            b.bornT = -1;
+            b.hover = false;
+            b.hoverAmt = 0;
+            b.leanX = 0;
+            b.leanY = 0;
+        }
+        for (let s = 1; s <= 2; s++) {
+            bonds[s].spawnT = -1;
+            bonds[s].pourT = -1;
+        }
+        spark.thinkBias = 0;
+        spark.askGate = 1;
+        lobeSeats();
+        lobesPush();
+    }
+
+    function lobesStep(dt) {
+        if (!lobes)
+            lobesInit();
+        const steps = Math.max(1, Math.ceil(dt / 0.012));
+        const h = dt / steps;
+        for (let k = 0; k < steps; k++)
+            lobesAdvance(h);
+        spark.thinkBias = Math.abs(spark.thinkBias) < 0.002 ? 0 : spark.thinkBias * Math.exp(-dt * 7);
+        if (spark.askGate < 1)
+            spark.askGate = Math.min(1, spark.askGate + dt / 0.4);
+        lobesPush();
+    }
+
+    function lobesAdvance(h) {
+        const fresh = presence <= 0.5;   // a spark only now appearing is in its mode from the first frame
+        const P = Math.PI * 20;
+        for (let i = 0; i < 3; i++) {
+            const b = lobes[i];
+            lobeAim(i, b);
+
+            // Place and size. The size is sprung a little loose, so a lobe
+            // that fills overshoots and settles like something liquid.
+            b.vx += ((b.tx - b.x) * 26 - b.vx * 9.2) * h;
+            b.x += b.vx * h;
+            b.vr += ((b.tr - b.r) * 29.2 - b.vr * 8.2) * h;
+            b.r += b.vr * h;
+            if (b.r <= 0) {
+                b.r = 0;
+                b.vr = Math.max(0, b.vr);
+            }
+            if (Math.abs(b.tx - b.x) < 0.0002 && Math.abs(b.vx) < 0.002) {
+                b.x = b.tx;
+                b.vx = 0;
+            }
+            if (Math.abs(b.tr - b.r) < 0.0002 && Math.abs(b.vr) < 0.002) {
+                b.r = b.tr;
+                b.vr = 0;
+            }
+
+            const k = Math.min(1, h * 4.5);
+            b.code = glide(b.code, b.aCode, k);
+            b.scan = glide(b.scan, b.aScan, k);
+            b.ask = glide(b.ask, b.aAsk, k);
+            b.think = glide(b.think, b.aThink, Math.min(1, h * 6));
+            b.under = glide(b.under, b.aUnder, Math.min(1, h * 6));
+            b.fail = glide(b.fail, b.aFail, Math.min(1, h * 14));
+
+            // The lens springs out, and melts back a little slower.
+            if (fresh) {
+                b.lens = b.aLens;
+                b.lensV = 0;
+            } else if (b.lens !== b.aLens || b.lensV !== 0) {
+                const out = b.aLens > 0.5;
+                b.lensV += ((b.aLens - b.lens) * (out ? 225 : 166.5) - b.lensV * (out ? 18 : 15)) * h;
+                b.lens += b.lensV * h;
+                if (Math.abs(b.aLens - b.lens) < 0.0005 && Math.abs(b.lensV) < 0.005) {
+                    b.lens = b.aLens;
+                    b.lensV = 0;
+                }
+            }
+
+            // Fullness arrives with what was swallowed, not before it.
+            if (!(b.queueT >= 0 && b.queueT < 0.54))
+                b.rich = glide(b.rich, b.aRich, Math.min(1, h * 3.5));
+            if (!(b.queueT >= 0 && b.queueT < 0.44))
+                b.swellTo = 0.05 * b.aRich;
+            if (b.swell !== b.swellTo || b.swellV !== 0) {
+                b.swellV += ((b.swellTo - b.swell) * 91.2 - b.swellV * 6.4) * h;
+                b.swell += b.swellV * h;
+                if (Math.abs(b.swellTo - b.swell) < 0.00005 && Math.abs(b.swellV) < 0.0005) {
+                    b.swell = b.swellTo;
+                    b.swellV = 0;
+                }
+            }
+
+            // Steered, the wind turns right round, past it, and back.
+            b.phase = (((b.phase + h * 2.3 * b.wind) % P) + P) % P;
+            if (b.wind !== b.windTo || b.windV !== 0) {
+                b.windV += ((b.windTo - b.wind) * 205 - b.windV * 12) * h;
+                b.wind += b.windV * h;
+                if (Math.abs(b.windTo - b.wind) < 0.0005 && Math.abs(b.windV) < 0.005) {
+                    b.wind = b.windTo;
+                    b.windV = 0;
+                }
+            }
+
+            if (b.bloomT >= 0 && (b.bloomT += h) > 2.4)
+                b.bloomT = -1;
+            if (b.queueT >= 0 && (b.queueT += h) > 1.9)
+                b.queueT = -1;
+            if (b.steerT >= 0) {
+                b.steerT += h;
+                if (b.steerFlip && b.steerT >= 0.30) {
+                    b.windTo = -b.windTo;
+                    b.steerFlip = false;
+                }
+                if (b.steerT > 1.2)
+                    b.steerT = -1;
+            }
+            if (b.inhaleT >= 0 && (b.inhaleT += h) > 1.0)
+                b.inhaleT = -1;
+            if (b.bornT >= 0 && (b.bornT += h) > 1.8)
+                b.bornT = -1;
+
+            // Under the cursor a side lobe swells a little and leans to it.
+            b.hoverAmt = glide(b.hoverAmt, b.hover ? 1 : 0, Math.min(1, h * 10));
+            let lx = 0, ly = 0;
+            if (b.hover) {
+                const dist = Math.hypot(b.hx, b.hy);
+                if (dist > 0.0001) {
+                    const pull = 0.17 * ease(0.03, 0.24, dist);
+                    lx = pull * b.hx / dist;
+                    ly = pull * b.hy / dist;
+                }
+            }
+            const lk = Math.min(1, h * 12);
+            b.leanX += (lx - b.leanX) * lk;
+            b.leanY += (ly - b.leanY) * lk;
+            if (!b.hover && Math.abs(b.leanX) < 0.0005 && Math.abs(b.leanY) < 0.0005) {
+                b.leanX = 0;
+                b.leanY = 0;
+            }
+
+            // Melted back in: the seat is free, and the body takes the volume.
+            if (i > 0 && b.lingerT >= 0 && (b.lingerT += h) >= 1.55) {
+                const gone = newLobe();
+                gone.x = seatX(i) * 0.6;
+                lobes[i] = gone;
+                lobes[0].vr += 0.22;
+            }
+        }
+        for (let s = 1; s <= 2; s++) {
+            const bd = bonds[s];
+            if (bd.spawnT >= 0 && (bd.spawnT += h) > 2.2)
+                bd.spawnT = -1;
+            if (bd.pourT >= 0 && (bd.pourT += h) > 1.7)
+                bd.pourT = -1;
+        }
+    }
+
+    // Read the lobes off into the shader.
+    function lobesPush() {
+        const names = ["A", "B", "C"];
+        const hb = heartAt(spark.time);
+        for (let i = 0; i < 3; i++) {
+            const b = lobes[i];
+            const inward = i === 0 ? 0 : (i === 1 ? 1 : -1);   // the way to the middle from here
+            const tq = unit(1 - b.wind * b.wind) - unit(b.wind * b.wind - 1);
+            let x = b.x - inward * 0.045 * tq;
+            let size = (1 + b.swell) * (1 + 0.045 * b.hoverAmt);
+            let reachX = b.leanX, reachY = b.leanY, bloom = 0, gulp = 0;
+            if (b.bloomT >= 0)
+                bloom += b.bloomAmp * fade(b.bloomT, 0.30);
+            if (b.queueT >= 0) {
+                // A follow-up taken in: it reaches up for the words, draws in,
+                // swallows, and is the fuller for it.
+                const t = b.queueT;
+                reachY -= 0.15 * bump(t, 0.26, 0.12);
+                size *= 1 - 0.032 * bump(t, 0.32, 0.09) + 0.08 * bump(t, 0.64, 0.16);
+                const g = (t - 0.36) / 0.6;
+                if (g > 0 && g < 1)
+                    gulp = Math.max(gulp, g);
+                bloom += 0.07 * fade(t - 0.62, 0.25);
+            }
+            if (b.steerT >= 0) {
+                const t = b.steerT;
+                reachY -= 0.12 * bump(t, 0.24, 0.10);
+                const g = (t - 0.22) / 0.45;
+                if (g > 0 && g < 1)
+                    gulp = Math.max(gulp, g);
+            }
+            if (b.inhaleT >= 0) {
+                const t = b.inhaleT;
+                reachY -= 0.12 * bump(t, 0.24, 0.10);
+                const g = (t - 0.20) / 0.5;
+                if (g > 0 && g < 1)
+                    gulp = Math.max(gulp, g);
+            }
+            if (b.bornT >= 0)
+                bloom += 0.22 * bump(b.bornT, 0.95, 0.18);
+            if (i > 0 && b.ask > 0.001) {
+                // Waiting on the user, a side lobe leans in toward the middle, on its heartbeat.
+                reachX += inward * b.ask * (0.15 + 0.07 * hb);
+                x += inward * 0.022 * b.ask * hb;
+            }
+            if (i > 0 && b.lingerT >= 0) {
+                const tc = unit((b.lingerT - 0.45) / 1.1);
+                const to = b.home ? 0 : inward;
+                size *= 1 - ease(0.12, 1, tc);
+                x += to * 0.46 * tc * tc;
+                reachX += to * 0.26 * ease(0, 0.7, tc);
+            }
+            spark["lobe" + names[i]] = Qt.vector4d(x, -0.02 * tq, Math.max(0, b.r * size), b.rich);
+            spark["vibe" + names[i]] = Qt.vector4d(b.code, b.scan, b.ask, b.lens);
+            spark["flow" + names[i]] = Qt.vector4d(b.phase, b.wind, bloom, gulp);
+            spark["pose" + names[i]] = Qt.vector4d(reachX, reachY, i === 0 ? b.under : b.think, b.fail);
+        }
+        // How far each side lobe and the middle reach for each other, and the
+        // light in the meniscus between them: wide and bright while they
+        // divide, pour or join, a faint seam once they have settled.
+        const v = [0, 0, 0, 0];
+        for (let s = 1; s <= 2; s++) {
+            const c = lobes[s], bd = bonds[s];
+            let meld = 0.12;
+            let seam = 0.18 * ease(0.05, 0.25, c.r);
+            if (bd.spawnT >= 0) {
+                const tm = bd.spawnT / 1.7;
+                meld += 0.20 * (1 - ease(0.3, 0.95, tm));
+                seam = ease(0.12, 0.42, tm) * (1 - 0.82 * ease(0.8, 1.25, tm));
+            }
+            if (bd.pourT >= 0) {
+                meld += 0.10 * bump(bd.pourT, 0.55, 0.35);
+                seam += 0.7 * bump(bd.pourT, 0.55, 0.30);
+            }
+            if (c.lingerT >= 0) {
+                meld += 0.20 * ease(0, 0.6, unit((c.lingerT - 0.45) / 1.1));
+                seam += 0.8 * bump(c.lingerT, 1.05, 0.30);
+            }
+            v[(s - 1) * 2] = meld;
+            v[(s - 1) * 2 + 1] = seam;
+        }
+        spark.bond = Qt.vector4d(v[0], v[1], v[2], v[3]);
+    }
+
+    // The cursor over a side lobe, in bead diameters from its centre.
+    function lobeHover(s, on, dx, dy) {
+        if (!lobes)
+            return;
+        const b = lobes[s];
+        b.hover = on && b.lingerT < 0 && b.id !== "";
+        if (on) {
+            b.hx = dx;
+            b.hy = dy;
+        }
+    }
+
+    // Pressed: it gives a little under the finger.
+    function lobeDip(s) {
+        if (lobes)
+            lobes[s].vr -= 0.45;
+    }
+
     onCaptionChanged: {
         if (!editPointer.active)
             selectableEdit.deselect();
@@ -444,6 +1256,7 @@ Item {
         hideTimer.stop();
         stuckTimer.stop();
         clearTimer.stop();
+        orphanTimer.stop();
         hideDeferred = false;
         clearDeferred = false;
         followup = false;
@@ -453,9 +1266,15 @@ Item {
         followupEndAt = 0;
         confirm = false;
         latched = false;
+        gatherActive = false;
+        gatherTotalMs = 0;
+        gatherRemainingMs = 0;
+        gatherEndAt = 0;
         nativeLevels = false;
         thinkingStartedAt = 0;
         thinkingElapsedSec = 0;
+        turnTaskId = "";
+        turnRestored = false;
         bugId = "";
         progressVisible = false;
         tourActive = false;
@@ -495,9 +1314,17 @@ Item {
                 applyProgress(m.progress);
             return close;
         }
+        if (m.state === "status_changed") {
+            statusChanged();
+            return close;
+        }
         if (m.state === "tasks_changed") {
             const cnt = typeof m.count === "number" ? m.count : 0;
             tasksChanged(cnt);
+            if (Array.isArray(m.tasks))
+                applyTasks(m.tasks, m.focused_task_id, m.route_fx);
+            else if (cnt <= 0)
+                applyTasks([], "", null);
             taskProgressChanged(
                 cnt,
                 typeof m.label === "string" ? m.label : "",
@@ -529,6 +1356,25 @@ Item {
         if (m.state === "latched") {
             if (phase === "listening") {
                 latched = Boolean(m.latched);
+                if (typeof m.gather_ms === "number") {
+                    if (m.gather_ms > 0 && latched && !isDictate) {
+                        gatherTotalMs = (typeof m.gather_total_ms === "number" && m.gather_total_ms > 0)
+                                        ? m.gather_total_ms : m.gather_ms;
+                        gatherRemainingMs = m.gather_ms;
+                        gatherEndAt = Date.now() + m.gather_ms;
+                        gatherActive = true;
+                    } else {
+                        gatherActive = false;
+                        gatherTotalMs = 0;
+                        gatherRemainingMs = 0;
+                        gatherEndAt = 0;
+                    }
+                } else if (!latched) {
+                    gatherActive = false;
+                    gatherTotalMs = 0;
+                    gatherRemainingMs = 0;
+                    gatherEndAt = 0;
+                }
                 adopt(m, false);
             }
             return close;
@@ -549,6 +1395,10 @@ Item {
                 followup = false;
                 followupPaused = false;
                 latched = false;
+                gatherActive = false;
+                gatherTotalMs = 0;
+                gatherRemainingMs = 0;
+                gatherEndAt = 0;
                 quietNotice = false;
                 if (typeof m.heard === "string")
                     said = m.heard;
@@ -579,12 +1429,22 @@ Item {
                 spoken = m.said;
             return close;
         }
+        const ownTask = m.state === "thinking" && typeof m.task_id === "string" ? m.task_id.slice(0, 32) : "";
+        if (ownTask !== "") {
+            lobeNote(ownTask, m.confirm ? "ask" : vibeName(m.vibe), Boolean(m.confirm));
+            // A step from a task that is not the one in focus shows in its
+            // own lobe; the bubble stays with the one that is.
+            if (taskById(ownTask) && ownTask !== focusedTaskId && taskLive(focusedTask))
+                return close;
+        }
         const s = m.style;
         if (s) {
             if (s.size > 0) orbSize = s.size;
             if (s.bottom >= 0) bottomGap = s.bottom;
             if (s.sensitivity > 0) sensitivity = s.sensitivity;
             if (s.colors && s.colors.length === 4) palette = s.colors;
+            if (typeof s.software === "boolean" && s.software) softwareRender = true;
+            if (typeof s.reduce_motion === "boolean") reduceMotion = s.reduce_motion;
             if (typeof s.voice_muted === "boolean") {
                 voiceMuted = s.voice_muted;
                 voiceStateKnown = true;
@@ -596,6 +1456,7 @@ Item {
         }
         const prevCaption = caption;
         const wasIdle = phase === "idle";
+        const wasHidden = !win.visible;
         const wasPhase = phase;
         const wasFollowup = followup;
         hideTimer.stop();
@@ -606,6 +1467,10 @@ Item {
         followup = false;
         confirm = Boolean(m.confirm);
         latched = false;
+        gatherActive = false;
+        gatherTotalMs = 0;
+        gatherRemainingMs = 0;
+        gatherEndAt = 0;
         nativeLevels = false;
         quietNotice = Boolean(m.quiet);
         bugId = (m.state !== "idle" && typeof m.bug_id === "string") ? m.bug_id : "";
@@ -632,6 +1497,17 @@ Item {
             applyTour(false);
         }
         spoken = m.state === "speaking" && typeof m.said === "number" ? m.said : -1;
+        // Whose turn this is. A toast keeps the turn it ends, so its rain and
+        // its colour last through it; anything else starts a turn of its own.
+        orphanTimer.stop();
+        turnRestored = false;
+        if (m.state === "thinking") {
+            turnTaskId = ownTask;
+            turnVibe = ownTask === "" ? "" : (m.confirm ? "ask" : vibeName(m.vibe));
+        } else if (m.state !== "done" && m.state !== "error") {
+            turnTaskId = "";
+            turnVibe = "";
+        }
         switch (m.state) {
         case "listening":
             // With text: fogg has answered and is listening for a reply.
@@ -671,6 +1547,8 @@ Item {
                 thinkingStartedAt = Date.now();
                 thinkingElapsedSec = 0;
             }
+            if (m.tap_send && wasPhase === "listening")
+                tapFlashAnim.restart();
             phase = "thinking";
             stuckTimer.interval = 10 * 60 * 1000;
             stuckTimer.restart();
@@ -715,6 +1593,9 @@ Item {
                 spark.countdownFade = 0;
                 matrixRain.mix = 0;
             }
+            // Coming onto the screen, the lobes are already where they belong.
+            if (wasHidden)
+                lobesSettle();
         }
         if (phase === "idle" || caption !== prevCaption) {
             copiedFeedback = false;
@@ -780,9 +1661,21 @@ Item {
         onTriggered: {
             if (win.holdingOpen) {
                 root.hideDeferred = true;
-            } else {
+            } else if (!root.restoreFocusedTask()) {
                 root.beginFadeOut();
             }
+        }
+    }
+
+    // A turn the overlay put back up by itself has lost its task. fogg says
+    // what came of a task within a moment of it ending; failing that, move on.
+    Timer {
+        id: orphanTimer
+        interval: 1500
+        onTriggered: {
+            if (root.phase === "thinking" && root.turnRestored && !root.taskLive(root.taskById(root.turnTaskId))
+                    && !root.restoreFocusedTask())
+                root.beginFadeOut();
         }
     }
 
@@ -863,10 +1756,22 @@ Item {
         }
     }
 
+    // Only probe once (lazily, if a legacy voxtype turn actually asks for audio levels)
+    // so we never spam failed `voxtype-audio-bridge` spawns on modern native-STT installs.
+    Process {
+        id: voxtypeBridgeProbe
+        command: ["sh", "-c", "command -v voxtype-audio-bridge >/dev/null 2>&1"]
+        running: root.phase === "listening" && !root.isDictate && !root.nativeLevels && !root.voxtypeBridgeChecked
+        onExited: function(exitCode) {
+            root.voxtypeBridgeChecked = true;
+            root.voxtypeBridgeAvailable = (exitCode === 0);
+        }
+    }
+
     Process {
         command: ["voxtype-audio-bridge"]
         // Native streaming / dictation records with fogg's own recorder, which sends its level here.
-        running: root.phase === "listening" && !root.isDictate && !root.nativeLevels
+        running: root.phase === "listening" && !root.isDictate && !root.nativeLevels && root.voxtypeBridgeAvailable
         stdout: SplitParser {
             onRead: line => {
                 try {
@@ -879,9 +1784,14 @@ Item {
     PanelWindow {
         id: win
 
-        readonly property real textWidth: 620
-        readonly property real orbCenterY: height - root.bottomGap - root.orbSize * 0.5
+        readonly property real availW: screen && screen.width > 0 ? screen.width : 1920
+        readonly property real availH: screen && screen.height > 0 ? screen.height : 1080
+        readonly property real effectiveOrbSize: Math.max(72, Math.min(root.orbSize, Math.floor(Math.min(availW * 0.25, availH * 0.34))))
+        readonly property real effectiveBottomGap: Math.min(root.bottomGap, Math.max(12, Math.floor(availH * 0.10)))
+        readonly property real textWidth: Math.max(240, Math.min(620, availW - 48))
+        readonly property real orbCenterY: height - effectiveBottomGap - effectiveOrbSize * 0.5
         readonly property bool holdingOpen: bubble.holdOpen || orbSettingsHit.hovered
+                                            || lobeBHit.hovered || lobeCHit.hovered
 
         onHoldingOpenChanged: {
             if (!holdingOpen) {
@@ -903,10 +1813,17 @@ Item {
             spark.wane = 0;
             spark.dusk = 0;
             spark.countdownFade = 0;
+            spark.gather = 0;
+            spark.spin = 0;
             matrixRain.mix = 0;
+            root.gatherActive = false;
+            root.gatherTotalMs = 0;
+            root.gatherRemainingMs = 0;
+            root.gatherEndAt = 0;
             root.fadingOut = false;
             root.fadeOut = 0;
             root.mode = "fogg";
+            root.lobesSettle();
         }
         screen: {
             const m = Hyprland.focusedMonitor;
@@ -917,45 +1834,89 @@ Item {
             return all[0];
         }
         anchors.bottom: true
-        implicitWidth: Math.max(textWidth + 160, root.orbSize * 2)
-        implicitHeight: root.bottomGap + root.orbSize + 380
+        // Wide enough for the text and three lobes, clamped to the active display so
+        // 1080p@2x laptops, portrait monitors, and compact screens never clip.
+        implicitWidth: Math.min(availW, Math.max(textWidth + 160, Math.round(effectiveOrbSize * 4)))
+        implicitHeight: Math.min(availH, Math.round(effectiveBottomGap + effectiveOrbSize + 380))
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "fogg"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        // The transcription/command bubble and the orb bead accept pointer input; the outer glow stays click-through.
+        // The transcription/command bubble, the orb bead and its side lobes accept pointer input;
+        // the outer glow, and the bridge between the lobes, stay click-through.
         mask: Region {
             item: bubble.interactive ? bubble : null
             Region {
                 item: orbSettingsHit.interactive ? orbSettingsHit : null
                 shape: RegionShape.Ellipse
             }
+            Region {
+                item: lobeBHit.interactive ? lobeBHit : null
+                shape: RegionShape.Ellipse
+            }
+            Region {
+                item: lobeCHit.interactive ? lobeCHit : null
+                shape: RegionShape.Ellipse
+            }
         }
 
         FrameAnimation {
+            id: animLoop
+            property real visualAccum: 0
+            property real rainAccum: 0
             running: win.visible
             onTriggered: {
                 const dt = Math.min(frameTime, 0.05);
-                const goal = root.phase === "listening" || root.phase === "speaking" ? root.heard : 0;
-                // Quick to rise, slow to fall, like a level meter.
-                root.level += (goal - root.level) * Math.min(1, dt * (goal > root.level ? 18 : 5));
-                spark.time += dt * (0.9 + 2.3 * root.level + 0.7 * spark.think);
-                // Matrix-style falling green command characters around the orb while a command executes.
-                const mGoal = root.matrixActive ? 1 : 0;
-                if (mGoal !== matrixRain.mix) {
-                    const mRate = mGoal > matrixRain.mix ? 4.5 : 2.6;
-                    matrixRain.mix = mGoal > matrixRain.mix
-                                     ? Math.min(1, matrixRain.mix + dt * mRate)
-                                     : Math.max(0, matrixRain.mix - dt * mRate);
+                const reduced = root.reduceMotion;
+                const sw = root.softwareRender;
+                const minVisualStep = reduced ? 0.10 : (sw ? 0.05 : 0.0);
+                visualAccum += dt;
+                const doVisual = minVisualStep <= 0 || visualAccum >= minVisualStep;
+                const vdt = doVisual ? Math.min(visualAccum, 0.12) : 0;
+                if (doVisual)
+                    visualAccum = 0;
+
+                if (doVisual) {
+                    const goal = root.phase === "listening" || root.phase === "speaking" ? root.heard : 0;
+                    // Quick to rise, slow to fall, like a level meter.
+                    root.level += (goal - root.level) * Math.min(1, vdt * (goal > root.level ? 18 : 5));
+                    if (!reduced) {
+                        spark.time += vdt * (0.9 + 2.3 * root.level * (1.0 - 0.6 * spark.poise) + 0.7 * spark.think + 0.5 * spark.gather);
+                        const gSpin = 1.0 * spark.gather + 4.2 * spark.gather * spark.gather;
+                        spark.spin += vdt * (0.22 * spark.poise * (1.0 - spark.gather) + gSpin);
+                    }
+                    // The lobes: dividing, pouring, melting back, and whatever each one's work looks like.
+                    root.lobesStep(vdt);
                 }
-                if (matrixRain.visible) {
-                    matrixRain.rainTime += dt;
-                    matrixRain.requestPaint();
+
+                // Matrix-style falling green command characters around the orb while a command executes.
+                // Disabled under reduced motion; throttled to ~12 fps under software rendering.
+                if (reduced) {
+                    if (matrixRain.mix !== 0)
+                        matrixRain.mix = 0;
+                } else {
+                    const mGoal = root.matrixActive ? 1 : 0;
+                    if (mGoal !== matrixRain.mix) {
+                        const mRate = mGoal > matrixRain.mix ? 4.5 : 2.6;
+                        matrixRain.mix = mGoal > matrixRain.mix
+                                         ? Math.min(1, matrixRain.mix + dt * mRate)
+                                         : Math.max(0, matrixRain.mix - dt * mRate);
+                    }
+                    if (matrixRain.visible) {
+                        rainAccum += dt;
+                        if (!sw || rainAccum >= 0.08) {
+                            matrixRain.rainTime += rainAccum;
+                            rainAccum = 0;
+                            matrixRain.requestPaint();
+                        }
+                    } else {
+                        rainAccum = 0;
+                    }
                 }
                 // Quiet fade-out after a response display timeout.
                 if (root.fadingOut) {
-                    root.fadeOut = Math.min(1, root.fadeOut + dt / 0.70);
+                    root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.25 : 0.70));
                     if (root.fadeOut >= 1)
                         root.fadingOut = false;
                     return;
@@ -984,6 +1945,19 @@ Item {
                 const fadeGap = fadeWant - spark.countdownFade;
                 const fadeRate = Math.max(Math.abs(fadeGap) * (fadeGap < 0 ? 16 : 8), 2.5);
                 spark.countdownFade += Math.sign(fadeGap) * Math.min(Math.abs(fadeGap), fadeRate * dt);
+                // Latched pause-to-send: light winds inward into a pinwheel; any voice snaps it back open.
+                if (root.gatherCounting) {
+                    root.gatherRemainingMs = Math.max(0, root.gatherEndAt - Date.now());
+                    const gWant = (1.0 - Math.pow(1.0 - root.gatherProgress, 1.6)) * (1.0 - awake);
+                    const gGap = gWant - spark.gather;
+                    const gRate = Math.max(Math.abs(gGap) * (gGap < 0 ? 16 : 6), 1.2);
+                    spark.gather += Math.sign(gGap) * Math.min(Math.abs(gGap), gRate * dt);
+                } else if (root.phase === "thinking") {
+                    if (spark.gather > 0)
+                        spark.gather = Math.max(0, spark.gather - dt / 0.42);
+                } else if (spark.gather > 0) {
+                    spark.gather = Math.max(0, spark.gather - Math.max(spark.gather * 16, 2.5) * dt);
+                }
             }
         }
 
@@ -998,12 +1972,12 @@ Item {
                 return t * t * (3 - 2 * t);
             }
 
-            width: Math.min(parent.width, Math.round(root.orbSize * 2.55))
-            height: Math.round(root.orbSize * 1.50)
+            width: Math.min(parent.width, Math.round(win.effectiveOrbSize * 2.55))
+            height: Math.round(win.effectiveOrbSize * 1.50)
             x: Math.round((parent.width - width) / 2)
             y: Math.min(parent.height - height, Math.max(0, Math.round(win.orbCenterY - height / 2)))
             opacity: mixSmooth * root.presence * root.fadeAlpha * spark.countdownAlpha
-            visible: opacity > 0.004 && root.matrixCommand.length > 0
+            visible: !root.reduceMotion && opacity > 0.004 && root.matrixCommand.length > 0
             antialiasing: true
 
             function colHash(n) {
@@ -1023,7 +1997,7 @@ Item {
                 const stream = (raw.replace(/\s+/g, "·") + "·").split("");
                 const ocx = W * 0.5;
                 const ocy = win.orbCenterY - y;
-                const orbR = root.orbSize * 0.46;
+                const orbR = win.effectiveOrbSize * 0.46;
                 const rx = W * 0.47;
                 const ry = H * 0.46;
                 const colSpacing = 14;
@@ -1108,11 +2082,12 @@ Item {
         ShaderEffect {
             id: spark
 
-            // The bead takes the middle half of this square; the rest is glow.
-            width: root.orbSize * 2
-            height: width
+            // The bead takes the middle of this item, one orbSize across; the
+            // lobes of its other tasks sit either side of it, and the rest is glow.
+            width: win.effectiveOrbSize * 4
+            height: win.effectiveOrbSize * 2.2
             x: (parent.width - width) / 2
-            y: parent.height - root.bottomGap - root.orbSize * 1.5
+            y: win.orbCenterY - height / 2
             opacity: root.presence * root.fadeAlpha * countdownAlpha
             scale: 0.7 + 0.3 * root.presence
 
@@ -1123,22 +2098,51 @@ Item {
             }
 
             property real time: 0
-            property real level: root.level
-            property real think: root.phase === "thinking" ? 1 : 0
+            property real level: root.level * (1.0 - 0.45 * poise)
+            // Thinking and waiting for a yes belong to the turn, and so to the
+            // lobe in the middle. When another lobe takes the middle it goes on
+            // from what it was showing (`thinkBias`, `askGate`: see lobeSwap()).
+            property real thinkPhase: root.phase === "thinking" ? 1 : 0
+            property real thinkBias: 0
+            property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias))
             property real flash: 0
             property real alarm: root.phase === "error" ? 1 : 0
             property real voice: root.phase === "speaking" ? 1 : 0
             property real wane: 0    // driven each frame above
             property real dusk: 0
-            property real ask: root.confirm ? 1 : 0
-            property real dictate: root.isDictate ? 1 : 0
+            property real askPhase: root.confirm ? 1 : 0
+            property real askGate: 1
+            property real ask: askPhase * askGate
+            property bool swapping: false
+            // The item's size in bead diameters, and the lobes: written every
+            // frame by root.lobesPush(). At rest, one round bead in the middle.
+            property vector4d frame: Qt.vector4d(width / Math.max(1, win.effectiveOrbSize), height / Math.max(1, win.effectiveOrbSize), 0, 0)
+            property vector4d bond: Qt.vector4d(0.12, 0, 0.12, 0)
+            property vector4d lobeA: Qt.vector4d(0, 0, 0.5, 0)
+            property vector4d vibeA: Qt.vector4d(0, 0, 0, 0)
+            property vector4d flowA: Qt.vector4d(0, 1, 0, 0)
+            property vector4d poseA: Qt.vector4d(0, 0, 0, 0)
+            property vector4d lobeB: Qt.vector4d(0, 0, 0, 0)
+            property vector4d vibeB: Qt.vector4d(0, 0, 0, 0)
+            property vector4d flowB: Qt.vector4d(0, 1, 0, 0)
+            property vector4d poseB: Qt.vector4d(0, 0, 0, 0)
+            property vector4d lobeC: Qt.vector4d(0, 0, 0, 0)
+            property vector4d vibeC: Qt.vector4d(0, 0, 0, 0)
+            property vector4d flowC: Qt.vector4d(0, 1, 0, 0)
+            property vector4d poseC: Qt.vector4d(0, 0, 0, 0)
+            property real poise: (root.phase === "listening" && root.latched && !root.isDictate) ? 1 : 0
+            property real gather: 0  // driven each frame above
+            property real spin: 0    // driven each frame above
             property color c1: root.palette[0]
             property color c2: root.palette[1]
             property color c3: root.palette[2]
             property color c4: root.palette[3]
 
-            Behavior on think {
+            Behavior on thinkPhase {
                 NumberAnimation { duration: 420; easing.type: Easing.InOutQuad }
+            }
+            Behavior on poise {
+                NumberAnimation { duration: 400; easing.type: Easing.InOutQuad }
             }
             Behavior on alarm {
                 NumberAnimation { duration: 220 }
@@ -1146,14 +2150,9 @@ Item {
             Behavior on voice {
                 NumberAnimation { duration: 320; easing.type: Easing.InOutQuad }
             }
-            Behavior on ask {
+            Behavior on askPhase {
+                enabled: !spark.swapping
                 NumberAnimation { duration: 320; easing.type: Easing.InOutQuad }
-            }
-            // A spark that is just appearing is in its mode from the first frame;
-            // one already on screen turns into the other, briefly.
-            Behavior on dictate {
-                enabled: root.presence > 0.5
-                NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
             }
             NumberAnimation {
                 id: flashAnim
@@ -1162,6 +2161,15 @@ Item {
                 from: 1
                 to: 0
                 duration: 750
+                easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                id: tapFlashAnim
+                target: spark
+                property: "flash"
+                from: 0.30
+                to: 0
+                duration: 550
                 easing.type: Easing.OutCubic
             }
 
@@ -1175,10 +2183,10 @@ Item {
             readonly property bool interactive: root.phase !== "idle" && win.visible
             readonly property bool hovered: orbSettingsMouse.containsMouse
 
-            width: root.orbSize
-            height: root.orbSize
+            width: win.effectiveOrbSize
+            height: win.effectiveOrbSize
             x: (parent.width - width) / 2
-            y: parent.height - root.bottomGap - root.orbSize
+            y: parent.height - win.effectiveBottomGap - win.effectiveOrbSize
             visible: interactive
             z: 5
 
@@ -1196,7 +2204,52 @@ Item {
                     if (dx * dx + dy * dy <= (width * 0.5) * (width * 0.5))
                         root.openSettings();
                 }
+                // With more than one task running, the wheel turns the focus through them.
+                onWheel: function(wheel) {
+                    if (root.liveTasks.length < 2) {
+                        wheel.accepted = false;
+                        return;
+                    }
+                    const delta = wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : wheel.pixelDelta.y;
+                    const now = Date.now();
+                    if (delta === 0 || now - root.wheelFocusAt < 150)
+                        return;
+                    root.wheelFocusAt = now;
+                    root.focusTask(delta > 0 ? "prev" : "next");
+                }
             }
+        }
+
+        // The side lobes: a click brings that task into focus, and under the
+        // cursor the lobe swells a little and leans toward it.
+        LobeHit {
+            id: lobeBHit
+
+            taskId: root.lobeBTask
+            interactive: taskId !== "" && root.phase !== "idle" && win.visible
+            width: win.effectiveOrbSize * 0.62
+            height: width
+            x: (parent.width - width) / 2 + root.seatX(1) * win.effectiveOrbSize
+            y: win.orbCenterY - height / 2
+            onMoved: (dx, dy) => root.lobeHover(1, true, dx / win.effectiveOrbSize, dy / win.effectiveOrbSize)
+            onAway: root.lobeHover(1, false, 0, 0)
+            onDipped: root.lobeDip(1)
+            onChosen: root.focusTask(taskId)
+        }
+
+        LobeHit {
+            id: lobeCHit
+
+            taskId: root.lobeCTask
+            interactive: taskId !== "" && root.phase !== "idle" && win.visible
+            width: win.effectiveOrbSize * 0.62
+            height: width
+            x: (parent.width - width) / 2 + root.seatX(2) * win.effectiveOrbSize
+            y: win.orbCenterY - height / 2
+            onMoved: (dx, dy) => root.lobeHover(2, true, dx / win.effectiveOrbSize, dy / win.effectiveOrbSize)
+            onAway: root.lobeHover(2, false, 0, 0)
+            onDipped: root.lobeDip(2)
+            onChosen: root.focusTask(taskId)
         }
 
         // Passive icon-only muted indicator beneath the orb whenever Fogg's spoken voice is muted.
@@ -1212,7 +2265,7 @@ Item {
                                            && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
-            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + root.orbSize * 0.54))
+            y: Math.min(parent.height - height - 8, Math.round(win.orbCenterY + win.effectiveOrbSize * 0.54))
             width: 26
             height: 26
             radius: 13
@@ -1295,23 +2348,27 @@ Item {
                                                  || reportMouse.containsMouse || gearRow.hovered)
 
             x: (parent.width - width) / 2
-            y: parent.height - root.bottomGap - root.orbSize - 26 - height
-            width: Math.max(tourDots.visible ? tourDots.width : 0,
+            y: Math.max(8, parent.height - win.effectiveBottomGap - win.effectiveOrbSize - 26 - height)
+            width: Math.min(parent.width - 16, Math.max(tourDots.visible ? tourDots.width : 0,
                             captionRow.visible ? captionRow.width : 0,
                             saidLine.visible ? saidLine.width : 0,
                             gearRow.visible ? gearRow.width : 0,
-                            progressBox.visible ? progressBox.width : 0) + 36
+                            progressBox.visible ? progressBox.width : 0) + 36)
             height: lines.height + 20
             radius: Math.min(height / 2, 20)
-            color: root.runningCommand
+            color: root.scanCommand
+                   ? (bubble.holdOpen ? Qt.rgba(0.022, 0.048, 0.072, 0.94) : Qt.rgba(0.016, 0.035, 0.055, 0.90))
+                   : root.runningCommand
                    ? (bubble.holdOpen ? Qt.rgba(0.022, 0.056, 0.038, 0.94) : Qt.rgba(0.015, 0.042, 0.030, 0.90))
                    : (bubble.canCopy && bubble.holdOpen
                       ? Qt.rgba(0.052, 0.058, 0.095, 0.90)
                       : Qt.rgba(0.035, 0.038, 0.065, 0.86))
             border.width: 1
-            border.color: root.copiedFeedback ? (root.runningCommand ? Qt.rgba(0.32, 1.0, 0.58, 0.85) : Qt.rgba(0.18, 0.84, 1.0, 0.78))
+            border.color: root.copiedFeedback ? (root.scanCommand ? Qt.rgba(0.37, 0.86, 1.0, 0.85)
+                                                 : root.runningCommand ? Qt.rgba(0.32, 1.0, 0.58, 0.85) : Qt.rgba(0.18, 0.84, 1.0, 0.78))
                         : root.phase === "error" ? Qt.rgba(1, 0.45, 0.4, 0.45)
                         : root.confirm ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.55)
+                        : root.scanCommand ? (bubble.holdOpen ? Qt.rgba(0.28, 0.78, 1.0, 0.52) : Qt.rgba(0.28, 0.78, 1.0, 0.36))
                         : root.runningCommand ? (bubble.holdOpen ? Qt.rgba(0.26, 0.92, 0.50, 0.50) : Qt.rgba(0.24, 0.90, 0.48, 0.34))
                         : root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
                         : bubble.holdOpen ? Qt.rgba(1, 1, 1, 0.24)
@@ -1459,7 +2516,7 @@ Item {
                         height: 6
                         radius: 3
                         y: Math.max(0, Math.round((Math.round(label.font.pixelSize * label.lineHeight) - height) / 2))
-                        color: "#44ff88"
+                        color: root.scanCommand ? "#5fdcff" : "#44ff88"
 
                         SequentialAnimation on opacity {
                             running: commandPulseDot.visible && win.visible
@@ -1475,7 +2532,7 @@ Item {
 
                         visible: root.runningCommand
                         text: "›"
-                        color: Qt.rgba(0.27, 0.91, 0.51, 0.78)
+                        color: root.scanCommand ? Qt.rgba(0.38, 0.84, 1.0, 0.80) : Qt.rgba(0.27, 0.91, 0.51, 0.78)
                         font.family: "monospace"
                         font.pixelSize: 15
                         height: Math.round(label.font.pixelSize * label.lineHeight)
@@ -1509,6 +2566,7 @@ Item {
                                 : bubble.writing ? root.plain(bubble.displayCaption) + '<font color="#8fa3bd">▏</font>'
                                 : bubble.displayCaption
                             color: root.phase === "error" ? "#ffb4ab"
+                                 : root.scanCommand ? "#d4f1ff"
                                  : root.runningCommand ? "#c8ffd8"
                                  : bubble.writing ? "#f4f8ff"
                                  : root.kind === "heard" ? Qt.rgba(1, 1, 1, 0.6) : "#ffffff"
@@ -1557,6 +2615,7 @@ Item {
                                 topPadding: 0
                                 bottomPadding: 0
                                 color: root.phase === "error" ? "#ffb4ab"
+                                     : root.scanCommand ? "#d4f1ff"
                                      : root.runningCommand ? "#c8ffd8"
                                      : bubble.writing ? "#f4f8ff"
                                      : root.kind === "heard" ? Qt.rgba(1, 1, 1, 0.6) : "#ffffff"
@@ -1622,7 +2681,7 @@ Item {
 
                         visible: root.runningCommand && root.phase === "thinking" && root.thinkingElapsedSec >= 1
                         text: root.formatElapsed(root.thinkingElapsedSec)
-                        color: Qt.rgba(0.55, 1.0, 0.72, 0.65)
+                        color: root.scanCommand ? Qt.rgba(0.59, 0.84, 1.0, 0.66) : Qt.rgba(0.55, 1.0, 0.72, 0.65)
                         font.family: "monospace"
                         font.pixelSize: 12
                         height: Math.round(label.font.pixelSize * label.lineHeight)
@@ -1810,7 +2869,7 @@ Item {
 
                 anchors.fill: parent
                 radius: bubble.radius
-                color: root.runningCommand ? "#44ff88" : root.palette[0]
+                color: root.scanCommand ? "#5fdcff" : root.runningCommand ? "#44ff88" : root.palette[0]
                 opacity: 0
                 z: 10
 

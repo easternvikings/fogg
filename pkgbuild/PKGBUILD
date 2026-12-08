@@ -16,6 +16,9 @@ depends=(
   'wl-clipboard'
 )
 optdepends=(
+  'ggml-vulkan: universal GPU acceleration for whisper-cpp (NVIDIA, AMD, Intel, Apple, Qualcomm)'
+  'ggml-cuda: CUDA GPU acceleration for whisper-cpp on NVIDIA GPUs'
+  'uv: zero-sudo Python 3.12 runtime manager for Kokoro TTS and faster-whisper'
   'voxtype-bin: legacy fallback speech recognition daemon'
   'quickshell: standalone spark overlay'
   'grim: Hyprland screen capture for vision route'
@@ -157,8 +160,9 @@ After=graphical-session.target fogg-stt.service
 
 [Service]
 ExecStart=/usr/bin/fogg listen
-Restart=always
+Restart=on-failure
 RestartSec=3
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=graphical-session.target

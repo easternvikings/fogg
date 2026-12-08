@@ -7,7 +7,7 @@
 # If TTS fails or is unavailable, replies degrade gracefully to text-only subtitles.
 
 VOICE_UNIT = f"{_UNIT_PREFIX}voice.service"
-DEFAULT_VOICE_BACKEND = "kokoro"
+DEFAULT_VOICE_BACKEND = "auto"
 DEFAULT_VOICE_MODEL = "hexgrad/Kokoro-82M"
 DEFAULT_VOICE_SPEAKER = "af_bella"
 DEFAULT_VOICE_SPEED = 1.1
@@ -45,12 +45,22 @@ def voice_settings(cfg):
     parsed = urllib.parse.urlsplit(url) if url else None
     host = (parsed.hostname if parsed and parsed.hostname else None) or str(v.get("host") or "127.0.0.1")
     port = (parsed.port if parsed and parsed.port else None) or int(v.get("port", 8177))
+    default_idle = speech_settings(cfg)["idle_unload_s"]
+    try:
+        idle_s = max(0, min(86400, int(round(float(v.get("idle_unload_s", default_idle))))))
+    except (TypeError, ValueError):
+        idle_s = default_idle
+    try:
+        backend = _parse_voice_backend(v.get("backend", DEFAULT_VOICE_BACKEND))
+    except Problem:
+        backend = DEFAULT_VOICE_BACKEND
     return {
         "url": url,
         "command": v.get("command"),
         "host": host,
         "port": port,
-        "backend": DEFAULT_VOICE_BACKEND,
+        "backend": backend,
+        "onnx_dir": os.path.expanduser(str(v.get("onnx_dir") or "")).strip() if v.get("onnx_dir") else "",
         "model": str(v.get("model") or DEFAULT_VOICE_MODEL).strip() or DEFAULT_VOICE_MODEL,
         "speaker": str(v.get("speaker") or DEFAULT_VOICE_SPEAKER).strip() or DEFAULT_VOICE_SPEAKER,
         "speed": max(0.5, min(2.5, float(v.get("speed", DEFAULT_VOICE_SPEED)))),
@@ -59,6 +69,7 @@ def voice_settings(cfg):
         "max_pause_ms": max(0.0, float(v.get("max_pause_ms", DEFAULT_VOICE_MAX_PAUSE_MS))),
         "device": str(v.get("device") or "cuda"),
         "timeout_s": float(v.get("timeout_s", 20)),
+        "idle_unload_s": idle_s,
         "python": os.path.expanduser(str(v.get("python") or "~/.local/share/fogg/voice-venv/bin/python")),
     }
 
@@ -265,11 +276,13 @@ class VoiceStream:
     low-latency PipeWire player with orb motion, word highlighting, and barge-in."""
 
     def __init__(self, cfg, heard=None, dry=False, hold_audio=False, kind="answer", bug_id=None,
-                 show_overlay=True, on_level=None, on_progress=None, extra_overlay=None, end_hold_ms=1500):
+                 show_overlay=True, on_level=None, on_progress=None, extra_overlay=None, end_hold_ms=1500,
+                 allow_barge_in=None):
         import queue
         import threading
         self.cfg, self.heard, self.dry, self.hold_audio = cfg, heard, dry, bool(hold_audio)
         self.kind = str(kind or "answer").strip() or "answer"
+        self.allow_barge_in = (not dry and self.kind == "answer") if allow_barge_in is None else bool(allow_barge_in)
         self.bug_id = str(bug_id or "").strip() or None
         self.show_overlay = bool(show_overlay)
         self.on_level = on_level
@@ -443,7 +456,7 @@ class VoiceStream:
             self._close_active_conn()
             return
 
-        spark, proc, proc_fmt = Spark(), None, None
+        spark, proc, proc_fmt, barge_monitor = Spark(), None, None, None
         started_ui = barged = held_audio = False
         last_disp = ""
         cps = 15.0 * max(1.0, voice_settings(self.cfg)["speed"])
@@ -518,6 +531,8 @@ class VoiceStream:
                             held_audio = True
                         remove("hush")
                         write("speaking", f"{os.getpid()} {self.kind}\n{disp}")
+                        if self.allow_barge_in:
+                            barge_monitor = start_playback_barge_in(self.cfg)
 
                     rate, channels = first_item.rate, first_item.channels
                     frame_bytes = channels * 2
@@ -739,6 +754,8 @@ class VoiceStream:
                         spark.send(end_msg)
         finally:
             kill_player()
+            if barge_monitor is not None:
+                barge_monitor.stop(force=bool(theirs() or read("recording")))
             if self.on_level is not None:
                 try:
                     self.on_level(0.0)
@@ -782,15 +799,9 @@ def _find_uv_bin():
 
 
 def _has_nvidia_gpu():
-    import shutil
-    import subprocess
-    if not shutil.which("nvidia-smi"):
-        return False
-    try:
-        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=2)
-        return r.returncode == 0 and bool(r.stdout.strip())
-    except Exception:
-        return False
+    """Return True when an active (non-D3cold-suspended) NVIDIA GPU is present."""
+    info = detect_gpu_info()
+    return bool(info.get("nvidia_active") and not info.get("nvidia_suspended"))
 
 
 import contextvars as _voice_contextvars
@@ -1074,10 +1085,16 @@ def _run_install_step(argv, err_prefix):
     _emit(pct_end, last_detail, force=True)
 
 
-def install_voice(cfg, *, start=True):
-    """Create the local Kokoro-82M Python venv (CPU-only when no NVIDIA GPU) and start fogg-voice."""
+def install_voice(cfg, *, start=True, backend=None):
+    """Create the local Kokoro-82M Python venv and start fogg-voice.
+
+    By default (`auto` / `onnx`), provisions the ultra-light `kokoro-onnx` CPU
+    runtime (~2s install, 0 MiB VRAM, <0.7s cold load). Pass `backend="pytorch"`
+    (or set `voice.backend = "pytorch"`) to install the PyTorch Kokoro runtime.
+    """
     import shutil
     vs = voice_settings(cfg)
+    req_backend = _parse_voice_backend(backend if backend is not None else vs.get("backend", "auto"))
     py_path = os.path.abspath(vs["python"])
     venv_dir = os.path.dirname(os.path.dirname(py_path)) if os.path.basename(os.path.dirname(py_path)) == "bin" else os.path.expanduser("~/.local/share/fogg/voice-venv")
     uv_bin = _find_uv_bin()
@@ -1103,20 +1120,39 @@ def install_voice(cfg, *, start=True):
         if not os.path.isfile(py_path):
             if uv_bin:
                 print("Creating Python 3.12 voice runtime…", flush=True)
-                _run_stage(
-                    [uv_bin, "venv", "--python", "3.12", venv_dir],
-                    "Could not create voice venv",
-                    stage="venv", label="Creating Python 3.12 runtime…",
-                    pct_start=4, pct_end=12, expected_s=10.0,
-                )
+                try:
+                    _run_stage(
+                        [uv_bin, "venv", "--python", "3.12", venv_dir],
+                        "Could not create voice venv",
+                        stage="venv", label="Creating Python 3.12 runtime…",
+                        pct_start=4, pct_end=15, expected_s=10.0,
+                    )
+                except Problem as uv_exc:
+                    py_exe, seen_ver = _find_compatible_python()
+                    if py_exe:
+                        print(f"uv could not fetch Python 3.12; falling back to {os.path.basename(py_exe)}…", flush=True)
+                        _run_stage(
+                            [py_exe, "-m", "venv", venv_dir],
+                            "Could not create voice venv",
+                            stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
+                            pct_start=4, pct_end=15, expected_s=10.0,
+                        )
+                    elif seen_ver and seen_ver >= (3, 14):
+                        raise Problem(_python_compat_error("Kokoro voice", seen_ver, uv_failed=True)) from uv_exc
+                    else:
+                        raise
             else:
-                py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
+                py_exe, seen_ver = _find_compatible_python()
+                if not py_exe:
+                    if seen_ver and seen_ver >= (3, 14):
+                        raise Problem(_python_compat_error("Kokoro voice", seen_ver, uv_failed=False))
+                    py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
                 print(f"Creating voice runtime with {os.path.basename(py_exe)}…", flush=True)
                 _run_stage(
                     [py_exe, "-m", "venv", venv_dir],
                     "Could not create voice venv",
                     stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
-                    pct_start=4, pct_end=12, expected_s=10.0,
+                    pct_start=4, pct_end=15, expected_s=10.0,
                 )
 
         py_path = os.path.join(venv_dir, "bin", "python")
@@ -1135,25 +1171,32 @@ def install_voice(cfg, *, start=True):
                 pct_start=pct_start, pct_end=pct_end, expected_s=expected_s,
             )
 
-        if has_cuda:
-            _pip_install(["torch"], "PyTorch (CUDA)", stage="torch", pct_start=12, pct_end=56, expected_s=45.0)
+        if req_backend == "pytorch":
+            if has_cuda:
+                _pip_install(["torch"], "PyTorch (CUDA)", stage="torch", pct_start=15, pct_end=56, expected_s=45.0)
+            else:
+                _pip_install(
+                    ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
+                    "PyTorch (CPU)",
+                    stage="torch", pct_start=15, pct_end=56, expected_s=22.0,
+                )
+            _pip_install(
+                [
+                    "kokoro>=0.9.4",
+                    "espeakng-loader",
+                    "phonemizer-fork",
+                    "numpy",
+                    "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+                ],
+                "Kokoro-82M TTS",
+                stage="kokoro", pct_start=56, pct_end=84, expected_s=22.0,
+            )
         else:
             _pip_install(
-                ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
-                "PyTorch (CPU)",
-                stage="torch", pct_start=12, pct_end=56, expected_s=22.0,
+                ["kokoro-onnx", "espeakng-loader", "numpy"],
+                "Kokoro ONNX TTS (CPU)",
+                stage="kokoro-onnx", pct_start=15, pct_end=84, expected_s=12.0,
             )
-        _pip_install(
-            [
-                "kokoro>=0.9.4",
-                "espeakng-loader",
-                "phonemizer-fork",
-                "numpy",
-                "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
-            ],
-            "Kokoro-82M TTS",
-            stage="kokoro", pct_start=56, pct_end=84, expected_s=22.0,
-        )
 
         if start:
             _write_voice_install_progress(True, 85, stage="start", label="Starting Kokoro voice server…")
@@ -1180,11 +1223,16 @@ def _voice_server_argv(cfg):
     argv = [
         vs["python"], server_script,
         "--host", vs["host"], "--port", str(vs["port"]),
+        "--backend", vs["backend"],
         "--model", vs["model"], "--speaker", vs["speaker"],
         "--speed", f"{vs['speed']:.3g}", "--max-pause-ms", f"{vs['max_pause_ms']:.3g}",
         "--trim-silence" if vs["trim_silence"] else "--no-trim-silence",
         "--device", vs["device"],
+        "--config", user_config_path(create=False),
+        "--log-file", os.path.join(STATE_DIR, "models.log"),
     ]
+    if vs.get("onnx_dir"):
+        argv.extend(["--onnx-dir", vs["onnx_dir"]])
     return argv, shlex.join(argv)
 
 
@@ -1233,7 +1281,13 @@ def cmd_voice(cfg, argv):
     elif what in ("mute", "unmute", "toggle"):
         return cmd_mute(cfg, ["on" if what == "mute" else ("off" if what == "unmute" else "toggle")])
     elif what == "install":
-        return install_voice(cfg, start="--no-start" not in args)
+        bk = None
+        for idx, tok in enumerate(args[1:], start=1):
+            if tok.startswith("--backend="):
+                bk = tok.split("=", 1)[1].strip()
+            elif tok == "--backend" and idx + 1 < len(args):
+                bk = args[idx + 1].strip()
+        return install_voice(cfg, start="--no-start" not in args, backend=bk)
     elif what in ("start", "restart"):
         vs = voice_settings(cfg)
         _, exec_cmd = _voice_server_argv(cfg)
@@ -1275,6 +1329,24 @@ def cmd_voice(cfg, argv):
     elif what == "stop":
         _systemctl("disable", "--now", VOICE_UNIT)
         print("Voice server stopped.")
+    elif what == "unload":
+        res = unload_voice_models_now(cfg, stt=False, tts=True).get("tts")
+        if res and res.get("unloaded"):
+            print("Unloaded Kokoro voice from GPU (standby).")
+        elif res and res.get("busy"):
+            print("Kokoro voice is busy; will unload after idle timeout.")
+        else:
+            print("Kokoro voice is already unloaded or not running.")
+    elif what == "idle":
+        rest = args[1:]
+        if not rest:
+            r = gpu_idle_timeout_run(cfg, op="status")
+        elif rest[0].lower() in ("status", "get", "show", "check", "never", "off", "disable", "unload", "now"):
+            op = "unload" if rest[0].lower() in ("unload", "now") else ("never" if rest[0].lower() in ("never", "off", "disable") else "status")
+            r = gpu_idle_timeout_run(cfg, op=op)
+        else:
+            r = gpu_idle_timeout_run(cfg, op="set", duration=" ".join(rest))
+        print(r.get("answer") or r.get("label") or "")
     elif what == "status":
         v = cfg.get("voice", {})
         backend = v.get("url") or (v.get("command")[0] if isinstance(v.get("command"), list) and v.get("command") else v.get("command") or "unconfigured")
@@ -1283,7 +1355,10 @@ def cmd_voice(cfg, argv):
             info = voice_health(cfg, timeout=1.0)
             if info and info.get("ready"):
                 bk = info.get("backend")
-                extra = f" · server ready ({(f'{bk}: ' if bk else '')}{info.get('model')}, speaker {info.get('speaker')})"
+                if info.get("status") == "standby" or info.get("loaded") is False:
+                    extra = f" · server standby (GPU idle · {(f'{bk}: ' if bk else '')}{info.get('model')})"
+                else:
+                    extra = f" · server ready ({(f'{bk}: ' if bk else '')}{info.get('model')}, speaker {info.get('speaker')})"
             elif info:
                 extra = f" · server {info.get('status', 'starting')}"
             else:
@@ -1296,7 +1371,7 @@ def cmd_voice(cfg, argv):
         words = " ".join(rest[1:] if dry else rest).strip() or "Hello, this is Fogg."
         if voice_is_streaming(cfg):
             def _run_stream():
-                vs = VoiceStream(cfg, dry=dry)
+                vs = VoiceStream(cfg, dry=dry, allow_barge_in=False)
                 for part in (sentences_of(words) or [words]):
                     vs.push(part, words)
                 vs.finish(words)
@@ -1392,6 +1467,7 @@ def speak_answer(cfg, answer, heard=None, bug_id=None):
     t0 = time.monotonic()
     threading.Thread(target=make, daemon=True).start()
     facts, at = {"spoken": True}, 0
+    barge_monitor = start_playback_barge_in(cfg)
     try:
         for i, part in enumerate(parts):
             wav = ready.get()
@@ -1416,6 +1492,8 @@ def speak_answer(cfg, answer, heard=None, bug_id=None):
                 break
             at += len(part)
     finally:
+        if barge_monitor is not None:
+            barge_monitor.stop(force=bool(read("recording")))
         with tidy:
             over.set()
             while not ready.empty():

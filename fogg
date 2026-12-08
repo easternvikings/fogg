@@ -18,8 +18,30 @@ _FOGG_PARTS = (
     "evolve_logs.py",
     "skills.py",
     "dictation.py",
+    "memory.py",
+    "t3_connect.py",
+    "tasks.py",
     "harness_cli.py",
 )
+
+# Minimal module set needed for hot keypress subcommands (`down`, `up`, `toggle`, `cancel`, `dictate down|up|toggle`).
+_FOGG_HOT_PARTS = (
+    "core.py",
+    "voice.py",
+    "audio.py",
+    "dictation.py",
+)
+
+
+def _fogg_is_hot_keypress(argv):
+    if not argv:
+        return False
+    cmd = argv[0]
+    if cmd in ("down", "up", "toggle", "cancel"):
+        return len(argv) == 1
+    if cmd == "dictate":
+        return len(argv) == 2 and argv[1] in ("down", "up", "toggle")
+    return False
 
 
 def _fogg_load_part(_path):
@@ -72,11 +94,67 @@ def _fogg_load_part(_path):
 
 
 _FOGG_CORE_DIR = _fogg_os.path.join(_fogg_os.path.dirname(_fogg_os.path.realpath(__file__)), "fogg_core")
-for _part_name in _FOGG_PARTS:
-    _part_path = _fogg_os.path.join(_FOGG_CORE_DIR, _part_name)
-    exec(_fogg_load_part(_part_path), globals())
-del _part_name, _part_path, _fogg_load_part, _fogg_importlib_util, _fogg_marshal, _fogg_struct
+_FOGG_LOADED_PARTS = set()
+
+
+def _fogg_load_parts(names):
+    for _name in names:
+        if _name in _FOGG_LOADED_PARTS:
+            continue
+        _part_path = _fogg_os.path.join(_FOGG_CORE_DIR, _name)
+        exec(_fogg_load_part(_part_path), globals())
+        _FOGG_LOADED_PARTS.add(_name)
+
+
+def _fogg_ensure_all_parts():
+    _fogg_load_parts(_FOGG_PARTS)
+
+
+def _fogg_hot_main(argv):
+    cmd, rest = argv[0], argv[1:]
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    # Fast-path idle key-up: skip loading tomllib/config.toml entirely when no key-down is active.
+    if cmd == "up" and not audio_has_saved_state():
+        with locked("lock"):
+            now = now_ms()
+            write("up_at", now)
+            if read("rec_kind") == "dictate":
+                return 0
+            mode = read("mode")
+            if mode not in ("started", "barge_hold", "deactivated"):
+                remove("mode")
+                remove("barge_reply")
+                return 0
+    try:
+        cfg = load_config(include_routes=False)
+    except Problem as e:
+        print(e, file=sys.stderr)
+        overlay("error", text=str(e), hold=3000)
+        return 1
+    if cmd in ("up", "cancel"):
+        audio_recover(cfg)
+    try:
+        if cmd == "down":
+            return cmd_down(cfg)
+        if cmd == "up":
+            return cmd_up(cfg)
+        if cmd == "toggle":
+            return cmd_toggle(cfg)
+        if cmd == "cancel":
+            return cmd_cancel(cfg)
+        if cmd == "dictate":
+            return cmd_dictate(cfg, rest)
+    except Problem as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+_fogg_cli_hot = (__name__ == "__main__") and _fogg_is_hot_keypress(_fogg_sys.argv[1:])
+_fogg_load_parts(_FOGG_HOT_PARTS if _fogg_cli_hot else _FOGG_PARTS)
 
 
 if __name__ == "__main__":
+    if _fogg_cli_hot:
+        _fogg_sys.exit(_fogg_hot_main(_fogg_sys.argv[1:]))
     _fogg_sys.exit(main(_fogg_sys.argv[1:]))

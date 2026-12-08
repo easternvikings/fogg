@@ -28,6 +28,13 @@ or inspect logs directly (`journalctl`, `~/.local/share/Steam/logs/`, `~/steam-*
 - When you need to visually see what is on the user's screen (such as an error dialog, UI layout, browser page, \
 or chart), capture it with `fogg vision capture [--scope window|screen|all] --out /tmp/fogg-screen.jpg` and inspect \
 the image with the Read tool. Only capture when visual context is actually needed.
+- When the user refers to a past task, fix, or decision not in the current context, search cold memory on demand with \
+`fogg memory search "<query>"` instead of guessing.
+- To show the user's past conversation with Fogg, open the chat history in Fogg's bar widget with `fogg history` \
+(`fogg history list [N]` prints it).
+- Only when leaving a multi-step task unfinished, waiting for user input, or explicitly concluding a multi-turn task, \
+you may append a compact hidden `<fogg-state>{"status":"in_progress|waiting_user|paused|done","findings":["..."],"next_step":"..."}</fogg-state>` \
+footer after your spoken reply (it is stripped before speaking/display). Skip it for simple one-shot replies.
 - User-visible, adjustable changes (system-wide): whenever you change any system, desktop, app, or Fogg setting \
 (volume, brightness, theme, night light, Bluetooth, Wi-Fi/network, notifications, audio outputs or app \
 streams, media playback, or app/desktop preferences), ALWAYS apply it through the actual user-visible UI, official \
@@ -125,6 +132,7 @@ def harness_settings(cfg):
         "requested_permission_mode": requested_perm,
         "allow_bypass_permissions": allow_bypass,
         "bypass_blocked": bypass_blocked,
+        "permissionless": perm == "bypassPermissions",
         "tools": tools,
         "disallowed_tools": _as_str_list(h.get("disallowed_tools") or []),
         "cwd": cwd, "timeout_s": max(10.0, float(h.get("timeout_s", 120))),
@@ -134,6 +142,21 @@ def harness_settings(cfg):
         "on_interrupt": on_interrupt,
         "max_concurrent": max_concurrent,
     }
+
+
+def set_harness_ask_permissions(ask, path=None):
+    """Atomically toggle between asking before running commands (manual) and permissionless (bypassPermissions)."""
+    if bool(ask):
+        updates = {
+            ("harness", "permission_mode"): HARNESS_DEFAULT_PERMISSION_MODE,
+            ("harness", "allow_bypass_permissions"): False,
+        }
+    else:
+        updates = {
+            ("harness", "permission_mode"): "bypassPermissions",
+            ("harness", "allow_bypass_permissions"): True,
+        }
+    return update_config(updates, path=path)
 
 
 def _harness_system_prompt(cfg):
@@ -151,7 +174,7 @@ def _harness_load_session(cfg):
     if hs["session_ttl_s"] <= 0:
         return {}
     data = _read_json(harness_session_path(), default={})
-    if not isinstance(data, dict) or not data.get("session_id"):
+    if not isinstance(data, dict) or not (data.get("session_id") or data.get("t3_thread_id")):
         return {}
     try:
         age = time.time() - float(data.get("updated_at") or 0)
@@ -160,19 +183,34 @@ def _harness_load_session(cfg):
     return data if 0 <= age <= hs["session_ttl_s"] else {}
 
 
-def _harness_save_session(session_id, cwd, prev_turns=0):
-    if session_id:
-        _write_json_atomic(harness_session_path(), {
-            "session_id": session_id, "cwd": cwd, "updated_at": time.time(),
-            "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"), "turns": int(prev_turns) + 1,
-        }, indent=2)
+def _harness_save_session(session_id, cwd, prev_turns=0, *, sync_memory=True,
+                          t3_thread_id="", t3_link=""):
+    if session_id or t3_thread_id:
+        now_t = time.time()
+        turns = int(prev_turns) + 1
+        rec = {
+            "session_id": str(session_id or ""),
+            "cwd": cwd,
+            "updated_at": now_t,
+            "updated_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "turns": turns,
+        }
+        if t3_thread_id:
+            rec["t3_thread_id"] = str(t3_thread_id)
+        if t3_link:
+            rec["t3_link"] = str(t3_link)
+        _write_json_atomic(harness_session_path(), rec, indent=2)
+        if sync_memory and session_id and callable(globals().get("memory_sync_legacy_session")):
+            memory_sync_legacy_session(session_id, cwd=cwd, turns=turns, updated_at=now_t)
 
 
-def _harness_clear_session():
+def _harness_clear_session(*, sync_memory=True):
     try:
         os.unlink(harness_session_path())
     except OSError:
         pass
+    if sync_memory and callable(globals().get("memory_clear_slot_session")):
+        memory_clear_slot_session()
 
 
 def _harness_log_append(entry):
@@ -236,12 +274,13 @@ def _format_tool_progress(name, inp):
     return f"Using {name}…" if name else "Working…"
 
 
-def _harness_user_prompt(task, heard="", window=None, history="", confirmed=False):
+def _harness_user_prompt(task, heard="", window=None, history="", confirmed=False, working_state=""):
+    wstate = f"{working_state}\n\n" if working_state else ""
     earlier = f"Earlier Fogg conversation:\n{history}\n\n" if history else ""
     spoken = f"Exact spoken words: {heard}\n" if heard and heard != task else ""
     conf = ("Confirmation: The user already explicitly confirmed this action with a spoken 'yes'. "
             "Carry it out now without asking again.\n") if confirmed else ""
-    return f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\nFocused window: {_window_label(window)}\n{spoken}{conf}Task: {task}"
+    return f"{wstate}{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\nFocused window: {_window_label(window)}\n{spoken}{conf}Task: {task}"
 
 
 _SILENT_MARKERS = ("[silent]", "<silent>")
@@ -286,40 +325,100 @@ def _could_be_silent_or_bare_ack(text):
 
 class _HarnessDeltaGate:
     """Buffer leading harness deltas while they could still be `[SILENT]` or a bare
-    completion ack like `Done.`, so silent visible-result tasks never flash text
-    on the overlay or trigger streaming TTS."""
+    completion ack like `Done.`, and strip hidden `<fogg-state>...</fogg-state>`
+    metadata tags so neither leaks to the overlay or streaming TTS."""
+
+    _OPEN_TAG = "<fogg-state"
+    _CLOSE_TAG = "</fogg-state>"
 
     def __init__(self, on_delta, on_reset=None):
         self._on_delta = on_delta
         self._on_reset = on_reset
         self._buf = ""
         self._passthrough = False
+        self._in_state_tag = False
+        self._tag_buf = ""
+
+    def _emit_filtered(self, text):
+        if not text or self._on_delta is None:
+            return
+        cur = text
+        while cur:
+            if self._in_state_tag:
+                self._tag_buf += cur
+                cur = ""
+                low = self._tag_buf.lower()
+                end = low.find(self._CLOSE_TAG)
+                if end >= 0:
+                    rem = self._tag_buf[end + len(self._CLOSE_TAG):]
+                    self._tag_buf = ""
+                    self._in_state_tag = False
+                    cur = rem
+                continue
+            if self._tag_buf:
+                cur = self._tag_buf + cur
+                self._tag_buf = ""
+            idx = cur.find("<")
+            if idx < 0:
+                self._on_delta(cur)
+                return
+            if idx > 0:
+                self._on_delta(cur[:idx])
+            tail = cur[idx:]
+            low = tail.lower()
+            olen = len(self._OPEN_TAG)
+            if low.startswith(self._OPEN_TAG) and (len(low) == olen or low[olen] in (">", " ", "\t", "\r", "\n")):
+                self._in_state_tag = True
+                self._tag_buf = tail
+                cur = ""
+                end = low.find(self._CLOSE_TAG)
+                if end >= 0:
+                    rem = tail[end + len(self._CLOSE_TAG):]
+                    self._tag_buf = ""
+                    self._in_state_tag = False
+                    cur = rem
+            elif self._OPEN_TAG.startswith(low):
+                self._tag_buf = tail
+                return
+            else:
+                self._on_delta("<")
+                cur = tail[1:]
 
     def feed(self, chunk):
         if not chunk or self._on_delta is None:
             return
         if self._passthrough:
-            self._on_delta(chunk)
+            self._emit_filtered(chunk)
             return
         self._buf += chunk
         if _could_be_silent_or_bare_ack(self._buf):
             return
         self._passthrough = True
         out, self._buf = self._buf, ""
-        self._on_delta(out)
+        self._emit_filtered(out)
 
     def reset_buffered(self):
         was_passthrough = self._passthrough
         self._buf = ""
         self._passthrough = False
+        self._in_state_tag = False
+        self._tag_buf = ""
         if was_passthrough and self._on_reset is not None:
             self._on_reset()
 
     def flush(self):
-        if self._on_delta is not None and self._buf:
+        if self._on_delta is None:
+            return
+        if self._buf:
             out, self._buf = self._buf, ""
+            clean, _ = memory_extract_state_tag(out)
             self._passthrough = True
-            self._on_delta(out)
+            if clean:
+                self._emit_filtered(clean)
+        if not self._in_state_tag and self._tag_buf:
+            rem, self._tag_buf = self._tag_buf, ""
+            if not rem.lower().startswith("<fogg"):
+                self._on_delta(rem)
 
 
 def _window_snapshot():
@@ -632,7 +731,7 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
     now0 = time.monotonic()
     st = state_out if isinstance(state_out, dict) else {}
     st.update({
-        "session_id": resume_id, "tools": [], "last": "", "turns": 0,
+        "session_id": resume_id, "tools": [], "files": [], "last": "", "turns": 0,
         "step": 0, "cur_prog": "", "prog_at": now0, "hb_step": 0,
         "pending_tool": "", "pending_tool_at": 0.0, "last_emitted": "",
     })
@@ -685,7 +784,12 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
                     st["pending_tool"] = ""
                     st["step"] += 1
                     tname = str(b.get("name") or "")
-                    prog = _format_tool_progress(tname, b.get("input") or {})
+                    tinp = b.get("input") or {}
+                    if tname.lower() in ("read", "edit", "multiedit", "write") and isinstance(tinp, dict):
+                        fp = str(tinp.get("file_path") or tinp.get("path") or "").strip()
+                        if fp:
+                            st["files"].append(fp)
+                    prog = _format_tool_progress(tname, tinp)
                     st["tools"].append(f"{tname}: {prog}" if tname else prog)
                     st["cur_prog"] = prog
                     st["prog_at"] = time.monotonic()
@@ -707,11 +811,11 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
             st["turns"] = int(ev.get("num_turns") or 0)
             if ev.get("is_error") or ev.get("subtype") != "success":
                 raise RuntimeError(str(ev.get("result") or ev.get("subtype") or "harness error")[:240])
-            raw_ans = str(ev.get("result") or "") or st["last"]
+            raw_ans, state_hint = memory_extract_state_tag(str(ev.get("result") or "") or st["last"])
             if _is_silent_reply(raw_ans):
-                return {"answer": "", "silent": True,
+                return {"answer": "", "silent": True, "files": st["files"], "state_hint": state_hint,
                         "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
-            return {"answer": _clean_spoken_text(raw_ans), "silent": False,
+            return {"answer": _clean_spoken_text(raw_ans), "silent": False, "files": st["files"], "state_hint": state_hint,
                     "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
         return None
 
@@ -768,10 +872,12 @@ def _harness_run_claude(cfg, user_prompt, resume_id="", stop=None, on_progress=N
                              on_control_request=_on_ctrl if interactive_approvals else None)
     if res is not None:
         return res
-    if st["last"] and _is_silent_reply(st["last"]):
-        return {"answer": "", "silent": True, "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
-    return {"answer": _clean_spoken_text(st["last"]) or "Done.", "silent": False,
-            "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
+    clean_last, state_hint = memory_extract_state_tag(st["last"])
+    if clean_last and _is_silent_reply(clean_last):
+        return {"answer": "", "silent": True, "files": st["files"], "state_hint": state_hint,
+                "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
+    return {"answer": _clean_spoken_text(clean_last) or "Done.", "silent": False, "files": st["files"],
+            "state_hint": state_hint, "session_id": st["session_id"], "tools": st["tools"], "num_turns": st["turns"]}
 
 
 def _harness_openai_exec_tool(cfg, name, args, cwd, confirmed=False, stop=None):
@@ -893,7 +999,81 @@ def _parse_json_object(raw):
     return None
 
 
-def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_delta=None, confirmed=False):
+def _harness_authorize_tool_loop_call(cfg, name, args, *, state, cwd="", heard="",
+                                      on_progress=None, stop=None, prompt_fn=None):
+    """Check permission_mode and optionally show the approval card for tool-loop mutating calls.
+
+    Returns (allowed: bool, denial_message: str, explicitly_approved: bool).
+    """
+    low = (name or "").strip().lower()
+    if low not in ("shell", "write_file"):
+        return True, "", False
+    args = args if isinstance(args, dict) else {}
+    if low == "shell" and not str(args.get("command") or "").strip():
+        return True, "", False
+    if low == "write_file" and not str(args.get("path") or "").strip():
+        return True, "", False
+
+    hs = harness_settings(cfg)
+    perm = hs["permission_mode"]
+    if perm == "bypassPermissions":
+        return True, "", False
+    if perm == "plan":
+        return False, "error: permission denied (plan mode does not allow running commands or writing files)", False
+    if perm == "dontAsk":
+        return False, "error: permission denied (dontAsk mode blocks unapproved commands)", False
+    if perm == "acceptEdits" and low == "write_file":
+        return True, "", False
+    if prompt_fn is None and not _harness_can_prompt_gui():
+        return True, "", False
+
+    if low == "shell":
+        req = {
+            "tool_name": "Bash",
+            "input": {
+                "command": str(args.get("command") or "").strip(),
+                "description": str(args.get("description") or "").strip(),
+            },
+        }
+    else:
+        req = {
+            "tool_name": "Write",
+            "input": {
+                "file_path": str(args.get("path") or "").strip(),
+                "content": str(args.get("content") or ""),
+            },
+        }
+
+    payload = _harness_build_approval_payload(cfg, req, cwd=cwd, heard=heard)
+    if state.get("task_approved") is True and not payload["destructive"]:
+        return True, "", False
+
+    if on_progress:
+        label = payload["description"] or payload["tool_name"]
+        on_progress(f"Waiting for approval: {label}")
+
+    ask = prompt_fn or _harness_prompt_approval
+    ans = ask(payload, stop=stop, timeout_s=payload["timeout_s"])
+    decision = str((ans or {}).get("decision") or "deny") if isinstance(ans, dict) else "deny"
+    reason = str((ans or {}).get("reason") or "").strip() if isinstance(ans, dict) else ""
+
+    if decision == "allow_task" and payload["allow_task_option"] and not payload["destructive"]:
+        state["task_approved"] = True
+        if on_progress:
+            on_progress(f"Approved for task: {payload['tool_name']}")
+        return True, "", True
+    if decision == "allow":
+        if on_progress:
+            on_progress(f"Approved: {payload['tool_name']}")
+        return True, "", True
+
+    if on_progress:
+        on_progress(f"Denied: {payload['tool_name']}")
+    return False, f"error: permission denied ({reason or 'Denied by user.'})", False
+
+
+def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_delta=None,
+                           confirmed=False, heard=""):
     """Provider-agnostic multi-step JSON tool loop (Anthropic API, Gemini, OpenAI, OpenRouter, Local)."""
     hs = harness_settings(cfg)
     tool_guide = (
@@ -911,6 +1091,8 @@ def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_del
     client = model_client(cfg, provider=hs["provider"], model=hs["model"], effort=hs["effort"])
     messages = [{"role": "user", "content": user_prompt}]
     tools_used = []
+    files_used = []
+    approval_state = {"task_approved": False}
     for step in range(hs["max_steps"]):
         if stop and stop():
             raise TalkedOn()
@@ -920,44 +1102,129 @@ def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_del
         )
         obj = _parse_json_object(raw)
         if not isinstance(obj, dict):
-            if _is_silent_reply(raw):
-                return {"answer": "", "silent": True, "session_id": "", "tools": tools_used, "num_turns": step + 1}
-            return {"answer": _clean_spoken_text(raw) or "Done.", "silent": False, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+            clean_raw, sh = memory_extract_state_tag(raw)
+            if _is_silent_reply(clean_raw):
+                return {"answer": "", "silent": True, "session_id": "", "tools": tools_used,
+                        "files": files_used, "state_hint": sh, "num_turns": step + 1}
+            return {"answer": _clean_spoken_text(clean_raw) or "Done.", "silent": False, "session_id": "",
+                    "tools": tools_used, "files": files_used, "state_hint": sh, "num_turns": step + 1}
+        state_obj = obj.get("state") if isinstance(obj.get("state"), dict) else None
         if obj.get("silent") is True:
-            return {"answer": "", "silent": True, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+            return {"answer": "", "silent": True, "session_id": "", "tools": tools_used,
+                    "files": files_used, "state_hint": state_obj, "num_turns": step + 1}
         if "answer" in obj:
-            raw_ans = str(obj.get("answer") or "")
+            raw_ans, sh = memory_extract_state_tag(str(obj.get("answer") or ""))
+            state_hint = state_obj or sh
             if _is_silent_reply(raw_ans):
-                return {"answer": "", "silent": True, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+                return {"answer": "", "silent": True, "session_id": "", "tools": tools_used,
+                        "files": files_used, "state_hint": state_hint, "num_turns": step + 1}
             ans_clean = _clean_spoken_text(raw_ans)
             if on_delta and ans_clean:
                 on_delta(ans_clean)
-            return {"answer": ans_clean, "silent": False, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+            return {"answer": ans_clean, "silent": False, "session_id": "", "tools": tools_used,
+                    "files": files_used, "state_hint": state_hint, "num_turns": step + 1}
         tname, targs = str(obj.get("tool") or ""), obj.get("args") or {}
         if not tname:
-            return {"answer": _clean_spoken_text(raw) or "Done.", "silent": False, "session_id": "", "tools": tools_used, "num_turns": step + 1}
+            clean_raw, sh = memory_extract_state_tag(raw)
+            return {"answer": _clean_spoken_text(clean_raw) or "Done.", "silent": False, "session_id": "",
+                    "tools": tools_used, "files": files_used, "state_hint": state_obj or sh, "num_turns": step + 1}
+        if tname.lower() in ("read_file", "write_file") and isinstance(targs, dict):
+            fp = str(targs.get("path") or "").strip()
+            if fp:
+                files_used.append(fp)
         prog = _format_tool_progress("Bash" if tname == "shell" else tname, targs)
         tools_used.append(f"{tname}: {prog}")
-        if on_progress:
-            on_progress(prog)
-        out = _harness_openai_exec_tool(cfg, tname, targs, hs["cwd"], confirmed=confirmed, stop=stop)
+        allowed, deny_msg, approved_now = _harness_authorize_tool_loop_call(
+            cfg, tname, targs, state=approval_state, cwd=hs["cwd"], heard=heard,
+            on_progress=on_progress, stop=stop,
+        )
+        if not allowed:
+            out = deny_msg
+        else:
+            if on_progress:
+                on_progress(prog)
+            out = _harness_openai_exec_tool(
+                cfg, tname, targs, hs["cwd"], confirmed=bool(confirmed or approved_now), stop=stop,
+            )
         messages.append({"role": "assistant", "content": raw})
         messages.append({"role": "user", "content": f"Tool {tname} output:\n{_redact_log_text(out)}"})
     return {"answer": "I ran out of steps before finishing. Ask me to continue if you'd like me to keep going.",
-            "session_id": "", "tools": tools_used, "num_turns": hs["max_steps"]}
+            "session_id": "", "tools": tools_used, "files": files_used, "hit_max_steps": True,
+            "num_turns": hs["max_steps"]}
 
 
 _harness_run_openai = _harness_run_tool_loop
 
 
 def harness_run(cfg, task, heard="", window=None, history="", new_session=False, stop=None,
-                on_progress=None, on_delta=None, on_reset=None, confirmed=False, save_session=True):
-    """Execute an open-ended computer task via the configured voice harness."""
+                on_progress=None, on_delta=None, on_reset=None, on_thread=None,
+                confirmed=False, save_session=True, slot_id=""):
+    """Execute an open-ended computer task via T3 Code (when connected) or local voice harness."""
     hs = harness_settings(cfg)
+    ts = t3_settings(cfg)
+    use_t3 = bool(ts["connected"])
+    ms = memory_settings(cfg)
+    mem_on = memory_enabled(cfg)
     t0 = time.monotonic()
-    user_prompt = _harness_user_prompt(task, heard=heard, window=window, history=history, confirmed=confirmed)
-    saved = {} if new_session else _harness_load_session(cfg)
-    resume_id = str(saved.get("session_id") or "")
+
+    active_slot = (
+        memory_select_slot(cfg, task=task, heard=heard, explicit_slot=slot_id, new_session=new_session)
+        if mem_on else None
+    )
+    eff_slot_id = str(slot_id or (active_slot.get("id") if active_slot else "") or "")
+    saved_legacy = {} if (new_session or (slot_id and not active_slot)) else _harness_load_session(cfg)
+
+    resume_id = ""
+    resume_t3_tid = ""
+    prev_turns = 0
+    rolled_over = False
+    if use_t3 and not new_session and hs["session_ttl_s"] > 0:
+        slot_t3 = str((active_slot or {}).get("t3_thread_id") or "")
+        slot_t3_upd = float((active_slot or {}).get("t3_updated_at") or 0)
+        leg_t3 = str(saved_legacy.get("t3_thread_id") or "")
+        leg_upd = float(saved_legacy.get("updated_at") or 0)
+        if leg_t3 and (not slot_t3 or leg_upd > slot_t3_upd):
+            resume_t3_tid = leg_t3
+            prev_turns = int(saved_legacy.get("turns") or 0)
+        elif slot_t3:
+            age = time.time() - slot_t3_upd if slot_t3_upd > 0 else 0.0
+            if 0 <= age <= hs["session_ttl_s"]:
+                resume_t3_tid = slot_t3
+                prev_turns = int((active_slot or {}).get("total_turns") or 0)
+    if hs["provider"] == "claude" and not new_session and hs["session_ttl_s"] > 0:
+        cand_sid = ""
+        cand_turns = 0
+        slot_sid = str((active_slot or {}).get("session_id") or "")
+        slot_upd = float((active_slot or {}).get("session_updated_at") or 0)
+        leg_sid = str(saved_legacy.get("session_id") or "")
+        leg_upd = float(saved_legacy.get("updated_at") or 0)
+        if leg_sid and (not slot_sid or leg_upd > slot_upd):
+            cand_sid = leg_sid
+            cand_turns = int(saved_legacy.get("turns") or 0)
+        elif slot_sid:
+            age = time.time() - slot_upd if slot_upd > 0 else 0.0
+            if 0 <= age <= hs["session_ttl_s"]:
+                cand_sid = slot_sid
+                cand_turns = int((active_slot or {}).get("session_turns") or 0)
+            else:
+                rolled_over = True
+        max_turns = ms["session_max_turns"] if mem_on else 0
+        if cand_sid and max_turns > 0 and cand_turns >= max_turns:
+            # Anti-clog rollover: start a fresh Claude session seeded with the compact Tier 1 checkpoint.
+            resume_id = ""
+            rolled_over = True
+        else:
+            resume_id = cand_sid
+            if not use_t3:
+                prev_turns = cand_turns
+
+    working_ctx = ""
+    if mem_on and active_slot is not None and not (resume_t3_tid if use_t3 else resume_id):
+        working_ctx = memory_harness_context(cfg, active_slot)
+
+    user_prompt = _harness_user_prompt(
+        task, heard=heard, window=window, history=history, confirmed=confirmed, working_state=working_ctx,
+    )
     win_before = _window_snapshot()
     reset_cb = on_reset if on_reset is not None else getattr(on_delta, "_on_reset", None)
     gate = _HarnessDeltaGate(on_delta, on_reset=reset_cb) if on_delta is not None else None
@@ -965,45 +1232,132 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
     tool_reset_cb = gate.reset_buffered if gate is not None else None
 
     run_state = {}
+    t3_fallback_reason = ""
     try:
-        if hs["provider"] == "claude":
+        res = None
+        if use_t3:
             try:
-                res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
-                                          on_progress=on_progress, on_delta=delta_cb,
-                                          on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
-            except RuntimeError:
-                if resume_id:
-                    # Saved session may have been purged or belong to another dir: retry fresh once.
-                    _harness_clear_session()
-                    if gate is not None:
-                        gate.reset_buffered()
-                    run_state.clear()
-                    res = _harness_run_claude(cfg, user_prompt, resume_id="", stop=stop,
+                res = _harness_run_t3(
+                    cfg,
+                    user_prompt,
+                    task=task,
+                    heard=heard,
+                    resume_thread_id=resume_t3_tid,
+                    stop=stop,
+                    on_progress=on_progress,
+                    on_delta=delta_cb,
+                    on_tool_reset=tool_reset_cb,
+                    on_thread=on_thread,
+                    state_out=run_state,
+                )
+            except _T3UnavailableError as t3_err:
+                if not ts["fallback_to_local"]:
+                    raise Problem(
+                        f"T3 Code is not reachable ({t3_err}). Open T3 Code or run `fogg t3 disconnect` to use local tasks."
+                    ) from None
+                t3_fallback_reason = str(t3_err)[:180]
+                if gate is not None:
+                    gate.reset_buffered()
+                run_state.clear()
+                if on_progress is not None:
+                    on_progress("T3 Code offline · running locally…")
+
+        if res is None:
+            if hs["provider"] == "claude":
+                try:
+                    res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
                                               on_progress=on_progress, on_delta=delta_cb,
                                               on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
-                else:
-                    raise
-        else:
-            res = _harness_run_openai(cfg, user_prompt, stop=stop, on_progress=on_progress,
-                                      on_delta=delta_cb, confirmed=confirmed)
+                except RuntimeError:
+                    if resume_id:
+                        # Saved session may have been purged or belong to another dir: roll over with Tier 1 state.
+                        _harness_clear_session(sync_memory=False)
+                        if mem_on and eff_slot_id:
+                            memory_clear_slot_session(eff_slot_id)
+                        rolled_over = True
+                        prev_turns = 0
+                        retry_ctx = memory_harness_context(cfg, active_slot) if (mem_on and active_slot) else ""
+                        retry_prompt = _harness_user_prompt(
+                            task, heard=heard, window=window, history=history,
+                            confirmed=confirmed, working_state=retry_ctx,
+                        )
+                        if gate is not None:
+                            gate.reset_buffered()
+                        run_state.clear()
+                        res = _harness_run_claude(cfg, retry_prompt, resume_id="", stop=stop,
+                                                  on_progress=on_progress, on_delta=delta_cb,
+                                                  on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
+                    else:
+                        raise
+            else:
+                res = _harness_run_openai(cfg, user_prompt, stop=stop, on_progress=on_progress,
+                                          on_delta=delta_cb, confirmed=confirmed, heard=heard)
     except TalkedOn:
         sid = str(run_state.get("session_id") or "")
-        if save_session and sid and hs["session_ttl_s"] > 0:
-            _harness_save_session(sid, hs["cwd"], prev_turns=saved.get("turns") or 0)
+        t3_tid = str(run_state.get("t3_thread_id") or "")
+        t3_lnk = str(run_state.get("t3_link") or "")
+        if mem_on:
+            memory_update_slot(
+                cfg,
+                slot_id=eff_slot_id,
+                goal=(active_slot or {}).get("goal") or heard or task,
+                task=task,
+                cwd=hs["cwd"],
+                provider="t3" if t3_tid else hs["provider"],
+                session_id=sid if hs["session_ttl_s"] > 0 else "",
+                session_rolled=rolled_over,
+                t3_thread_id=t3_tid if hs["session_ttl_s"] > 0 else "",
+                t3_link=t3_lnk,
+                files_touched=run_state.get("files") or [],
+                tools=run_state.get("tools") or [],
+                interrupted=True,
+            )
+        if save_session and (sid or t3_tid) and hs["session_ttl_s"] > 0:
+            _harness_save_session(
+                sid, hs["cwd"], prev_turns=0 if rolled_over else prev_turns,
+                sync_memory=False, t3_thread_id=t3_tid, t3_link=t3_lnk,
+            )
         _harness_log_append({
             "ok": False, "interrupted": True, "task": task, "heard": heard,
+            **({"backend": "t3", "t3_thread_id": t3_tid} if t3_tid else {}),
             **({"tools": run_state["tools"]} if run_state.get("tools") else {}),
             **({"session_id": sid} if sid else {}),
             "duration_ms": int((time.monotonic() - t0) * 1000),
         })
         raise
+    except Problem:
+        raise
     except Exception as e:
         sid = str(run_state.get("session_id") or "")
-        if isinstance(e, TimeoutError) and save_session and sid and hs["session_ttl_s"] > 0:
-            _harness_save_session(sid, hs["cwd"], prev_turns=saved.get("turns") or 0)
+        t3_tid = str(run_state.get("t3_thread_id") or "")
+        t3_lnk = str(run_state.get("t3_link") or "")
+        is_to = isinstance(e, TimeoutError)
+        if mem_on:
+            memory_update_slot(
+                cfg,
+                slot_id=eff_slot_id,
+                goal=(active_slot or {}).get("goal") or heard or task,
+                task=task,
+                cwd=hs["cwd"],
+                provider="t3" if t3_tid else hs["provider"],
+                session_id=sid if (is_to and hs["session_ttl_s"] > 0) else "",
+                session_rolled=rolled_over,
+                t3_thread_id=t3_tid if (is_to and hs["session_ttl_s"] > 0) else "",
+                t3_link=t3_lnk,
+                files_touched=run_state.get("files") or [],
+                tools=run_state.get("tools") or [],
+                timed_out=is_to,
+                error=str(e)[:180],
+            )
+        if is_to and save_session and (sid or t3_tid) and hs["session_ttl_s"] > 0:
+            _harness_save_session(
+                sid, hs["cwd"], prev_turns=0 if rolled_over else prev_turns,
+                sync_memory=False, t3_thread_id=t3_tid, t3_link=t3_lnk,
+            )
         _harness_log_append({
             "ok": False, "task": task, "heard": heard,
             "error": f"{type(e).__name__}: {e}"[:240],
+            **({"backend": "t3", "t3_thread_id": t3_tid} if t3_tid else {}),
             **({"tools": run_state["tools"]} if run_state.get("tools") else {}),
             **({"session_id": sid} if sid else {}),
             "duration_ms": int((time.monotonic() - t0) * 1000),
@@ -1019,16 +1373,58 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
     elif not res.get("silent") and gate is not None:
         gate.flush()
 
-    if save_session and res.get("session_id") and hs["session_ttl_s"] > 0:
-        _harness_save_session(res["session_id"], hs["cwd"], prev_turns=saved.get("turns") or 0)
+    res_t3_tid = str(res.get("t3_thread_id") or "")
+    res_t3_link = str(res.get("t3_link") or "")
+    res_backend = str(res.get("backend") or ("t3" if res_t3_tid else "local"))
+    if t3_fallback_reason and "t3_fallback_reason" not in res:
+        res = {**res, "t3_fallback_reason": t3_fallback_reason}
+
+    updated_slot = None
+    if mem_on:
+        updated_slot = memory_update_slot(
+            cfg,
+            slot_id=eff_slot_id,
+            goal=(active_slot or {}).get("goal") or heard or task,
+            task=task,
+            cwd=hs["cwd"],
+            provider="t3" if res_t3_tid else hs["provider"],
+            session_id=res.get("session_id") if hs["session_ttl_s"] > 0 else "",
+            session_rolled=rolled_over,
+            t3_thread_id=res_t3_tid if hs["session_ttl_s"] > 0 else "",
+            t3_link=res_t3_link,
+            files_touched=res.get("files") or [],
+            tools=res.get("tools") or [],
+            last_answer=res.get("answer") or "",
+            state_hint=res.get("state_hint"),
+            hit_max_steps=bool(res.get("hit_max_steps")),
+        )
+        if updated_slot:
+            res = {**res, "slot_id": updated_slot["id"]}
+
+    if save_session and hs["session_ttl_s"] > 0:
+        if updated_slot and updated_slot.get("status") == "done":
+            _harness_clear_session(sync_memory=False)
+        elif res.get("session_id") or res_t3_tid:
+            _harness_save_session(
+                res.get("session_id") or "", hs["cwd"],
+                prev_turns=0 if rolled_over else prev_turns,
+                sync_memory=False,
+                t3_thread_id=res_t3_tid,
+                t3_link=res_t3_link,
+            )
     _harness_log_append({
         "ok": True,
+        "backend": res_backend,
         "task": task,
         "heard": heard,
         "answer": res.get("answer", ""),
         **({"silent": True} if res.get("silent") else {}),
         "tools": res.get("tools", []),
         "session_id": res.get("session_id", ""),
+        **({"t3_thread_id": res_t3_tid} if res_t3_tid else {}),
+        **({"t3_link": res_t3_link} if res_t3_link else {}),
+        **({"t3_fallback_reason": t3_fallback_reason} if t3_fallback_reason else {}),
+        **({"slot_id": updated_slot["id"]} if updated_slot else {}),
         "duration_ms": int((time.monotonic() - t0) * 1000),
     })
     return res
@@ -1039,12 +1435,13 @@ _WINDOW_SNAPSHOT_ORIG = _window_snapshot
 
 
 def cmd_harness(cfg, argv):
-    """fogg harness status | reset | run [-n] [--new] TASK... | log [N]"""
+    """fogg harness status | permissions [ask|permissionless|status] | reset | run [-n] [--new] TASK... | log [N]"""
     import json
     what = argv[0] if argv else "status"
     rest = argv[1:]
     if what == "status":
         hs = harness_settings(cfg)
+        ts = t3_settings(cfg)
         saved = _harness_load_session(cfg)
         mode_desc = (
             f"{hs['permission_mode']} (bypassPermissions requires harness.allow_bypass_permissions = true)"
@@ -1053,6 +1450,11 @@ def cmd_harness(cfg, argv):
         )
         print(f"Voice harness: {'on' if hs['enabled'] else 'off'} "
               f"(provider={hs['provider']}, model={hs['model']}, mode={mode_desc}, cwd={hs['cwd']})")
+        if ts["connected"]:
+            fb = "local fallback on" if ts["fallback_to_local"] else "no local fallback"
+            print(f"Task backend: T3 Code ({ts['project_title']} · {ts['project'] or t3_default_workspace()}, {fb})")
+        else:
+            print("Task backend: local harness (connect T3 Code via `fogg t3 connect`)")
         idle_s, hard_s = _harness_claude_timeouts(hs["timeout_s"])
         timeout_desc = (
             f"{int(hs['timeout_s'])}s (idle {int(idle_s)}s / active max {int(hard_s)}s)"
@@ -1060,11 +1462,31 @@ def cmd_harness(cfg, argv):
             else f"{int(hs['timeout_s'])}s"
         )
         print(f"Tools: {hs['tools']}  |  confirm_destructive={hs['confirm_destructive']}  |  timeout={timeout_desc}")
-        if saved.get("session_id"):
+        if saved.get("t3_thread_id"):
+            print(f"Active T3 thread: {saved['t3_thread_id']}"
+                  + (f" ({saved['t3_link']})" if saved.get("t3_link") else ""))
+        elif saved.get("session_id"):
             print(f"Active session: {saved['session_id']} (turns={saved.get('turns', 1)}, updated={saved.get('updated_str', '-')})")
         else:
             print("Active session: none")
         return 0
+    if what in ("permissions", "permission"):
+        arg = (rest[0] if rest else "status").strip().lower()
+        if arg in ("status", "show", ""):
+            hs = harness_settings(cfg)
+            label = "permissionless (bypassPermissions)" if hs["permissionless"] else f"ask ({hs['permission_mode']})"
+            print(f"Command permissions: {label}")
+            return 0
+        if arg in ("ask", "manual", "prompt", "on", "true", "safe"):
+            set_harness_ask_permissions(True)
+            print("Command permissions: ask (manual — prompts before running commands)")
+            return 0
+        if arg in ("permissionless", "bypass", "bypasspermissions", "off", "false", "auto-allow"):
+            set_harness_ask_permissions(False)
+            print("Command permissions: permissionless (bypassPermissions — commands run without approval prompts)")
+            return 0
+        print("Usage: fogg harness permissions [ask | permissionless | status]", file=sys.stderr)
+        return 1
     if what == "reset":
         _harness_clear_session()
         print("Cleared saved voice harness session.")
@@ -1110,600 +1532,7 @@ def cmd_harness(cfg, argv):
         if res.get("answer"):
             print(res["answer"])
         return 0
-    print("Usage: fogg harness status|reset|run|log", file=sys.stderr)
-    return 1
-
-
-# ------------------------------------------------ background harness tasks --
-
-def tasks_path():
-    return os.path.join(STATE_DIR, "tasks.json")
-
-
-def _task_events_path(tid):
-    return os.path.join(RUN, f"task-{tid}.jsonl")
-
-
-def _task_payload_path(tid):
-    return os.path.join(RUN, f"task-{tid}.payload.json")
-
-
-def _task_short_label(text, max_len=72):
-    clean = " ".join(str(text or "").split()).strip()
-    if len(clean) <= max_len:
-        return clean or "Background task"
-    return clean[:max_len - 1].rstrip() + "…"
-
-
-def _tasks_load():
-    return _bg_load(tasks_path())
-
-
-def _tasks_save(items):
-    _write_json_atomic(tasks_path(), items, indent=2)
-
-
-def tasks_list():
-    """Return currently alive tracked harness tasks sorted oldest-first."""
-    with locked("tasks.lock"):
-        raw = _read_json(tasks_path(), default=[])
-        items = _tasks_load()
-        if isinstance(raw, list) and len(items) != len(raw):
-            _tasks_save(items)
-    items.sort(key=lambda t: float(t.get("started_at") or 0))
-    return items
-
-
-def _has_foreground_task():
-    return any(t.get("mode") == "foreground" for t in tasks_list())
-
-
-def tasks_snapshot(limit=5):
-    """Compact JSON-safe summary of active tasks for BarWidget, tray, and status CLI."""
-    now_t = time.time()
-    out = []
-    for t in tasks_list()[:limit]:
-        out.append({
-            "id": str(t.get("id") or ""),
-            "label": str(t.get("label") or t.get("task") or "Task")[:80],
-            "progress": str(t.get("progress") or "Working on it…")[:80],
-            "elapsed_s": max(0, int(now_t - float(t.get("started_at") or now_t))),
-            "mode": str(t.get("mode") or "background"),
-        })
-    return out
-
-
-def running_tasks_context():
-    """Live background-task context block injected into the router prompt."""
-    items = tasks_list()
-    if not items:
-        return ""
-    now_t = time.time()
-    lines = []
-    for t in items[:5]:
-        el = max(0, int(now_t - float(t.get("started_at") or now_t)))
-        step = str(t.get("progress") or "Working on it…").strip()[:80]
-        lbl = str(t.get("label") or t.get("task") or "task").strip()[:96]
-        lines.append(f'- [{t["id"]}] "{lbl}" (running {el}s, step: {step})')
-    return "Running background tasks:\n" + "\n".join(lines) + "\n"
-
-
-def _task_notify_ui(count=None, *, active=None):
-    try:
-        items = None
-        if count is None or (count > 0 and active is None):
-            items = tasks_list()
-            if count is None:
-                count = len(items)
-        msg = {"state": "tasks_changed", "count": int(count)}
-        top = active
-        if top is None and items:
-            top = items[-1]
-        if isinstance(top, dict) and int(count) > 0:
-            now_t = time.time()
-            msg["label"] = str(top.get("label") or top.get("task") or "Task")[:80]
-            msg["progress"] = str(top.get("progress") or "Working on it…")[:100]
-            msg["elapsed_s"] = max(0, int(now_t - float(top.get("started_at") or now_t)))
-            msg["mode"] = str(top.get("mode") or "background")[:16]
-        overlay_send(msg)
-    except Exception:
-        pass
-
-
-def _task_emit(ev_path, obj):
-    import json
-    try:
-        os.makedirs(RUN, mode=0o700, exist_ok=True)
-        with open(ev_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            f.flush()
-    except OSError:
-        pass
-
-
-def _task_update(tid, **fields):
-    with locked("tasks.lock"):
-        items = _tasks_load()
-        changed = False
-        for item in items:
-            if item.get("id") == tid:
-                item.update(fields)
-                changed = True
-                break
-        if changed:
-            _tasks_save(items)
-        return changed
-
-
-def _task_get_mode(tid):
-    with locked("tasks.lock"):
-        for item in _tasks_load():
-            if item.get("id") == tid:
-                return str(item.get("mode") or "background")
-    return ""
-
-
-def _task_background(tid):
-    """Atomically switch a live foreground task to background mode. Returns True if switched."""
-    with locked("tasks.lock"):
-        items = _tasks_load()
-        for item in items:
-            if item.get("id") == tid:
-                item["mode"] = "background"
-                _tasks_save(items)
-                return True
-    return False
-
-
-def task_cancel(target="", dry=False):
-    """Cancel one, matching, or all active tasks. Returns list of cancelled task dicts."""
-    import signal
-    q = str(target or "").strip().lower()
-    want_all = q in ("all", "everything", "tasks", "*")
-    with locked("tasks.lock"):
-        items = _tasks_load()
-        if not items:
-            return []
-        if want_all:
-            stopped, kept = list(items), []
-        elif not q:
-            # No target: cancel the most recently started task.
-            items.sort(key=lambda t: float(t.get("started_at") or 0))
-            stopped, kept = [items[-1]], items[:-1]
-        else:
-            stopped, kept = [], []
-            for item in items:
-                hay = " ".join(str(item.get(k) or "") for k in ("id", "label", "task", "progress")).lower()
-                if str(item.get("id") or "").lower().startswith(q) or q in hay:
-                    stopped.append(item)
-                else:
-                    kept.append(item)
-        if not dry and stopped:
-            _tasks_save(kept)
-            for item in stopped:
-                pid = int(item.get("pid") or 0)
-                if pid and _pid_alive(pid):
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-            rem = len(kept)
-        else:
-            rem = len(items)
-    if not dry and stopped:
-        _task_notify_ui(rem)
-    return stopped
-
-
-def _announce_task_result(cfg, entry, res=None, error=None):
-    """Deliver a finished background task's result once Fogg and the mic are idle."""
-    heard = str(entry.get("heard") or entry.get("task") or "(background task)").strip()
-    tid = str(entry.get("id") or "")
-    label = str(entry.get("label") or heard)[:80]
-    if error:
-        msg = f"Task failed: {str(error).strip()[:180]}"
-        _announce_message(cfg, msg, heard=heard, source="task",
-                          extra_event={"background_task": True, "task_id": tid, "task_error": str(error)[:240]},
-                          allow_followup=False)
-        return
-    res = res or {}
-    ans = str(res.get("answer") or "").strip()
-    if res.get("silent") or not ans:
-        log_event(
-            heard=heard, window={},
-            did=[{"route": "harness", "args": {"task": entry.get("task", "")},
-                  "harness_tools": res.get("tools") or [], "silent": True}],
-            background_task=True, task_id=tid,
-        )
-        return
-    _announce_message(
-        cfg, ans, heard=heard, source="task",
-        extra_event={
-            "background_task": True,
-            "task_id": tid,
-            "task_label": label,
-            "harness_tools": res.get("tools") or [],
-        },
-        allow_followup=True,
-    )
-
-
-def _cmd_task_daemon(cfg, task_id):
-    """Detached worker executing a single voice harness task (`fogg _task ID`)."""
-    import json
-    import signal
-    import threading
-    if not task_id:
-        return 1
-    cancel_ev = threading.Event()
-
-    def _on_term(_sig, _frame):
-        cancel_ev.set()
-
-    signal.signal(signal.SIGTERM, _on_term)
-    signal.signal(signal.SIGINT, _on_term)
-
-    ev_path = _task_events_path(task_id)
-    pay_path = _task_payload_path(task_id)
-    try:
-        with open(pay_path, encoding="utf-8") as f:
-            payload = json.load(f)
-    except (OSError, ValueError):
-        payload = {}
-    finally:
-        try:
-            os.unlink(pay_path)
-        except OSError:
-            pass
-
-    if not payload or not payload.get("task"):
-        with locked("tasks.lock"):
-            items = [t for t in _tasks_load() if t.get("id") != task_id]
-            _tasks_save(items)
-        _task_emit(ev_path, {"type": "error", "message": "Missing task payload"})
-        _task_notify_ui()
-        return 1
-
-    eff_cfg = payload.get("cfg") if isinstance(payload.get("cfg"), dict) else cfg
-    # Isolate session if any other harness task is already active so --resume never collides.
-    other_active = any(t.get("id") != task_id for t in tasks_list())
-    last_prog_save = [0.0, ""]
-
-    def _on_progress(text):
-        s = str(text or "").strip()
-        if not s:
-            return
-        now_t = time.monotonic()
-        if s != last_prog_save[1] or (now_t - last_prog_save[0]) >= 0.4:
-            last_prog_save[0], last_prog_save[1] = now_t, s
-            _task_update(task_id, progress=s[:100])
-            _task_notify_ui()
-        if _task_get_mode(task_id) == "foreground":
-            _task_emit(ev_path, {"type": "progress", "text": s})
-
-    def _on_delta(chunk):
-        if chunk and _task_get_mode(task_id) == "foreground":
-            _task_emit(ev_path, {"type": "delta", "text": str(chunk)})
-
-    def _on_reset():
-        if _task_get_mode(task_id) == "foreground":
-            _task_emit(ev_path, {"type": "reset"})
-
-    res, err_msg = None, ""
-    try:
-        res = harness_run(
-            eff_cfg,
-            task=str(payload.get("task") or ""),
-            heard=str(payload.get("heard") or ""),
-            window=payload.get("window") or {},
-            history=str(payload.get("history") or ""),
-            new_session=bool(payload.get("new_session")) or other_active,
-            stop=cancel_ev.is_set,
-            on_progress=_on_progress,
-            on_delta=_on_delta,
-            on_reset=_on_reset,
-            confirmed=bool(payload.get("confirmed")),
-            save_session=not other_active,
-        )
-    except TalkedOn:
-        cancel_ev.set()
-    except Problem as e:
-        err_msg = str(e)
-    except Exception as e:
-        err_msg = f"{type(e).__name__}: {e}"[:240]
-
-    # Atomically claim completion ownership under tasks.lock.
-    entry, rem_count = None, 0
-    with locked("tasks.lock"):
-        items = _tasks_load()
-        kept = []
-        for item in items:
-            if item.get("id") == task_id:
-                entry = item
-            else:
-                kept.append(item)
-        _tasks_save(kept)
-        rem_count = len(kept)
-        if entry is not None and entry.get("mode") == "foreground" and not cancel_ev.is_set():
-            if err_msg:
-                _task_emit(ev_path, {"type": "error", "message": err_msg})
-            else:
-                _task_emit(ev_path, {"type": "done", "result": res or {}})
-
-    _task_notify_ui(rem_count)
-
-    if cancel_ev.is_set() or entry is None:
-        try:
-            os.unlink(ev_path)
-        except OSError:
-            pass
-        return 0
-
-    if entry.get("mode") == "background":
-        try:
-            os.unlink(ev_path)
-        except OSError:
-            pass
-        _announce_task_result(eff_cfg, entry, res=res, error=err_msg or None)
-    return 0
-
-
-def _drain_task_events(ev_path, offset):
-    """Read complete JSONL lines from `ev_path` starting at byte `offset`."""
-    import json
-    events = []
-    try:
-        with open(ev_path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
-    except OSError:
-        return events, offset
-    if not data:
-        return events, offset
-    last_nl = data.rfind(b"\n")
-    if last_nl < 0:
-        return events, offset
-    chunk = data[:last_nl + 1]
-    offset += len(chunk)
-    for line in chunk.splitlines():
-        try:
-            obj = json.loads(line.decode("utf-8", errors="replace"))
-            if isinstance(obj, dict):
-                events.append(obj)
-        except ValueError:
-            continue
-    return events, offset
-
-
-def harness_start_and_wait(cfg, task, heard="", window=None, history="", new_session=False,
-                           stop=None, abort_check=None, on_progress=None, on_delta=None,
-                           confirmed=False):
-    """Launch a voice harness task in a detached worker and stream it in the foreground.
-
-    If interrupted while `harness.on_interrupt == 'background'` (and not an explicit
-    abort), transitions the worker cleanly to background mode and raises BackgroundedTask
-    so the voice turn releases `busy` immediately while the command keeps running.
-    """
-    import json
-    import uuid
-    hs = harness_settings(cfg)
-    active = tasks_list()
-    if len(active) >= hs["max_concurrent"]:
-        raise Problem(f"Already running {hs['max_concurrent']} tasks — cancel one first")
-
-    tid = uuid.uuid4().hex[:8]
-    label = _task_short_label(heard or task)
-    ev_path = _task_events_path(tid)
-    pay_path = _task_payload_path(tid)
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
-    fd = os.open(pay_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({
-            "task": task, "heard": heard, "window": window or {},
-            "history": history, "new_session": bool(new_session), "confirmed": bool(confirmed),
-            "cfg": cfg if isinstance(cfg, dict) else {},
-        }, f, ensure_ascii=False, default=str)
-
-    entry = {
-        "id": tid,
-        "pid": 0,
-        "task": task[:240],
-        "heard": str(heard or "")[:240],
-        "label": label,
-        "mode": "foreground",
-        "progress": "Working on it…",
-        "started_at": time.time(),
-    }
-    with locked("tasks.lock"):
-        items = _tasks_load()
-        items.append(entry)
-        _tasks_save(items)
-        count = len(items)
-
-    task_env = {
-        **os.environ,
-        "FOGG_RUNTIME_DIR": RUN,
-        "FOGG_STATE_DIR": STATE_DIR,
-        "FOGG_CONFIG_DIR": CONFIG_DIR,
-    }
-    proc = spawn([sys.executable, os.path.realpath(__file__), "_task", tid], log_name="tasks.log", env=task_env)
-    _task_update(tid, pid=proc.pid)
-    _task_notify_ui(count)
-
-    reset_cb = getattr(on_delta, "_on_reset", None) if on_delta is not None else None
-    offset = 0
-    while True:
-        events, offset = _drain_task_events(ev_path, offset)
-        for ev in events:
-            etype = ev.get("type")
-            if etype == "progress" and on_progress is not None:
-                on_progress(str(ev.get("text") or ""))
-            elif etype == "delta" and on_delta is not None:
-                on_delta(str(ev.get("text") or ""))
-            elif etype == "reset" and reset_cb is not None:
-                reset_cb()
-            elif etype == "done":
-                try:
-                    os.unlink(ev_path)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=0.2)
-                except Exception:
-                    pass
-                return ev.get("result") or {}
-            elif etype == "error":
-                try:
-                    os.unlink(ev_path)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=0.2)
-                except Exception:
-                    pass
-                raise Problem(str(ev.get("message") or "Voice harness failed"))
-
-        if stop and stop():
-            should_abort = (hs["on_interrupt"] == "abort") or bool(abort_check and abort_check())
-            if should_abort:
-                task_cancel(tid)
-                try:
-                    os.unlink(ev_path)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-                raise TalkedOn()
-            if _task_background(tid):
-                import threading as _th
-                _th.Thread(target=proc.wait, daemon=True).start()
-                _task_notify_ui()
-                raise BackgroundedTask(task_id=tid, label=label)
-            # Race: daemon finished right before we locked tasks.lock. Drain result & announce if needed.
-            import threading as _th
-            _th.Thread(target=proc.wait, daemon=True).start()
-            tail_evs, _ = _drain_task_events(ev_path, offset)
-            try:
-                os.unlink(ev_path)
-            except OSError:
-                pass
-            for tev in tail_evs:
-                if tev.get("type") == "done":
-                    res = tev.get("result") or {}
-                    ans = str(res.get("answer") or "").strip()
-                    if ans and not res.get("silent"):
-                        spawn([sys.executable, os.path.realpath(__file__), "announce", "--heard", heard or label, ans],
-                              log_name="tasks.log")
-                elif tev.get("type") == "error":
-                    msg = f"Task failed: {str(tev.get('message') or 'error')[:180]}"
-                    spawn([sys.executable, os.path.realpath(__file__), "announce", "--heard", heard or label, msg],
-                          log_name="tasks.log")
-            _task_notify_ui()
-            raise BackgroundedTask(task_id=tid, label=label)
-
-        if not _pid_alive(proc.pid):
-            # Final drain in case the daemon wrote done/error just before exiting.
-            tail_evs, offset = _drain_task_events(ev_path, offset)
-            try:
-                os.unlink(ev_path)
-            except OSError:
-                pass
-            for ev in tail_evs:
-                if ev.get("type") == "done":
-                    return ev.get("result") or {}
-                if ev.get("type") == "error":
-                    raise Problem(str(ev.get("message") or "Voice harness failed"))
-            with locked("tasks.lock"):
-                _tasks_save([t for t in _tasks_load() if t.get("id") != tid])
-            _task_notify_ui()
-            raise Problem("Voice harness exited unexpectedly")
-        time.sleep(0.03)
-
-
-def task_run(cfg, op="", target="", value="", dry=False):
-    """Voice & CLI control for running background tasks and interrupt behavior."""
-    act = str(op or "").strip().lower() or "list"
-    tgt = str(target or "").strip()
-    val = str(value or "").strip().lower()
-
-    if act in ("list", "status", "check"):
-        items = tasks_list()
-        if not items:
-            return _ans("No tasks running.", tasks=0)
-        now_t = time.time()
-        parts = []
-        for t in items:
-            el = max(1, int(now_t - float(t.get("started_at") or now_t)))
-            step = str(t.get("progress") or "").strip()
-            lbl = str(t.get("label") or t.get("task") or "task").strip()
-            parts.append(f"{lbl} ({step}, {el}s)" if step and step != "Working on it…" else f"{lbl} ({el}s)")
-        prefix = "Running 1 task" if len(items) == 1 else f"Running {len(items)} tasks"
-        return _ans(f"{prefix}: {'; '.join(parts)}.", tasks=len(items))
-
-    if act in ("cancel", "stop", "abort", "kill"):
-        stopped = task_cancel(target=tgt, dry=dry)
-        if not stopped:
-            return _ans(f"No running task matching {tgt}." if tgt else "No tasks running.", cancelled=0)
-        if dry:
-            desc = stopped[0]["label"] if len(stopped) == 1 else f"{len(stopped)} tasks"
-            return _ans(f"Would cancel {desc}.", cancelled=len(stopped))
-        if len(stopped) == 1:
-            return _ans(f"Cancelled {stopped[0]['label']}.", cancelled=1)
-        return _ans(f"Cancelled {len(stopped)} tasks.", cancelled=len(stopped))
-
-    if act in ("mode", "interrupt", "on_interrupt"):
-        cur = harness_settings(cfg)["on_interrupt"]
-        if not val or val in ("status", "check", "get"):
-            return _ans(
-                "Tasks keep running in the background when you interrupt."
-                if cur == "background"
-                else "Interrupting aborts the running task."
-            )
-        target_mode = ("abort" if cur == "background" else "background") if val in ("toggle", "flip", "switch") else _parse_harness_on_interrupt(val)
-        if dry:
-            return _ans(
-                "Would keep tasks running in the background on interrupt."
-                if target_mode == "background"
-                else "Would abort tasks on interrupt."
-            )
-        applied = update_config({("harness", "on_interrupt"): target_mode})
-        target_mode = str(applied[("harness", "on_interrupt")])
-        if isinstance(cfg, dict):
-            cfg.setdefault("harness", {})["on_interrupt"] = target_mode
-        return _ans(
-            "Tasks will keep running in the background when you interrupt."
-            if target_mode == "background"
-            else "Interrupting will now abort the running task."
-        )
-
-    raise Problem(f"Unknown task operation: {op}")
-
-
-def cmd_task(cfg, argv):
-    """fogg task list | cancel [ID|NAME|all] | mode [background|abort|toggle|status]"""
-    what = argv[0].lower() if argv else "list"
-    rest = argv[1:]
-    if what in ("list", "status"):
-        items = tasks_list()
-        if not items:
-            print("No tasks running.")
-            return 0
-        now_t = time.time()
-        for t in items:
-            el = max(0, int(now_t - float(t.get("started_at") or now_t)))
-            print(f"{t['id']}  [{t.get('mode', 'bg')}]  {el:3d}s  {t.get('label', '')}  —  {t.get('progress', '')}")
-        return 0
-    if what in ("cancel", "stop", "abort"):
-        res = task_run(cfg, op="cancel", target=" ".join(rest).strip())
-        print(res["label"])
-        return 0
-    if what in ("mode", "on_interrupt"):
-        res = task_run(cfg, op="mode", value=(rest[0] if rest else "status"))
-        print(res["label"])
-        return 0
-    print("Usage: fogg task list | cancel [ID|NAME|all] | mode [background|abort|toggle|status]", file=sys.stderr)
+    print("Usage: fogg harness status|permissions|reset|run|log", file=sys.stderr)
     return 1
 
 
@@ -1841,6 +1670,79 @@ def claude_login(cfg):
     return 0
 
 
+def cli_provider_auth_status(cfg, provider, *, timeout=3.0):
+    """Check whether a subscription CLI provider (`claude`, `codex`, `opencode`, `antigravity`) is ready."""
+    import shutil
+    import subprocess
+    prov = normalize_provider(provider)
+    if prov == "claude":
+        return claude_auth_status(cfg, timeout=timeout)
+    ps = provider_settings(cfg, prov)
+    cmd = (ps.get("command") or [prov])[0]
+    exe = shutil.which(os.path.expanduser(cmd))
+    if not exe:
+        return {"installed": False, "logged_in": False, "auth_method": "", "error": "CLI not installed"}
+    if prov == "codex":
+        try:
+            r = subprocess.run([exe, "login", "status"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=timeout)
+            combined = ((r.stdout or "") + " " + (r.stderr or "")).strip()
+            low = combined.lower()
+            if r.returncode == 0 and "not logged in" not in low:
+                return {"installed": True, "logged_in": True, "auth_method": "codex login", "error": ""}
+            return {"installed": True, "logged_in": False, "auth_method": "", "error": combined[:140] or "Not signed in"}
+        except Exception as e:
+            return {"installed": True, "logged_in": False, "auth_method": "", "error": str(e)[:140]}
+    if prov == "antigravity":
+        try:
+            r = subprocess.run([exe, "models"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=max(timeout, 4.0))
+            combined = ((r.stdout or "") + " " + (r.stderr or "")).strip()
+            low = combined.lower()
+            if r.returncode == 0 and "please sign in" not in low and "authentication required" not in low:
+                return {"installed": True, "logged_in": True, "auth_method": "agy account", "error": ""}
+            return {"installed": True, "logged_in": False, "auth_method": "", "error": combined[:140] or "Not signed in"}
+        except Exception as e:
+            return {"installed": True, "logged_in": False, "auth_method": "", "error": str(e)[:140]}
+    if prov == "opencode":
+        return {"installed": True, "logged_in": True, "auth_method": "opencode CLI", "error": ""}
+    return {"installed": False, "logged_in": False, "auth_method": "", "error": "Unsupported CLI provider"}
+
+
+def cli_provider_login(cfg, provider=None):
+    """Launch interactive sign-in for a CLI provider (`claude`, `codex`, `opencode`, `antigravity`)."""
+    import shlex
+    import shutil
+    import subprocess
+    prov = normalize_provider(provider) if provider else provider_of(cfg)
+    if prov == "claude":
+        return claude_login(cfg)
+    spec = provider_spec(prov)
+    if not spec.get("is_cli"):
+        raise Problem(f"{spec['label']} uses an API key; run `fogg model key set {prov}` instead.")
+    ps = provider_settings(cfg, prov)
+    cmd = (ps.get("command") or [prov])[0]
+    exe = shutil.which(os.path.expanduser(cmd))
+    if not exe:
+        raise Problem(f"{spec['label']} not found ({cmd})")
+    sub_args = {"codex": ["login"], "opencode": ["auth", "login"], "antigravity": []}.get(prov, [])
+    argv = [exe] + sub_args
+    cmd_str = " ".join(shlex.quote(a) for a in argv)
+    if sys.stdin and sys.stdin.isatty():
+        r = subprocess.run(argv)
+        if r.returncode != 0:
+            raise Problem(f"{spec['label']} sign-in failed (exit {r.returncode})")
+    else:
+        rc = _run_in_terminal(cmd_str, title=f"Sign in to {spec['short_label']}")
+        if rc != 0:
+            raise Problem(f"{spec['label']} sign-in was cancelled or failed (exit {rc})")
+    st = cli_provider_auth_status(cfg, prov)
+    if not st["logged_in"]:
+        raise Problem(f"{spec['label']} is still not signed in")
+    print(f"Signed in to {spec['short_label']} ✓", flush=True)
+    return 0
+
+
 def system_readiness(cfg):
     """Collect a structured readiness snapshot for onboarding & diagnostics."""
     import shutil
@@ -1908,12 +1810,15 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
     raw_prov = ask(f"Model provider ({prov_choices})", cur_prov).lower()
     prov = normalize_provider(raw_prov, default=cur_prov)
     updates[("model", "provider")] = prov
+    spec = provider_spec(prov)
     if prov == "claude":
         cur_m = str(get_setting(cfg, "model.claude", "model", "opus"))
         updates[("model.claude", "model")] = ask("Claude model (opus / sonnet / haiku)", cur_m)
+    elif spec.get("is_cli"):
+        ps = provider_settings(cfg, prov)
+        updates[(f"model.{prov}", "model")] = ask(f"{spec['label']} model", ps["model"])
     else:
         ps = provider_settings(cfg, prov)
-        spec = provider_spec(prov)
         if prov in ("openai", "local"):
             updates[(f"model.{prov}", "endpoint")] = ask(f"{spec['label']} endpoint URL", ps["endpoint"])
         updates[(f"model.{prov}", "model")] = ask(f"{spec['label']} model", ps["model"])
@@ -2234,18 +2139,20 @@ def _local_endpoint_reachable(endpoint, *, timeout=0.35):
 def detect_ready_provider(cfg):
     """Auto-detect an already-working LLM provider with zero user interaction.
 
-    Checks the configured provider first, then signed-in Claude CLI, configured/env
-    API keys (Anthropic, Gemini, OpenAI, OpenRouter), and a reachable local server.
+    Checks the configured provider first, then signed-in subscription CLIs
+    (Claude, Codex, OpenCode, Antigravity), configured/env API keys
+    (Gemini, Anthropic, OpenAI, OpenRouter), and a reachable local server.
     Returns `(provider_id, detail)` or `(None, "")`.
     """
     cur = provider_of(cfg)
 
     def _check(pid):
-        if pid == "claude":
-            st = claude_auth_status(cfg)
+        spec = provider_spec(pid)
+        if spec.get("is_cli"):
+            st = cli_provider_auth_status(cfg, pid)
             if st.get("installed") and st.get("logged_in"):
                 method = st.get("auth_method") or "signed in"
-                return f"Claude Code ({method})"
+                return f"{spec['short_label']} ({method})"
             return ""
         if pid == "local":
             ep = provider_settings(cfg, "local").get("endpoint") or "http://127.0.0.1:11434/v1"
@@ -2254,7 +2161,6 @@ def detect_ready_provider(cfg):
             return ""
         ks = provider_key_status(cfg, pid)
         if ks.get("configured"):
-            spec = provider_spec(pid)
             src = ks.get("source") or "saved key"
             return f"{spec['short_label']} ({src})"
         return ""
@@ -2263,7 +2169,7 @@ def detect_ready_provider(cfg):
     if cur_detail:
         return cur, cur_detail
 
-    for pid in ("claude", "anthropic", "gemini", "openai", "openrouter", "local"):
+    for pid in _providers().PROVIDER_ORDER:
         if pid == cur:
             continue
         detail = _check(pid)
@@ -2975,6 +2881,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     ensure_plugin_integration()
     user_config_path(create=True)
     cfg = load_config()
+    t3_detect_silently(cfg)
     ov_ready = _ensure_overlay_ready(output_fn=output_fn)
     if ov_ready:
         output_fn(_format_init_row("✓", "Spark overlay", f"active ({_overlay_host_label()})", kind="ok", color=color))
@@ -3491,7 +3398,9 @@ def cmd_model(cfg, argv):
     if what == "key":
         sub = rest[0].lower() if rest else "status"
         if sub == "status":
-            targets = [normalize_provider(rest[1])] if len(rest) >= 2 else [pid for pid in p.PROVIDER_ORDER if pid != "claude"]
+            targets = [normalize_provider(rest[1])] if len(rest) >= 2 else [
+                pid for pid in p.PROVIDER_ORDER if not p.PROVIDERS[pid].get("is_cli")
+            ]
             for pid in targets:
                 ks = provider_key_status(cfg, pid)
                 state = f"configured ({ks['source']}, {ks['masked']})" if ks["configured"] else ("not set" if ks["needs_key"] else "optional (not set)")
@@ -3503,7 +3412,7 @@ def cmd_model(cfg, argv):
                 return 1
             raw_p = rest[1].strip().lower()
             prov = p.PROVIDER_ALIASES.get(raw_p, raw_p)
-            if prov not in p.PROVIDERS or prov == "claude":
+            if prov not in p.PROVIDERS or p.PROVIDERS[prov].get("is_cli"):
                 raise Problem(f"Provider {rest[1]!r} does not use an API key.")
             key_val = rest[2].strip() if len(rest) >= 3 else getpass.getpass(f"Enter API key for {p.PROVIDERS[prov]['label']}: ").strip()
             if not key_val:
@@ -3525,7 +3434,7 @@ def cmd_model(cfg, argv):
         print("Usage: fogg model key status|set|clear [PROVIDER]", file=sys.stderr)
         return 1
     if what == "login":
-        return claude_login(cfg)
+        return cli_provider_login(cfg, rest[0] if rest else None)
     if what == "test":
         routes = routes_of(cfg)
         client = model_client(cfg)
@@ -4201,8 +4110,72 @@ def _providers_snapshot(cfg):
     return out
 
 
-def status_snapshot(cfg):
-    """Fast local status snapshot for the Omarchy bar widget and CLI."""
+_STATUS_CACHE_TTL_S = 120.0
+
+
+def _status_cache_path():
+    return os.path.join(RUN, "status_cache.json")
+
+
+def _file_mtime_ns(filepath):
+    if not filepath:
+        return 0
+    try:
+        return os.stat(filepath).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _status_cache_signature(cfg):
+    w_cfg = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    m_cfg = cfg.get("model", {}) if isinstance(cfg, dict) else {}
+    prov = provider_of(cfg)
+    prov_tbl = m_cfg.get(prov) if isinstance(m_cfg.get(prov), dict) else {}
+    return [
+        _file_mtime_ns(cfg.get("_path") if isinstance(cfg, dict) else ""),
+        _file_mtime_ns(HYPR_BINDINGS_LUA),
+        _file_mtime_ns(HYPR_BINDINGS_CONF),
+        prov,
+        str(prov_tbl.get("model") or ""),
+        str(w_cfg.get("barge_in", "auto")),
+        str(w_cfg.get("device", "auto")),
+    ]
+
+
+def _read_status_cache(cfg, *, max_age_s=_STATUS_CACHE_TTL_S):
+    data = _read_json(_status_cache_path(), default=None)
+    if not isinstance(data, dict):
+        return None
+    ts = float(data.get("ts") or 0.0)
+    if (time.time() - ts) > max_age_s:
+        return None
+    if data.get("sig") != _status_cache_signature(cfg):
+        return None
+    fields = data.get("fields")
+    return fields if isinstance(fields, dict) else None
+
+
+def _write_status_cache(cfg, fields):
+    try:
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+        _write_json_atomic(_status_cache_path(), {
+            "ts": time.time(),
+            "sig": _status_cache_signature(cfg),
+            "fields": fields,
+        })
+    except OSError:
+        pass
+
+
+def status_snapshot(cfg, *, light=False):
+    """Fast local status snapshot for the Omarchy bar widget and CLI.
+
+    Batches systemd state checks into a single `systemctl` call and queries
+    `hyprctl binds -j` at most once. When `light=True`, reuses a short-lived
+    cache for slow-changing fields (keybindings, bindings diagnostics, audio
+    AEC/headphone probing, and provider PATH scans) whenever config and
+    binding files are unchanged.
+    """
     raw_replies = recent_replies(limit=3)
     reply_list = []
     for item in raw_replies:
@@ -4216,8 +4189,6 @@ def status_snapshot(cfg):
     sp = speech_settings(cfg)
     ks = keys_settings(cfg)
     ds = dictation_settings(cfg)
-    act_keys = detect_activation_keys()
-    dict_keys = detect_dictation_keys()
     hs = harness_settings(cfg)
     rtasks = tasks_snapshot()
     client = model_client(cfg)
@@ -4225,23 +4196,47 @@ def status_snapshot(cfg):
     open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
     raw_wake = str(wake_cfg.get("word") or (wake_cfg.get("words") or ["Fogg"])[0] or "Fogg").strip() or "Fogg"
     wake_word_display = "Fogg" if raw_wake.lower() == "fogg" else raw_wake
-    stt_active = bool(_svc_active(STT_UNIT) or stt_userspace_running())
-    stt_ready = bool(stt_active or subtitles_endpoint(cfg) or voxtype_state())
-    stt_prog = read_stt_install_progress()
-    broken_binds = diagnose_hyprland_fogg_bindings()
+
+    cached = _read_status_cache(cfg) if light else None
+    if cached is not None:
+        act_keys = list(cached.get("activation_keys") or [])
+        dict_keys = list(cached.get("dictation_keys") or [])
+        broken_binds = list(cached.get("broken_key_bindings") or [])
+        bi = dict(cached.get("barge_in") or {"mode": "auto", "active": False, "reason": "off"})
+        providers = list(cached.get("providers") or [])
+    else:
+        act_keys, dict_keys = _detect_activation_and_dictation_keys()
+        broken_binds = diagnose_hyprland_fogg_bindings()
+        bi = barge_in_status_info(cfg)
+        providers = _providers_snapshot(cfg)
+        _write_status_cache(cfg, {
+            "activation_keys": act_keys,
+            "dictation_keys": dict_keys,
+            "broken_key_bindings": broken_binds,
+            "barge_in": {"mode": bi["mode"], "active": bool(bi["active"]), "reason": bi["reason"]},
+            "providers": providers,
+        })
+
+    with _svc_active_batch_scope((STT_UNIT, WAKE_UNIT, VOICE_UNIT, VOICE_INSTALL_UNIT)):
+        stt_active = bool(_svc_active(STT_UNIT) or stt_userspace_running())
+        stt_ready = bool(stt_active or subtitles_endpoint(cfg) or voxtype_state())
+        stt_prog = read_stt_install_progress()
+        voice_prog = read_voice_install_progress()
+        wake_active = _svc_active(WAKE_UNIT)
+        voice_active = _svc_active(VOICE_UNIT)
+
     setup_missing = []
     if not stt_ready and not stt_prog.get("active") and stt_prog.get("error"):
         setup_missing.append("Speech recognition")
     if broken_binds:
         b0 = broken_binds[0]
         setup_missing.append(f"Talk key ({b0['target']} missing in {os.path.basename(b0['file'])})")
-    voice_prog = read_voice_install_progress()
     return {
-        "wake_active": _svc_active(WAKE_UNIT),
+        "wake_active": wake_active,
         "wake_enabled": wake_enabled(cfg),
         "wake_word": wake_word_display,
         "voice_enabled": voice_enabled(cfg),
-        "voice_active": _svc_active(VOICE_UNIT),
+        "voice_active": voice_active,
         "voice_installing": bool(voice_prog.get("active")),
         "voice_install_percent": int(voice_prog.get("percent") or 0),
         "voice_install_stage": str(voice_prog.get("stage") or ""),
@@ -4250,11 +4245,16 @@ def status_snapshot(cfg):
         "voice_speed": float(vs.get("speed", DEFAULT_VOICE_SPEED)),
         "voice_volume": float(vs.get("volume", 1.0)),
         "voice_name": str(vs.get("speaker") or "").strip(),
+        "voice_backend": str(vs.get("backend") or "auto"),
         "voice_speakers": [dict(s) for s in VOICE_SPEAKER_CATALOG],
         "subtitles_enabled": subtitles_enabled(cfg),
         "subtitles_active": stt_active,
         "talkback_enabled": bool(sp["talkback"]),
         "talkback_window_s": int(sp["reply_window_s"]),
+        "idle_unload_s": int(sp["idle_unload_s"]),
+        "barge_in_mode": bi["mode"],
+        "barge_in_active": bool(bi["active"]),
+        "barge_in_reason": bi["reason"],
         "stt_ready": stt_ready,
         "stt_installing": bool(stt_prog.get("active")),
         "stt_install_percent": int(stt_prog.get("percent") or 0),
@@ -4271,7 +4271,7 @@ def status_snapshot(cfg):
         "model_label": client.describe(),
         "model_provider": str(client.provider or ""),
         "model_id": str(client.model or ""),
-        "providers": _providers_snapshot(cfg),
+        "providers": providers,
         "last_reply": reply_text[:160],
         "has_last_reply": bool(reply_text),
         "recent_replies": reply_list,
@@ -4289,7 +4289,13 @@ def status_snapshot(cfg):
         "double_ms": ks["double_ms"],
         "running_tasks": rtasks,
         "running_task_count": len(rtasks),
+        "focused_task_id": _task_focused_id(),
         "harness_on_interrupt": hs["on_interrupt"],
+        "harness_permission_mode": hs["permission_mode"],
+        "harness_permissionless": hs["permissionless"],
+        "t3_connected": t3_connected(cfg),
+        "t3_project": t3_settings(cfg)["project"],
+        "t3_project_title": t3_settings(cfg)["project_title"],
         "env": RUNTIME_ENV,
         "is_dev_sandbox": IS_DEV_SANDBOX,
         "install_dir": HERE,
@@ -4297,8 +4303,10 @@ def status_snapshot(cfg):
     }
 
 
-def _ensure_plugin_integration_once():
+def _ensure_plugin_integration_once(cfg=None):
     """Fast-path wrapper for polling callers like `fogg status --json`."""
+    if cfg is not None and not os.path.exists(t3_offer_state_path()):
+        t3_detect_silently(cfg)
     if IS_DEV_SANDBOX or os.path.isfile("/usr/bin/fogg"):
         return False
     marker = os.path.join(RUN, "plugin_integrated")
@@ -4319,10 +4327,12 @@ def _ensure_plugin_integration_once():
 
 
 def cmd_status(cfg, argv):
-    """fogg status [--json]"""
+    """fogg status [--json] [--light]"""
     import json
-    _ensure_plugin_integration_once()
-    snap = status_snapshot(cfg)
+    light = "--light" in argv
+    if not light:
+        _ensure_plugin_integration_once(cfg)
+    snap = status_snapshot(cfg, light=light)
     if "--json" in argv:
         if not snap["stt_ready"] and not snap["stt_installing"]:
             if ensure_stt_ready_background(cfg):
@@ -4342,6 +4352,7 @@ def cmd_status(cfg, argv):
     print(f"voice:       {'on' if snap['voice_enabled'] else 'off'} (service {'active' if snap['voice_active'] else 'inactive'})")
     print(f"subtitles:   {'on' if snap['subtitles_enabled'] else 'off'} (service {'active' if snap['subtitles_active'] else 'inactive'})")
     print(f"talkback:    {'on (' + str(snap['talkback_window_s']) + 's)' if snap['talkback_enabled'] else 'off'}")
+    print(f"barge-in:    {snap['barge_in_mode']} ({'active' if snap['barge_in_active'] else 'inactive'})")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
     print(f"model:       {snap['model_label']}")
     act_keys = snap.get("activation_keys") or []
@@ -4350,6 +4361,12 @@ def cmd_status(cfg, argv):
     dict_out = str(snap.get("dictation_output") or "type")
     print(f"dictation:   {', '.join(dict_keys) if dict_keys else 'not bound'} ({dict_out})")
     print(f"tasks:       {snap['running_task_count']} running (on interrupt: {snap['harness_on_interrupt']})")
+    t3_lbl = (
+        f"connected ({snap['t3_project_title']})"
+        if snap.get("t3_connected")
+        else "not connected (local harness)"
+    )
+    print(f"t3 code:     {t3_lbl}")
     return 0
 
 
@@ -4361,13 +4378,19 @@ def cmd_overlay():
     os.environ["FOGG_RUNTIME_DIR"] = RUN
     os.environ["FOGG_BIN"] = os.path.join(HERE, "fogg")
     try:
-        software = load_config().get("overlay", {}).get("software", False)
+        software = bool(load_config().get("overlay", {}).get("software", False))
     except Problem:
         software = False
+    if not software:
+        try:
+            software = bool(detect_gpu_info().get("software_only", False))
+        except Exception:
+            software = False
     if software:
-        # Draw on the CPU, so the spark still appears when the graphics card's
-        # memory is full (a large local model can leave none for a new window).
+        # Draw on the CPU when configured or on software-only/VM GPUs, and signal
+        # SparkOverlay.qml to throttle frame & canvas redraws to stay cool.
         os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        os.environ["FOGG_SOFTWARE_RENDER"] = "1"
         mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
         if os.path.exists(mesa):
             os.environ["__EGL_VENDOR_LIBRARY_FILENAMES"] = mesa
@@ -4518,11 +4541,18 @@ HELP_SECTIONS = (
                 "Spoken replies and local Kokoro TTS service",
                 (
                     "fogg voice on | off | mute | unmute | toggle",
-                    "fogg voice install | start | stop | restart | status",
+                    "fogg voice install | start | stop | restart | unload | idle | status",
                     "fogg voice test [-n] [TEXT...]",
                 ),
                 "",
                 ("voice",),
+            ),
+            (
+                "gpu-idle",
+                "Idle-unload timeout for GPU voice models (Whisper & Kokoro)",
+                ("fogg gpu-idle [status | never | unload | DURATION]",),
+                "Examples:\n  fogg gpu-idle 5m\n  fogg gpu-idle never\n  fogg gpu-idle unload",
+                ("gpu-idle",),
             ),
             (
                 "mute",
@@ -4633,6 +4663,7 @@ HELP_SECTIONS = (
                 "Run or inspect the general voice agent",
                 (
                     "fogg harness status | reset | log",
+                    "fogg harness permissions [ask | permissionless | status]",
                     "fogg harness run [-n] [--new] TASK...",
                 ),
                 "",
@@ -4640,14 +4671,39 @@ HELP_SECTIONS = (
             ),
             (
                 "task",
-                "List, cancel, or configure background tasks",
+                "List, open in T3 Code, cancel, or configure background tasks",
                 (
                     "fogg task list",
+                    "fogg task open [ID | NAME]",
                     "fogg task cancel [ID | NAME | all]",
                     "fogg task mode [background | abort | toggle | status]",
                 ),
                 "",
                 ("task",),
+            ),
+            (
+                "t3",
+                "Connect Fogg tasks with T3 Code (watch & steer live threads)",
+                (
+                    "fogg t3 status [--json]",
+                    "fogg t3 connect [--project PATH|ID] [--title TITLE] [--provider P] [--model M]",
+                    "fogg t3 disconnect",
+                    "fogg t3 open [ID | THREAD_ID]",
+                ),
+                "When connected, Fogg runs voice agent tasks as live T3 Code threads.\nWhen disconnected (or if T3 Code is offline), Fogg falls back to the local harness.",
+                ("t3",),
+            ),
+            (
+                "memory",
+                "Inspect, search, drop, or clear 3-tier task memory",
+                (
+                    "fogg memory status [--json] | list",
+                    "fogg memory search [--limit N] QUERY...",
+                    "fogg memory drop [ID | all]",
+                    "fogg memory clear [--working | --archive | --all]",
+                ),
+                "",
+                ("memory",),
             ),
             (
                 "vision",
@@ -4676,6 +4732,13 @@ HELP_SECTIONS = (
                 ("fogg copy [N | --list [N]] [--heard] [--print] [--quiet]",),
                 "",
                 ("copy",),
+            ),
+            (
+                "history",
+                "Open or print the chat history of what you said and Fogg replied",
+                ("fogg history [open | list [N] | --json [N]]",),
+                "",
+                ("history",),
             ),
             (
                 "web",
@@ -4882,6 +4945,26 @@ def cmd_talkback(cfg, argv):
     return 0
 
 
+def cmd_gpu_idle(cfg, argv):
+    """fogg gpu-idle [status | never | unload | DURATION]"""
+    if not argv:
+        res = gpu_idle_timeout_run(cfg, op="status", dry=False)
+    else:
+        low = str(argv[0]).strip().lower()
+        if low in ("status", "get", "show", "check"):
+            res = gpu_idle_timeout_run(cfg, op="status", dry=False)
+        elif low in ("never", "off", "disable", "disabled"):
+            res = gpu_idle_timeout_run(cfg, op="never", dry=False)
+        elif low in ("unload", "now", "free"):
+            res = gpu_idle_timeout_run(cfg, op="unload", dry=False)
+        elif low == "set":
+            res = gpu_idle_timeout_run(cfg, op="set", duration=" ".join(argv[1:]).strip() or None, dry=False)
+        else:
+            res = gpu_idle_timeout_run(cfg, op="set", duration=" ".join(argv).strip(), dry=False)
+    print(res.get("answer") or res.get("label") or "")
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         return cmd_help(argv[1:] if argv and argv[0] == "help" else [])
@@ -4896,6 +4979,7 @@ def main(argv):
         "bug": cmd_bug,
         "log": cmd_log,
         "copy": cmd_copy,
+        "history": cmd_history,
     }
     if cmd in no_cfg:
         return no_cfg[cmd](rest)
@@ -4922,6 +5006,7 @@ def main(argv):
         "keys": cmd_keys,
         "subtitles": cmd_subtitles,
         "talkback": cmd_talkback,
+        "gpu-idle": cmd_gpu_idle,
         "evolve": cmd_evolve,
         "logs": cmd_logs,
         "vision": cmd_vision,
@@ -4935,8 +5020,10 @@ def main(argv):
         "timer": cmd_timer,
         "_timer": lambda c, r: _cmd_timer_daemon(c, r[0] if r else ""),
         "harness": cmd_harness,
+        "t3": cmd_t3,
         "task": cmd_task,
         "_task": lambda c, r: _cmd_task_daemon(c, r[0] if r else ""),
+        "memory": cmd_memory,
         "announce": cmd_announce,
         "audio": cmd_audio,
         "config": cmd_config,

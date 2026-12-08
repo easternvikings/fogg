@@ -48,10 +48,11 @@ def dictation_settings(cfg):
     }
 
 
-def detect_dictation_keys():
+def detect_dictation_keys(binds=None):
     """Return formatted Hyprland shortcut chords bound to `fogg dictate`."""
     import re
-    binds = _hypr_json("binds", [])
+    if binds is None:
+        binds = _hypr_json("binds", [])
     found = []
     for b in binds:
         if not isinstance(b, dict) or b.get("release"):
@@ -67,6 +68,9 @@ def detect_dictation_keys():
             found.append(chord)
     found.sort(key=lambda s: (0 if s == "Left Alt" else 1, s.count("+"), len(s), s))
     return found
+
+
+_ORIG_DETECT_DICTATION_KEYS = detect_dictation_keys
 
 
 def _dictation_worker_alive(session):
@@ -143,6 +147,42 @@ def _dictation_hint(cfg):
     return build_stt_hint(cfg, "")
 
 
+def _dictate_idle_or_restore(cfg, *, reason="cancel"):
+    """Restore any live focused agent task on the Spark, or dismiss to idle."""
+    restore = globals().get("_restore_focused_task_overlay")
+    if callable(restore) and restore(cfg):
+        return
+    overlay("idle", reason=reason)
+
+
+def _preempt_for_dictation_locked(now, cur_rec, free):
+    """Borrow the mic and Spark for dictation without interrupting a running agent task."""
+    stage_raw = read("stage")
+    has_fg_task = callable(globals().get("_has_foreground_task")) and _has_foreground_task()
+    if not free and (has_fg_task or stage_raw.startswith("acting ")):
+        if cur_rec:
+            backend = read("rec_backend")
+            remove("recording")
+            remove("rec_kind")
+            remove("rec_backend")
+            remove("dictate_target")
+            remove("latched")
+            if backend != "native":
+                try:
+                    voxtype("record", "cancel", timeout=5)
+                except Exception:
+                    pass
+        else:
+            remove("latched")
+        if read("speaking") or speaking_now():
+            write("hush", "stop")
+        for k in ("again", "carry", "barge_reply", "followup", "stay", "awake",
+                  "followup_handoff.json", "reply_handoff.json", "reply_listen"):
+            remove(k)
+        return
+    _deactivate_locked(now, bool(cur_rec), free)
+
+
 def _finish_dictation(cfg, session="", text="", *, from_latch=False,
                       started_ms=0, stream_confirmed_empty=False, backend="native"):
     """Finalize dictation: emit text at cursor (or clipboard) without touching the LLM."""
@@ -188,18 +228,24 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
         if from_latch:
             now = now_ms()
             write("cancel_at", now)
-            overlay("idle", reason="cancel")
+            _dictate_idle_or_restore(cfg, reason="cancel")
             return
         held_ms = (released_ms - started_ms) if started_ms > 0 else (released_ms - int(session) if session.isdigit() else 0)
         if held_ms >= 700:
-            overlay("done", mode="dictate", text="Heard nothing", quiet=True, hold=850)
+            has_live = callable(globals().get("tasks_list")) and bool(tasks_list())
+            mh = mic_health()
+            if mh["state"] in ("muted", "missing"):
+                overlay("done", mode="dictate", text=mh["detail"], quiet=True, hold=2400)
+            else:
+                overlay("done", mode="dictate", text="Heard nothing", quiet=True, hold=650 if has_live else 850)
         else:
-            overlay("idle", reason="cancel")
+            _dictate_idle_or_restore(cfg, reason="cancel")
         return
 
     out_text = heard + ds["trailing"]
     output_used = ds["output"]
     shown = subtitles_display_text(heard, 120)
+    has_live_task = callable(globals().get("tasks_list")) and bool(tasks_list())
 
     if output_used == "clipboard":
         try:
@@ -207,7 +253,8 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
         except (OSError, subprocess.SubprocessError):
             overlay("error", mode="dictate", text="Could not copy to clipboard", hold=2400)
             return
-        overlay("done", mode="dictate", text=f"Copied · {shown}", full_text=heard, kind="heard", hold=900)
+        overlay("done", mode="dictate", text=f"Copied · {shown}", full_text=heard, kind="heard",
+                hold=600 if has_live_task else 900)
     else:
         try:
             type_text(cfg, out_text, target=target)
@@ -215,12 +262,15 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
             msg = str(e)
             if "copied to clipboard" in msg.lower():
                 output_used = "clipboard"
-                overlay("done", mode="dictate", text="Copied to clipboard", full_text=heard, kind="heard", hold=1300)
+                toast = msg if "ctrl+v" in msg.lower() else "Copied to clipboard · Ctrl+V"
+                overlay("done", mode="dictate", text=toast, full_text=heard, kind="heard",
+                        hold=1100 if has_live_task else 1800)
             else:
                 overlay("error", mode="dictate", text=msg, hold=2600)
                 return
         else:
-            overlay("done", mode="dictate", text=shown, full_text=heard, kind="heard", hold=750)
+            overlay("done", mode="dictate", text=shown, full_text=heard, kind="heard",
+                    hold=450 if has_live_task else 750)
 
     # Privacy: never log raw dictated text — only word/char counts and timing.
     log_event(
@@ -254,6 +304,7 @@ def _start_dictation_session_locked(cfg, session, now):
     ep = subtitles_endpoint(cfg)
     if ep and shutil.which("parec"):
         backend = "native"
+        prewarm_endpoint_now(ep)
     elif voxtype_state() == "idle":
         _start_voxtype_recording()
         backend = "voxtype"
@@ -317,17 +368,21 @@ def cmd_dictate_down(cfg):
             write("dictate_mode", "ignore")
             todo = "finish_latched"
         else:
-            # Preempt any active Fogg turn or stray dictation cleanly.
+            # Preempt any active Fogg turn or stray dictation cleanly without interrupting running harness tasks.
             if cur_rec and cur_kind == "dictate":
                 _cancel_dictation_locked(now)
             elif cur_rec or not free or speaking_now() or read("followup") or read("stay") or read("awake"):
-                _deactivate_locked(now, bool(cur_rec), free)
+                _preempt_for_dictation_locked(now, cur_rec, free)
             try:
                 _start_dictation_session_locked(cfg, session, now)
             except Problem as e:
                 write("dictate_mode", "ignore")
                 overlay_start()
-                overlay("error", mode="dictate", text=str(e), hold=2600)
+                msg = str(e)
+                if _is_stt_warmup_message(msg):
+                    overlay("done", mode="dictate", text=msg, quiet=True, hold=3200)
+                else:
+                    overlay("error", mode="dictate", text=msg, hold=2600)
                 return 1
             todo = "started"
 
@@ -373,7 +428,7 @@ def cmd_dictate_up(cfg):
                 return 0
     if cancelled:
         audio_release(cfg, "fogg-key")
-        overlay("idle", reason="cancel")
+        _dictate_idle_or_restore(cfg, reason="cancel")
         return 0
     _release_dictation(cfg, latched=False)
     return 0
@@ -395,12 +450,16 @@ def cmd_dictate_toggle(cfg):
             todo = "finish_latched"
         else:
             if cur_rec or not free or speaking_now() or read("followup") or read("stay") or read("awake"):
-                _deactivate_locked(now, bool(cur_rec), free)
+                _preempt_for_dictation_locked(now, cur_rec, free)
             try:
                 _start_dictation_session_locked(cfg, session, now)
             except Problem as e:
                 overlay_start()
-                overlay("error", mode="dictate", text=str(e), hold=2600)
+                msg = str(e)
+                if _is_stt_warmup_message(msg):
+                    overlay("done", mode="dictate", text=msg, quiet=True, hold=3200)
+                else:
+                    overlay("error", mode="dictate", text=msg, hold=2600)
                 return 1
             write("latched", session)
             remove("dictate_mode")
@@ -420,7 +479,7 @@ def cmd_dictate_cancel(cfg):
         if read("rec_kind") == "dictate":
             _cancel_dictation_locked(now)
     audio_release(cfg, "fogg-key")
-    overlay("idle", reason="cancel")
+    _dictate_idle_or_restore(cfg, reason="cancel")
     return 0
 
 
@@ -437,6 +496,7 @@ def cmd_dictate_worker(cfg, session):
     try:
         if read("recording") != session or read("rec_kind") != "dictate":
             return 0
+        prewarm_voice_models(cfg, stt=True, tts=False)
         audio_defer_thread = _start_deferred_dictate_audio_hold(cfg, session, stop_audio_defer)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
         if backend == "native":
@@ -450,7 +510,9 @@ def cmd_dictate_worker(cfg, session):
             )
             if not live.start():
                 live = None
-                overlay("error", mode="dictate", text="Could not open microphone for dictation", hold=2600)
+                mh = mic_health()
+                err_txt = mh["detail"] if mh["state"] in ("muted", "missing") else "Could not open microphone for dictation"
+                overlay("error", mode="dictate", text=err_txt, hold=2600)
                 return 1
         started_ms = read_ms("dictate_pressed") or now_ms()
         started = time.monotonic()

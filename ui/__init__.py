@@ -270,6 +270,51 @@ def format_t3_status_summary(t3_status: dict) -> dict[str, str]:
     }
 
 
+def format_t3_connect_summary(t3_conn: dict) -> dict[str, str]:
+    """Format Fogg <-> T3 Code task connection state for the Settings UI."""
+    connected = bool(t3_conn.get("connected"))
+    installed = bool(t3_conn.get("cli_installed") or t3_conn.get("installed"))
+    running = bool(t3_conn.get("running"))
+    proj_title = str(t3_conn.get("project_title") or "Fogg").strip() or "Fogg"
+    proj_path = str(t3_conn.get("project") or t3_conn.get("effective_project") or "").strip()
+    fb = bool(t3_conn.get("fallback_to_local", True))
+
+    if connected:
+        if running:
+            return {
+                "title": "Run Tasks in T3 Code",
+                "subtitle": f"Connected · {proj_title} ({proj_path}) · watch & steer live threads",
+                "badge": "Connected",
+                "action_label": "Disconnect",
+                "show_open": "1",
+            }
+        fb_note = "falling back locally while offline" if fb else "open T3 Code to run tasks"
+        return {
+            "title": "Run Tasks in T3 Code",
+            "subtitle": f"Connected · {proj_title} · T3 Code not running ({fb_note})",
+            "badge": "Offline",
+            "action_label": "Disconnect",
+            "show_open": "1",
+        }
+    if installed:
+        hint = "T3 Code running · connect to watch & steer tasks live" if running else "Not connected · running tasks locally (open T3 Code to connect)"
+        return {
+            "title": "Run Tasks in T3 Code",
+            "subtitle": hint,
+            "badge": "Local",
+            "action_label": "Connect T3 Code",
+            "show_open": "",
+        }
+    install_hint = str(t3_conn.get("install_hint") or t3_conn.get("url") or "https://t3.codes")
+    return {
+        "title": "Run Tasks in T3 Code",
+        "subtitle": f"Running tasks locally · install T3 Code ({install_hint}) to watch & steer live",
+        "badge": "Local",
+        "action_label": "Install T3 Code" if t3_conn.get("install_command") else "Get T3 Code",
+        "show_open": "",
+    }
+
+
 def float_center_on_hyprland(
     fogg_mod,
     app_class: str,

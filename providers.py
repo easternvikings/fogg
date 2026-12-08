@@ -1,36 +1,60 @@
 """Provider-agnostic LLM client layer for fogg (Python standard library only).
 
 Supports a single client abstraction (`ModelClient`) backed by per-provider adapters:
-  - claude:     Claude Code CLI (local signed-in CLI, no API key)
-  - anthropic:  Anthropic Messages API (Claude Opus / Sonnet / Haiku via API key)
-  - gemini:     Google Gemini REST API (Gemini 2.5 Flash / Pro / custom models via API key)
-  - openai:     OpenAI Chat Completions API (GPT-4.1 / GPT-4o / o4-mini or custom endpoint)
-  - openrouter: OpenRouter multi-provider gateway (200+ models via one API key)
-  - local:      Local / custom OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio)
+  - claude:      Claude Code CLI (local signed-in `claude`, no API key)
+  - codex:       OpenAI Codex CLI (local signed-in `codex`, no API key)
+  - opencode:    OpenCode CLI (local `opencode` using your configured providers, no API key)
+  - antigravity: Google Antigravity CLI (local signed-in `agy`, no API key)
+  - gemini:      Google Gemini REST API (Gemini 2.5 Flash / Pro / custom models via API key)
+  - anthropic:   Anthropic Messages API (Claude Opus / Sonnet / Haiku via API key)
+  - openai:      OpenAI Chat Completions API (GPT-4.1 / GPT-4o / o4-mini or custom endpoint)
+  - openrouter:  OpenRouter multi-provider gateway (200+ models via one API key)
+  - local:       Local / custom OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio)
 """
 
 from __future__ import annotations
 
+import atexit
 import base64
+import http.client
 import json
 import os
 import queue
 import re
 import shutil
+import ssl
+import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 
-PROVIDER_ORDER = ("claude", "anthropic", "gemini", "openai", "openrouter", "local")
+CLI_PROVIDERS = ("claude", "codex", "opencode", "antigravity")
+PROVIDER_ORDER = ("claude", "codex", "opencode", "antigravity", "gemini", "anthropic", "openai", "openrouter", "local")
 
 PROVIDER_ALIASES = {
     "claude-code": "claude",
     "claude_code": "claude",
     "claude-cli": "claude",
     "claude_cli": "claude",
+    "codex-cli": "codex",
+    "codex_cli": "codex",
+    "openai-codex": "codex",
+    "openai_codex": "codex",
+    "open-code": "opencode",
+    "open_code": "opencode",
+    "opencode-cli": "opencode",
+    "opencode_cli": "opencode",
+    "agy": "antigravity",
+    "agy-cli": "antigravity",
+    "agy_cli": "antigravity",
+    "antigravity-cli": "antigravity",
+    "antigravity_cli": "antigravity",
+    "google-antigravity": "antigravity",
+    "google_antigravity": "antigravity",
     "claude-api": "anthropic",
     "claude_api": "anthropic",
     "google": "gemini",
@@ -50,6 +74,8 @@ PROVIDERS = {
         "label": "Claude Code CLI",
         "short_label": "Claude Code",
         "description": "Local `claude` CLI using your signed-in account — no API key needed.",
+        "is_cli": True,
+        "default_command": ["claude"],
         "needs_api_key": False,
         "supports_endpoint": False,
         "supports_effort": True,
@@ -65,6 +91,81 @@ PROVIDERS = {
             ("Opus (Most Capable)", "opus"),
             ("Sonnet (Balanced)", "sonnet"),
             ("Haiku (Fastest)", "haiku"),
+        ],
+    },
+    "codex": {
+        "id": "codex",
+        "label": "Codex CLI",
+        "short_label": "Codex",
+        "description": "Local `codex` CLI using your signed-in ChatGPT/Codex subscription — no API key needed.",
+        "is_cli": True,
+        "default_command": ["codex"],
+        "needs_api_key": False,
+        "supports_endpoint": False,
+        "supports_effort": True,
+        "supports_prewarm": False,
+        "default_endpoint": "",
+        "default_model": "default",
+        "default_web_model": "",
+        "default_api_key_env": "",
+        "fallback_api_key_envs": (),
+        "default_max_tokens": 2048,
+        "default_temperature": 0.0,
+        "presets": [
+            ("CLI Default", "default"),
+            ("GPT-5.4", "gpt-5.4"),
+            ("GPT-5.3 Codex", "gpt-5.3-codex"),
+            ("o4-mini", "o4-mini"),
+        ],
+    },
+    "opencode": {
+        "id": "opencode",
+        "label": "OpenCode CLI",
+        "short_label": "OpenCode",
+        "description": "Local `opencode` CLI using your configured OpenCode account/providers — no API key needed.",
+        "is_cli": True,
+        "default_command": ["opencode"],
+        "needs_api_key": False,
+        "supports_endpoint": False,
+        "supports_effort": False,
+        "supports_prewarm": False,
+        "default_endpoint": "",
+        "default_model": "default",
+        "default_web_model": "",
+        "default_api_key_env": "",
+        "fallback_api_key_envs": (),
+        "default_max_tokens": 2048,
+        "default_temperature": 0.0,
+        "presets": [
+            ("CLI Default", "default"),
+            ("Claude Sonnet 4.5", "anthropic/claude-sonnet-4-5"),
+            ("GPT-5.4", "openai/gpt-5.4"),
+            ("Gemini 2.5 Flash", "google/gemini-2.5-flash"),
+        ],
+    },
+    "antigravity": {
+        "id": "antigravity",
+        "label": "Antigravity CLI (agy)",
+        "short_label": "Antigravity",
+        "description": "Local `agy` CLI using your signed-in Google Antigravity subscription — no API key needed.",
+        "is_cli": True,
+        "default_command": ["agy"],
+        "needs_api_key": False,
+        "supports_endpoint": False,
+        "supports_effort": True,
+        "supports_prewarm": False,
+        "default_endpoint": "",
+        "default_model": "default",
+        "default_web_model": "",
+        "default_api_key_env": "",
+        "fallback_api_key_envs": (),
+        "default_max_tokens": 2048,
+        "default_temperature": 0.0,
+        "presets": [
+            ("CLI Default", "default"),
+            ("Gemini 4 Neon", "gemini-4-neon"),
+            ("Gemini 3 Pro", "gemini-3-pro"),
+            ("Claude Sonnet", "claude-sonnet"),
         ],
     },
     "anthropic": {
@@ -186,6 +287,18 @@ PROVIDERS = {
 }
 
 _ROUTING_PROMPT_TUNING = {
+    "codex": (
+        "Formatting: Reply directly with ONLY one raw JSON object starting with { and ending with }. "
+        'Never invoke tools, shell commands, or markdown code fences. Always put "route" before "args".'
+    ),
+    "opencode": (
+        "Formatting: Reply directly with ONLY one raw JSON object starting with { and ending with }. "
+        'Never invoke tools, shell commands, or markdown code fences. Always put "route" before "args".'
+    ),
+    "antigravity": (
+        "Formatting: Reply directly with ONLY one raw JSON object starting with { and ending with }. "
+        'Never invoke tools, shell commands, or markdown code fences. Always put "route" before "args".'
+    ),
     "anthropic": (
         "Formatting: Output ONLY one raw JSON object starting with { and ending with }. "
         'Never wrap JSON in markdown code fences or prose. Always put the "route" key before "args".'
@@ -302,8 +415,8 @@ def provider_settings(cfg: dict, provider: str | None = None) -> dict:
         "thinking_budget": thinking_budget,
         "timeout_s": float(m.get("timeout_s", 20) or 20),
     }
-    if prov == "claude":
-        cmd = sec.get("command", ["claude"])
+    if spec.get("is_cli"):
+        cmd = sec.get("command", spec.get("default_command") or [prov])
         out["command"] = [cmd] if isinstance(cmd, str) else list(cmd)
     return out
 
@@ -452,6 +565,14 @@ _SPOKEN_PROVIDER_ALIASES = {
     **PROVIDER_ALIASES,
     "claude code": "claude",
     "claude cli": "claude",
+    "codex cli": "codex",
+    "open code": "opencode",
+    "open code cli": "opencode",
+    "opencode cli": "opencode",
+    "anti gravity": "antigravity",
+    "anti-gravity": "antigravity",
+    "antigravity cli": "antigravity",
+    "agy cli": "antigravity",
     "claude api": "anthropic",
     "anthropic api": "anthropic",
     "google gemini": "gemini",
@@ -549,6 +670,18 @@ def _match_model_for_provider(cfg: dict, prov: str, query: str) -> str:
         for fam in ("opus", "sonnet", "haiku"):
             if re.match(rf"^(?:claude\s+)?{fam}(?:\s+\d+(?:\.\d+)*)?$", q_low):
                 return fam
+    elif prov == "codex":
+        if re.match(r"^(?:gpt[\s-]*)?5\.?4$", q_low):
+            return "gpt-5.4"
+        if re.match(r"^(?:gpt[\s-]*)?5\.?3[\s-]*codex$", q_low):
+            return "gpt-5.3-codex"
+        if re.match(r"^o4[\s-]*mini$", q_low):
+            return "o4-mini"
+    elif prov == "antigravity":
+        if re.match(r"^gemini[\s-]+4[\s-]+neon$", q_low):
+            return "gemini-4-neon"
+        if re.match(r"^gemini[\s-]+3[\s-]+pro$", q_low):
+            return "gemini-3-pro"
     elif prov == "anthropic":
         for fam, preset in (("opus", "claude-opus-4-5"), ("sonnet", "claude-sonnet-4-5"), ("haiku", "claude-haiku-4-5")):
             if re.match(rf"^(?:claude\s+)?{fam}(?:\s+\d+(?:\.\d+)*)?$", q_low):
@@ -789,10 +922,208 @@ def _call_interruptible(fn, *, stop=None, talked_on_cls=RuntimeError, on_cancel=
     return box["val"]
 
 
-def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeError, poll_s=0.05):
-    """Open `req` via urllib.request.urlopen, aborting promptly if `stop()` fires."""
-    if stop is None:
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _PooledHTTPResponse:
+    """Thin urllib-compatible wrapper over an `http.client.HTTPResponse` that returns
+    clean, completed keep-alive connections back to `_HTTPKeepAlivePool` on close."""
+
+    def __init__(self, pool: "_HTTPKeepAlivePool", key: tuple, conn: http.client.HTTPConnection,
+                 resp: http.client.HTTPResponse, url: str):
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._resp = resp
+        self.url = url
+        self.status = resp.status
+        self.code = resp.status
+        self.reason = resp.reason
+        self.headers = resp.headers
+        self._closed = False
+
+    def read(self, amt: int | None = None):
+        return self._resp.read(amt)
+
+    def readline(self, limit: int = -1):
+        return self._resp.readline(limit)
+
+    def __iter__(self):
+        while True:
+            line = self._resp.readline()
+            if not line:
+                break
+            yield line
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        conn, resp = self._conn, self._resp
+        self._conn = None
+        if conn is None:
+            return
+        reusable = (
+            not getattr(resp, "will_close", True)
+            and resp.isclosed()
+            and conn.sock is not None
+        )
+        if reusable:
+            self._pool.release(self._key, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None and self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            self._closed = True
+            return False
+        self.close()
+        return False
+
+
+class _HTTPKeepAlivePool:
+    """Lightweight stdlib HTTP/HTTPS keep-alive pool for REST LLM providers.
+
+    Reuses persistent TLS sockets across requests to eliminate ~100-200ms handshake
+    overhead per turn, while automatically closing idle sockets after `idle_s`.
+    """
+
+    def __init__(self, idle_s: float = 45.0, max_per_host: int = 2):
+        self.idle_s = max(5.0, float(idle_s))
+        self.max_per_host = max(1, int(max_per_host))
+        self._lock = threading.Lock()
+        self._idle: dict[tuple, list[tuple[float, http.client.HTTPConnection]]] = {}
+        self._ssl_ctx = ssl.create_default_context()
+        atexit.register(self.close_all)
+
+    def _checkout(self, key: tuple, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        picked = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                ts, conn = bucket.pop()
+                if (now - ts) <= self.idle_s and conn.sock is not None:
+                    picked = conn
+                    break
+                stale.append(conn)
+            if bucket is not None and not bucket:
+                self._idle.pop(key, None)
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if picked is not None:
+            picked.timeout = timeout
+            try:
+                picked.sock.settimeout(timeout)
+            except OSError:
+                pass
+            return picked, True
+        scheme, host, port = key
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx), False
+        return http.client.HTTPConnection(host, port, timeout=timeout), False
+
+    def release(self, key: tuple, conn: http.client.HTTPConnection) -> None:
+        now = time.monotonic()
+        evicted = None
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self.max_per_host:
+                _, evicted = bucket.pop(0)
+            bucket.append((now, conn))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+    def open(self, req: urllib.request.Request, *, timeout: float):
+        url = req.full_url
+        p = urllib.parse.urlsplit(url)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return urllib.request.urlopen(req, timeout=timeout)
+        # Defer to urllib when a proxy env var is configured so proxy routing stays exact.
+        if any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")):
+            return urllib.request.urlopen(req, timeout=timeout)
+        port = p.port or (443 if p.scheme == "https" else 80)
+        key = (p.scheme, p.hostname, port)
+        target = p.path or "/"
+        if p.query:
+            target = f"{target}?{p.query}"
+        body = req.data
+        method = req.get_method()
+        headers = {k: v for k, v in req.header_items()}
+        if body is not None and not any(k.lower() == "content-length" for k in headers):
+            headers["Content-Length"] = str(len(body))
+        if not any(k.lower() == "connection" for k in headers):
+            headers["Connection"] = "keep-alive"
+
+        for attempt in range(2):
+            conn, reused = self._checkout(key, timeout)
+            try:
+                conn.request(method, target, body=body, headers=headers)
+                resp = conn.getresponse()
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+            if resp.status >= 400:
+                err_body = resp.read()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                import io
+                raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(err_body))
+            return _PooledHTTPResponse(self, key, conn, resp, url)
         return urllib.request.urlopen(req, timeout=timeout)
+
+    def close_all(self) -> None:
+        conns: list[http.client.HTTPConnection] = []
+        with self._lock:
+            for bucket in self._idle.values():
+                for _, conn in bucket:
+                    conns.append(conn)
+            self._idle.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+_HTTP_POOL = _HTTPKeepAlivePool()
+
+
+def _open_http_request(req, *, timeout):
+    if urllib.request.urlopen is not _ORIG_URLOPEN or not isinstance(req, urllib.request.Request):
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _HTTP_POOL.open(req, timeout=timeout)
+
+
+def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeError, poll_s=0.05):
+    """Open `req` via keep-alive pool (or mocked urlopen), aborting promptly if `stop()` fires."""
+    if stop is None:
+        return _open_http_request(req, timeout=timeout)
     if stop():
         raise talked_on_cls()
     done = threading.Event()
@@ -801,7 +1132,7 @@ def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeErro
 
     def _open():
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
+            resp = _open_http_request(req, timeout=timeout)
             if cancelled.is_set():
                 try:
                     resp.close()
@@ -1016,6 +1347,388 @@ class ClaudeCLIAdapter(BaseAdapter):
                 "Install Claude Code and sign in by running `claude` once in a terminal, or choose another provider in Settings.",
             )
         return (True, f"Claude Code ({self._effective_model()}) via {cmd}", "")
+
+
+class SubprocessCLIAdapter(BaseAdapter):
+    """Unified headless CLI adapter for subscription-backed CLIs: codex, opencode, antigravity."""
+
+    def __init__(self, client: "ModelClient", provider_id: str):
+        self.provider_id = provider_id
+        super().__init__(client)
+
+    def _command(self) -> list[str]:
+        cmd = self.settings.get("command") or PROVIDERS[self.provider_id].get("default_command") or [self.provider_id]
+        return [os.path.expanduser(str(x)) for x in cmd if str(x).strip()]
+
+    def _model_arg(self) -> str:
+        m = self._effective_model().strip()
+        return "" if (not m or m.lower() == "default") else m
+
+    @staticmethod
+    def _compose_prompt(messages, system_prompt: str) -> tuple[str, list[tuple[str, str]]]:
+        norm = normalize_messages(messages)
+        sys_parts = [str(system_prompt or "").strip()] if str(system_prompt or "").strip() else []
+        turns: list[str] = []
+        images: list[tuple[str, str]] = []
+        for m in norm:
+            if m["role"] == "system":
+                if m["text"]:
+                    sys_parts.append(m["text"])
+                continue
+            images.extend(m["images"])
+            if len(norm) == 1 and m["role"] == "user":
+                if m["text"]:
+                    turns.append(m["text"])
+            else:
+                prefix = "User: " if m["role"] == "user" else "Assistant: "
+                if m["text"]:
+                    turns.append(prefix + m["text"])
+        body = "\n\n".join(turns).strip()
+        full_sys = "\n\n".join(p for p in sys_parts if p).strip()
+        if full_sys and body:
+            return f"System instructions:\n{full_sys}\n\nUser request:\n{body}", images
+        return full_sys or body, images
+
+    @staticmethod
+    def _write_temp_images(images: list[tuple[str, str]], workdir: str) -> list[str]:
+        paths: list[str] = []
+        for idx, (mtype, b64) in enumerate(images):
+            ext = ".png" if "png" in (mtype or "").lower() else ".jpg"
+            path = os.path.join(workdir, f"image_{idx}{ext}")
+            raw = base64.b64decode(b64)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            paths.append(path)
+        return paths
+
+    def _build_invocation(self, exe_argv: list[str], prompt: str, img_paths: list[str],
+                          workdir: str, timeout_s: float) -> tuple[list[str], str | None, str]:
+        model = self._model_arg()
+        effort = self._effective_effort()
+        if self.provider_id == "codex":
+            out_file = os.path.join(workdir, "last_message.txt")
+            argv = list(exe_argv) + [
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--color", "never",
+                "--sandbox", "read-only",
+                "-c", 'approval_policy="never"',
+                "--json",
+                "-o", out_file,
+            ]
+            if model:
+                argv += ["-m", model]
+            if effort in ("low", "medium", "high"):
+                argv += ["-c", f'model_reasoning_effort="{effort}"']
+            for ip in img_paths:
+                argv += ["-i", ip]
+            argv.append("-")
+            return argv, prompt, out_file
+
+        if self.provider_id == "opencode":
+            argv = list(exe_argv) + ["run", "--format", "json"]
+            if model:
+                argv += ["--model", model]
+            for ip in img_paths:
+                argv += ["-f", ip]
+            argv += ["--", prompt]
+            return argv, None, ""
+
+        # antigravity (`agy`)
+        full_prompt = prompt
+        if img_paths:
+            refs = "\n".join(f"- {p}" for p in img_paths)
+            full_prompt = f"{prompt}\n\nAttached image files:\n{refs}"
+        argv = list(exe_argv) + [
+            "-p", full_prompt,
+            "--output-format", "json",
+            "--disable-slash-commands",
+            "--print-timeout", f"{int(max(5, round(timeout_s)))}s",
+        ]
+        if model:
+            argv += ["--model", model]
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            argv += ["--effort", effort]
+        return argv, None, ""
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def _run_process(self, argv: list[str], *, stdin_text: str | None, cwd: str,
+                     timeout_s: float, stop=None) -> tuple[int, str, str]:
+        env = dict(os.environ)
+        env["NO_COLOR"] = "1"
+        stdin_mode = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=stdin_mode,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=cwd,
+                env=env,
+            )
+        except FileNotFoundError:
+            spec = PROVIDERS[self.provider_id]
+            raise RuntimeError(f"{spec['label']} command not found ({argv[0]})") from None
+
+        if stdin_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_text)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        auth_abort = threading.Event()
+
+        def _drain(stream, bucket: list[str], check_auth: bool = False):
+            try:
+                for line in stream:
+                    bucket.append(line)
+                    if check_auth:
+                        low = line.lower()
+                        if "authentication required" in low or "please visit the url to log in" in low:
+                            auth_abort.set()
+            except Exception:
+                pass
+
+        check_auth = self.provider_id == "antigravity"
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, check_auth), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, check_auth), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        try:
+            while proc.poll() is None:
+                if stop and stop():
+                    self._terminate_proc(proc)
+                    raise self.client.talked_on_cls()
+                if auth_abort.is_set():
+                    self._terminate_proc(proc)
+                    raise RuntimeError(
+                        "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+                    )
+                if time.monotonic() >= deadline:
+                    self._terminate_proc(proc)
+                    raise TimeoutError(f"{PROVIDERS[self.provider_id]['label']} timed out after {int(timeout_s)}s")
+                time.sleep(0.05)
+        finally:
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            for s in (proc.stdout, proc.stderr):
+                try:
+                    if s is not None:
+                        s.close()
+                except Exception:
+                    pass
+
+        return proc.returncode or 0, "".join(out_chunks), "".join(err_chunks)
+
+    def _parse_codex(self, stdout: str, last_msg_file: str) -> tuple[str, dict, str]:
+        texts: list[str] = []
+        facts: dict = {}
+        err_msg = ""
+        for raw in stdout.splitlines():
+            line = raw.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            etype = str(ev.get("type") or "")
+            if etype == "item.completed":
+                item = ev.get("item") or {}
+                if isinstance(item, dict) and item.get("type") in ("agent_message", "message"):
+                    txt = item.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        texts.append(txt)
+            elif etype == "turn.completed":
+                usage = ev.get("usage") or {}
+                if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                    facts["tokens"] = [usage.get("input_tokens"), usage.get("output_tokens")]
+            elif etype in ("error", "turn.failed"):
+                eobj = ev.get("error") or ev
+                msg = eobj.get("message") if isinstance(eobj, dict) else str(eobj)
+                if msg:
+                    err_msg = str(msg)
+        if not texts and last_msg_file and os.path.isfile(last_msg_file):
+            try:
+                with open(last_msg_file, encoding="utf-8", errors="replace") as fh:
+                    saved = fh.read().strip()
+                if saved:
+                    texts.append(saved)
+            except OSError:
+                pass
+        return "\n".join(texts).strip(), facts, err_msg
+
+    def _parse_opencode(self, stdout: str) -> tuple[str, dict, str]:
+        texts: list[str] = []
+        facts: dict = {}
+        err_msg = ""
+        parsed_any = False
+        for raw in stdout.splitlines():
+            line = raw.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            parsed_any = True
+            etype = str(ev.get("type") or "")
+            if etype == "text":
+                part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
+                txt = part.get("text")
+                if isinstance(txt, str) and txt:
+                    texts.append(txt)
+            elif etype == "step_finish":
+                part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
+                toks = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+                if toks.get("input") or toks.get("output"):
+                    facts["tokens"] = [toks.get("input"), toks.get("output")]
+            elif etype == "error":
+                eobj = ev.get("error") or ev
+                if isinstance(eobj, dict):
+                    data = eobj.get("data") if isinstance(eobj.get("data"), dict) else {}
+                    err_msg = str(data.get("message") or eobj.get("message") or eobj.get("name") or "")
+                else:
+                    err_msg = str(eobj)
+        if not parsed_any and stdout.strip():
+            return stdout.strip(), facts, err_msg
+        return "".join(texts).strip(), facts, err_msg
+
+    def _parse_antigravity(self, stdout: str) -> tuple[str, dict, str]:
+        raw = stdout.strip()
+        if not raw:
+            return "", {}, ""
+        obj = None
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            # Handle trailing/leading log lines around the single JSON envelope.
+            for line in reversed(raw.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        obj = json.loads(line)
+                        break
+                    except ValueError:
+                        continue
+        if isinstance(obj, dict):
+            facts: dict = {}
+            usage = obj.get("usage")
+            if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                facts["tokens"] = [usage.get("input_tokens"), usage.get("output_tokens")]
+            status = str(obj.get("status") or "").upper()
+            err = str(obj.get("error") or "").strip()
+            resp = str(obj.get("response") or "").strip()
+            if status and status != "SUCCESS" and not resp:
+                return "", facts, err or f"Antigravity status: {status}"
+            return resp, facts, err
+        return raw, {}, ""
+
+    def chat(self, messages, *, system_prompt="", json_mode=False, max_tokens=None,
+             timeout_s=None, extra=None, stop=None, on_delta=None) -> tuple[str, dict]:
+        exe_argv = self._command()
+        if not shutil.which(exe_argv[0]):
+            spec = PROVIDERS[self.provider_id]
+            raise RuntimeError(f"{spec['label']} command not found ({exe_argv[0]})")
+
+        prompt, images = self._compose_prompt(messages, system_prompt)
+        eff_timeout = self._effective_timeout(timeout_s)
+        with tempfile.TemporaryDirectory(prefix=f"fogg-{self.provider_id}-") as workdir:
+            try:
+                os.chmod(workdir, 0o700)
+            except OSError:
+                pass
+            img_paths = self._write_temp_images(images, workdir) if images else []
+            argv, stdin_text, last_msg_file = self._build_invocation(
+                exe_argv, prompt, img_paths, workdir, eff_timeout
+            )
+            rc, stdout, stderr = self._run_process(
+                argv, stdin_text=stdin_text, cwd=workdir, timeout_s=eff_timeout, stop=stop
+            )
+            if self.provider_id == "codex":
+                text, facts, err_msg = self._parse_codex(stdout, last_msg_file)
+            elif self.provider_id == "opencode":
+                text, facts, err_msg = self._parse_opencode(stdout)
+            else:
+                text, facts, err_msg = self._parse_antigravity(stdout)
+
+        if not text:
+            detail = err_msg or ""
+            if not detail:
+                lines = [ln.strip() for ln in (stderr or stdout or "").splitlines() if ln.strip()]
+                detail = lines[-1] if lines else f"exit code {rc}"
+            low = (detail + " " + stderr + " " + stdout).lower()
+            if self.provider_id == "codex" and ("not logged in" in low or "login" in low and "auth" in low):
+                raise RuntimeError("Codex CLI is not signed in. Run `codex login` (or `fogg model login codex`).")
+            if self.provider_id == "antigravity" and ("sign in" in low or "authentication required" in low):
+                raise RuntimeError("Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`).")
+            raise RuntimeError(f"{PROVIDERS[self.provider_id]['label']} error ({_redact(detail)[:220]})")
+
+        if on_delta is not None:
+            on_delta(text)
+        return text, facts
+
+    def check(self) -> tuple[bool, str, str]:
+        spec = PROVIDERS[self.provider_id]
+        cmd = self._command()[0]
+        exe = shutil.which(cmd)
+        model = self._effective_model()
+        if not exe:
+            hints = {
+                "codex": "Install Codex CLI (`codex`) and sign in with `codex login`, or choose another provider in Settings.",
+                "opencode": "Install OpenCode CLI (`opencode`) and configure a provider, or choose another provider in Settings.",
+                "antigravity": "Install Antigravity CLI (`agy`) and sign in by running `agy` once, or choose another provider in Settings.",
+            }
+            return (False, f"{spec['label']} command ({cmd})", hints.get(self.provider_id, "Install the CLI or choose another provider."))
+
+        if self.provider_id == "codex":
+            try:
+                r = subprocess.run([exe, "login", "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3.0)
+                combined = ((r.stdout or "") + " " + (r.stderr or "")).strip().lower()
+                if r.returncode != 0 or "not logged in" in combined:
+                    return (False, f"{spec['label']} ({model}): not signed in", "Run `codex login` (or `fogg model login codex`).")
+            except Exception:
+                pass
+            return (True, f"{spec['label']} ({model}) via {cmd}", "")
+
+        if self.provider_id == "antigravity":
+            try:
+                r = subprocess.run([exe, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4.0)
+                combined = ((r.stdout or "") + " " + (r.stderr or "")).strip().lower()
+                if r.returncode != 0 or "please sign in" in combined or "authentication required" in combined:
+                    return (False, f"{spec['label']} ({model}): not signed in", "Run `agy` once in a terminal (or `fogg model login antigravity`).")
+            except Exception:
+                pass
+            return (True, f"{spec['label']} ({model}) via {cmd}", "")
+
+        return (True, f"{spec['label']} ({model}) via {cmd}", "")
 
 
 class AnthropicAdapter(BaseAdapter):
@@ -1656,6 +2369,8 @@ class ModelClient:
     def _build_adapter(self) -> BaseAdapter:
         if self.provider == "claude":
             return ClaudeCLIAdapter(self)
+        if self.provider in ("codex", "opencode", "antigravity"):
+            return SubprocessCLIAdapter(self, self.provider)
         if self.provider == "anthropic":
             return AnthropicAdapter(self)
         if self.provider == "gemini":

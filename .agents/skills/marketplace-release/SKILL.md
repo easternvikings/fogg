@@ -1,0 +1,100 @@
+---
+name: marketplace-release
+description: >-
+  Best practices and release workflow for updating Fogg (`easternvikings.fogg`) on the
+  Omarchy Plugin Marketplace (`plugins.omarchy.org`). Use whenever updating `preview.png`,
+  `manifest.json`, `README.md`, preparing a release to push to `origin/master`, or
+  re-verifying Fogg after pushing commits to GitHub.
+---
+
+# Fogg Marketplace Release & Update Workflow
+
+Fogg is listed on `plugins.omarchy.org` via [`omacom/omarchy-plugin-marketplace`](https://github.com/omacom/omarchy-plugin-marketplace) as plugin ID `easternvikings.fogg` (`https://github.com/easternvikings/fogg`, branch `master`).
+
+## 1. What Maps to `plugins.omarchy.org`
+
+| Asset / Field | Source | Reflected on Marketplace? |
+|---|---|---|
+| Preview screenshot | Root `preview.png` (priority: `preview.png`, `.webp`, `.jpg`, `.jpeg`, `.avif`; <= 50 MB, <= 40 MP; auto-converted to 720px card & 1600px detail WebP) | **Yes** — regenerated when `master` HEAD changes |
+| Name, description, version, author, license, kinds | Root `manifest.json` (`description` <= 500 chars; keep `id` permanently `easternvikings.fogg`) | **Yes** — updated when `master` HEAD changes |
+| README | Root `README.md` | **No** — marketplace only checks that a root README *exists* and links to GitHub via **View source**. README edits appear immediately on GitHub, not on the marketplace page. |
+| Stars & latest release tag | GitHub repo metadata / Releases & tags | **Yes** — refreshed automatically |
+| Category (`Productivity`) & tags (`ai`, `system`, `hyprland`) | Marketplace `registry.json` | Only changed via the marketplace repo |
+
+## 2. The Golden Rule: Batch Commits Before Pushing `master`
+
+- The marketplace verifies an **exact 40-character commit SHA** on `master`.
+- A daily cron (`refresh-catalog.yml`, **04:17 UTC**) checks `origin/master` HEAD. If HEAD moved — even for a `preview.png` or `README.md` tweak — the new preview/manifest will appear, **but Fogg flips from `Verified` to `Unverified` on browse cards (`Update unverified` on the detail page)** until the new commit is re-verified.
+- **Best practice:**
+  1. Work locally or on a feature branch while iterating on code, `preview.png`, `manifest.json`, and `README.md`.
+  2. Batch everything you want in the release before pushing to `origin/master`.
+  3. **Do not push additional commits to `origin/master` while a verification issue is open** — changing HEAD invalidates the pending verification SHA.
+  4. Never auto-push to `origin/master` without explicit user confirmation.
+
+## 3. Pre-Push Checklist
+
+Before pushing `master` for a marketplace update:
+
+1. **Preview image (if changed):**
+   - Save as root `preview.png` (keep clean aspect ratio, <= 50 MB / 40 MP; remove old duplicate `preview.*` files of higher priority if switching format).
+2. **Manifest (`manifest.json`):**
+   - `schemaVersion` is `1`, `id` is unchanged (`easternvikings.fogg`), `description` is <= 500 chars and accurately reflects what you want shown on the marketplace card/page.
+   - Bump `version` when shipping user-facing updates (and optionally tag a matching GitHub Release so **Last known release** updates too).
+   - Every `entryPoints` file exists as a safe relative path (no symlinks).
+3. **Repo root docs:**
+   - `README.md` and `LICENSE` exist in the repo root; `README.md` includes accurate install, uninstall, and dependency notes.
+4. **Validate locally:**
+   ```bash
+   python3 -m unittest discover -s tests
+   omarchy plugin validate .
+   ```
+
+## 4. Push & Submit Verification Update
+
+After the user confirms pushing `master`:
+
+1. Push `master` and capture the exact 40-character HEAD SHA:
+   ```bash
+   git push origin master
+   SHA="$(git rev-parse origin/master)"
+   echo "$SHA"
+   ```
+2. Confirm with the user before opening the marketplace verification issue (either via the [web form](https://github.com/omacom/omarchy-plugin-marketplace/issues/new?template=verify-plugin.yml) or `gh issue create`).
+3. If using `gh issue create`, preserve the **exact title prefix (`[Verify]:`) and all six headings in exact order** so marketplace automation routes it to `validate-plugin-update.yml`:
+
+```bash
+SHA="$(git rev-parse origin/master)"
+gh issue create \
+  --repo omacom/omarchy-plugin-marketplace \
+  --title "[Verify]: easternvikings.fogg" \
+  --body "$(cat <<EOF
+### Verification action
+
+Verify and publish a newer upstream commit
+
+### Plugin ID
+
+easternvikings.fogg
+
+### Repository URL
+
+https://github.com/easternvikings/fogg
+
+### Target commit
+
+${SHA}
+
+### Verification acknowledgment
+
+- [x] I understand that only the exact target commit can become a verified marketplace snapshot and that verification is not a security audit.
+
+### Standard installation acknowledgment
+
+- [ ] I confirm that this listed root plugin supports the standard Omarchy installation path and does not require manual setup.
+EOF
+)"
+```
+4. **What happens next:**
+   - The marketplace bot validates compatibility and runs the static security baseline against `${SHA}` (check the issue comments for any findings).
+   - Because Fogg declares `package-manager`, `service-management`, `installer`, and `privilege` capabilities, updates always require a quick maintainer `approved-and-verified` sign-off rather than auto-verifying.
+   - Once approved, `plugins.omarchy.org` rebuilds **immediately** (no wait for 04:17 UTC) with the new `preview.png` / `manifest.json` and restores the **Verified** badge.

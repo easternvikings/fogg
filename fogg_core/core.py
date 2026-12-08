@@ -63,6 +63,11 @@ LOG = os.path.join(STATE_DIR, "log.jsonl")
 VOXTYPE_STATE = os.path.join(RUNTIME, "voxtype", "state")
 UNIT = f"{_UNIT_PREFIX}overlay.service"
 TRAY_UNIT = f"{_UNIT_PREFIX}tray.service"
+WAKE_UNIT = f"{_UNIT_PREFIX}listen.service"
+RATE = 16000
+FRAME = 480             # samples: 30 ms
+FRAME_S = FRAME / RATE
+AEC_SOURCE = "fogg-echo-cancel-source"
 HYPR_BINDINGS_LUA = os.path.expanduser("~/.config/hypr/bindings.lua")
 HYPR_BINDINGS_CONF = os.path.expanduser("~/.config/hypr/bindings.conf")
 
@@ -127,7 +132,7 @@ SETTING_RULES = {
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
-        ("speech", "talkback"),
+        ("speech", "fast_path"), ("speech", "talkback"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
@@ -144,15 +149,18 @@ SETTING_RULES = {
     ("vocabulary", "replacements"): ("dict_str", None, None, None),
     ("wake", "barge_in"): ("barge_in", None, None, None),
     ("wake", "barge_x"): ("float", 1.0, 10.0, 2),
+    ("voice", "backend"): ("voice_backend", None, None, None),
     ("voice", "speed"): ("float", 0.5, 2.5, 2),
     ("voice", "volume"): ("float", 0.0, 1.0, 2),
     ("voice", "max_pause_ms"): ("int", 0, 1000, None),
     ("voice", "timeout_s"): ("int", 1, 300, None),
+    ("voice", "idle_unload_s"): ("int", 0, 86400, None),
     ("subtitles", "interval_ms"): ("int", 50, 2000, None),
     ("subtitles", "min_audio_ms"): ("int", 120, 3000, None),
     ("subtitles", "vad_threshold"): ("float", 0.0, 1.0, 2),
     ("subtitles", "max_chars"): ("int", 60, 1000, None),
     ("subtitles", "timeout_s"): ("float", 0.5, 60.0, 1),
+    ("subtitles", "idle_unload_s"): ("int", 0, 86400, None),
     ("model", "timeout_s"): ("int", 1, 300, None),
     ("model.anthropic", "temperature"): ("float", 0.0, 1.0, 2),
     ("model.anthropic", "max_tokens"): ("int", 16, 32768, None),
@@ -169,10 +177,13 @@ SETTING_RULES = {
     ("audio", "music_player"): ("music_player", None, None, None),
     ("keys", "tap_ms"): ("int", 50, 2000, None),
     ("keys", "double_ms"): ("int", 100, 3000, None),
+    ("keys", "latch_grace_s"): ("float", 0.2, 10.0, 2),
+    ("keys", "latch_gather_s"): ("float", 0.0, 10.0, 2),
     ("keys", "active_press"): ("active_press", None, None, None),
     ("keys", "double_tap_action"): ("double_tap_action", None, None, None),
     ("speech", "timeout_s"): ("int", 5, 600, None),
     ("speech", "reply_window_s"): ("int", 1, 60, None),
+    ("speech", "idle_unload_s"): ("int", 0, 86400, None),
     ("safety", "confirm_timeout_s"): ("int", 5, 180, None),
     ("typing", "delay_ms"): ("int", 0, 200, None),
     ("conversation", "memory_s"): ("int", 0, 86400, None),
@@ -200,6 +211,10 @@ SETTING_RULES = {
     ("harness", "max_steps"): ("int", 1, 50, None),
     ("harness", "on_interrupt"): ("harness_on_interrupt", None, None, None),
     ("harness", "max_concurrent"): ("int", 1, 5, None),
+    ("t3", "connected"): ("bool", None, None, None),
+    ("t3", "open_on_start"): ("bool", None, None, None),
+    ("t3", "fallback_to_local"): ("bool", None, None, None),
+    ("t3", "command"): ("list_str", None, None, None),
     ("vision", "timeout_s"): ("int", 5, 300, None),
     ("vision", "quality"): ("int", 1, 100, None),
     ("vision", "max_dim"): ("int", 0, 4096, None),
@@ -216,6 +231,14 @@ SETTING_RULES = {
     ("dictation", "output"): ("dictation_output", None, None, None),
     ("dictation", "trailing"): ("dictation_trailing", None, None, None),
     ("dictation", "max_seconds"): ("int", 10, 3600, None),
+    ("memory", "enabled"): ("bool", None, None, None),
+    ("memory", "working_slots"): ("int", 1, 10, None),
+    ("memory", "working_ttl_s"): ("int", 0, 86400, None),
+    ("memory", "session_max_turns"): ("int", 0, 100, None),
+    ("memory", "max_learned_rules"): ("int", 1, 200, None),
+    ("memory", "max_learned_chars"): ("int", 200, 20000, None),
+    ("memory", "archive_max_entries"): ("int", 1, 10000, None),
+    ("memory", "archive_retention_days"): ("int", 1, 3650, None),
 }
 
 
@@ -289,6 +312,8 @@ def normalize_setting(section, key, value):
         return _parse_dictation_output(value)
     if kind == "dictation_trailing":
         return _parse_dictation_trailing(value)
+    if kind == "voice_backend":
+        return _parse_voice_backend(value)
     return value
 
 
@@ -489,6 +514,10 @@ def update_config(updates, path=None):
         except OSError:
             pass
         raise
+    try:
+        overlay_send({"state": "status_changed"})
+    except Exception:
+        pass
     return normalized
 
 
@@ -502,6 +531,15 @@ def apply_setting(section, key, value, path=None):
         set_subtitles(bool(val))
     elif section == "self_improve" and key == "enabled":
         set_self_improve(bool(val))
+    elif key == "idle_unload_s" and section in ("speech", "voice", "subtitles"):
+        try:
+            sync_idle_unload_timeout(
+                load_config(), int(val),
+                stt=(section in ("speech", "subtitles")),
+                tts=(section in ("speech", "voice")),
+            )
+        except Exception:
+            pass
     return val
 
 
@@ -577,15 +615,32 @@ def get_setting(cfg, section, key, default=None):
     return default
 
 
-def load_config():
+def load_config(include_routes=True):
     import tomllib
     path = config_path()
     try:
-        with open(path, "rb") as f:
-            cfg = tomllib.load(f)
+        if include_routes:
+            with open(path, "rb") as f:
+                cfg = tomllib.load(f)
+        else:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            cut = raw.find("\n[[route]]")
+            if cut >= 0:
+                tail = raw[cut + 1:]
+                has_later_section = any(
+                    ln.startswith("[") and not ln.startswith(("[[route]]", "[route."))
+                    for ln in (line.strip() for line in tail.splitlines())
+                )
+                if not has_later_section:
+                    raw = raw[:cut]
+            cfg = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as e:
         raise Problem(f"Config error: {e}") from e
     cfg["_path"] = path
+    if not include_routes:
+        cfg["_routes_d"] = []
+        return cfg
     routes_dir = os.path.join(os.path.dirname(path), "routes.d")
     loaded_dropins = []
     if os.path.isdir(routes_dir):
@@ -755,6 +810,43 @@ def voxtype_state():
         return ""
 
 
+def listener_alive():
+    """Is `fogg listen` running?"""
+    try:
+        with open(f"/proc/{int(read('listening'))}/cmdline", "rb") as f:
+            return b"listen" in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def _speaking_info():
+    """Return (pid_str, kind, words) from the `speaking` state file."""
+    raw = read("speaking")
+    if not raw:
+        return "", "", ""
+    head, _, words = raw.partition("\n")
+    parts = head.split(None, 1)
+    pid = parts[0] if parts else ""
+    kind = parts[1].strip() if len(parts) > 1 else ""
+    return pid, kind, words
+
+
+def speaking_now():
+    """Whether `fogg speak` or fogg's own voice is currently playing."""
+    pid, _, _ = _speaking_info()
+    return pid.isdigit() and os.path.exists(f"/proc/{pid}")
+
+
+def speaking_words():
+    """The words of the reply or recording that is playing, if it came with any."""
+    return _speaking_info()[2]
+
+
+def speaking_kind():
+    """'answer' for fogg's own spoken replies/announcements, 'recording' for external `fogg speak`."""
+    return _speaking_info()[1]
+
+
 def log_event(**event):
     _append_jsonl(LOG, event)
 
@@ -840,8 +932,62 @@ def _svc_state(unit):
         return ""
 
 
+def _svc_states_batch(units):
+    """Query `systemctl --user is-active` for multiple units in a single subprocess."""
+    ordered = []
+    seen = set()
+    for u in units or ():
+        s = str(u or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ordered.append(s)
+    if not ordered:
+        return {}
+    try:
+        out = _systemctl("is-active", *ordered, timeout=1.5).stdout
+        lines = [ln.strip() for ln in out.splitlines()]
+        if len(lines) == len(ordered):
+            return dict(zip(ordered, lines))
+    except Exception:
+        pass
+    return {u: "" for u in ordered}
+
+
+import contextvars as _fogg_contextvars
+
+_SVC_ACTIVE_BATCH = _fogg_contextvars.ContextVar("_SVC_ACTIVE_BATCH", default=None)
+
+
 def _svc_active(unit):
+    batch = _SVC_ACTIVE_BATCH.get()
+    if isinstance(batch, dict) and unit in batch:
+        return bool(batch[unit])
     return _svc_state(unit) == "active"
+
+
+_ORIG_SVC_ACTIVE = _svc_active
+
+
+class _svc_active_batch_scope:
+    """Batch `_svc_active` lookups into one `systemctl` call when `_svc_active` is unpatched."""
+
+    def __init__(self, units):
+        self._units = units
+        self._tok = None
+
+    def __enter__(self):
+        if _svc_active is not _ORIG_SVC_ACTIVE:
+            return None
+        states = _svc_states_batch(self._units)
+        active_map = {u: (st == "active") for u, st in states.items()}
+        self._tok = _SVC_ACTIVE_BATCH.set(active_map)
+        return active_map
+
+    def __exit__(self, *_exc):
+        if self._tok is not None:
+            _SVC_ACTIVE_BATCH.reset(self._tok)
+            self._tok = None
+        return False
 
 
 def _unit_last_error(unit):
@@ -1000,11 +1146,12 @@ def _download_file(url, dest, *, label="", timeout=30):
 
 def _install_and_start_unit(unit, unit_file, desc, exec_start, restart_mode="on-failure",
                             restart_sec=2, after="graphical-session.target", restart=False,
-                            err_label="service"):
+                            err_label="service", prevent_exit_status=None):
     os.makedirs(os.path.dirname(unit_file), exist_ok=True)
+    extra_svc = f"RestartPreventExitStatus={prevent_exit_status}\n" if prevent_exit_status is not None else ""
     with open(unit_file, "w", encoding="utf-8") as f:
         f.write(f"[Unit]\nDescription={desc}\nPartOf=graphical-session.target\nAfter={after}\n\n"
-                f"[Service]\nExecStart={exec_start}\nRestart={restart_mode}\nRestartSec={restart_sec}\n\n"
+                f"[Service]\nExecStart={exec_start}\nRestart={restart_mode}\nRestartSec={restart_sec}\n{extra_svc}\n"
                 "[Install]\nWantedBy=graphical-session.target\n")
     _systemctl("daemon-reload")
     r = _systemctl("restart", unit) if restart else _systemctl("enable", "--now", unit)
@@ -1041,19 +1188,18 @@ def _tail_last_line(filepath, default="no reason given"):
 
 
 CORE_BEHAVIOR_RULES = (
-    "Keep all answers short, concise, neutral, and to the point; never add more than was asked.",
-    "Make answers maximally efficient: use as few words as needed with no filler, pauses, or breaks, so they take as little time as possible to read or hear.",
-    "Do not repeat information the user can already see in the focused window (like a price on a chart); treat vague questions like 'how are we doing' as casual conversation.",
-    "After completing a task with a visible result on screen (e.g. opening a window, app, note, or file), stay completely silent with no 'Done' unless there is an error, partial failure, caveat, or important detail to report, in which case briefly say it. For non-visible background tasks, just say 'Done' (or briefly state any caveat or important detail).",
-    "Everything in Fogg must be controllable by voice: never tell the user to edit files or settings manually, and every new Fogg feature must include a voice command.",
-    "If asked to open an app or window that is already open or focused, do not silently reopen it; say briefly that it is already open.",
-    "Anything Fogg changes (volume, settings, system state) must go through user-visible, adjustable UI or controls so the user can see and change it in real time; never hidden internal adjustments.",
+    "Keep answers maximally concise, neutral, and to the point — as few words as needed, no filler or unsolicited extras.",
+    "Don't repeat what the user already sees in the focused window; treat vague phrases like 'how are we doing' as casual chat.",
+    "After a visible on-screen action (opening an app/window/file), stay silent (no 'Done') unless reporting an error or caveat; for non-visible background work, say 'Done' (plus any caveat).",
+    "Everything in Fogg is controllable by voice: never tell the user to edit files manually; every Fogg feature has a voice command.",
+    "If asked to open an already-open/focused app or window, say briefly it is already open instead of reopening it.",
+    "All Fogg changes (volume, settings, system state) must go through user-visible controls, never hidden adjustments.",
 )
 
 
 def core_behavior_prompt():
     """Built-in core behavior rules enforced across every model/provider regardless of memory state."""
-    return "Built-in Fogg behavior (always follow regardless of active model or provider):\n" + "\n".join(
+    return "Built-in Fogg behavior:\n" + "\n".join(
         f"- {r}" for r in CORE_BEHAVIOR_RULES
     )
 
@@ -1248,20 +1394,23 @@ def style_of(cfg):
 
 # -------------------------------------------------------------- recording --
 
-import contextlib as _rec_contextlib
-import contextvars as _rec_contextvars
-
-_RECORDING_CFG = _rec_contextvars.ContextVar("fogg_recording_cfg", default=None)
+_RECORDING_CFG = _fogg_contextvars.ContextVar("fogg_recording_cfg", default=None)
 _VOXTYPE_OSD_SETTLE_S = 0.025
 
 
-@_rec_contextlib.contextmanager
-def _with_recording_cfg(cfg):
-    tok = _RECORDING_CFG.set(cfg)
-    try:
-        yield
-    finally:
-        _RECORDING_CFG.reset(tok)
+class _with_recording_cfg:
+    def __init__(self, cfg):
+        self._cfg = cfg
+        self._tok = None
+
+    def __enter__(self):
+        self._tok = _RECORDING_CFG.set(self._cfg)
+
+    def __exit__(self, *_exc):
+        if self._tok is not None:
+            _RECORDING_CFG.reset(self._tok)
+            self._tok = None
+        return False
 
 
 def _voxtype_osd_suppressed_path():
@@ -1302,15 +1451,16 @@ def _clear_pre_suppressed_voxtype_osd(created):
         pass
 
 
+def _stream_record_endpoint(cfg):
+    import shutil
+    if not (isinstance(cfg, dict) and speech_settings(cfg)["stream"] and shutil.which("parec")):
+        return None
+    return subtitles_endpoint(cfg)
+
+
 def can_stream_record(cfg):
     """True when Fogg can record and transcribe natively via warm local STT without invoking voxtype."""
-    import shutil
-    return bool(
-        isinstance(cfg, dict)
-        and speech_settings(cfg)["stream"]
-        and shutil.which("parec")
-        and subtitles_endpoint(cfg) is not None
-    )
+    return _stream_record_endpoint(cfg) is not None
 
 
 def recording_uses_voxtype():
@@ -1348,8 +1498,10 @@ def start_recording(session, cfg=None):
             eff_cfg = load_config()
         except Problem:
             eff_cfg = {}
-    if can_stream_record(eff_cfg):
+    ep = _stream_record_endpoint(eff_cfg)
+    if ep:
         write("rec_backend", "native")
+        prewarm_endpoint_now(ep)
     elif voxtype_state():
         _start_voxtype_recording()
     elif shutil.which("voxtype"):
@@ -1414,18 +1566,27 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
         spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
 
 
+DEFAULT_IDLE_UNLOAD_S = 300
+
+
 def speech_settings(cfg):
-    """Streaming STT, reply streaming, and talkback listening settings from [speech]."""
+    """Streaming STT, reply streaming, talkback, and GPU idle-unload settings from [speech]."""
     s = cfg.get("speech", {}) if isinstance(cfg, dict) else {}
     tb = bool(s.get("talkback", False))
+    try:
+        idle_s = max(0, min(86400, int(round(float(s.get("idle_unload_s", DEFAULT_IDLE_UNLOAD_S))))))
+    except (TypeError, ValueError):
+        idle_s = DEFAULT_IDLE_UNLOAD_S
     return {
         "timeout_s": max(5, int(s.get("timeout_s", 60))),
         "stream": bool(s.get("stream", True)),
         "stream_replies": bool(s.get("stream_replies", True)),
         "stream_clauses": bool(s.get("stream_clauses", True)),
+        "fast_path": bool(s.get("fast_path", True)),
         "talkback": tb,
         "reply_listen": tb,
         "reply_window_s": max(1, min(60, int(round(float(s.get("reply_window_s", 6)))))),
+        "idle_unload_s": idle_s,
     }
 
 
@@ -1611,41 +1772,53 @@ def open_command(app):
 
 
 def route_menu(routes, apps):
-    """The routes as the model reads them: one line each."""
+    """The routes as the model reads them: one compact schema line each."""
     lines = []
     for name, route in routes.items():
         specs = arg_specs(route)
-        line = f"- {name}({', '.join(specs)}): {route.get('description', '')}".replace("()", "")
+        params = []
         for arg, spec in specs.items():
-            what = spec.get("description", "")
+            opt = "?" if spec.get("optional") else ""
+            desc = str(spec.get("description") or "").strip()
             if "map" in spec:
-                what = "one of " + " | ".join(map(str, spec["map"])) + (f" ({what})" if what else "")
+                enum = "|".join(map(str, spec["map"]))
+                tok = f"{arg}{opt}:{enum}"
+                if desc:
+                    tok += f"({desc})"
             elif spec.get("type") == "integer":
-                what = (what + ", " if what else "") + "a whole number"
-            if spec.get("optional"):
-                what += ", optional"
-            line += f" {arg}: {what}."
+                tok = f"{arg}{opt}:int" + (f"({desc})" if desc else "")
+            else:
+                tok = f"{arg}{opt}" + (f"({desc})" if desc else "")
+            params.append(tok)
+        sig = f"{name}({', '.join(params)})" if params else name
+        rdesc = str(route.get("description") or "").strip()
+        line = f"- {sig}: {rdesc}" if rdesc else f"- {sig}"
         if route.get("action") == "launch" and apps:
             labels = {}
             for a in apps:
                 g = a.get("generic") or ""
                 text = f"{a['name']} ({g})" if g and g.lower() not in a["name"].lower() else a["name"]
                 labels.setdefault(a["name"], text)
-            line += " Installed: " + ", ".join(sorted(labels.values())) + "."
+            line += " Apps: " + ", ".join(sorted(labels.values())) + "."
         lines.append(line)
     return "\n".join(lines)
 
 
 # The shape of the reply is fixed here, not in the config, because parse_reply
 # below depends on it. Who the model is and how it chooses is the config's prompt.
-REPLY_RULES = """Reply with one JSON object and nothing else: {"route": "<name>", "args": {...}}
-These routes take no arguments, so reply with the name alone and never repeat the user's words: %s. Example: {"route": "%s"}
-Only when the user asked for several separate things: {"steps": [{"route": ...}, {"route": ...}]} in the order asked."""
+REPLY_RULES = """Reply ONLY with one JSON object: {"route":"<name>","args":{...}}
+No-arg routes (omit args): %s (e.g. {"route":"%s"}).
+Multiple separate requests only: {"steps":[{"route":...},{"route":...}]}."""
 
 
 def focused_window():
     w = _hypr_json("activewindow", {})
-    return {"class": w.get("class", ""), "title": w.get("title", ""), "address": w.get("address", "")}
+    return {
+        "class": w.get("class", ""),
+        "title": w.get("title", ""),
+        "address": w.get("address", ""),
+        "xwayland": bool(w.get("xwayland", False)),
+    }
 
 
 def vocabulary_settings(cfg):
@@ -1757,8 +1930,7 @@ def vocabulary_prompt_line(cfg):
         if s and s.lower() not in seen:
             seen.add(s.lower())
             terms.append(s)
-    return ("Custom vocabulary (prefer these exact spellings for names, projects, and apps): "
-            + ", ".join(terms[:40]) + ".") if terms else ""
+    return ("Custom vocabulary: " + ", ".join(terms[:40]) + ".") if terms else ""
 
 
 def instructions(cfg, routes):
@@ -1774,11 +1946,9 @@ def instructions(cfg, routes):
     _append_core_behavior(parts)
     if "task" in routes:
         parts.append(
-            "Background task rules: when running background tasks are listed, handle unrelated requests normally "
-            "without cancelling them; route 'stop', 'cancel that', 'never mind', or 'cancel <task>' to "
-            "task(op='cancel'); route status questions ('what are you working on?', 'how is that going?') to "
-            "task(op='list'); and when the user amends or redirects a running task, emit task(op='cancel') "
-            "followed by harness(task=...) in the same reply."
+            "Background tasks: handle unrelated requests normally without cancelling running tasks; "
+            "route 'stop'/'cancel that'/'never mind' to task(op='cancel'), status questions to task(op='list'), "
+            "and task redirections to task(op='cancel') + harness(task=...)."
         )
     if self_improve_enabled(cfg):
         parts.append(SELF_IMPROVE_PROMPT)
@@ -1857,7 +2027,7 @@ def going_on():
         return ""
 
 
-def question(heard, window, history=""):
+def question(heard, window, history="", cfg=None):
     where = " | ".join(filter(None, (window.get("class"), window.get("title")))) or "none"
     earlier = f"Earlier, already dealt with:\n{history}\n\n" if history else ""
     if os.path.exists(path("stay")):
@@ -1873,8 +2043,9 @@ def question(heard, window, history=""):
     noted = going_on()
     noted = f"Going on: {noted}\n" if noted else ""
     running_tasks = running_tasks_context()
+    active_mem = memory_router_context(cfg) if callable(globals().get("memory_router_context")) else ""
     tour_ctx = active_orb_tour_context()
-    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{tour_ctx}"
+    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{active_mem}{tour_ctx}"
             f"Focused window: {where}\nHeard: {heard}")
 
 
@@ -1949,7 +2120,7 @@ def model_client(cfg, *, provider=None, model=None, effort=None, timeout_s=None)
         effort=effort,
         timeout_s=timeout_s,
         config_dir=CONFIG_DIR,
-        claude_brain_factory=lambda c, system_prompt=None: Claude(c, system_prompt=system_prompt),
+        claude_brain_factory=lambda c, system_prompt=None: _CLAUDE_ROUTER_POOL.acquire(c, system_prompt=system_prompt),
         talked_on_cls=TalkedOn,
     )
 
@@ -2083,6 +2254,131 @@ class Claude:
                     pass
         if not self.log.closed:
             self.log.close()
+
+
+_ORIG_CLAUDE_CLS = Claude
+
+
+class ClaudeRouterPool:
+    """Single-slot warm standby pool of unused `Claude` router subprocesses.
+
+    Each `Claude` process serves at most ONE turn (zero cross-turn context leakage)
+    and is closed afterward; while active in a long-lived process (e.g. `fogg listen`
+    or multi-turn follow-up), a clean standby can be warmed in the background and
+    automatically shuts down after `idle_s` seconds of inactivity or process exit.
+    """
+
+    def __init__(self, idle_s=45.0):
+        import atexit
+        import threading
+        self.idle_s = max(5.0, float(idle_s))
+        self.auto_refill = False
+        self._lock = threading.Lock()
+        self._key = None
+        self._brain = None
+        self._timer = None
+        atexit.register(self.close)
+
+    @staticmethod
+    def _make_key(cfg, system_prompt):
+        import hashlib
+        c = (cfg.get("model") or {}).get("claude") or {}
+        cmd = tuple(claude_command(cfg))
+        model = str(c.get("model", "opus"))
+        effort = str(c.get("effort", "low"))
+        h = hashlib.sha256(str(system_prompt or "").encode("utf-8")).hexdigest()[:16]
+        return (cmd, model, effort, h)
+
+    def _cancel_timer_locked(self):
+        if self._timer is not None:
+            try:
+                self._timer.cancel()
+            except Exception:
+                pass
+            self._timer = None
+
+    def _schedule_idle_locked(self):
+        import threading
+        self._cancel_timer_locked()
+        t = threading.Timer(self.idle_s, self.close)
+        t.daemon = True
+        t.start()
+        self._timer = t
+
+    def acquire(self, cfg, system_prompt=None):
+        if Claude is not _ORIG_CLAUDE_CLS or system_prompt is None:
+            return Claude(cfg, system_prompt=system_prompt)
+        key = self._make_key(cfg, system_prompt)
+        stale = None
+        with self._lock:
+            if self._brain is not None:
+                if self._key == key and self._brain.proc.poll() is None and not self._brain.asked:
+                    brain = self._brain
+                    self._brain = None
+                    self._key = None
+                    self._cancel_timer_locked()
+                    return brain
+                stale = self._brain
+                self._brain = None
+                self._key = None
+                self._cancel_timer_locked()
+        if stale is not None:
+            stale.close()
+        return Claude(cfg, system_prompt=system_prompt)
+
+    def warm(self, cfg, system_prompt):
+        if Claude is not _ORIG_CLAUDE_CLS or not system_prompt:
+            return
+        key = self._make_key(cfg, system_prompt)
+        stale = None
+        with self._lock:
+            if self._brain is not None:
+                if self._key == key and self._brain.proc.poll() is None and not self._brain.asked:
+                    self._schedule_idle_locked()
+                    return
+                stale = self._brain
+                self._brain = None
+                self._key = None
+                self._cancel_timer_locked()
+        if stale is not None:
+            stale.close()
+        try:
+            fresh = Claude(cfg, system_prompt=system_prompt)
+        except Exception:
+            return
+        extra = None
+        with self._lock:
+            if self._brain is None:
+                self._brain = fresh
+                self._key = key
+                self._schedule_idle_locked()
+            else:
+                extra = fresh
+        if extra is not None:
+            extra.close()
+
+    def maybe_refill(self, cfg, system_prompt):
+        import threading
+        if not self.auto_refill or Claude is not _ORIG_CLAUDE_CLS or not system_prompt:
+            return
+        if provider_of(cfg) != "claude":
+            return
+        threading.Thread(target=self.warm, args=(cfg, system_prompt), daemon=True).start()
+
+    def close(self):
+        with self._lock:
+            brain = self._brain
+            self._brain = None
+            self._key = None
+            self._cancel_timer_locked()
+        if brain is not None:
+            try:
+                brain.close()
+            except Exception:
+                pass
+
+
+_CLAUDE_ROUTER_POOL = ClaudeRouterPool()
 
 
 def ready_brain(cfg, routes, settle=0.0):
@@ -2448,19 +2744,197 @@ def parse_reply(text, routes):
     return fallback_calls or []
 
 
+_FAST_PATH_QUESTION_HEADS = frozenset((
+    "what", "why", "how", "when", "where", "who", "whom", "whose", "which",
+    "is", "are", "was", "were", "can", "could", "would", "should", "will", "do", "does", "did",
+))
+_FAST_PATH_CONJUNCTIONS = frozenset((
+    "and", "then", "but", "or", "because", "before", "after", "while", "if", "also",
+))
+_FAST_PATH_NUMBERS = {
+    "1": "1", "one": "1",
+    "2": "2", "two": "2",
+    "3": "3", "three": "3",
+    "4": "4", "four": "4",
+    "5": "5", "five": "5",
+    "6": "6", "six": "6",
+    "7": "7", "seven": "7",
+    "8": "8", "eight": "8",
+    "9": "9", "nine": "9",
+    "10": "10", "ten": "10",
+}
+_FAST_PATH_MEDIA = {
+    "pause": "play_pause",
+    "resume": "play_pause",
+    "play": "play_pause",
+    "play pause": "play_pause",
+    "unpause": "play_pause",
+    "pause music": "play_pause",
+    "pause the music": "play_pause",
+    "resume music": "play_pause",
+    "resume the music": "play_pause",
+    "next": "next",
+    "next track": "next",
+    "next song": "next",
+    "skip": "next",
+    "skip track": "next",
+    "skip song": "next",
+    "skip this track": "next",
+    "previous": "previous",
+    "previous track": "previous",
+    "previous song": "previous",
+    "prev": "previous",
+    "prev track": "previous",
+}
+_FAST_PATH_VOLUME = {
+    "volume up": "up",
+    "louder": "up",
+    "turn up": "up",
+    "turn it up": "up",
+    "turn volume up": "up",
+    "turn the volume up": "up",
+    "turn up the volume": "up",
+    "raise volume": "up",
+    "increase volume": "up",
+    "volume down": "down",
+    "quieter": "down",
+    "softer": "down",
+    "turn down": "down",
+    "turn it down": "down",
+    "turn volume down": "down",
+    "turn the volume down": "down",
+    "turn down the volume": "down",
+    "lower volume": "down",
+    "decrease volume": "down",
+    "mute": "mute",
+    "unmute": "mute",
+    "mute audio": "mute",
+    "unmute audio": "mute",
+    "mute sound": "mute",
+    "mute the sound": "mute",
+    "unmute sound": "mute",
+    "unmute the sound": "mute",
+    "mute volume": "mute",
+    "mute speakers": "mute",
+}
+_FAST_PATH_VOICE = {
+    "mute fogg": "off",
+    "mute fog": "off",
+    "mute yourself": "off",
+    "stop talking": "off",
+    "be quiet": "off",
+    "turn off your voice": "off",
+    "silence fogg": "off",
+    "unmute fogg": "on",
+    "unmute fog": "on",
+    "unmute yourself": "on",
+    "speak aloud": "on",
+    "turn on your voice": "on",
+}
+_FAST_PATH_CANCEL = frozenset((
+    "cancel", "never mind", "nevermind", "cancel that", "forget it",
+))
+
+
+def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
+    """Deterministic <20ms, 0-token local router for unambiguous short commands.
+
+    Returns `[(route_name, args)]` or `None` to fall through to the LLM router.
+    Strictly guarded against questions, multi-clause sentences, and >6-word utterances.
+    """
+    import re
+    if not speech_settings(cfg).get("fast_path", True):
+        return None
+    raw = str(heard or "").strip()
+    if not raw or "?" in raw:
+        return None
+    # Strip optional leading wake-word address ("Hey Fogg, ...", "Fogg, ...") without touching
+    # Fogg as the object ("mute fogg").
+    wake_words = [str(w).strip().lower() for w in (cfg.get("wake", {}).get("words") or ("fogg", "fog")) if str(w).strip()]
+    norm = re.sub(r"[\"'`’“”]+", "", raw.lower())
+    norm = re.sub(r"[.,!;:]+$", "", norm).strip()
+    if wake_words:
+        w_pat = "|".join(re.escape(w) for w in sorted(set(wake_words), key=len, reverse=True))
+        m_wake = re.match(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", norm)
+        if m_wake:
+            norm = m_wake.group(1).strip()
+    norm = re.sub(r"[-/]+", " ", norm)
+    norm = re.sub(r"[^\w\s]", "", norm)
+    words = norm.split()
+    if not words or len(words) > 6:
+        return None
+    if words[0] in _FAST_PATH_QUESTION_HEADS:
+        return None
+    if any(w in _FAST_PATH_CONJUNCTIONS for w in words):
+        return None
+    phrase = " ".join(words)
+
+    if phrase in _FAST_PATH_VOICE and "voice" in routes:
+        return [("voice", {"state": _FAST_PATH_VOICE[phrase]})]
+    if phrase in _FAST_PATH_MEDIA and "media" in routes:
+        return [("media", {"action": _FAST_PATH_MEDIA[phrase]})]
+    if phrase in _FAST_PATH_VOLUME and "volume" in routes:
+        return [("volume", {"change": _FAST_PATH_VOLUME[phrase]})]
+    if "workspace" in routes:
+        m_ws = re.fullmatch(r"(?:(?:go to|switch to|move to)\s+)?(?:workspace|desktop)\s+([a-z0-9]+)", phrase)
+        if m_ws and m_ws.group(1) in _FAST_PATH_NUMBERS:
+            return [("workspace", {"number": _FAST_PATH_NUMBERS[m_ws.group(1)]})]
+    if phrase in _FAST_PATH_CANCEL:
+        if has_running_tasks is None:
+            try:
+                running = bool(tasks_snapshot()) if os.path.isdir(RUN) else False
+            except OSError:
+                running = False
+        else:
+            running = bool(has_running_tasks)
+        if running and "task" in routes:
+            return [("task", {"op": "cancel"})]
+        if not running and "ignore" in routes:
+            return [("ignore", {})]
+    return None
+
+
+def fast_path_run(cfg, state="", dry=False):
+    """Check or toggle Fogg's deterministic local command fast-path (`speech.fast_path`)."""
+    st = str(state or "").strip().lower()
+    cur = bool(speech_settings(cfg).get("fast_path", True))
+    if not st or st in ("status", "check", "get", "show"):
+        return _ans("Local fast-path is on." if cur else "Local fast-path is off.")
+    if st in ("on", "true", "enable", "enabled", "yes"):
+        want = True
+    elif st in ("off", "false", "disable", "disabled", "no"):
+        want = False
+    elif st in ("toggle", "flip", "switch"):
+        want = not cur
+    else:
+        raise Problem(f"Unknown fast-path setting: {state!r}. Use on, off, toggle, or status.")
+    if dry:
+        return _ans(f"Would turn local fast-path {'on' if want else 'off'}.")
+    apply_setting("speech", "fast_path", want)
+    if isinstance(cfg, dict):
+        cfg.setdefault("speech", {})["fast_path"] = want
+    return _ans("Local fast-path enabled." if want else "Local fast-path disabled.")
+
+
 def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None):
     """Ask the model where `heard` goes. Returns ([(route name, args)], facts).
     `brain` is a prewarmed Claude handle if one was started earlier; it is used
     up here either way. `history` is recent_exchanges(), for follow-ups.
     `stop`: see Claude.ask; TalkedOn is passed on. `on_delta`: optional callback
     receiving incremental text chunks as the model streams."""
-    facts, said = {}, ""
+    fast_calls = match_local_fast_path(cfg, routes, heard)
+    if fast_calls is not None:
+        if brain:
+            brain.close()
+        return fast_calls, {"fast_path": True, "model_ms": 0}
+    facts, said, sys_prompt = {}, "", ""
     t0 = time.monotonic()
     try:
         client = model_client(cfg)
+        sys_prompt = instructions(cfg, routes)
         said, more = client.route(
-            instructions(cfg, routes),
-            question(heard, window, history),
+            sys_prompt,
+            question(heard, window, history, cfg=cfg),
             brain=brain,
             stop=stop,
             on_delta=on_delta,
@@ -2468,6 +2942,7 @@ def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_del
         if stop and stop():
             raise TalkedOn()
         facts.update(more)
+        _CLAUDE_ROUTER_POOL.maybe_refill(cfg, sys_prompt)
     except TalkedOn:
         if brain:
             brain.close()
@@ -2544,17 +3019,19 @@ def return_to(target):
     go back there; if that window is gone, say so instead of typing blind."""
     import subprocess
     if not target or not target.get("address"):
-        return
+        return target if isinstance(target, dict) else None
     for _ in range(3):
         now = focused_window()
         if now["address"] == target["address"]:
-            return
+            return now
         subprocess.run(["hyprctl", "dispatch",
                         f'hl.dsp.focus({{ window = "address:{target["address"]}" }})'],
                        capture_output=True, timeout=2)
         time.sleep(0.06)
-    if focused_window()["address"] != target["address"]:
+    now = focused_window()
+    if now["address"] != target["address"]:
         raise Problem("The window you spoke into is gone")
+    return now
 
 
 _ESCAPE_PAUSE_LUA = (
@@ -2606,29 +3083,52 @@ def _resume_escape_bind(paused):
         pass
 
 
+def _preserve_clipboard(text):
+    import subprocess
+    try:
+        r = subprocess.run(["wl-copy", "--", text], timeout=2)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def type_text(cfg, text, target=None):
     import subprocess
     t = cfg.get("typing", {})
     key_released()
     try:
-        return_to(target)
+        live_win = return_to(target)
     except Problem:
-        # Keep the words: put them on the clipboard for the user to paste.
-        try:
-            subprocess.run(["wl-copy", "--", text], timeout=2)
-        except (OSError, subprocess.TimeoutExpired):
-            raise Problem("The window you spoke into is gone") from None
-        raise Problem("Window gone · text copied to clipboard") from None
+        if _preserve_clipboard(text):
+            raise Problem("Window gone · copied to clipboard · Ctrl+V") from None
+        raise Problem("The window you spoke into is gone") from None
+    active_win = live_win if isinstance(live_win, dict) else (target if isinstance(target, dict) else {})
+    if active_win.get("xwayland"):
+        if _preserve_clipboard(text):
+            raise Problem("Copied to clipboard · Ctrl+V")
+        raise Problem("XWayland window does not accept Wayland typing")
     paused_esc = _pause_escape_bind()
+    wtype_err = ""
+    wtype_missing = False
     try:
         r = subprocess.run(["wtype", "-d", str(int(t.get("delay_ms", 1))), "--", text],
                            capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            wtype_err = (r.stderr or "").strip() or "wtype failed"
     except FileNotFoundError:
-        raise Problem("wtype is not installed") from None
+        wtype_missing = True
+    except subprocess.TimeoutExpired:
+        wtype_err = "wtype timed out"
     finally:
         _resume_escape_bind(paused_esc)
-    if r.returncode != 0:
-        raise Problem("Could not type: " + (r.stderr.strip() or "wtype failed"))
+    if wtype_missing:
+        if _preserve_clipboard(text):
+            raise Problem("Copied to clipboard · Ctrl+V") from None
+        raise Problem("wtype is not installed") from None
+    if wtype_err:
+        if _preserve_clipboard(text):
+            raise Problem("Copied to clipboard · Ctrl+V")
+        raise Problem("Could not type: " + wtype_err)
 
 
 def run_command(argv):
@@ -3056,7 +3556,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
     elif action == "timer":
         result.update(timer_run(cfg, op=val("op", "start").lower(), duration=val("duration"), label=val("label"), dry=dry))
     elif action == "model":
-        result.update(model_run(cfg, op=val("op"), provider=val("provider"), model=val("model"), dry=dry))
+        result.update(model_run(cfg, op=val("op"), provider=val("provider"),
+                                model=val("model"), target=val("target"), dry=dry))
     elif action == "harness":
         if not harness_enabled(cfg):
             raise Problem("Voice harness is disabled")
@@ -3065,27 +3566,49 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             result.update(kind="answer", label=f"Would run voice harness: {task}", harness_task=task)
         else:
             said_line = _said_line(cfg, heard)
-            on_progress = lambda s: None if read("recording") else overlay("thinking", text=s, kind="command", heard=said_line)
+            def on_progress(s, *, task_id="", vibe="", state="running"):
+                if read("recording"):
+                    return
+                extra = {}
+                if task_id:
+                    extra["task_id"] = task_id
+                if vibe:
+                    extra["vibe"] = vibe
+                if state == "waiting_user":
+                    extra["confirm"] = True
+                overlay("thinking", text=s, kind="command", heard=said_line, **extra)
             on_progress("Working on it…")
             new_sess = val("new_session").lower() in ("true", "yes", "1", "new")
+            slot_arg = val("slot_id")
+            slot_kw = {"slot_id": slot_arg} if slot_arg else {}
             if harness_run is _HARNESS_RUN_ORIG and _window_snapshot is _WINDOW_SNAPSHOT_ORIG:
                 res = harness_start_and_wait(
                     cfg, task=task, heard=heard, window=win or {}, history=history,
                     new_session=new_sess, stop=stop, abort_check=abort_check,
                     on_progress=on_progress, on_delta=on_answer_delta, confirmed=confirmed,
+                    **slot_kw,
                 )
             else:
                 res = harness_run(cfg, task=task, heard=heard, window=win or {}, history=history,
                                   new_session=new_sess, stop=stop, on_progress=on_progress,
-                                  on_delta=on_answer_delta, confirmed=confirmed)
+                                  on_delta=on_answer_delta, confirmed=confirmed, **slot_kw)
             hmeta = {"harness_task": task, "harness_tools": res.get("tools") or [],
-                     "harness_session": res.get("session_id") or ""}
+                     "harness_session": res.get("session_id") or "",
+                     **({"harness_backend": res["backend"]} if res.get("backend") else {}),
+                     **({"t3_thread_id": res["t3_thread_id"]} if res.get("t3_thread_id") else {}),
+                     **({"t3_link": res["t3_link"]} if res.get("t3_link") else {}),
+                     **({"harness_slot": res["slot_id"]} if res.get("slot_id") else {})}
             if res.get("silent") or not (res.get("answer") or "").strip():
                 result.update(_act("", silent=True, **hmeta))
             else:
                 result.update(_ans(res["answer"], **hmeta))
     elif action == "task":
-        result.update(task_run(cfg, op=val("op", "list").lower(), target=val("target"), value=val("value"), dry=dry))
+        result.update(task_run(cfg, op=val("op", "list").lower(), target=val("target"),
+                               value=val("value"), message=val("message"), dry=dry))
+    elif action == "t3_connect":
+        result.update(t3_connect_offer_run(cfg, dry=dry))
+    elif action == "memory":
+        result.update(memory_run(cfg, op=val("op", "status").lower(), query=val("query"), target=val("target"), dry=dry))
     elif action == "evolve":
         if not self_improve_enabled(cfg):
             raise Problem("Self-improvement mode is disabled")
@@ -3213,7 +3736,12 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             result["label"] = "Okay · call me by name"
     elif action == "voice":
         result.update(voice_run(cfg, state=val("state"), speed=val("speed"),
-                                speaker=val("speaker"), pause=val("pause"), dry=dry))
+                                speaker=val("speaker"), pause=val("pause"),
+                                backend=val("backend"), dry=dry))
+    elif action == "gpu_idle_timeout":
+        result.update(gpu_idle_timeout_run(cfg, op=val("op"), duration=values.get("duration"), dry=dry))
+    elif action == "fast_path":
+        result.update(fast_path_run(cfg, state=val("state"), dry=dry))
     elif action == "activation_key":
         result.update(activation_key_run(cfg, op=val("op"), value=val("value"), dry=dry))
     elif action == "dictation":
@@ -3312,6 +3840,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
             reply_kind = classify_confirmation_reply(heard, wake_words)
             is_bug_offer = pending.get("reason") == "bug_report"
+            is_t3_offer = pending.get("reason") == "t3_connect"
             if is_bug_offer and reply_kind == "other":
                 reply_kind = _classify_bug_offer_reply(heard, wake_words)
             clear_pending_confirmation()
@@ -3326,16 +3855,23 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 else:
                     calls = [(c[0], c[1] if isinstance(c[1], dict) else {})
                              for c in pending.get("calls") or ()
-                             if c and (c[0] in routes or c[0] == "bug_report")]
+                             if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))]
                 exec_heard = str(pending.get("heard") or heard)
                 exec_window = pending.get("window") or window
                 exec_confirmed = True
                 facts.update(confirmed_action=True, model_ms=0)
             elif reply_kind == "no":
+                if is_t3_offer:
+                    _t3_mark_offer_state("declined", offered=True)
                 event = {"heard": heard, "window": window, "did": [], "confirmation_cancelled": True,
                          "model_ms": 0, **facts}
-                _deliver_answer(cfg, event, "Okay." if is_bug_offer else "Cancelled.", said_line,
-                                hold_ms=1200, by_voice=bool(facts.get("wake")))
+                no_reply = (
+                    "Okay, I'll keep running tasks locally." if is_t3_offer
+                    else ("Okay." if is_bug_offer else "Cancelled.")
+                )
+                _deliver_answer(cfg, event, no_reply, said_line,
+                                hold_ms=1400 if is_t3_offer else 1200,
+                                by_voice=bool(facts.get("wake")))
                 log_event(**event)
                 return event
             else:
@@ -3454,7 +3990,12 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         for idx, (name, raw_args) in enumerate(calls):
             entry = {"route": name, "args": raw_args}
             try:
-                route_obj = routes.get(name) or (_bug_report_route_spec() if name == "bug_report" else routes[name])
+                route_obj = (
+                    routes.get(name)
+                    or (_bug_report_route_spec() if name == "bug_report"
+                        else _t3_connect_route_spec() if name == "t3_connect"
+                        else routes[name])
+                )
                 if not exec_confirmed:
                     risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
                     if risk:
@@ -3531,7 +4072,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                                        "window_address", "watch_id", "note_id", "timer_id",
                                        "evolve_request", "evolve_op", "evolve_cancel", "learned", "answer", "log_sources",
                                        "vision_scope", "vision_output", "vision_ms", "vision_bytes",
-                                       "harness_task", "harness_tools", "harness_session", "silent",
+                                       "harness_task", "harness_tools", "harness_session", "harness_slot",
+                                       "harness_backend", "t3_thread_id", "t3_link", "silent",
                                        "model_switched", "model_provider", "model_name", "media_verify",
                                        "bug_report_id", "bug_report_action",
                                        "voice_muted", "voice_toggle")})
@@ -3570,7 +4112,13 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
 
     if not calls:
         why = facts.get("model_error", "")
+        low_why = why.lower()
+        is_unconfigured = any(tok in low_why for tok in (
+            "not logged in", "claude login", "api key", "not installed",
+            "unauthorized", "401", "no provider", "missing key", "auth",
+        ))
         failed = ("The model took too long · nothing done" if "Timeout" in why or "timed out" in why
+                  else "Connect an AI model in Settings › Model (Left Alt dictation works now)" if is_unconfigured
                   else "Could not reach the model · nothing done" if why
                   else "The model's reply made no sense · nothing done")
     if facts.get("model_error") and not failed:
@@ -3584,26 +4132,30 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     if failed:
         if voice_stream is not None:
             voice_stream.abort()
-        rep_kind, spoken_msg = _classify_reportable_failure(
-            failed, route_name=failed_route, is_crash=(crash_exc is not None),
-        )
-        if rep_kind:
-            exc_obj, tb_txt, rname = crash_exc if crash_exc is not None else (None, "", failed_route)
-            report = record_bug_report(
-                cfg,
-                kind=rep_kind,
-                error=failed,
-                error_type=type(exc_obj).__name__ if exc_obj is not None else ("TimeoutError" if rep_kind == "timeout" else "Problem"),
-                heard=heard,
-                window=window,
-                route=rname,
-                traceback_text=tb_txt,
-            )
-            _deliver_failure_gracefully(cfg, event, report, spoken_msg, said_line=said_line, by_voice=by_voice)
+        if "copied to clipboard" in failed.lower():
+            overlay("done", text=failed if "ctrl+v" in failed.lower() else "Copied to clipboard · Ctrl+V",
+                    heard=said_line, hold=1800)
         else:
-            overlay("error", text=failed, heard=said_line, hold=2600)
-            if by_voice:
-                cue(cfg, "error")
+            rep_kind, spoken_msg = _classify_reportable_failure(
+                failed, route_name=failed_route, is_crash=(crash_exc is not None),
+            )
+            if rep_kind:
+                exc_obj, tb_txt, rname = crash_exc if crash_exc is not None else (None, "", failed_route)
+                report = record_bug_report(
+                    cfg,
+                    kind=rep_kind,
+                    error=failed,
+                    error_type=type(exc_obj).__name__ if exc_obj is not None else ("TimeoutError" if rep_kind == "timeout" else "Problem"),
+                    heard=heard,
+                    window=window,
+                    route=rname,
+                    traceback_text=tb_txt,
+                )
+                _deliver_failure_gracefully(cfg, event, report, spoken_msg, said_line=said_line, by_voice=by_voice)
+            else:
+                overlay("error", text=failed, heard=said_line, hold=2600)
+                if by_voice:
+                    cue(cfg, "error")
     elif read("recording") and voice_stream is None:
         text = answer or " · ".join(labels)
         if text:
@@ -3618,7 +4170,9 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         if voice_stream is not None:
             voice_stream.abort()
         if not _is_live_orb_tour_nav(done):
-            overlay("idle")
+            restore = globals().get("_restore_focused_task_overlay")
+            if not (callable(restore) and restore(cfg)):
+                overlay("idle")
     else:
         if voice_stream is not None:
             voice_stream.abort()
@@ -3633,6 +4187,11 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 **extra_done)
         if by_voice and text and not voice_toggled:
             cue(cfg, "done")
+    if not failed and not confirm_pending:
+        maybe_offer_t3_connect(
+            cfg, event, done, said_line=said_line, by_voice=by_voice,
+            failed=bool(failed), confirm_pending=confirm_pending,
+        )
     log_event(**event)
     return event
 
@@ -3833,10 +4392,14 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                     overlay("idle", reason="cancel")
                     return
                 # Say so, rather than vanish, when there was time to say
-                # something: a muted microphone looks the same as a slip.
+                # something: a muted or missing microphone looks the same as a slip.
                 held_ms = released - int(session) if session.isdigit() else 0
                 if held_ms >= 700:
-                    overlay("done", text="Heard nothing", quiet=True, hold=900)
+                    mh = mic_health()
+                    if mh["state"] in ("muted", "missing"):
+                        overlay("done", text=mh["detail"], quiet=True, hold=2400)
+                    else:
+                        overlay("done", text="Heard nothing", quiet=True, hold=900)
                 else:
                     overlay("idle")
                 return
@@ -3882,8 +4445,13 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
             audio_release(cfg, "fogg-turn")
         if event is not None and not event.get("backgrounded") and not read("recording"):
-            if not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
+            if run_playback_barge_in(cfg):
+                if followup_holder:
+                    audio_release(cfg, followup_holder)
+            elif not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
                 audio_release(cfg, followup_holder)
+        else:
+            clear_pending_playback_barge_in()
 
 
 def worker_alive(session):
@@ -3921,6 +4489,13 @@ def release(cfg, latched=False):
             time.sleep(0.01)
             if read("recording") != session or read("claimed") == session:
                 return  # it has taken over
+    if "_fogg_ensure_all_parts" in globals():
+        _fogg_ensure_all_parts()
+        if isinstance(cfg, dict) and "route" not in cfg and cfg.get("_path"):
+            try:
+                cfg = load_config(include_routes=True)
+            except Problem:
+                pass
     finish(cfg, session=session, from_latch=is_latched)
 
 
@@ -3964,6 +4539,7 @@ _HYPR_SPECIAL_KEYS = {
     "prior": "PgUp",
     "next": "PgDn",
     "alt_r": "Right Alt",
+    "iso_level3_shift": "Right Alt",
     "alt_l": "Left Alt",
     "control_r": "Right Ctrl",
     "control_l": "Left Ctrl",
@@ -3993,7 +4569,7 @@ def decode_hypr_chord(modmask, key, keycode=0):
         mods.append("Super")
     if (modmask & 4) and low not in ("control_r", "control_l"):
         mods.append("Ctrl")
-    if (modmask & 8) and low not in ("alt_r", "alt_l"):
+    if (modmask & 8) and low not in ("alt_r", "alt_l", "iso_level3_shift"):
         mods.append("Alt")
     if (modmask & 1) and low not in ("shift_r", "shift_l"):
         mods.append("Shift")
@@ -4005,10 +4581,11 @@ def _format_hypr_activation_chord(modmask, key, keycode=0):
     return "+".join(decode_hypr_chord(modmask, key, keycode))
 
 
-def detect_activation_keys():
+def detect_activation_keys(binds=None):
     """Return formatted Hyprland shortcut chords bound to Fogg's talk/activation key."""
     import re
-    binds = _hypr_json("binds", [])
+    if binds is None:
+        binds = _hypr_json("binds", [])
     found = []
     for b in binds:
         if not isinstance(b, dict) or b.get("release"):
@@ -4032,6 +4609,9 @@ def detect_activation_keys():
     return found
 
 
+_ORIG_DETECT_ACTIVATION_KEYS = detect_activation_keys
+
+
 def _pick_primary_key(keys, preferred):
     """Pick the primary Hyprland chord from `keys`, preferring `preferred` when bound."""
     cleaned = [str(k).strip() for k in (keys or ()) if str(k).strip()]
@@ -4044,10 +4624,19 @@ def _pick_primary_key(keys, preferred):
     return cleaned[0]
 
 
+def _detect_activation_and_dictation_keys():
+    """Fetch Hyprland binds once when both detectors are unpatched."""
+    act_unpatched = detect_activation_keys is _ORIG_DETECT_ACTIVATION_KEYS
+    dict_unpatched = detect_dictation_keys is _ORIG_DETECT_DICTATION_KEYS
+    if act_unpatched and dict_unpatched:
+        binds = _hypr_json("binds", [])
+        return detect_activation_keys(binds=binds), detect_dictation_keys(binds=binds)
+    return detect_activation_keys(), detect_dictation_keys()
+
+
 def resolve_primary_keys():
     """Single source of truth for Fogg's primary talk & dictation keys across CLI, orb tour, and UI."""
-    talk_all = detect_activation_keys()
-    dict_all = detect_dictation_keys()
+    talk_all, dict_all = _detect_activation_and_dictation_keys()
     talk_primary = _pick_primary_key(talk_all, "Right Alt")
     dict_primary = _pick_primary_key(dict_all, "Left Alt")
     talk_label = talk_primary or "Right Alt"
@@ -4291,9 +4880,19 @@ def keys_settings(cfg):
         dt_cmd = [raw_cmd.strip()] if raw_cmd.strip() else []
     else:
         dt_cmd = [str(x).strip() for x in raw_cmd if str(x).strip()]
+    try:
+        latch_grace_s = max(0.2, min(10.0, float(k.get("latch_grace_s", 1.2))))
+    except (TypeError, ValueError):
+        latch_grace_s = 1.2
+    try:
+        latch_gather_s = max(0.0, min(10.0, float(k.get("latch_gather_s", 2.0))))
+    except (TypeError, ValueError):
+        latch_gather_s = 2.0
     return {
         "tap_ms": max(50, min(2000, int(k.get("tap_ms", 250)))),
         "double_ms": max(100, min(3000, int(k.get("double_ms", 400)))),
+        "latch_grace_s": latch_grace_s,
+        "latch_gather_s": latch_gather_s,
         "active_press": active_press,
         "double_tap_action": double_tap_action,
         "double_tap": dt_cmd,
@@ -4429,22 +5028,36 @@ def _parse_voice_pause(raw, current_pause_ms):
     raise Problem(f"Couldn't understand voice pause {raw!r}. Try longer, shorter, natural, or a value like 120ms.")
 
 
-def voice_run(cfg, state="", speed="", speaker="", pause="", dry=False):
-    """Voice route handler: mute/unmute, speed, pause, speaker, list, or status."""
+def _parse_voice_backend(raw):
+    """Normalize a TTS backend name into 'auto', 'onnx', or 'pytorch'."""
+    s = str(raw if raw is not None else "auto").strip().lower().replace("_", "-")
+    if s in ("", "auto", "default"):
+        return "auto"
+    if s in ("onnx", "kokoro-onnx", "cpu", "fast"):
+        return "onnx"
+    if s in ("pytorch", "torch", "kokoro", "cuda", "gpu"):
+        return "pytorch"
+    raise Problem(f"Invalid voice backend: {raw!r} (expected 'auto', 'onnx', or 'pytorch').")
+
+
+def voice_run(cfg, state="", speed="", speaker="", pause="", backend="", dry=False):
+    """Voice route handler: mute/unmute, speed, pause, speaker, backend, list, or status."""
     st = str(state or "").strip().lower()
     sp_raw = str(speed or "").strip()
     spk_raw = str(speaker or "").strip()
     pause_raw = str(pause or "").strip()
+    bk_raw = str(backend or "").strip()
     vs = voice_settings(cfg)
 
     if st == "list":
         names = ", ".join(s["name"] for s in VOICE_SPEAKER_CATALOG)
         return _ans(f"Available voices: {names}.")
 
-    if sp_raw or spk_raw or pause_raw:
+    if sp_raw or spk_raw or pause_raw or bk_raw:
         new_speed = _parse_voice_speed(sp_raw, vs["speed"]) if sp_raw else None
         new_spk = _resolve_voice_speaker(spk_raw) if spk_raw else None
         new_pause_info = _parse_voice_pause(pause_raw, vs["max_pause_ms"]) if pause_raw else None
+        new_backend = _parse_voice_backend(bk_raw) if bk_raw else None
         if spk_raw and new_spk is None:
             raise Problem(f"Unknown voice {spk_raw!r}. Try Bella, Michael, Emma, Heart, Sky, or George.")
         want_on = None
@@ -4475,6 +5088,10 @@ def voice_run(cfg, state="", speed="", speaker="", pause="", dry=False):
                 apply_setting("voice", "speaker", new_spk[0])
                 if isinstance(cfg, dict):
                     cfg.setdefault("voice", {})["speaker"] = new_spk[0]
+            if new_backend is not None:
+                new_backend = str(apply_setting("voice", "backend", new_backend))
+                if isinstance(cfg, dict):
+                    cfg.setdefault("voice", {})["backend"] = new_backend
 
         verb = "Would switch" if dry else "Switched"
         verb_set = "Would set" if dry else "Voice"
@@ -4483,12 +5100,22 @@ def voice_run(cfg, state="", speed="", speaker="", pause="", dry=False):
             if (new_trim is False)
             else (f"{new_pause_ms}ms pauses" if new_pause_ms is not None else "")
         )
+        bk_labels = {"auto": "auto", "onnx": "ONNX on CPU", "pytorch": "PyTorch"}
+        if new_backend is not None and not (new_spk or new_speed is not None or new_pause_ms is not None or new_trim is False):
+            lbl = bk_labels.get(new_backend, new_backend)
+            msg = (
+                f"Would switch TTS backend to {lbl}."
+                if dry else f"Switched TTS backend to {lbl}. Restart voice server to apply."
+            )
+            return _ans(msg, voice_muted=not voice_enabled(cfg))
         if new_spk:
             parts = [f"{verb} voice to {new_spk[1]}"]
             if new_speed is not None:
                 parts.append(f"at {new_speed:g}x")
             if pause_desc:
                 parts.append(f"with {pause_desc}")
+            if new_backend is not None:
+                parts.append(f"using {bk_labels.get(new_backend, new_backend)}")
             msg = " ".join(parts) + "."
         elif new_speed is not None and pause_desc:
             msg = (
@@ -4508,7 +5135,10 @@ def voice_run(cfg, state="", speed="", speaker="", pause="", dry=False):
         cur = voice_enabled(cfg)
         if cur:
             pause_txt = f"{int(round(vs['max_pause_ms']))}ms pauses" if vs["trim_silence"] else "natural untrimmed pauses"
-            return _ans(f"Voice is on — {voice_speaker_label(vs['speaker'])} at {vs['speed']:g}x, {pause_txt}.", voice_muted=False)
+            return _ans(
+                f"Voice is on — {voice_speaker_label(vs['speaker'])} at {vs['speed']:g}x, {pause_txt}, backend {vs['backend']}.",
+                voice_muted=False,
+            )
         return _ans("Voice is muted.", voice_muted=True)
 
     eff_st = st or "on"
@@ -4697,7 +5327,8 @@ def _active_reply_context(cfg=None):
         if prompt:
             return prompt
     if read("followup") or read("stay"):
-        lr = _read_json(last_reply_path(), default={})
+        lr_path = last_reply_path() if "last_reply_path" in globals() else os.path.join(STATE_DIR, "last_reply.json")
+        lr = _read_json(lr_path, default={})
         if isinstance(lr, dict):
             txt = str(lr.get("text") or "").strip()
             ts = float(lr.get("ts") or 0)
@@ -4779,11 +5410,11 @@ def _fogg_is_active_locked(state, ours, free, cfg=None):
     if load_pending_confirmation() is not None:
         return True
     if not free:
-        if (cfg is not None
-                and harness_settings(cfg)["on_interrupt"] == "background"
-                and read("stage").startswith("acting ")
-                and _has_foreground_task()):
-            return False
+        if cfg is not None and read("stage").startswith("acting "):
+            if "_fogg_ensure_all_parts" in globals():
+                _fogg_ensure_all_parts()
+            if harness_settings(cfg)["on_interrupt"] == "background" and _has_foreground_task():
+                return False
         return True
     if read("stage"):
         # `stage` is only written while holding `busy`; if `busy` is free, it is stale.
@@ -4845,20 +5476,26 @@ def _deactivate_locked(now, ours, free, abort=False):
 def _deactivate_post(cfg):
     """Post-lock cleanup for deactivation."""
     clear_pending_confirmation()
+    if "clear_pending_playback_barge_in" in globals():
+        clear_pending_playback_barge_in()
     audio_release(cfg, "fogg-key")
     audio_release(cfg, "fogg-turn")
     audio_release(cfg, "fogg-wake")
     audio_release(cfg, "fogg-reply")
+    audio_release(cfg, "fogg-barge")
     overlay("idle", reason="cancel")
 
 
 def _run_double_tap_action(cfg, ks):
     """Execute the configured double-tap action after cancelling any brief first-tap state."""
     clear_pending_confirmation()
+    if "clear_pending_playback_barge_in" in globals():
+        clear_pending_playback_barge_in()
     audio_release(cfg, "fogg-key")
     audio_release(cfg, "fogg-turn")
     audio_release(cfg, "fogg-wake")
     audio_release(cfg, "fogg-reply")
+    audio_release(cfg, "fogg-barge")
     act = ks["double_tap_action"]
     if act == "mute_voice":
         new_on = not voice_enabled(cfg)
@@ -5045,7 +5682,11 @@ def cmd_down(cfg):
                     audio_release(cfg, "fogg-key")
                 write("mode", "ignore")
                 overlay_start()
-                overlay("error", text=str(e), hold=2600)
+                msg = str(e)
+                if _is_stt_warmup_message(msg):
+                    overlay("done", text=msg, quiet=True, hold=3200)
+                else:
+                    overlay("error", text=msg, hold=2600)
                 return 1
             except BaseException:
                 if hold_audio_now:
@@ -5064,7 +5705,10 @@ def cmd_down(cfg):
         _deactivate_post(cfg)
         if barge_err:
             overlay_start()
-            overlay("error", text=barge_err, hold=2600)
+            if _is_stt_warmup_message(barge_err):
+                overlay("done", text=barge_err, quiet=True, hold=3200)
+            else:
+                overlay("error", text=barge_err, hold=2600)
         return 1
     elif todo == "finish_latched":
         release(cfg, latched=True)
@@ -5224,13 +5868,16 @@ def cmd_cancel(cfg):
         with locked("busy", wait=False) as busy:
             free = busy.held
         _deactivate_locked(now, ours, free, abort=True)
-    try:
-        ipc = setup_wizard_ipc()
-        st = ipc.read_state() if ipc.is_alive() else None
-        if isinstance(st, dict) and st.get("mode") == "orb_tour":
-            ipc.append_command("close", "", source="cancel")
-    except Exception:
-        pass
+    if os.path.exists(os.path.join(RUN, "setup_wizard.json")):
+        try:
+            if "_fogg_ensure_all_parts" in globals():
+                _fogg_ensure_all_parts()
+            ipc = setup_wizard_ipc()
+            st = ipc.read_state() if ipc.is_alive() else None
+            if isinstance(st, dict) and st.get("mode") == "orb_tour":
+                ipc.append_command("close", "", source="cancel")
+        except Exception:
+            pass
     _deactivate_post(cfg)
     return 0
 
@@ -5251,6 +5898,7 @@ def cmd_worker(cfg, session):
     try:
         if read("recording") != session:
             return 0
+        prewarm_voice_models(cfg, stt=True, tts=voice_enabled(cfg))
         ks = keys_settings(cfg)
         is_native = read("rec_backend") == "native"
         barge_pending = read("mode") == "barge_hold"
@@ -5273,6 +5921,9 @@ def cmd_worker(cfg, session):
             brain = None
         seen_recording, started = False, time.monotonic()
         latched_ui_sent = False
+        gather_sent = False
+        grace_s = ks["latch_grace_s"]
+        gather_s = ks["latch_gather_s"]
         while read("recording") == session and time.monotonic() - started < 3600:
             if barge_pending:
                 st_barge = _maybe_promote_barge_hold(cfg, session, ks, reply_ctx=barge_reply, confirm=barge_confirm)
@@ -5282,12 +5933,33 @@ def cmd_worker(cfg, session):
                         live.enable_partials()
                 elif st_barge == "done":
                     barge_pending = False
-            if not latched_ui_sent and not barge_pending and read("latched") == session:
+            is_latched_now = (not barge_pending) and read("latched") == session
+            if not latched_ui_sent and is_latched_now:
                 lt = read_ms("last_tap")
                 dt_ready = (not _double_tap_enabled(ks)) or lt <= 0 or (now_ms() - lt) >= ks["double_ms"]
                 if dt_ready or (live is not None and live.last_text):
                     latched_ui_sent = True
                     overlay_send({"state": "latched", "latched": True})
+            auto_send_pause = False
+            if (latched_ui_sent and is_latched_now and gather_s > 0
+                    and live is not None and callable(getattr(live, "silence_seconds", None))):
+                spoken_text = bool((live.last_text or "").strip())
+                silent_s = live.silence_seconds() if spoken_text else 0.0
+                if spoken_text and silent_s >= grace_s:
+                    if silent_s >= (grace_s + gather_s):
+                        auto_send_pause = True
+                    elif not gather_sent:
+                        rem_ms = max(100, int(round((grace_s + gather_s - silent_s) * 1000)))
+                        overlay_send({
+                            "state": "latched",
+                            "latched": True,
+                            "gather_ms": rem_ms,
+                            "gather_total_ms": int(round(gather_s * 1000)),
+                        })
+                        gather_sent = True
+                elif gather_sent:
+                    overlay_send({"state": "latched", "latched": True, "gather_ms": 0})
+                    gather_sent = False
             if is_native:
                 alive_fn = getattr(live, "alive", None)
                 stopped_itself = (live is not None and callable(alive_fn) and not alive_fn()) or (time.monotonic() - started) >= 300
@@ -5297,8 +5969,10 @@ def cmd_worker(cfg, session):
                     seen_recording = True
                 stopped_itself = state != "recording" and (seen_recording or time.monotonic() - started > 3)
             rel_val = read("release")
-            if _release_matches(rel_val, session) or stopped_itself:
-                from_latch = (rel_val == f"{session} latch") or (read("latched") == session)
+            rel_matched = _release_matches(rel_val, session)
+            if rel_matched or stopped_itself or auto_send_pause:
+                from_latch = auto_send_pause or (rel_val == f"{session} latch") or (read("latched") == session)
+                tap_send = bool(from_latch and rel_matched and not auto_send_pause)
                 stop_audio_defer.set()
                 if audio_defer_thread is not None:
                     audio_defer_thread.join(timeout=0.5)
@@ -5310,7 +5984,10 @@ def cmd_worker(cfg, session):
                     if want_stream_stt:
                         draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
                         if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
-                            overlay("thinking", text=draft_preview or None)
+                            think_kw = {"text": draft_preview or None}
+                            if tap_send:
+                                think_kw["tap_send"] = True
+                            overlay("thinking", **think_kw)
                         preheard = live.finalize()
                         draft = preheard
                         stream_confirmed_empty = bool(not preheard and getattr(live, "final_ok", False))

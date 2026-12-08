@@ -672,6 +672,101 @@ def recent_replies(limit=10):
     return _recent_log_entries(limit, _from_ev, _from_lr)
 
 
+def conversation_history(limit=100):
+    """Return recent spoken turns oldest-first as [{'time', 'heard', 'reply'}].
+    `reply` is what fogg said, or a short note of the action it took."""
+    import json
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            raw_lines = f.readlines()[-2000:]
+    except OSError:
+        raw_lines = []
+    turns = []
+    for raw in raw_lines:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        heard = " ".join(str(ev.get("heard") or "").split())
+        if not heard or (heard.startswith("(") and heard.endswith(")")):
+            continue
+        did = ev.get("did") if isinstance(ev.get("did"), list) else []
+        routes = [d for d in did if isinstance(d, dict) and d.get("route") != "ignore"]
+        if did and not routes:
+            continue
+        reply = extract_event_reply(ev)
+        if not reply:
+            notes = []
+            for d in routes:
+                args = d.get("args") if isinstance(d.get("args"), dict) else {}
+                if d.get("route") == "harness":
+                    notes.append("Working on it…")
+                    continue
+                first = next((str(v) for v in args.values() if isinstance(v, (str, int, float)) and str(v).strip()), "")
+                label = str(d.get("route") or "").replace("_", " ")
+                notes.append(f"{label} · {first[:80]}" if first else label)
+            err = ev.get("error")
+            if isinstance(err, str) and err.strip():
+                notes.append(f"Error: {err.strip()[:160]}")
+            reply = "; ".join(n for n in notes if n) or "(no reply)"
+        # A background task logs its result as a second entry for the same request.
+        if turns and turns[-1]["heard"] == heard and turns[-1]["reply"] in ("Working on it…", "(no reply)"):
+            turns.pop()
+        turns.append({"time": str(ev.get("time") or ""), "heard": heard, "reply": reply.strip()})
+    n = max(1, int(limit or 1))
+    return turns[-n:]
+
+
+def open_history_view():
+    """Open the Fogg bar widget on its chat history view."""
+    import shutil, subprocess
+    if not shutil.which("omarchy-shell"):
+        raise Problem("omarchy-shell not found")
+    r = subprocess.run(["omarchy-shell", "easternvikings.fogg", "openView", "history"],
+                       capture_output=True, text=True, timeout=4)
+    if r.returncode != 0 or "ok" not in (r.stdout or "").lower():
+        raise Problem((r.stderr or r.stdout or "").strip() or "Could not open Fogg chat history")
+
+
+def cmd_history(argv):
+    """fogg history [open | list [N] | --json [N]]"""
+    usage = "Usage: fogg history [open | list [N] | --json [N]]"
+    args = list(argv or ())
+    if args and args[0] in ("-h", "--help", "help"):
+        print(usage)
+        return 0
+    mode = "open"
+    limit = 100
+    for a in args:
+        if a in ("open", "show"):
+            mode = "open"
+        elif a in ("list", "-l", "--list"):
+            mode = "list"
+        elif a in ("--json", "json"):
+            mode = "json"
+        elif a.isdigit() and int(a) >= 1:
+            limit = int(a)
+        else:
+            print(usage, file=sys.stderr)
+            return 1
+    if mode == "open":
+        open_history_view()
+        return 0
+    items = conversation_history(limit)
+    if mode == "json":
+        import json
+        print(json.dumps({"turns": items}, ensure_ascii=False))
+        return 0
+    if not items:
+        print("No conversation recorded yet.")
+        return 0
+    for it in items:
+        print(f"[{it['time']}] You: {it['heard']}\n  Fogg: {' '.join(it['reply'].split())}")
+    return 0
+
+
 def last_reply(index=1):
     """Return fogg's Nth most recent reply text (1 = most recent), or ''."""
     idx = int(index or 1)
@@ -1869,6 +1964,12 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
         spawn([os.path.join(HERE, "fogg"), "settings", "--page", page])
         return _act(f"Fogg Settings · {page}")
 
+    if ctrl in ("history", "chat_history", "conversation", "chat"):
+        if dry:
+            return _act("Would open Fogg chat history")
+        open_history_view()
+        return _act("Fogg chat history")
+
     if act in ("panel", "ui", "open", "show") or (ctrl in ("network", "wifi", "wi-fi", "power") and not act):
         panel_id = _DEVICE_UI_PANELS.get(ctrl)
         if not panel_id:
@@ -2268,12 +2369,18 @@ def _model_availability_summary(cfg):
     return ready, need_key
 
 
-def model_run(cfg, op="", provider="", model="", dry=False):
-    """Voice route for checking, listing, or live-switching fogg's active LLM provider/model."""
+def model_run(cfg, op="", provider="", model="", target="", dry=False):
+    """Voice route for checking, listing, or live-switching fogg's active LLM provider/model.
+
+    Supports `target` = 'router' (default), 'harness' (agent tasks only), or 'both' so users
+    can pair a fast router model (e.g. Haiku/Sonnet/Flash) with a heavier harness model.
+    """
     p = _providers()
     op_low = str(op or "").strip().lower()
     prov_arg = str(provider or "").strip()
     model_arg = str(model or "").strip()
+    tgt_raw = str(target or "").strip().lower()
+    tgt = "harness" if tgt_raw in ("harness", "agent", "tasks", "task") else ("both" if tgt_raw == "both" else "router")
     if not op_low:
         op_low = "switch" if (prov_arg or model_arg) else "status"
     if op_low in ("use", "set", "change"):
@@ -2286,17 +2393,31 @@ def model_run(cfg, op="", provider="", model="", dry=False):
     cur_prov = provider_of(cfg)
     cur_spec = provider_spec(cur_prov)
     cur_model = provider_default_model(cfg, cur_prov)
+    hs = harness_settings(cfg)
+    h_cfg = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
+    harness_split = bool(str(h_cfg.get("provider") or "").strip() or str(h_cfg.get("model") or "").strip()) and (
+        hs["provider"] != cur_prov or hs["model"] != cur_model
+    )
 
     if op_low == "status":
+        extra = ""
+        if harness_split:
+            h_spec = provider_spec(hs["provider"])
+            h_desc = hs["model"] if hs["provider"] == cur_prov else f"{h_spec['short_label']} {hs['model']}"
+            extra = f" Agent tasks use {h_desc}."
         return _ans(
-            f"Currently using {cur_spec['short_label']} with {cur_model}.",
+            f"Currently using {cur_spec['short_label']} with {cur_model}.{extra}",
             model_provider=cur_prov,
             model_name=cur_model,
+            harness_provider=hs["provider"],
+            harness_model=hs["model"],
         )
 
     if op_low == "list":
         ready, need_key = _model_availability_summary(cfg)
         parts = [f"Active is {cur_spec['short_label']} with {cur_model}."]
+        if harness_split:
+            parts.append(f"Agent tasks use {provider_spec(hs['provider'])['short_label']} with {hs['model']}.")
         if ready:
             parts.append(f"Ready now: {_join_spoken_list(ready)}.")
         if need_key:
@@ -2328,7 +2449,32 @@ def model_run(cfg, op="", provider="", model="", dry=False):
             model_name=cur_model,
         )
 
-    if target_prov == cur_prov and effective_model == cur_model:
+    if tgt == "harness":
+        if target_prov == hs["provider"] and effective_model == hs["model"] and harness_split:
+            return _ans(
+                f"Agent tasks already use {target_spec['short_label']} with {effective_model}.",
+                harness_provider=target_prov,
+                harness_model=effective_model,
+            )
+        if dry:
+            return _ans(
+                f"Would switch agent tasks to {target_spec['short_label']} with {effective_model}.",
+                harness_provider=target_prov,
+                harness_model=effective_model,
+            )
+        update_config({
+            ("harness", "provider"): target_prov if target_prov != cur_prov else "",
+            ("harness", "model"): effective_model,
+        })
+        _harness_clear_session()
+        return _ans(
+            f"Switched agent tasks to {target_spec['short_label']} with {effective_model}.",
+            model_switched=True,
+            harness_provider=target_prov,
+            harness_model=effective_model,
+        )
+
+    if target_prov == cur_prov and effective_model == cur_model and tgt != "both":
         return _ans(
             f"Already using {target_spec['short_label']} with {effective_model}.",
             model_provider=target_prov,
@@ -2345,7 +2491,11 @@ def model_run(cfg, op="", provider="", model="", dry=False):
     updates = {("model", "provider"): target_prov}
     if target_model:
         updates[(f"model.{target_prov}", "model")] = target_model
+    if tgt == "both":
+        updates[("harness", "provider")] = ""
+        updates[("harness", "model")] = ""
     update_config(updates)
+    _CLAUDE_ROUTER_POOL.close()
     _harness_clear_session()
     return _ans(
         f"Switched to {target_spec['short_label']} with {effective_model}.",

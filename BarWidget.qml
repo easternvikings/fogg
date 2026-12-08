@@ -34,6 +34,9 @@ BarWidget {
   readonly property bool subtitlesActive: foggService ? foggService.subtitlesActive : false
   readonly property bool talkbackEnabled: foggService ? foggService.talkbackEnabled : false
   readonly property int talkbackWindowSec: foggService ? Number(foggService.talkbackWindowSec) || 6 : 6
+  readonly property string bargeInMode: foggService && foggService.bargeInMode ? String(foggService.bargeInMode) : "auto"
+  readonly property bool bargeInActive: foggService ? Boolean(foggService.bargeInActive) : false
+  readonly property string bargeInReason: foggService && foggService.bargeInReason ? String(foggService.bargeInReason) : ""
   readonly property bool sttReady: foggService ? foggService.sttReady : true
   readonly property bool sttInstalling: foggService ? foggService.sttInstalling : false
   readonly property int sttInstallPercent: foggService ? Number(foggService.sttInstallPercent) || 0 : 0
@@ -45,6 +48,8 @@ BarWidget {
   readonly property bool overlayLive: foggService ? foggService.overlayLive : true
   readonly property bool hasLastReply: foggService ? foggService.hasLastReply : false
   readonly property string lastReply: foggService ? foggService.lastReply : ""
+  readonly property var historyTurns: foggService && foggService.historyTurns ? foggService.historyTurns : []
+  readonly property bool historyLoaded: foggService ? Boolean(foggService.historyLoaded) : false
   readonly property var recentReplies: {
     var list = foggService && foggService.recentReplies ? foggService.recentReplies : []
     if (list.length > 0) return list
@@ -64,6 +69,10 @@ BarWidget {
     ? foggService.activationKey
     : (activationKeys.length > 0 ? String(activationKeys[0]) : "")
   readonly property var dictationKeys: foggService && foggService.dictationKeys ? foggService.dictationKeys : []
+  readonly property string dictationKey: foggService && foggService.dictationKey
+    ? foggService.dictationKey
+    : (dictationKeys.length > 0 ? String(dictationKeys[0]) : "")
+  readonly property bool dictationEnabled: foggService ? foggService.dictationEnabled !== false : true
   readonly property string dictationOutput: foggService && foggService.dictationOutput ? String(foggService.dictationOutput) : "type"
   readonly property string activePress: foggService ? foggService.activePress : "deactivate"
   readonly property string doubleTapAction: foggService ? foggService.doubleTapAction : "mute_voice"
@@ -71,11 +80,18 @@ BarWidget {
   readonly property int doubleMs: foggService ? foggService.doubleMs : 400
   readonly property var runningTasks: foggService && foggService.runningTasks ? foggService.runningTasks : []
   readonly property int runningTaskCount: foggService ? foggService.runningTaskCount : 0
+  // The task the orb is on, and that the next spoken follow-up goes to.
+  readonly property string focusedTaskId: foggService && foggService.focusedTaskId ? String(foggService.focusedTaskId) : ""
   readonly property string activeTaskLabel: foggService && foggService.activeTaskLabel ? String(foggService.activeTaskLabel) : ""
   readonly property string activeTaskProgress: foggService && foggService.activeTaskProgress ? String(foggService.activeTaskProgress) : ""
   readonly property int activeTaskElapsedSec: foggService ? Number(foggService.activeTaskElapsedSec) || 0 : 0
+  readonly property bool harnessPermissionless: foggService ? Boolean(foggService.harnessPermissionless) : false
 
   readonly property var speedPresets: [0.75, 1.0, 1.1, 1.25, 1.5, 2.0]
+  readonly property var commandPermissionOptions: [
+    { id: "ask", label: "Ask" },
+    { id: "permissionless", label: "Auto-run" }
+  ]
   readonly property var activePressOptions: [
     { id: "deactivate", label: "Deactivate Fogg", detail: "" },
     { id: "interrupt", label: "Interrupt & listen", detail: "" }
@@ -103,11 +119,16 @@ BarWidget {
 
   // Transient inline copy confirmation for recent reply rows.
   property int copiedReplyIndex: -1
+  // Transient copy confirmation for chat history turns.
+  property int copiedHistoryIndex: -1
 
   readonly property color baseForeground: root.bar ? root.bar.barForeground : Commons.Color.foreground
   readonly property color popupForeground: root.bar ? root.bar.foreground : Commons.Color.foreground
-  readonly property color dimForeground: Qt.darker(popupForeground, 1.45)
+  readonly property color dimForeground: Qt.rgba(popupForeground.r, popupForeground.g, popupForeground.b, 0.65)
   readonly property color urgentColor: root.bar ? root.bar.urgent : Commons.Color.urgent
+  // Loud colour for states the user must not miss. Themes with a quiet urgent
+  // colour fall back to the foreground so the state still stands out.
+  readonly property color alertColor: contrast(urgentColor, Commons.Color.background) >= 3 ? urgentColor : popupForeground
   readonly property string widgetFontFamily: root.bar && root.bar.fontFamily ? root.bar.fontFamily : Style.font.family
 
   readonly property string iconFile: "fogg-symbolic.svg"
@@ -174,40 +195,58 @@ BarWidget {
 
   readonly property var browsedPresets: browsedProvider && browsedProvider.presets ? browsedProvider.presets : []
 
-  readonly property var stripActivationKeys: {
-    var list = activationKeys || []
-    if (list.length === 0) return []
-    if (list.length === 1) return [String(list[0])]
-    var first = String(list[0])
-    var second = String(list[1])
-    if (first.length + second.length <= 22) return [first, second]
-    return [first]
-  }
-
-  readonly property int extraActivationKeyCount: Math.max(0, (activationKeys ? activationKeys.length : 0) - stripActivationKeys.length)
-
-  readonly property string activationSummaryLabel: {
-    var list = activationKeys || []
-    if (list.length === 0) return "Not bound"
-    if (list.length === 1) return String(list[0])
-    if (list.length === 2) return String(list[0]) + " · " + String(list[1])
-    return String(list[0]) + " · " + String(list[1]) + " +" + (list.length - 2)
+  // Dictate and Agent are twin modes: every summary names both, Dictate first.
+  readonly property string shortcutsSummaryLabel: {
+    var dict = dictationKeys && dictationKeys.length > 0 ? String(dictationKeys[0]) : "Not bound"
+    var agent = activationKeys && activationKeys.length > 0 ? String(activationKeys[0]) : "Not bound"
+    return "Dictate " + dict + " · Agent " + agent
   }
 
   readonly property string activationTooltipText: {
-    var keysStr = activationKeys && activationKeys.length > 0 ? activationKeys.join(" · ") : "Not bound in Hyprland"
-    var dictStr = dictationKeys && dictationKeys.length > 0
-      ? (" · Dictate: " + dictationKeys.join(" · "))
-      : ""
+    var dictStr = dictationKeys && dictationKeys.length > 0 ? dictationKeys.join(" / ") : "not bound"
+    var agentStr = activationKeys && activationKeys.length > 0 ? activationKeys.join(" / ") : "not bound"
     var apStr = activePress === "interrupt" ? "Interrupt & listen" : "Deactivate Fogg"
     var dtStr = doubleTapAction === "mute_voice"
       ? "Mute / unmute voice"
       : (doubleTapAction === "command" ? "Custom command" : "Disabled")
-    return "Fogg key: " + keysStr + dictStr + " · Active press: " + apStr + " · Double-tap: " + dtStr + " · Click to configure (K)"
+    return "Dictate: " + dictStr + " · Agent: " + agentStr + " · Active press: " + apStr + " · Double-tap: " + dtStr + " · Click to configure (K)"
+  }
+
+  // Voice barge-in tile: one short line for mode + why it is (not) live.
+  readonly property string bargeInSubtitle: {
+    if (bargeInMode === "off") return "Off"
+    if (bargeInMode === "on") return "Always on"
+    if (bargeInReason === "aec" || bargeInReason === "aec_headphones") return "Auto · AEC"
+    if (bargeInReason === "headphones") return "Auto · Headphones"
+    if (bargeInReason === "no_aec") return "Auto · No AEC"
+    return "Auto"
+  }
+
+  readonly property string bargeInTooltipText: {
+    if (bargeInMode === "off")
+      return "Let your voice interrupt Fogg while it speaks · Click for Auto (I)"
+    if (bargeInMode === "on")
+      return "Your voice always interrupts Fogg while it speaks · Click to turn off (I)"
+    if (bargeInActive)
+      return "Your voice interrupts Fogg while it speaks · Click to turn off (I)"
+    return "Auto is waiting for headphones or an echo-cancelled mic · Click for Always on (I)"
   }
 
   function alpha(c, a) {
     return Qt.rgba(c.r, c.g, c.b, a)
+  }
+
+  function contrast(a, b) {
+    function lum(c) { return 0.2126 * Math.pow(c.r, 2.2) + 0.7152 * Math.pow(c.g, 2.2) + 0.0722 * Math.pow(c.b, 2.2) }
+    var la = lum(a), lb = lum(b)
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+
+  // Text colour that stays readable on a solid fill in any theme.
+  function inkOn(fill) {
+    return contrast(fill, root.popupForeground) >= contrast(fill, Commons.Color.background)
+      ? root.popupForeground
+      : Commons.Color.background
   }
 
   function formatSpeed(val) {
@@ -249,7 +288,18 @@ BarWidget {
     if (foggService) foggService.refreshStatus()
   }
 
+  function enterHistoryView() {
+    viewMode = "history"
+    cursorActive = false
+    keyRow = 0
+    keyCol = 0
+    if (foggService) foggService.refreshHistory()
+    Qt.callLater(function() { historyList.positionViewAtEnd() })
+  }
+
   function open() {
+    var requested = foggService && typeof foggService.takeRequestedView === "function"
+      ? foggService.takeRequestedView() : ""
     viewMode = "main"
     browsedProviderId = modelProvider || "claude"
     opened = true
@@ -257,6 +307,7 @@ BarWidget {
     keyRow = 0
     keyCol = 0
     if (foggService) foggService.refreshStatus()
+    if (requested === "history") enterHistoryView()
   }
 
   function close() {
@@ -319,6 +370,12 @@ BarWidget {
     else root.runFallback(["talkback", root.talkbackEnabled ? "off" : "on"])
   }
 
+  // Mirrors Service.toggleBargeIn: active -> off, off -> auto, idle auto -> always on.
+  function triggerToggleBargeIn() {
+    if (root.foggService) root.foggService.toggleBargeIn()
+    else root.runFallback(["wake", "barge-in", root.bargeInActive ? "off" : (root.bargeInMode === "off" ? "auto" : "on")])
+  }
+
   function triggerSetTalkbackWindow(seconds) {
     var secs = Math.max(1, Math.min(60, Math.round(Number(seconds))))
     if (!isFinite(secs)) return
@@ -357,6 +414,16 @@ BarWidget {
     else root.runFallback(modId ? ["model", "use", provId, modId] : ["model", "use", provId])
   }
 
+  function triggerSetCommandPermissions(mode) {
+    var ask = String(mode || "ask") !== "permissionless"
+    if (!root.foggService) root.runFallback(["harness", "permissions", ask ? "ask" : "permissionless"])
+    else if (ask === root.harnessPermissionless) root.foggService.setCommandPermissions(ask)
+  }
+
+  function triggerToggleCommandPermissions() {
+    root.triggerSetCommandPermissions(root.harnessPermissionless ? "ask" : "permissionless")
+  }
+
   function triggerTestVoice() {
     if (root.foggService) root.foggService.testVoice()
     else root.runFallback(["voice", "test"])
@@ -367,6 +434,14 @@ BarWidget {
     copiedResetTimer.restart()
     if (root.foggService) root.foggService.copyReply(index + 1)
     else root.runFallback(["copy", String(index + 1), "--quiet"])
+  }
+
+  function triggerCopyHistory(index) {
+    var t = historyTurns[index]
+    if (!t || !t.reply) return
+    copiedHistoryIndex = index
+    copiedResetTimer.restart()
+    Quickshell.execDetached(["wl-copy", "--", String(t.reply)])
   }
 
   function triggerSetActivePress(mode) {
@@ -407,6 +482,13 @@ BarWidget {
     else root.runFallback(["bug", "open"])
   }
 
+  function triggerFocusTask(taskId) {
+    var id = String(taskId || "")
+    if (id === "") return
+    if (root.foggService) root.foggService.focusTask(id)
+    else root.runFallback(["task", "focus", id])
+  }
+
   // Ordered interactive rows for unified keyboard + hover navigation in every view.
   readonly property var keyRows: {
     var rows = []
@@ -428,6 +510,11 @@ BarWidget {
       return rows
     }
 
+    if (viewMode === "history") {
+      rows.push([{ kind: "sub", id: "back" }, { kind: "sub", id: "historyRefresh" }])
+      return rows
+    }
+
     if (viewMode === "keys") {
       rows.push([{ kind: "sub", id: "back" }, { kind: "sub", id: "keysSettings" }])
       for (var ap = 0; ap < activePressOptions.length; ap++)
@@ -444,7 +531,8 @@ BarWidget {
     rows.push([{ kind: "keys", id: "keys" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
     rows.push([{ kind: "tile", id: "subtitles" }, { kind: "tile", id: "pauseMedia" }])
-    rows.push([{ kind: "tile", id: "talkback" }])
+    rows.push([{ kind: "tile", id: "bargeIn" }, { kind: "tile", id: "talkback" }])
+    rows.push([{ kind: "tile", id: "permissions" }])
     var speedRow = []
     for (var sp = 0; sp < speedPresets.length; sp++)
       speedRow.push({ kind: "speed", id: String(sp), preset: speedPresets[sp] })
@@ -452,9 +540,11 @@ BarWidget {
     rows.push(speedRow)
     rows.push([{ kind: "volume", id: "voice" }])
     if (bugId !== "") rows.push([{ kind: "bug", id: "bug" }])
+    for (var tk = 0; tk < runningTasks.length; tk++)
+      rows.push([{ kind: "task", id: String(runningTasks[tk].id || "") }])
     for (var r = 0; r < recentReplies.length; r++)
       rows.push([{ kind: "reply", id: String(r), index: r }])
-    rows.push([{ kind: "footer", id: "tutorial" }, { kind: "footer", id: "settings" }])
+    rows.push([{ kind: "footer", id: "tutorial" }, { kind: "footer", id: "history" }, { kind: "footer", id: "settings" }])
     return rows
   }
 
@@ -491,13 +581,17 @@ BarWidget {
       cursorActive = true
       return
     }
-    if (dy !== 0) {
+    if (dy !== 0 && viewMode === "history") {
+      historyList.contentY = Math.max(historyList.originY,
+        Math.min(historyList.originY + historyList.contentHeight - historyList.height,
+          historyList.contentY + dy * Style.space(60)))
+    } else if (dy !== 0) {
       keyRow = Math.max(0, Math.min(keyRows.length - 1, keyRow + dy))
       keyCol = Math.min(keyCol, keyRows[keyRow].length - 1)
     } else if (dx !== 0 && keyTarget && keyTarget.kind === "volume") {
       triggerSetVolume(voiceVolume + dx * 0.05)
-    } else if (dx !== 0 && keyTarget && keyTarget.kind === "tile" && keyTarget.id === "talkback") {
-      stepTalkbackWindow(dx)
+    } else if (dx !== 0 && keyTarget && keyTarget.kind === "tile" && keyTarget.id === "permissions") {
+      triggerSetCommandPermissions(dx > 0 ? "permissionless" : "ask")
     } else if (dx !== 0) {
       var row = keyRows[keyRow]
       keyCol = Math.max(0, Math.min(row.length - 1, Math.min(keyCol, row.length - 1) + dx))
@@ -511,6 +605,7 @@ BarWidget {
       if (t.id === "back") enterMainView()
       else if (t.id === "modelSettings" || t.id === "apiKey") triggerOpenSettings("model")
       else if (t.id === "keysSettings") triggerOpenSettings("activation")
+      else if (t.id === "historyRefresh") { if (foggService) foggService.refreshHistory() }
     } else if (t.kind === "provider") {
       triggerSelectProvider(t.id)
     } else if (t.kind === "modelPreset") {
@@ -534,17 +629,22 @@ BarWidget {
       else if (t.id === "voice") triggerToggleVoice()
       else if (t.id === "subtitles") triggerToggleSubtitles()
       else if (t.id === "pauseMedia") triggerTogglePauseOther()
+      else if (t.id === "bargeIn") triggerToggleBargeIn()
       else if (t.id === "talkback") triggerToggleTalkback()
+      else if (t.id === "permissions") triggerToggleCommandPermissions()
     } else if (t.kind === "speed") {
       triggerSetSpeed(t.preset)
     } else if (t.kind === "testVoice") {
       triggerTestVoice()
     } else if (t.kind === "bug") {
       triggerOpenBugReport()
+    } else if (t.kind === "task") {
+      triggerFocusTask(t.id)
     } else if (t.kind === "reply") {
       triggerCopyReply(t.index)
     } else if (t.kind === "footer") {
       if (t.id === "tutorial") triggerOpenTutorial()
+      else if (t.id === "history") enterHistoryView()
       else if (t.id === "settings") triggerOpenSettings("")
     }
   }
@@ -552,7 +652,7 @@ BarWidget {
   Timer {
     id: copiedResetTimer
     interval: 1500
-    onTriggered: root.copiedReplyIndex = -1
+    onTriggered: { root.copiedReplyIndex = -1; root.copiedHistoryIndex = -1 }
   }
 
   Timer {
@@ -560,7 +660,7 @@ BarWidget {
     interval: 4000
     repeat: true
     running: root.opened
-    onTriggered: if (root.foggService) root.foggService.refreshStatus()
+    onTriggered: if (root.foggService) root.foggService.refreshStatus(true)
   }
 
   implicitWidth: button.implicitWidth
@@ -680,7 +780,8 @@ BarWidget {
       anchors.fill: parent
       implicitHeight: root.viewMode === "model"
         ? modelView.implicitHeight
-        : (root.viewMode === "keys" ? keysView.implicitHeight : mainView.implicitHeight)
+        : (root.viewMode === "keys" ? keysView.implicitHeight
+          : (root.viewMode === "history" ? historyView.implicitHeight : mainView.implicitHeight))
 
       onMoveRequested: function(dx, dy) { root.moveKey(dx, dy) }
       onActivateRequested: if (root.cursorActive) root.activateKey()
@@ -693,6 +794,9 @@ BarWidget {
         if (root.viewMode !== "main") {
           if (t === "r" || t === "R") {
             if (root.foggService) root.foggService.refreshStatus()
+            if (root.viewMode === "history" && root.foggService) root.foggService.refreshHistory()
+          } else if (root.viewMode === "history" && (t === "c" || t === "C")) {
+            if (root.historyTurns.length > 0) root.triggerCopyHistory(root.historyTurns.length - 1)
           }
           return
         }
@@ -701,7 +805,12 @@ BarWidget {
         else if (t === "m" || t === "M") root.triggerToggleVoice()
         else if (t === "w" || t === "W") root.triggerToggleWake()
         else if (t === "t" || t === "T") root.triggerToggleTalkback()
+        else if (t === "i" || t === "I") root.triggerToggleBargeIn()
+        else if (t === "p" || t === "P") root.triggerToggleCommandPermissions()
+        else if (t === "-" || t === "_") root.stepTalkbackWindow(-1)
+        else if (t === "+" || t === "=") root.stepTalkbackWindow(1)
         else if (t === "k" || t === "K") root.enterKeysView()
+        else if (t === "h" || t === "H") root.enterHistoryView()
         else if (t === "c" || t === "C") {
           if (root.recentReplies.length > 0) root.triggerCopyReply(0)
         } else if (t === "r" || t === "R") {
@@ -1131,7 +1240,7 @@ BarWidget {
           }
         }
 
-        // ---------- Model switcher & activation key strips ----------
+        // ---------- Model switcher & twin Dictate / Agent shortcut strip ----------
         Column {
           width: parent.width
           spacing: Style.space(6)
@@ -1258,87 +1367,45 @@ BarWidget {
               fontFamily: root.widgetFontFamily
             }
 
-            Row {
-              id: activationLeft
+            // Twin halves, Dictate left and Agent right, at equal weight.
+            ShortcutCell {
+              id: dictateCell
               anchors.left: parent.left
               anchors.leftMargin: Style.space(10)
+              anchors.right: stripDivider.left
+              anchors.rightMargin: Style.space(9)
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(7)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "󰌌"
-                color: activationStrip.hasCursor
-                  ? Commons.Color.accent
-                  : (root.activationKeys.length === 0 ? root.urgentColor : root.dimForeground)
-                font.family: root.widgetFontFamily
-                font.pixelSize: Style.font.icon
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                text: "Activation key"
-                color: root.popupForeground
-                font.family: root.widgetFontFamily
-                font.pixelSize: Style.font.bodySmall
-                font.bold: true
-                anchors.verticalCenter: parent.verticalCenter
-              }
+              glyph: "󰌌"
+              label: "Dictate"
+              keys: root.dictationKeys
+              essential: root.dictationEnabled
+              highlighted: activationStrip.hasCursor
             }
 
-            Row {
-              id: activationRight
+            Rectangle {
+              id: stripDivider
+              anchors.centerIn: parent
+              width: 1
+              height: Style.space(16)
+              color: root.alpha(root.popupForeground, 0.12)
+            }
+
+            ShortcutCell {
+              id: agentCell
+              anchors.left: stripDivider.right
+              anchors.leftMargin: Style.space(9)
               anchors.right: parent.right
               anchors.rightMargin: Style.space(10)
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(5)
-
-              Repeater {
-                model: root.stripActivationKeys
-
-                KeycapPill {
-                  required property string modelData
-                  text: modelData
-                  maxTextWidth: root.stripActivationKeys.length > 1
-                    ? Style.space(96)
-                    : Math.max(
-                        Style.space(70),
-                        activationStrip.width - activationLeft.implicitWidth
-                          - Style.space(root.extraActivationKeyCount > 0 ? 110 : 76)
-                      )
-                  highlighted: activationStrip.hasCursor
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-              }
-
-              KeycapPill {
-                visible: root.extraActivationKeyCount > 0
-                text: "+" + root.extraActivationKeyCount
-                muted: true
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              KeycapPill {
-                visible: root.activationKeys.length === 0
-                text: "Not bound"
-                urgent: true
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                text: "󰅂"
-                color: activationStrip.hasCursor ? Commons.Color.accent : root.dimForeground
-                font.family: root.widgetFontFamily
-                font.pixelSize: Style.font.body
-                anchors.verticalCenter: parent.verticalCenter
-              }
+              glyph: "󰍬"
+              label: "Agent"
+              keys: root.activationKeys
+              highlighted: activationStrip.hasCursor
             }
           }
         }
 
-        // ---------- Controls: 2x2 visual toggle grid ----------
+        // ---------- Controls: 3x2 visual toggle grid + command permissions switch ----------
         PanelSeparator {
           foreground: root.popupForeground
         }
@@ -1354,79 +1421,83 @@ BarWidget {
             fontFamily: root.widgetFontFamily
           }
 
-          Column {
+          Grid {
+            id: controlGrid
             width: parent.width
-            spacing: Style.space(8)
+            columns: 2
+            columnSpacing: Style.space(8)
+            rowSpacing: Style.space(8)
 
-            Grid {
-              id: controlGrid
-              width: parent.width
-              columns: 2
-              columnSpacing: Style.space(8)
-              rowSpacing: Style.space(8)
+            readonly property real tileWidth: (width - columnSpacing) / 2
 
-              readonly property real tileWidth: (width - columnSpacing) / 2
-
-              ControlTile {
-                width: controlGrid.tileWidth
-                glyph: root.wakeActive ? "󰗋" : "󰍭"
-                title: "Wake word"
-                subtitle: root.wakeActive ? root.wakeWord : ""
-                active: root.wakeActive
-                hasCursor: root.hasKey("tile", "wake")
-                tooltipText: root.wakeActive ? "Disable hands-free wake word (W)" : "Enable hands-free wake word (W)"
-                onHovered: root.pointAt("tile", "wake")
-                onClicked: root.triggerToggleWake()
-              }
-
-              ControlTile {
-                width: controlGrid.tileWidth
-                glyph: root.voiceEnabled ? "󰕾" : "󰖁"
-                title: "Voice replies"
-                subtitle: root.voiceInstalling
-                  ? (root.voiceInstallPercent > 0 ? (root.voiceInstallPercent + "%") : "…")
-                  : (root.voiceEnabled ? root.formatSpeed(root.voiceSpeed) : "")
-                active: root.voiceEnabled
-                hasCursor: root.hasKey("tile", "voice")
-                tooltipText: root.voiceInstalling
-                  ? ("Installing local Kokoro voice (" + root.voiceInstallPercent + "%) — live captions work now")
-                  : (root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)")
-                onHovered: root.pointAt("tile", "voice")
-                onClicked: root.triggerToggleVoice()
-              }
-
-              ControlTile {
-                width: controlGrid.tileWidth
-                glyph: root.subtitlesEnabled ? "󰨖" : "󰨗"
-                title: "Live subtitles"
-                subtitle: root.subtitlesEnabled && root.subtitlesActive ? "Live" : ""
-                active: root.subtitlesEnabled
-                hasCursor: root.hasKey("tile", "subtitles")
-                tooltipText: root.subtitlesEnabled ? "Turn off live streaming captions" : "Turn on live streaming captions"
-                onHovered: root.pointAt("tile", "subtitles")
-                onClicked: root.triggerToggleSubtitles()
-              }
-
-              ControlTile {
-                width: controlGrid.tileWidth
-                glyph: root.pauseOther ? "󰏤" : "󰐊"
-                title: "Pause media"
-                subtitle: ""
-                active: root.pauseOther
-                hasCursor: root.hasKey("tile", "pauseMedia")
-                tooltipText: root.pauseOther ? "Keep media playing while talking" : "Pause media players while talking"
-                onHovered: root.pointAt("tile", "pauseMedia")
-                onClicked: root.triggerTogglePauseOther()
-              }
+            ControlTile {
+              width: controlGrid.tileWidth
+              glyph: root.wakeActive ? "󰗋" : "󰍭"
+              title: "Wake word"
+              subtitle: root.wakeActive ? root.wakeWord : ""
+              active: root.wakeActive
+              hasCursor: root.hasKey("tile", "wake")
+              tooltipText: root.wakeActive ? "Disable hands-free wake word (W)" : "Enable hands-free wake word (W)"
+              onHovered: root.pointAt("tile", "wake")
+              onClicked: root.triggerToggleWake()
             }
 
             ControlTile {
-              width: parent.width
+              width: controlGrid.tileWidth
+              glyph: root.voiceEnabled ? "󰕾" : "󰖁"
+              title: "Voice replies"
+              subtitle: root.voiceInstalling
+                ? (root.voiceInstallPercent > 0 ? (root.voiceInstallPercent + "%") : "…")
+                : (root.voiceEnabled ? root.formatSpeed(root.voiceSpeed) : "")
+              active: root.voiceEnabled
+              hasCursor: root.hasKey("tile", "voice")
+              tooltipText: root.voiceInstalling
+                ? ("Installing local Kokoro voice (" + root.voiceInstallPercent + "%) — live captions work now")
+                : (root.voiceEnabled ? "Mute spoken Kokoro TTS replies (M)" : "Unmute spoken Kokoro TTS replies (M)")
+              onHovered: root.pointAt("tile", "voice")
+              onClicked: root.triggerToggleVoice()
+            }
+
+            ControlTile {
+              width: controlGrid.tileWidth
+              glyph: root.subtitlesEnabled ? "󰨖" : "󰨗"
+              title: "Live subtitles"
+              subtitle: root.subtitlesEnabled && root.subtitlesActive ? "Live" : ""
+              active: root.subtitlesEnabled
+              hasCursor: root.hasKey("tile", "subtitles")
+              tooltipText: root.subtitlesEnabled ? "Turn off live streaming captions" : "Turn on live streaming captions"
+              onHovered: root.pointAt("tile", "subtitles")
+              onClicked: root.triggerToggleSubtitles()
+            }
+
+            ControlTile {
+              width: controlGrid.tileWidth
+              glyph: root.pauseOther ? "󰏤" : "󰐊"
+              title: "Pause media"
+              subtitle: ""
+              active: root.pauseOther
+              hasCursor: root.hasKey("tile", "pauseMedia")
+              tooltipText: root.pauseOther ? "Keep media playing while talking" : "Pause media players while talking"
+              onHovered: root.pointAt("tile", "pauseMedia")
+              onClicked: root.triggerTogglePauseOther()
+            }
+
+            ControlTile {
+              width: controlGrid.tileWidth
+              glyph: root.bargeInActive ? "󰹇" : "󱠱"
+              title: "Interrupt"
+              subtitle: root.bargeInSubtitle
+              active: root.bargeInActive
+              hasCursor: root.hasKey("tile", "bargeIn")
+              tooltipText: root.bargeInTooltipText
+              onHovered: root.pointAt("tile", "bargeIn")
+              onClicked: root.triggerToggleBargeIn()
+            }
+
+            ControlTile {
+              width: controlGrid.tileWidth
               glyph: root.talkbackEnabled ? "󰊌" : "󰠢"
               title: "Talkback"
-              subtitle: root.talkbackEnabled
-                ? ("Listen " + root.talkbackWindowSec + "s after replies")
-                : ("Off · Listen " + root.talkbackWindowSec + "s after replies")
               active: root.talkbackEnabled
               hasCursor: root.hasKey("tile", "talkback")
               showStepper: true
@@ -1434,13 +1505,26 @@ BarWidget {
               canStepDown: root.talkbackWindowSec > 1
               canStepUp: root.talkbackWindowSec < 60
               tooltipText: root.talkbackEnabled
-                ? ("Disable " + root.talkbackWindowSec + "s listening window after Fogg replies (T · ←/→ adjusts)")
-                : ("Listen " + root.talkbackWindowSec + "s after Fogg replies so you can talk back hands-free (T · ←/→ adjusts)")
+                ? ("Listening " + root.talkbackWindowSec + "s after Fogg replies · Click to turn off (T · −/+ adjusts)")
+                : ("Listen " + root.talkbackWindowSec + "s after Fogg replies so you can talk back hands-free (T · −/+ adjusts)")
               onHovered: root.pointAt("tile", "talkback")
               onClicked: root.triggerToggleTalkback()
               onStepDown: root.stepTalkbackWindow(-1)
               onStepUp: root.stepTalkbackWindow(1)
             }
+          }
+
+          // Full-width so the one safety control never reads as a seventh tile.
+          PermissionSwitch {
+            width: parent.width
+            permissionless: root.harnessPermissionless
+            hasCursor: root.hasKey("tile", "permissions")
+            tooltipText: root.harnessPermissionless
+              ? "Fogg runs commands without asking · Click to ask first (P)"
+              : "Fogg asks before running commands · Click to run without asking (P)"
+            onHovered: root.pointAt("tile", "permissions")
+            onClicked: root.triggerToggleCommandPermissions()
+            onPicked: function(mode) { root.triggerSetCommandPermissions(mode) }
           }
         }
 
@@ -1660,14 +1744,57 @@ BarWidget {
             Repeater {
               model: root.runningTasks
 
+              // One running task. Click the row, or Enter on it, to bring the task
+              // into focus: onto the orb, and under the next spoken follow-up.
               Rectangle {
+                id: taskRow
                 required property var modelData
+                readonly property string taskId: String(modelData.id || "")
+                readonly property string taskState: String(modelData.state || "running")
+                readonly property bool isFocused: taskId !== "" && taskId === root.focusedTaskId
+                readonly property bool waiting: taskState === "waiting_user"
+                readonly property int queuedCount: Math.max(0, Math.min(3, Number(modelData.queued) || 0))
+                readonly property bool hasCursor: root.hasKey("task", taskId)
+                // 0..1, one slow breath: the running dot, and the border of a task waiting on you.
+                property real breath: 0
                 width: parent.width
                 implicitHeight: taskRowContent.implicitHeight + Style.space(12)
                 radius: Style.cornerRadius > 0 ? Math.min(Style.space(8), Style.cornerRadius) : 0
-                color: root.alpha(Commons.Color.accent, 0.08)
+                color: hasCursor
+                  ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+                  : root.alpha(Commons.Color.accent, isFocused ? 0.16 : 0.05)
                 border.width: 1
-                border.color: root.alpha(Commons.Color.accent, 0.25)
+                border.color: root.alpha(Commons.Color.accent,
+                  (isFocused ? 0.55 : 0.18) + (waiting ? 0.30 * breath : 0))
+
+                SequentialAnimation on breath {
+                  running: root.opened && !Style.reduceMotion
+                    && (taskRow.taskState === "running" || taskRow.waiting)
+                  loops: Animation.Infinite
+                  NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
+                  NumberAnimation { to: 0; duration: 900; easing.type: Easing.InOutSine }
+                }
+
+                // Under the buttons, so T3 and Stop keep their own clicks.
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onContainsMouseChanged: if (containsMouse) root.pointAt("task", taskRow.taskId)
+                  onClicked: root.triggerFocusTask(taskRow.taskId)
+                }
+
+                // The focused task's mark.
+                Rectangle {
+                  visible: taskRow.isFocused
+                  anchors.left: parent.left
+                  anchors.top: parent.top
+                  anchors.bottom: parent.bottom
+                  anchors.topMargin: taskRow.radius
+                  anchors.bottomMargin: taskRow.radius
+                  width: 2
+                  color: Commons.Color.accent
+                }
 
                 Item {
                   id: taskRowContent
@@ -1676,25 +1803,90 @@ BarWidget {
                   anchors.verticalCenter: parent.verticalCenter
                   anchors.leftMargin: Style.space(10)
                   anchors.rightMargin: Style.space(8)
-                  implicitHeight: Math.max(taskMetaCol.implicitHeight, taskStopBtn.height)
+                  implicitHeight: Math.max(taskMetaCol.implicitHeight, taskActionsRow.height)
+
+                  // State, in one monochrome glyph: a pulsing dot while it runs, a dot
+                  // in a ring while it waits on you, a hollow ring before it starts.
+                  Item {
+                    id: taskGlyph
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Style.space(10)
+                    height: width
+
+                    Rectangle {
+                      anchors.fill: parent
+                      visible: taskRow.taskState !== "running"
+                      radius: width / 2
+                      color: "transparent"
+                      border.width: 1
+                      border.color: root.alpha(root.popupForeground, taskRow.waiting ? 0.85 : 0.55)
+                    }
+
+                    Rectangle {
+                      anchors.centerIn: parent
+                      visible: taskRow.taskState === "running" || taskRow.waiting
+                      width: taskRow.waiting ? Style.space(4) : Style.space(6)
+                      height: width
+                      radius: width / 2
+                      color: root.popupForeground
+                      opacity: taskRow.waiting ? 1 : 0.45 + 0.55 * taskRow.breath
+                    }
+                  }
 
                   Column {
                     id: taskMetaCol
-                    anchors.left: parent.left
-                    anchors.right: taskStopBtn.left
+                    anchors.left: taskGlyph.right
+                    anchors.leftMargin: Style.space(8)
+                    anchors.right: taskActionsRow.left
                     anchors.rightMargin: Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Style.space(2)
 
-                    Text {
+                    Item {
                       width: parent.width
-                      textFormat: Text.PlainText
-                      text: String(modelData.label || "Task")
-                      elide: Text.ElideRight
-                      color: root.popupForeground
-                      font.family: root.widgetFontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
+                      implicitHeight: Math.max(taskLabel.implicitHeight, taskQueuedPill.height)
+
+                      Text {
+                        id: taskLabel
+                        textFormat: Text.PlainText
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth,
+                          parent.width - (taskQueuedPill.visible ? taskQueuedPill.width + Style.space(6) : 0))
+                        text: String(modelData.label || "Task")
+                        elide: Text.ElideRight
+                        color: root.popupForeground
+                        font.family: root.widgetFontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                      }
+
+                      // Follow-ups queued behind this task's current step.
+                      Rectangle {
+                        id: taskQueuedPill
+                        visible: taskRow.queuedCount > 0
+                        anchors.left: taskLabel.right
+                        anchors.leftMargin: Style.space(6)
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: taskQueuedLbl.implicitWidth + Style.space(8)
+                        height: taskQueuedLbl.implicitHeight + Style.space(2)
+                        radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                        color: root.alpha(root.popupForeground, 0.08)
+                        border.width: 1
+                        border.color: root.alpha(root.popupForeground, 0.28)
+
+                        Text {
+                          id: taskQueuedLbl
+                          anchors.centerIn: parent
+                          textFormat: Text.PlainText
+                          text: "+" + taskRow.queuedCount
+                          color: root.popupForeground
+                          font.family: root.widgetFontFamily
+                          font.pixelSize: Math.max(9, Style.font.caption - 2)
+                          font.bold: true
+                        }
+                      }
                     }
 
                     Text {
@@ -1708,37 +1900,77 @@ BarWidget {
                     }
                   }
 
-                  Rectangle {
-                    id: taskStopBtn
+                  Row {
+                    id: taskActionsRow
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    width: taskStopLbl.implicitWidth + Style.space(14)
+                    spacing: Style.space(5)
                     height: Style.space(24)
-                    radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
-                    color: taskStopMouse.containsMouse ? root.alpha(root.urgentColor, 0.22) : root.alpha(root.popupForeground, 0.06)
-                    border.width: 1
-                    border.color: taskStopMouse.containsMouse ? root.alpha(root.urgentColor, 0.65) : root.alpha(root.popupForeground, 0.22)
 
-                    Text {
-                      id: taskStopLbl
-                      anchors.centerIn: parent
-                      textFormat: Text.PlainText
-                      text: "Stop"
-                      color: taskStopMouse.containsMouse ? root.urgentColor : root.popupForeground
-                      font.family: root.widgetFontFamily
-                      font.pixelSize: Math.max(10, Style.font.caption - 1)
-                      font.bold: true
+                    Rectangle {
+                      id: taskT3Btn
+                      visible: Boolean(modelData.t3_thread_id || modelData.backend === "t3")
+                      width: taskT3Lbl.implicitWidth + Style.space(12)
+                      height: Style.space(24)
+                      radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                      color: taskT3Mouse.containsMouse ? root.alpha(Commons.Color.accent, 0.24) : root.alpha(Commons.Color.accent, 0.10)
+                      border.width: 1
+                      border.color: taskT3Mouse.containsMouse ? root.alpha(Commons.Color.accent, 0.72) : root.alpha(Commons.Color.accent, 0.36)
+
+                      Text {
+                        id: taskT3Lbl
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: "T3"
+                        color: Commons.Color.accent
+                        font.family: root.widgetFontFamily
+                        font.pixelSize: Math.max(10, Style.font.caption - 1)
+                        font.bold: true
+                      }
+
+                      MouseArea {
+                        id: taskT3Mouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var tid = String(modelData.id || "")
+                          if (root.foggService) root.foggService.openTask(tid)
+                          else root.runFallback(["task", "open", tid])
+                        }
+                      }
                     }
 
-                    MouseArea {
-                      id: taskStopMouse
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: {
-                        var tid = String(modelData.id || "")
-                        if (root.foggService) root.foggService.cancelTask(tid)
-                        else root.runFallback(["task", "cancel", tid])
+                    Rectangle {
+                      id: taskStopBtn
+                      width: taskStopLbl.implicitWidth + Style.space(14)
+                      height: Style.space(24)
+                      radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                      color: taskStopMouse.containsMouse ? root.alpha(root.urgentColor, 0.22) : root.alpha(root.popupForeground, 0.06)
+                      border.width: 1
+                      border.color: taskStopMouse.containsMouse ? root.alpha(root.urgentColor, 0.65) : root.alpha(root.popupForeground, 0.22)
+
+                      Text {
+                        id: taskStopLbl
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: "Stop"
+                        color: taskStopMouse.containsMouse ? root.urgentColor : root.popupForeground
+                        font.family: root.widgetFontFamily
+                        font.pixelSize: Math.max(10, Style.font.caption - 1)
+                        font.bold: true
+                      }
+
+                      MouseArea {
+                        id: taskStopMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var tid = String(modelData.id || "")
+                          if (root.foggService) root.foggService.cancelTask(tid)
+                          else root.runFallback(["task", "cancel", tid])
+                        }
                       }
                     }
                   }
@@ -1838,10 +2070,10 @@ BarWidget {
           id: footerRow
           width: parent.width
           spacing: Style.space(8)
-          readonly property real halfWidth: (width - spacing) / 2
+          readonly property real thirdWidth: (width - spacing * 2) / 3
 
           FooterTile {
-            width: footerRow.halfWidth
+            width: footerRow.thirdWidth
             glyph: "󰋖"
             title: "Tutorial"
             tooltip: "Start interactive voice setup tour on the Fogg orb"
@@ -1851,13 +2083,151 @@ BarWidget {
           }
 
           FooterTile {
-            width: footerRow.halfWidth
+            width: footerRow.thirdWidth
+            glyph: "󰋚"
+            title: "History"
+            tooltip: "Chat history of what you said and Fogg replied (H)"
+            hasCursor: root.hasKey("footer", "history")
+            onHovered: root.pointAt("footer", "history")
+            onClicked: root.enterHistoryView()
+          }
+
+          FooterTile {
+            width: footerRow.thirdWidth
             glyph: "󰒓"
             title: "Settings"
             tooltip: "Open full Fogg Settings"
             hasCursor: root.hasKey("footer", "settings")
             onHovered: root.pointAt("footer", "settings")
             onClicked: root.triggerOpenSettings("")
+          }
+        }
+      }
+
+      // ================================================================
+      // INLINE SUB-VIEW: CHAT HISTORY
+      // ================================================================
+      Column {
+        id: historyView
+        visible: root.viewMode === "history"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        spacing: Style.space(12)
+
+        SubViewHeader {
+          width: parent.width
+          title: "Chat history"
+          subtitle: root.historyTurns.length === 1 ? "1 exchange · click to copy a reply"
+            : (root.historyTurns.length + " exchanges · click to copy a reply")
+          trailingGlyph: "󰑐"
+          trailingTooltip: "Refresh (R)"
+          backHasCursor: root.hasKey("sub", "back")
+          trailingHasCursor: root.hasKey("sub", "historyRefresh")
+          onBackHovered: root.pointAt("sub", "back")
+          onBackClicked: root.enterMainView()
+          onTrailingHovered: root.pointAt("sub", "historyRefresh")
+          onTrailingClicked: if (root.foggService) root.foggService.refreshHistory()
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        Text {
+          visible: root.historyTurns.length === 0
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.historyLoaded ? "No conversation yet." : "Loading…"
+          color: root.dimForeground
+          font.family: root.widgetFontFamily
+          font.pixelSize: Style.font.bodySmall
+          horizontalAlignment: Text.AlignHCenter
+        }
+
+        ListView {
+          id: historyList
+          visible: root.historyTurns.length > 0
+          width: parent.width
+          height: Style.space(480)
+          clip: true
+          spacing: Style.space(10)
+          boundsBehavior: Flickable.StopAtBounds
+          model: root.historyTurns
+          onCountChanged: Qt.callLater(function() { historyList.positionViewAtEnd() })
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          delegate: Column {
+            id: turn
+            required property var modelData
+            required property int index
+            width: historyList.width - Style.space(10)
+            spacing: Style.space(4)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: "You · " + String(turn.modelData.time || "").slice(5, 16)
+              color: root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: String(turn.modelData.heard || "")
+              wrapMode: Text.Wrap
+              color: root.popupForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Rectangle {
+              width: parent.width
+              implicitHeight: replyCol.implicitHeight + Style.space(14)
+              radius: Style.cornerRadius
+              color: root.copiedHistoryIndex === turn.index
+                ? root.alpha(Commons.Color.accent, 0.16)
+                : (turnMouse.containsMouse ? root.alpha(Commons.Color.accent, 0.10) : root.alpha(root.popupForeground, 0.05))
+
+              Column {
+                id: replyCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(7)
+                spacing: Style.space(3)
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: root.copiedHistoryIndex === turn.index ? "Fogg · Copied" : "Fogg"
+                  color: Commons.Color.accent
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: String(turn.modelData.reply || "")
+                  wrapMode: Text.Wrap
+                  color: root.popupForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+              }
+
+              MouseArea {
+                id: turnMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.triggerCopyHistory(turn.index)
+              }
+            }
           }
         }
       }
@@ -2017,10 +2387,11 @@ BarWidget {
             onClicked: root.triggerOpenSettings("model")
           }
         }
+
       }
 
       // ================================================================
-      // INLINE SUB-VIEW: ACTIVATION KEY
+      // INLINE SUB-VIEW: SHORTCUTS (DICTATE + AGENT KEYS)
       // ================================================================
       Column {
         id: keysView
@@ -2032,8 +2403,8 @@ BarWidget {
 
         SubViewHeader {
           width: parent.width
-          title: "Activation key"
-          subtitle: root.activationSummaryLabel
+          title: "Shortcuts"
+          subtitle: root.shortcutsSummaryLabel
           trailingGlyph: "󰒓"
           trailingTooltip: "Timing & custom command in Settings"
           backHasCursor: root.hasKey("sub", "back")
@@ -2067,156 +2438,35 @@ BarWidget {
 
             Text {
               textFormat: Text.PlainText
-              text: root.activationKeys.length > 0 ? "Hyprland" : "Not bound"
-              color: root.activationKeys.length > 0 ? root.dimForeground : root.urgentColor
+              text: "Hyprland"
+              color: root.dimForeground
               font.family: root.widgetFontFamily
               font.pixelSize: Style.font.caption
-              font.bold: root.activationKeys.length === 0
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
             }
           }
 
-          Rectangle {
+          // Equal cards, Dictate first, each listing every binding in full.
+          Column {
             width: parent.width
-            implicitHeight: boundKeysBody.implicitHeight + Style.space(16)
-            radius: Style.cornerRadius
-            color: root.activationKeys.length > 0
-              ? root.alpha(root.popupForeground, 0.04)
-              : root.alpha(root.urgentColor, 0.08)
-            border.width: 1
-            border.color: root.activationKeys.length > 0
-              ? root.alpha(root.popupForeground, 0.09)
-              : root.alpha(root.urgentColor, 0.35)
+            spacing: Style.space(6)
 
-            Column {
-              id: boundKeysBody
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(10)
-              anchors.rightMargin: Style.space(10)
-              spacing: Style.space(8)
+            ShortcutCard {
+              id: dictateBindLabel
+              width: parent.width
+              glyph: "󰌌"
+              label: "Dictate"
+              keys: root.dictationKeys
+              essential: root.dictationEnabled
+            }
 
-              // Row 1: Talk key (Fogg voice assistant)
-              Item {
-                width: parent.width
-                implicitHeight: Math.max(talkBindLabel.implicitHeight, talkBindKeys.implicitHeight, Style.space(22))
-
-                Row {
-                  id: talkBindLabel
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(7)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "󰍬"
-                    color: root.activationKeys.length > 0 ? Commons.Color.accent : root.urgentColor
-                    font.family: root.widgetFontFamily
-                    font.pixelSize: Style.font.body
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "Talk"
-                    color: root.popupForeground
-                    font.family: root.widgetFontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    font.bold: true
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-                }
-
-                Row {
-                  id: talkBindKeys
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(5)
-
-                  KeycapPill {
-                    visible: root.activationKeys.length === 0
-                    text: "Not bound"
-                    urgent: true
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Repeater {
-                    model: root.activationKeys
-
-                    KeycapPill {
-                      required property string modelData
-                      text: modelData
-                      maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - talkBindLabel.implicitWidth - Style.space(20))
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-                  }
-                }
-              }
-
-              Rectangle {
-                width: parent.width
-                height: 1
-                color: root.alpha(root.popupForeground, 0.08)
-              }
-
-              // Row 2: Dictate key (plain local STT typing)
-              Item {
-                width: parent.width
-                implicitHeight: Math.max(dictateBindLabel.implicitHeight, dictateBindKeys.implicitHeight, Style.space(22))
-
-                Row {
-                  id: dictateBindLabel
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(7)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "󰌌"
-                    color: root.dictationKeys.length > 0 ? root.dimForeground : root.alpha(root.popupForeground, 0.35)
-                    font.family: root.widgetFontFamily
-                    font.pixelSize: Style.font.body
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "Dictate"
-                    color: root.popupForeground
-                    font.family: root.widgetFontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    font.bold: true
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-                }
-
-                Row {
-                  id: dictateBindKeys
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(5)
-
-                  KeycapPill {
-                    visible: root.dictationKeys.length === 0
-                    text: "Not bound"
-                    muted: true
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Repeater {
-                    model: root.dictationKeys
-
-                    KeycapPill {
-                      required property string modelData
-                      text: modelData
-                      maxTextWidth: Math.max(Style.space(80), boundKeysBody.width - dictateBindLabel.implicitWidth - Style.space(20))
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-                  }
-                }
-              }
+            ShortcutCard {
+              id: talkBindLabel
+              width: parent.width
+              glyph: "󰍬"
+              label: "Agent"
+              keys: root.activationKeys
             }
           }
         }
@@ -2305,6 +2555,9 @@ BarWidget {
     property bool muted: false
     property bool urgent: false
 
+    // Width the pill needs to show its text unelided.
+    readonly property real naturalWidth: kpillText.implicitWidth + Style.space(12)
+
     implicitWidth: Math.min(kpillText.implicitWidth, maxTextWidth) + Style.space(12)
     implicitHeight: Style.space(22)
     radius: Style.cornerRadius > 0 ? Math.min(Style.space(5), Style.cornerRadius) : 0
@@ -2338,6 +2591,175 @@ BarWidget {
       font.family: root.widgetFontFamily
       font.pixelSize: Style.font.caption
       font.bold: !kpill.muted
+    }
+  }
+
+  // One half of the twin shortcuts strip: mode glyph + name on the inside
+  // edge, its primary keycap on the outside edge, "+N" for further bindings.
+  component ShortcutCell: Item {
+    id: scell
+    property string glyph: ""
+    property string label: ""
+    property var keys: []
+    property bool highlighted: false
+    // An essential mode paints a missing binding as urgent; an optional one stays quiet.
+    property bool essential: true
+
+    readonly property int keyCount: keys ? keys.length : 0
+    readonly property bool bound: keyCount > 0
+    readonly property bool alarmed: !bound && essential
+    // Room for keycaps beside the label. The primary keycap comes first: the
+    // "+N" count shows only when both fit, and the keycap elides only alone.
+    readonly property real keysRoom: Math.max(0, width - scellLabel.implicitWidth - Style.space(8))
+    readonly property real moreRoom: scellMore.implicitWidth + scellKeys.spacing
+
+    implicitHeight: Style.space(22)
+
+    Row {
+      id: scellLabel
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(7)
+
+      Text {
+        textFormat: Text.PlainText
+        text: scell.glyph
+        color: scell.alarmed
+          ? root.urgentColor
+          : (scell.highlighted ? Commons.Color.accent : root.dimForeground)
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.icon
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: scell.label
+        color: root.popupForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    Row {
+      id: scellKeys
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(5)
+
+      KeycapPill {
+        id: scellPrimary
+        text: scell.bound ? String(scell.keys[0]) : (scell.essential ? "Not bound" : "Off")
+        maxTextWidth: Math.max(
+          Style.space(30),
+          scell.keysRoom - Style.space(12) - (scellMore.visible ? scell.moreRoom : 0)
+        )
+        highlighted: scell.bound && scell.highlighted
+        urgent: scell.alarmed
+        muted: !scell.bound && !scell.essential
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        id: scellMore
+        textFormat: Text.PlainText
+        visible: scell.keyCount > 1 && scellPrimary.naturalWidth + scell.moreRoom <= scell.keysRoom
+        text: "+" + (scell.keyCount - 1)
+        color: scell.highlighted ? Commons.Color.accent : root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+  }
+
+  // Bound-keys card for one mode in the Shortcuts sub-view. Dictate and Agent
+  // stack as equals: mode on the near edge, every binding on the far edge,
+  // primary first, wrapping rather than eliding when a chord is long.
+  component ShortcutCard: Rectangle {
+    id: scard
+    property string glyph: ""
+    property string label: ""
+    property var keys: []
+    property bool essential: true
+
+    readonly property int keyCount: keys ? keys.length : 0
+    readonly property bool bound: keyCount > 0
+    readonly property bool alarmed: !bound && essential
+    // The keycaps flow in from the far edge, so they are fed last-first.
+    readonly property var keysFarFirst: {
+      var out = []
+      for (var i = keyCount - 1; i >= 0; i--) out.push(String(keys[i]))
+      return out
+    }
+
+    implicitHeight: Math.max(scardLabel.implicitHeight, scardKeys.implicitHeight) + Style.space(18)
+    radius: Style.cornerRadius
+    color: scard.alarmed
+      ? root.alpha(root.urgentColor, 0.08)
+      : (scard.bound ? root.alpha(Commons.Color.accent, 0.08) : root.alpha(root.popupForeground, 0.03))
+    border.width: 1
+    border.color: scard.alarmed
+      ? root.alpha(root.urgentColor, 0.35)
+      : (scard.bound ? root.alpha(Commons.Color.accent, 0.26) : root.alpha(root.popupForeground, 0.09))
+
+    Row {
+      id: scardLabel
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(7)
+
+      Text {
+        textFormat: Text.PlainText
+        text: scard.glyph
+        color: scard.alarmed
+          ? root.urgentColor
+          : (scard.bound ? Commons.Color.accent : root.dimForeground)
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.icon
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: scard.label
+        color: root.popupForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    Flow {
+      id: scardKeys
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      width: Math.max(Style.space(60), scard.width - scardLabel.implicitWidth - Style.space(32))
+      layoutDirection: Qt.RightToLeft
+      spacing: Style.space(5)
+
+      KeycapPill {
+        visible: !scard.bound
+        text: scard.essential ? "Not bound" : "Off"
+        urgent: scard.alarmed
+        muted: !scard.alarmed
+      }
+
+      Repeater {
+        model: scard.keysFarFirst
+
+        KeycapPill {
+          required property string modelData
+          text: modelData
+          maxTextWidth: Math.max(Style.space(48), scardKeys.width - Style.space(12))
+        }
+      }
     }
   }
 
@@ -2742,6 +3164,8 @@ BarWidget {
     property bool canStepDown: true
     property bool canStepUp: true
 
+    readonly property int stepperGap: Style.space(showStepper ? 4 : 2)
+
     implicitHeight: Style.space(62)
     radius: Style.cornerRadius
     color: {
@@ -2811,11 +3235,12 @@ BarWidget {
       }
 
       Column {
-        width: Math.max(0, parent.width - iconPill.width - Style.space(10) - (ctile.showStepper ? stepperPill.width + Style.space(22) : 0))
+        width: Math.max(0, parent.width - iconPill.width - Style.space(10))
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.space(2)
+        spacing: ctile.stepperGap
 
         Text {
+          id: ctileTitle
           textFormat: Text.PlainText
           text: ctile.title
           width: parent.width
@@ -2827,7 +3252,7 @@ BarWidget {
         }
 
         Text {
-          visible: ctile.subtitle !== ""
+          visible: ctile.subtitle !== "" && !ctile.showStepper
           textFormat: Text.PlainText
           text: ctile.subtitle
           width: parent.width
@@ -2835,6 +3260,14 @@ BarWidget {
           font.family: root.widgetFontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
+        }
+
+        // Holds the second line open for the inline stepper, which is drawn
+        // above the tile's click area so its buttons take their own clicks.
+        Item {
+          visible: ctile.showStepper
+          width: 1
+          height: stepperPill.height
         }
       }
     }
@@ -2852,11 +3285,12 @@ BarWidget {
       id: stepperPill
       visible: ctile.showStepper
       z: 2
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(22)
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(11) + iconPill.width + Style.space(10)
       anchors.verticalCenter: parent.verticalCenter
+      anchors.verticalCenterOffset: Math.round((ctileTitle.implicitHeight + ctile.stepperGap) / 2)
       width: stepperRow.implicitWidth + Style.space(6)
-      height: Style.space(24)
+      height: Style.space(20)
       radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
       color: root.alpha(root.popupForeground, 0.06)
       border.width: 1
@@ -2875,7 +3309,7 @@ BarWidget {
 
         Rectangle {
           width: Style.space(20)
-          height: Style.space(18)
+          height: Style.space(16)
           radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
           color: stepDownMouse.containsMouse && ctile.canStepDown
             ? root.alpha(Commons.Color.accent, 0.24)
@@ -2910,7 +3344,7 @@ BarWidget {
           width: Style.space(26)
           horizontalAlignment: Text.AlignHCenter
           anchors.verticalCenter: parent.verticalCenter
-          color: ctile.active ? Commons.Color.accent : root.popupForeground
+          color: ctile.active ? Commons.Color.accent : root.alpha(root.popupForeground, 0.65)
           font.family: root.widgetFontFamily
           font.pixelSize: Style.font.caption
           font.bold: true
@@ -2918,7 +3352,7 @@ BarWidget {
 
         Rectangle {
           width: Style.space(20)
-          height: Style.space(18)
+          height: Style.space(16)
           radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
           color: stepUpMouse.containsMouse && ctile.canStepUp
             ? root.alpha(Commons.Color.accent, 0.24)
@@ -2952,6 +3386,178 @@ BarWidget {
     PanelToolTip {
       visible: ctile.tooltipText !== "" && ctileMouse.containsMouse
       text: ctile.tooltipText
+      fontFamily: root.widgetFontFamily
+    }
+  }
+
+  // Full-width Ask / Auto-run switch. The whole row toggles; a segment picks
+  // its own state. Glyph, wording, and thumb position carry the state too,
+  // so it never rests on colour alone.
+  component PermissionSwitch: Rectangle {
+    id: pswitch
+    signal clicked()
+    signal hovered()
+    signal picked(string mode)
+    property bool permissionless: false
+    property bool hasCursor: false
+    property string tooltipText: ""
+
+    readonly property color tone: permissionless ? root.alertColor : Commons.Color.accent
+
+    implicitHeight: Style.space(52)
+    radius: Style.cornerRadius
+    color: {
+      if (pswitch.permissionless) return root.alpha(root.alertColor, pswitch.hasCursor ? 0.24 : 0.16)
+      return pswitch.hasCursor
+        ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+        : root.alpha(root.popupForeground, 0.03)
+    }
+    border.width: 1
+    border.color: pswitch.hasCursor
+      ? root.alpha(pswitch.tone, 0.65)
+      : (pswitch.permissionless
+        ? root.alpha(root.alertColor, 0.45)
+        : root.alpha(root.popupForeground, 0.08))
+
+    Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(110) } }
+
+    HoverHandler {
+      id: pswitchHover
+      onHoveredChanged: if (hovered) pswitch.hovered()
+    }
+
+    Rectangle {
+      id: pswitchIcon
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(11)
+      anchors.verticalCenter: parent.verticalCenter
+      width: Style.space(32)
+      height: Style.space(32)
+      radius: Style.cornerRadius
+      color: pswitch.permissionless
+        ? root.alpha(root.alertColor, 0.26)
+        : root.alpha(root.popupForeground, 0.05)
+
+      Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+      Text {
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: pswitch.permissionless ? "󰦞" : "󰕥"
+        color: pswitch.permissionless || pswitch.hasCursor ? root.popupForeground : root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.heading
+      }
+    }
+
+    Column {
+      anchors.left: pswitchIcon.right
+      anchors.leftMargin: Style.space(10)
+      anchors.right: pswitchTrack.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(2)
+
+      Text {
+        textFormat: Text.PlainText
+        text: "Command permissions"
+        width: parent.width
+        color: root.popupForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+        elide: Text.ElideRight
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: pswitch.permissionless ? "Runs without asking" : "Asks before running"
+        width: parent.width
+        color: pswitch.permissionless ? root.popupForeground : root.dimForeground
+        font.family: root.widgetFontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+      }
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      cursorShape: Qt.PointingHandCursor
+      onClicked: pswitch.clicked()
+    }
+
+    Rectangle {
+      id: pswitchTrack
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(10)
+      anchors.verticalCenter: parent.verticalCenter
+      width: pswitchSegments.implicitWidth + Style.space(4)
+      height: Style.space(28)
+      radius: Style.cornerRadius
+      color: root.alpha(root.popupForeground, 0.05)
+      border.width: 1
+      border.color: root.alpha(root.popupForeground, 0.10)
+
+      Rectangle {
+        id: pswitchThumb
+        readonly property Item target: psegRepeater.count > 1 ? psegRepeater.itemAt(pswitch.permissionless ? 1 : 0) : null
+        x: pswitchSegments.x + (target ? target.x : 0)
+        y: pswitchSegments.y
+        width: target ? target.width : 0
+        height: pswitchSegments.height
+        radius: Math.max(0, pswitchTrack.radius - Style.space(2))
+        color: pswitch.permissionless ? root.alertColor : root.alpha(Commons.Color.accent, 0.28)
+        border.width: pswitch.permissionless ? 0 : 1
+        border.color: root.alpha(Commons.Color.accent, 0.50)
+
+        Behavior on x { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+        Behavior on width { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+        Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+      }
+
+      Row {
+        id: pswitchSegments
+        anchors.centerIn: parent
+        height: parent.height - Style.space(4)
+
+        Repeater {
+          id: psegRepeater
+          model: root.commandPermissionOptions
+
+          Item {
+            id: pseg
+            required property var modelData
+            readonly property bool selected: (String(modelData.id) === "permissionless") === pswitch.permissionless
+            width: psegLabel.implicitWidth + Style.space(18)
+            height: parent.height
+
+            Text {
+              id: psegLabel
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: String(pseg.modelData.label)
+              color: !pseg.selected
+                ? root.dimForeground
+                : (pswitch.permissionless ? root.inkOn(root.alertColor) : root.popupForeground)
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: pseg.selected
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: pswitch.picked(String(pseg.modelData.id))
+            }
+          }
+        }
+      }
+    }
+
+    PanelToolTip {
+      visible: pswitch.tooltipText !== "" && pswitchHover.hovered
+      text: pswitch.tooltipText
       fontFamily: root.widgetFontFamily
     }
   }
