@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Safe, dry-by-default Omarchy Plugin Marketplace release preflight for Fogg.
+
+Verifies release readiness and prints the exact commands to fast-forward `master`,
+push `origin/master`, tag `v<version>`, and open the `[Verify]: easternvikings.fogg`
+marketplace verification issue. Never pushes, tags, or files issues automatically.
+
+Usage:
+    ./bin/release [--skip-check]
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def git(*args):
+    r = subprocess.run(["git", "-C", REPO_ROOT, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def main(argv):
+    skip_check = False
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if arg == "--skip-check":
+            skip_check = True
+        else:
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            return 2
+
+    issues = []
+    warnings = []
+
+    rc_b, branch, _ = git("rev-parse", "--abbrev-ref", "HEAD")
+    branch = branch or "(detached)"
+    _, head_sha, _ = git("rev-parse", "HEAD")
+    _, short_sha, _ = git("rev-parse", "--short", "HEAD")
+    _, dirty_out, _ = git("status", "--porcelain")
+    dirty_lines = [ln for ln in dirty_out.splitlines() if ln.strip()]
+    if dirty_lines:
+        warnings.append(f"Working tree has {len(dirty_lines)} uncommitted change(s) — commit before releasing.")
+
+    manifest_path = os.path.join(REPO_ROOT, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except Exception as exc:
+        issues.append(f"Could not read manifest.json: {exc}")
+        manifest = {}
+
+    ver = str(manifest.get("version") or "").strip()
+    if not ver:
+        issues.append("manifest.json is missing version")
+    if manifest.get("id") != "easternvikings.fogg":
+        issues.append(f"manifest.json id must be 'easternvikings.fogg' (got {manifest.get('id')!r})")
+    desc = str(manifest.get("description") or "")
+    if not desc or len(desc) > 500:
+        issues.append(f"manifest.json description must be 1..500 chars (got {len(desc)})")
+
+    for req in ("README.md", "LICENSE", "preview.png"):
+        p = os.path.join(REPO_ROOT, req)
+        if not os.path.isfile(p):
+            issues.append(f"Missing required marketplace asset: {req}")
+    preview = os.path.join(REPO_ROOT, "preview.png")
+    if os.path.isfile(preview) and os.path.getsize(preview) > 50 * 1024 * 1024:
+        issues.append("preview.png exceeds 50 MB marketplace limit")
+
+    if not skip_check:
+        r_chk = subprocess.run([os.path.join(REPO_ROOT, "bin", "check")], cwd=REPO_ROOT)
+        if r_chk.returncode != 0:
+            issues.append("./bin/check failed")
+
+    _, log_out, _ = git("log", "--oneline", "origin/master..HEAD")
+    _, stat_out, _ = git("diff", "--shortstat", "origin/master..HEAD")
+    commits = [ln for ln in log_out.splitlines() if ln.strip()]
+
+    print()
+    print(f"Fogg Marketplace Release Preflight (v{ver or '?'} · {branch} @ {short_sha})")
+    print("=" * 68)
+    print(f"Target SHA:      {head_sha}")
+    print(f"Commits ahead:   {len(commits)} since origin/master ({stat_out or 'no diff'})")
+    if commits:
+        for ln in commits[:12]:
+            print(f"  • {ln}")
+        if len(commits) > 12:
+            print(f"  … (+{len(commits) - 12} more)")
+
+    if warnings:
+        print("\nWarnings:")
+        for w in warnings:
+            print(f"  ! {w}")
+    if issues:
+        print("\nBlocking issues:")
+        for e in issues:
+            print(f"  ✗ {e}")
+        return 1
+
+    print("\nNext commands (dry-run — run explicitly when ready to publish):")
+    if branch != "master":
+        print(f"  git checkout master && git merge --ff-only {branch}")
+    print("  FOGG_ALLOW_MASTER_PUSH=1 git push origin master")
+    print(f'  git tag -a v{ver} -m "Fogg v{ver}" && git push origin v{ver}')
+    print()
+    print("Then open the Omarchy Plugin Marketplace verification issue:")
+    print(f"""  SHA="$(git rev-parse origin/master)"
+  gh issue create \\
+    --repo omacom/omarchy-plugin-marketplace \\
+    --title "[Verify]: easternvikings.fogg" \\
+    --body "$(cat <<EOF
+### Verification action
+
+Verify and publish a newer upstream commit
+
+### Plugin ID
+
+easternvikings.fogg
+
+### Repository URL
+
+https://github.com/easternvikings/fogg
+
+### Target commit
+
+${{SHA}}
+
+### Verification acknowledgment
+
+- [x] I understand that only the exact target commit can become a verified marketplace snapshot and that verification is not a security audit.
+
+### Standard installation acknowledgment
+
+- [ ] I confirm that this listed root plugin supports the standard Omarchy installation path and does not require manual setup.
+EOF
+)" """)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

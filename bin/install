@@ -7,7 +7,12 @@
 #
 # Options:
 #   --build-only          verify & build the Arch package without installing
-#   --skip-tests          skip offline unit tests (syntax check still runs)
+#   --skip-tests          skip offline unit tests (syntax, shader & manifest checks still run)
+#   --allow-dirty         allow installing from a dirty git working tree (stamps .dirty)
+#   --allow-branch        allow installing from a branch other than master/dev
+#   --rollback            reinstall the previous cached package from ~/.cache/fogg/pkg
+#   --dry-run             with --rollback, show which cached package would be restored
+#   --pkg-cache-dir DIR   override package rollback cache dir (default: ~/.cache/fogg/pkg)
 #   --no-restart          install package without restarting active user services
 #   --no-init             skip interactive `fogg init` on fresh/post-purge installs
 #   --pkg-out DIR         copy the built .pkg.tar.* archive into DIR
@@ -18,21 +23,32 @@ set -euo pipefail
 REPO_ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
 BUILD_ONLY=0
 SKIP_TESTS=0
+ALLOW_DIRTY=0
+ALLOW_BRANCH=0
+ROLLBACK=0
+DRY_RUN=0
 NO_RESTART=0
 NO_INIT=0
 PKG_OUT=""
+PKG_CACHE_DIR="${FOGG_PKG_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/fogg/pkg}"
+PKG_CACHE_EXPLICIT=0
 SUDO_PASS_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build-only) BUILD_ONLY=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --allow-branch) ALLOW_BRANCH=1; shift ;;
+    --rollback) ROLLBACK=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --pkg-cache-dir) PKG_CACHE_DIR="${2:-}"; PKG_CACHE_EXPLICIT=1; shift 2 ;;
     --no-restart) NO_RESTART=1; shift ;;
     --no-init) NO_INIT=1; shift ;;
     --pkg-out) PKG_OUT="${2:-}"; shift 2 ;;
     --sudo-pass-file) SUDO_PASS_FILE="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -76,43 +92,105 @@ ui_note() {
   fi
 }
 
+if (( ROLLBACK )); then
+  CURRENT_VER=""
+  if [[ -f /usr/lib/fogg/VERSION ]]; then
+    CURRENT_VER="$(tr -d '[:space:]' < /usr/lib/fogg/VERSION || true)"
+  fi
+  ROLLBACK_PKG="$(python3 - "$PKG_CACHE_DIR" "$CURRENT_VER" <<'PY'
+import glob, os, sys
+cache_dir, cur_ver = sys.argv[1], sys.argv[2]
+pkgs = [
+    p for p in glob.glob(os.path.join(cache_dir, "fogg-*.pkg.tar.*"))
+    if not p.endswith(".sig") and os.path.isfile(p)
+]
+pkgs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+if not pkgs:
+    sys.exit(0)
+for p in pkgs:
+    base = os.path.basename(p)
+    if cur_ver and f"fogg-{cur_ver}-" in base:
+        continue
+    print(p)
+    sys.exit(0)
+if len(pkgs) >= 2:
+    print(pkgs[1])
+elif pkgs:
+    print(pkgs[0])
+PY
+)"
+  if [[ -z "$ROLLBACK_PKG" || ! -f "$ROLLBACK_PKG" ]]; then
+    echo "ERROR: No cached Fogg package found in $PKG_CACHE_DIR to roll back to." >&2
+    exit 1
+  fi
+  if (( DRY_RUN )); then
+    ui_ok "Rollback dry-run: would reinstall $(basename "$ROLLBACK_PKG") from $PKG_CACHE_DIR"
+    exit 0
+  fi
+  ui_step "Rolling back to $(basename "$ROLLBACK_PKG") via pacman…"
+  run_sudo pacman -U --noconfirm "$ROLLBACK_PKG"
+  ui_ok "Rolled back prod to Fogg $(cat /usr/lib/fogg/VERSION 2>/dev/null || basename "$ROLLBACK_PKG")"
+  if (( ! NO_RESTART )); then
+    for u in fogg-stt.service fogg-listen.service fogg-voice.service fogg-overlay.service fogg-tray.service; do
+      if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+        systemctl --user restart "$u" || true
+      fi
+    done
+    if command -v omarchy-restart-shell >/dev/null 2>&1; then
+      omarchy-restart-shell >/dev/null 2>&1 || true
+    fi
+  fi
+  exit 0
+fi
+
+# Guard prod promotion against accidental feature-branch or dirty-tree installs.
+if (( ! BUILD_ONLY )) && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  CUR_BRANCH="$(git -C "$REPO_ROOT" symbolic-ref --short HEAD 2>/dev/null || git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"
+  if (( ! ALLOW_BRANCH )) && [[ "$CUR_BRANCH" != "master" && "$CUR_BRANCH" != "dev" ]]; then
+    echo "ERROR: Refusing to promote branch '$CUR_BRANCH' to prod (expected 'master' or 'dev')." >&2
+    echo "Merge into master/dev first, or override explicitly with: ./bin/install --allow-branch" >&2
+    exit 1
+  fi
+  if (( ! ALLOW_DIRTY )) && [[ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)" ]]; then
+    echo "ERROR: Refusing to promote a dirty working tree to prod (prod VERSION would not match git HEAD)." >&2
+    echo "Commit your changes first, or override explicitly with: ./bin/install --allow-dirty" >&2
+    exit 1
+  fi
+fi
+
 "$REPO_ROOT/fogg" init --banner 2>/dev/null || true
 
 TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/fogg-pkgbuild.XXXXXX")"
 trap 'rm -rf "$TMP_BUILD"' EXIT
 
-python3 -m py_compile \
-  "$REPO_ROOT/fogg" \
-  "$REPO_ROOT/providers.py" \
-  "$REPO_ROOT"/fogg_core/*.py \
-  "$REPO_ROOT"/ui/*.py \
-  "$REPO_ROOT"/voice/*.py
-ui_ok "Python syntax verified"
-
-if command -v omarchy >/dev/null 2>&1; then
-  if ! omarchy plugin validate "$REPO_ROOT" >"$TMP_BUILD/validate.log" 2>&1; then
-    cat "$TMP_BUILD/validate.log" >&2
-    exit 1
-  fi
-  ui_ok "Omarchy plugin manifest valid"
+CHECK_ARGS=()
+if (( SKIP_TESTS )); then
+  CHECK_ARGS+=(--skip-tests)
 fi
-
-if (( ! SKIP_TESTS )); then
-  ui_step "Running offline unit tests…"
-  t_start=$SECONDS
-  if ! (cd "$REPO_ROOT" && python3 -W ignore::ResourceWarning -m unittest discover -s tests >"$TMP_BUILD/tests.log" 2>&1); then
-    cat "$TMP_BUILD/tests.log" >&2
-    exit 1
+if [[ -x "$REPO_ROOT/bin/check" ]]; then
+  "$REPO_ROOT/bin/check" "${CHECK_ARGS[@]}"
+else
+  python3 -m py_compile \
+    "$REPO_ROOT/fogg" \
+    "$REPO_ROOT/providers.py" \
+    "$REPO_ROOT"/fogg_core/*.py \
+    "$REPO_ROOT"/ui/*.py \
+    "$REPO_ROOT"/voice/*.py
+  ui_ok "Python syntax verified"
+  if command -v omarchy >/dev/null 2>&1; then
+    if ! omarchy plugin validate "$REPO_ROOT" >"$TMP_BUILD/validate.log" 2>&1; then
+      cat "$TMP_BUILD/validate.log" >&2
+      exit 1
+    fi
+    ui_ok "Omarchy plugin manifest valid"
   fi
-  t_elapsed=$((SECONDS - t_start))
-  test_summary="$(grep -E '^Ran [0-9]+ tests?' "$TMP_BUILD/tests.log" | tail -n 1 || true)"
-  if (( USE_COLOR )); then
-    printf '\033[1A\033[2K'
-  fi
-  if [[ -n "$test_summary" ]]; then
-    ui_ok "${test_summary} · OK"
-  else
-    ui_ok "Offline unit tests passed (${t_elapsed}s)"
+  if (( ! SKIP_TESTS )); then
+    ui_step "Running offline unit tests…"
+    if ! (cd "$REPO_ROOT" && python3 -W ignore::ResourceWarning -m unittest discover -s tests >"$TMP_BUILD/tests.log" 2>&1); then
+      cat "$TMP_BUILD/tests.log" >&2
+      exit 1
+    fi
+    ui_ok "Offline unit tests passed"
   fi
 fi
 
@@ -142,6 +220,25 @@ if [[ -n "$PKG_OUT" ]]; then
   mkdir -p "$PKG_OUT"
   cp "$PKG_FILE" "$PKG_OUT/"
   ui_ok "Saved package to $PKG_OUT/$(basename "$PKG_FILE")"
+fi
+
+if (( ! BUILD_ONLY || PKG_CACHE_EXPLICIT )); then
+  mkdir -p "$PKG_CACHE_DIR"
+  cp "$PKG_FILE" "$PKG_CACHE_DIR/"
+  python3 - "$PKG_CACHE_DIR" <<'PY'
+import glob, os, sys
+cache_dir = sys.argv[1]
+pkgs = [
+    p for p in glob.glob(os.path.join(cache_dir, "fogg-*.pkg.tar.*"))
+    if not p.endswith(".sig") and os.path.isfile(p)
+]
+pkgs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+for old in pkgs[3:]:
+    try:
+        os.unlink(old)
+    except OSError:
+        pass
+PY
 fi
 
 if (( BUILD_ONLY )); then

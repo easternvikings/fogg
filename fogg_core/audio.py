@@ -2175,13 +2175,29 @@ def _effective_stt_interval_ms(ss, vram_mb=None, endpoint=None):
     return base
 
 
+def _sandbox_stt_url(raw_url, cfg=None):
+    """Map default prod STT URL (:8179) onto the sandbox's own port in dev mode."""
+    url = str(raw_url or DEFAULT_HTTP_STT_URL).strip()
+    s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    backend = str(s.get("backend") or "").strip().lower()
+    if backend in ("http", "whisper-server", "external"):
+        return url
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and url == DEFAULT_HTTP_STT_URL:
+        return f"http://127.0.0.1:{DEFAULT_STT_PORT}/inference"
+    return url
+
+
 def subtitles_settings(cfg):
     import urllib.parse
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
-    url = str(s.get("url") or "http://127.0.0.1:8179/inference").strip()
+    url = _sandbox_stt_url(s.get("url") or DEFAULT_HTTP_STT_URL, cfg)
     parsed = urllib.parse.urlsplit(url) if url else None
     host = (parsed.hostname if parsed and parsed.hostname else None) or str(s.get("host") or "127.0.0.1")
-    port = (parsed.port if parsed and parsed.port else None) or int(s.get("port", 8179))
+    default_port = DEFAULT_STT_PORT if IS_DEV_SANDBOX else 8179
+    raw_port = s.get("port")
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and raw_port in (None, 8179, "8179"):
+        raw_port = default_port
+    port = (parsed.port if parsed and parsed.port else None) or int(raw_port if raw_port is not None else default_port)
     gpu = bool(s.get("gpu", True))
     gpu_ready = stt_gpu_ready(gpu)
     cpu_threads = min(8, max(2, (os.cpu_count() or 4) // 2))
@@ -2458,7 +2474,7 @@ def stt_health(cfg, timeout=0.6):
     if _stt_unix_healthy():
         return {"status": "ok", "ready": True, "loaded": True, "state": "ready", "service": "fogg-stt", "backend": "faster-whisper"}
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
-    sub_url = str(s.get("url") or DEFAULT_HTTP_STT_URL).strip()
+    sub_url = _sandbox_stt_url(s.get("url") or DEFAULT_HTTP_STT_URL, cfg)
     if sub_url and _external_http_stt_allowed(cfg, sub_url):
         info = _stt_http_health_info(sub_url, timeout=timeout)
         if info is not None:
@@ -2476,10 +2492,13 @@ DEFAULT_HTTP_VOICE_URL = "http://127.0.0.1:8177/stream"
 
 
 def _external_http_voice_allowed(cfg, url):
-    """Guard default prod TTS port so dev sandbox/tests never poke live prod fogg-voice."""
+    """Guard default prod/sandbox TTS ports so dev sandbox/tests never poke live prod fogg-voice."""
     if not url:
         return False
-    if url != DEFAULT_HTTP_VOICE_URL:
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and url == DEFAULT_HTTP_VOICE_URL:
+        return False
+    default_urls = {DEFAULT_HTTP_VOICE_URL, f"http://127.0.0.1:{DEFAULT_VOICE_PORT}/stream"}
+    if url not in default_urls:
         return True
     return bool(_svc_active(VOICE_UNIT))
 
@@ -2615,7 +2634,10 @@ def _external_http_stt_allowed(cfg, url):
     backend = str(s.get("backend") or "").strip().lower()
     if backend in ("http", "whisper-server", "external"):
         return True
-    if url and url != DEFAULT_HTTP_STT_URL:
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and url == DEFAULT_HTTP_STT_URL:
+        return False
+    default_urls = {DEFAULT_HTTP_STT_URL, f"http://127.0.0.1:{DEFAULT_STT_PORT}/inference"}
+    if url and url not in default_urls:
         return True
     return bool(_svc_active(STT_UNIT))
 
@@ -2632,7 +2654,7 @@ def subtitles_endpoint(cfg):
     if _stt_unix_healthy():
         return stt_userspace_endpoint_url()
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
-    sub_url = str(s.get("url") or DEFAULT_HTTP_STT_URL).strip()
+    sub_url = _sandbox_stt_url(s.get("url") or DEFAULT_HTTP_STT_URL, cfg)
     candidates = []
     if sub_url and _external_http_stt_allowed(cfg, sub_url):
         candidates.append(sub_url)
@@ -3119,7 +3141,7 @@ STT_AUTO_RETRY_COOLDOWN_S = 300
 
 
 def stt_userspace_venv_dir():
-    return os.path.expanduser("~/.local/share/fogg/stt-venv")
+    return os.path.join(DATA_DIR, "stt-venv")
 
 
 def stt_userspace_python():

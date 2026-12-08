@@ -3929,7 +3929,7 @@ def cmd_wake(argv, cfg=None):
         _install_and_start_unit(
             WAKE_UNIT, _unit_path(WAKE_UNIT), 'Fogg wake word: listens for "Fogg"',
             f"{os.path.join(HERE, 'fogg')} listen", restart_mode="on-failure", restart_sec=3,
-            after="graphical-session.target fogg-stt.service", err_label="the listener",
+            after=f"graphical-session.target {STT_UNIT}", err_label="the listener",
             prevent_exit_status=78,
         )
         try:
@@ -4079,10 +4079,15 @@ def cmd_check(cfg):
     else:
         ok_m, label, hint = client.check()
         line(ok_m, label, hint)
+    overlay_hint = (
+        f"./bin/dev overlay (or systemctl --user start {UNIT})"
+        if IS_DEV_SANDBOX else
+        f"omarchy plugin enable easternvikings.fogg (or systemctl --user start {UNIT})"
+    )
     line(
         overlay_send({"state": "ping"}),
         "overlay (the spark)",
-        f"omarchy plugin enable easternvikings.fogg (or systemctl --user start {UNIT})",
+        overlay_hint,
     )
     broken_binds = diagnose_hyprland_fogg_bindings()
     if broken_binds:
@@ -4155,7 +4160,7 @@ def cmd_check(cfg):
              f"screen vision (grim, {vs['provider']}/{vs['model'] or 'default'}, scope {vs['default_scope']})",
              "Install grim for Hyprland screen capture")
     if IS_DEV_SANDBOX:
-        line(True, f"environment (dev sandbox · code {HERE} · config {CONFIG_DIR} · runtime {RUN})")
+        line(True, f"environment (dev sandbox · {PROFILE} · code {HERE} · config {CONFIG_DIR} · runtime {RUN} · ports {DEFAULT_VOICE_PORT}/{DEFAULT_STT_PORT})")
     else:
         line(True, f"environment (prod · code {HERE} · config {CONFIG_DIR})")
     if self_improve_enabled(cfg):

@@ -1,6 +1,6 @@
 # Maintainer: Eastern Vikings <https://github.com/easternvikings>
 pkgname=fogg
-pkgver=0.1.0
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="Voice layer and Omarchy shell plugin for Linux desktops"
 arch=('any')
@@ -8,14 +8,14 @@ url="https://github.com/easternvikings/fogg"
 license=('MIT')
 depends=(
   'python'
-  'python-gobject'
-  'gtk4'
-  'libadwaita'
-  'whisper-cpp'
   'wtype'
   'wl-clipboard'
 )
 optdepends=(
+  'whisper-cpp: optional native C++ speech recognition server (fogg-stt.service)'
+  'python-gobject: GTK4 Settings, approval cards, and tutorial UI'
+  'gtk4: GTK4 Settings, approval cards, and tutorial UI'
+  'libadwaita: Libadwaita Settings, approval cards, and tutorial UI'
   'ggml-vulkan: universal GPU acceleration for whisper-cpp (NVIDIA, AMD, Intel, Apple, Qualcomm)'
   'ggml-cuda: CUDA GPU acceleration for whisper-cpp on NVIDIA GPUs'
   'uv: zero-sudo Python 3.12 runtime manager for Kokoro TTS and faster-whisper'
@@ -34,16 +34,29 @@ _src_dir() {
   fi
 }
 
+_manifest_ver() {
+  local src="$1"
+  python3 - "$src/manifest.json" 2>/dev/null <<'PY' || printf '1.0.2'
+import json, re, sys
+ver = str(json.load(open(sys.argv[1], encoding="utf-8")).get("version") or "1.0.2").strip()
+print(re.sub(r"[^0-9A-Za-z._+]+", ".", ver).strip(".") or "1.0.2")
+PY
+}
+
 pkgver() {
-  local src
+  local src base
   src="$(_src_dir)"
+  base="$(_manifest_ver "$src")"
   if git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    local rev sha
+    local rev sha dirty=""
     rev="$(git -C "$src" rev-list --count HEAD 2>/dev/null || echo 0)"
     sha="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo 0)"
-    printf '0.1.0.r%s.g%s\n' "$rev" "$sha"
+    if [[ -n "$(git -C "$src" status --porcelain 2>/dev/null || true)" ]]; then
+      dirty=".dirty"
+    fi
+    printf '%s.r%s.g%s%s\n' "$base" "$rev" "$sha" "$dirty"
   else
-    printf '0.1.0\n'
+    printf '%s\n' "$base"
   fi
 }
 

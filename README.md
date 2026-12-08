@@ -283,24 +283,31 @@ fogg announce [--quiet] TEXT...
 
 ## Development
 
-### Auto-Sandboxed Dev Mode
+### Auto-Sandboxed Per-Worktree Dev Mode
 
-Running `./fogg` directly from a git checkout automatically enables a **dev sandbox** with isolated runtime, config, state, and `fogg-dev-*.service` units—so hacking and testing never touch production `/usr/lib/fogg`, `~/.config/fogg/`, or live `fogg-*.service` units.
+Running `./fogg` directly from a git checkout automatically enables a **dev sandbox** with isolated runtime, config, state, data/venv dirs, non-prod STT/TTS ports, and `fogg-dev-*.service` units—so hacking and testing never touch production `/usr/lib/fogg`, `~/.config/fogg/`, `~/.config/hypr/`, or live `fogg-*.service` units. Linked git worktrees automatically receive distinct `fogg-dev-<hash>` sandboxes so parallel worktrees never collide.
 
-### Verify & Test
+### Verify, Iterate & Preview
 
 ```bash
-python3 -m unittest discover -s tests      # offline unit tests (no network/model)
-omarchy plugin validate .                  # validate Omarchy plugin manifest & structure
+./bin/check                                # syntax, shader freshness, manifest, plugin validate, QML lint, parallel offline tests
+./bin/check tests/test_core.py             # <1s targeted test run
+./bin/dev status                           # show sandbox paths/ports, prod drift, shader status, worktree count
+./bin/dev shader                           # compile overlay/spark.frag -> overlay/spark.frag.qsb via Qt6 qsb
+./bin/dev overlay [listening|done|hide]    # rebuild stale shader, run sandboxed orb, and send demo states
+./bin/dev look [out.png]                   # headless BarWidget.qml preview via `omarchy agent look plugin`
+./bin/dev worktrees [--prune-clean]        # audit git worktrees (only prunes clean + merged worktrees)
+./bin/dev hooks                            # install opt-in pre-commit & origin/master pre-push hooks
 tests/eval [--provider P] [--model MODEL]  # live routing evaluation on tests/phrases.tsv
 ```
 
-### Promote to Immutable Arch Package
+### Promote to Immutable Arch Package & Release
 
-Build and install Fogg as an immutable system package in `/usr/lib/fogg` + `/usr/bin/fogg` (runs syntax checks, `omarchy plugin validate`, offline tests, `makepkg`, `pacman -U`, config sync, and service restarts):
+Build and install Fogg as an immutable system package in `/usr/lib/fogg` + `/usr/bin/fogg` (runs `./bin/check`, guards branch/dirty state, builds via `makepkg`, caches the last 3 packages for instant rollback, installs with `pacman -U`, syncs config, and restarts units):
 
 ```bash
-./bin/install [--build-only] [--no-init]
+./bin/install [--build-only] [--rollback] [--allow-branch] [--allow-dirty] [--no-init]
+./bin/release                              # dry-run marketplace release preflight & verification commands
 ```
 
 ### Project Layout
@@ -312,19 +319,22 @@ BarWidget.qml        Native Omarchy bar widget and quick-control popup
 preview.png          Marketplace preview screenshot (1600x900)
 docs/preview.gif     Animated README hero preview generated from preview.png
 fogg                 Main CLI entry point (bytecode-cached loader for fogg_core/)
-fogg_core/           Modular Python implementation (core, wake, voice, audio, evolve_logs, skills, harness_cli)
+fogg_core/           Modular Python implementation (core, wake, voice, audio, dictation, memory, t3_connect, tasks, evolve_logs, skills, harness_cli)
 providers.py         Provider-agnostic ModelClient and per-provider LLM adapters
 config.toml          Default configuration and routes
 voice/server.py      Local streaming TTS HTTP server (Kokoro-82M)
 voice/stt_server.py  Zero-setup user-space local Whisper HTTP server (faster-whisper)
-ui/                  GTK4/Libadwaita onboarding, settings, and standalone tray
-overlay/             Quickshell spark overlay (SparkOverlay.qml, shell.qml, spark.frag)
+ui/                  GTK4/Libadwaita onboarding, settings, approval cards, and standalone tray
+overlay/             Quickshell spark overlay (SparkOverlay.qml, shell.qml, spark.frag, spark.frag.qsb)
 pipewire/            Optional PipeWire WebRTC echo-cancellation drop-in
-bin/install          Verify, build Arch package, promote to /usr/lib/fogg, and restart units
+bin/check            Unified offline verifier (syntax, shader freshness, manifest, plugin, QML, parallel tests)
+bin/dev              Local dev toolkit (status, shader, overlay, look, worktrees, hooks)
+bin/install          Guarded Arch package promoter to /usr/lib/fogg with package cache & --rollback
+bin/release          Dry-run marketplace release preflight & verification helper
 pkgbuild/PKGBUILD    Arch Linux package recipe installing immutable /usr/lib/fogg + /usr/bin/fogg
 install.sh           User installer for CLI symlink, desktop entries, and optional standalone services
 uninstall.sh         User uninstaller for services, CLI symlink, and desktop entries
-tests/               Offline unit tests (test_fogg.py) and model eval scripts
+tests/               Modular offline unit tests (test_*.py) and model eval scripts
 LICENSE              MIT License (code and UI implementation)
 TRADEMARK.md         Brand, name, and icon usage policy
 ```

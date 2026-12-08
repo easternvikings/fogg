@@ -83,7 +83,7 @@ Name=Fogg Settings
 GenericName=Voice Layer Settings
 Comment=Configure Fogg voice, streaming STT, custom vocabulary, and safety
 Exec=$FOGG_RUN settings
-Icon=audio-input-microphone
+Icon=fogg-symbolic
 Categories=Settings;AudioVideo;
 Terminal=false
 StartupWMClass=dev.fogg.Settings
@@ -98,7 +98,7 @@ Name=Fogg Tutorial
 GenericName=Voice Layer Quickstart
 Comment=Interactive quickstart guide for Fogg
 Exec=$FOGG_RUN tutorial
-Icon=audio-input-microphone
+Icon=fogg-symbolic
 Categories=Settings;AudioVideo;
 Terminal=false
 StartupWMClass=dev.fogg.Setup
@@ -116,22 +116,24 @@ fi
 
 if (( ! STANDALONE )) && command -v omarchy >/dev/null 2>&1; then
   plugin_link="$HOME/.config/omarchy/plugins/easternvikings.fogg"
-  legacy_link="$HOME/.config/omarchy/plugins/suns.fogg"
   plugin_src="$here"
   [[ -f /usr/lib/fogg/manifest.json ]] && plugin_src="/usr/lib/fogg"
   if [[ -L "$plugin_link" && ! -e "$plugin_link" ]]; then
     rm -f "$plugin_link"
   fi
-  if [[ -L "$legacy_link" ]] || { [[ -d "$legacy_link/.git" ]] && [[ "$(readlink -f "$legacy_link" 2>/dev/null || true)" != "$here" ]]; }; then
-    if command -v omarchy-shell >/dev/null 2>&1; then
-      omarchy-shell shell setPluginEnabled suns.fogg false >/dev/null 2>&1 || true
+  for legacy_id in suns.fogg ev.fogg; do
+    legacy_link="$HOME/.config/omarchy/plugins/$legacy_id"
+    if [[ -L "$legacy_link" ]] || { [[ -d "$legacy_link/.git" ]] && [[ "$(readlink -f "$legacy_link" 2>/dev/null || true)" != "$here" ]]; }; then
+      if command -v omarchy-shell >/dev/null 2>&1; then
+        omarchy-shell shell setPluginEnabled "$legacy_id" false >/dev/null 2>&1 || true
+      fi
+      if [[ -L "$legacy_link" ]]; then
+        rm -f "$legacy_link"
+      else
+        rm -rf "$legacy_link"
+      fi
     fi
-    if [[ -L "$legacy_link" ]]; then
-      rm -f "$legacy_link"
-    else
-      rm -rf "$legacy_link"
-    fi
-  fi
+  done
   if [[ ! -e "$plugin_link" && ! -L "$plugin_link" ]]; then
     mkdir -p "$(dirname "$plugin_link")"
     ln -sfn "$plugin_src" "$plugin_link"

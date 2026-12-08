@@ -1,0 +1,362 @@
+#!/bin/bash
+# Fogg local development toolkit (sandboxed, zero sudo, never touches prod /usr/lib/fogg).
+#
+# Usage:
+#   ./bin/dev status                        Show checkout, sandbox paths/ports, prod drift, and worktree count
+#   ./bin/dev shader                        Compile overlay/spark.frag -> overlay/spark.frag.qsb via Qt6 qsb
+#   ./bin/dev overlay [STATE]               Rebuild stale shader, start sandboxed orb, optionally send demo state
+#   ./bin/dev look [OUT.png] [--set K=V..]  Headless render of BarWidget.qml via `omarchy agent look plugin`
+#   ./bin/dev worktrees [--prune-clean]     Audit all git worktrees (only prunes clean + merged worktrees)
+#   ./bin/dev hooks [--uninstall]           Install/remove opt-in pre-commit & pre-push git hooks
+
+set -euo pipefail
+
+REPO_ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
+CMD="${1:-help}"
+shift || true
+
+USE_COLOR=0
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  USE_COLOR=1
+fi
+ui_ok() {
+  if (( USE_COLOR )); then printf '  \033[1;38;2;68;255;136m✓\033[0m  %s\n' "$1"; else printf '  ✓  %s\n' "$1"; fi
+}
+ui_step() {
+  if (( USE_COLOR )); then printf '  \033[1;38;2;47;213;255m→\033[0m  %s\n' "$1"; else printf '  →  %s\n' "$1"; fi
+}
+ui_warn() {
+  if (( USE_COLOR )); then printf '  \033[1;38;2;255;200;60m!\033[0m  %s\n' "$1"; else printf '  !  %s\n' "$1"; fi
+}
+
+find_qsb() {
+  if [[ -x /usr/lib/qt6/bin/qsb ]]; then
+    echo "/usr/lib/qt6/bin/qsb"
+  elif command -v qsb >/dev/null 2>&1; then
+    command -v qsb
+  fi
+}
+
+cmd_shader() {
+  local qsb
+  qsb="$(find_qsb)"
+  if [[ -z "$qsb" ]]; then
+    echo "ERROR: Qt6 qsb not found (expected /usr/lib/qt6/bin/qsb)" >&2
+    exit 1
+  fi
+  "$qsb" --qt6 -o "$REPO_ROOT/overlay/spark.frag.qsb" "$REPO_ROOT/overlay/spark.frag"
+  ui_ok "Compiled overlay/spark.frag -> overlay/spark.frag.qsb"
+}
+
+cmd_status() {
+  python3 - "$REPO_ROOT" <<'PY'
+import importlib.machinery, importlib.util, json, os, subprocess, sys
+
+repo = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("fogg_dev_probe", os.path.join(repo, "fogg"))
+spec = importlib.util.spec_from_loader("fogg_dev_probe", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+rp = mod.resolve_runtime_paths(repo)
+
+def git(*args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+branch = git("rev-parse", "--abbrev-ref", "HEAD") or "(detached)"
+sha = git("rev-parse", "--short", "HEAD") or "unknown"
+rev = git("rev-list", "--count", "HEAD") or "0"
+dirty_lines = [ln for ln in git("status", "--porcelain").splitlines() if ln.strip()]
+ahead_origin = git("rev-list", "--count", "origin/master..HEAD") or "?"
+behind_origin = git("rev-list", "--count", "HEAD..origin/master") or "?"
+
+with open(os.path.join(repo, "manifest.json"), encoding="utf-8") as fh:
+    mver = json.load(fh).get("version", "?")
+expected_ver = f"{mver}.r{rev}.g{sha}" + (".dirty" if dirty_lines else "")
+
+prod_ver = "(not installed)"
+prod_ver_path = "/usr/lib/fogg/VERSION"
+if os.path.isfile(prod_ver_path):
+    with open(prod_ver_path, encoding="utf-8") as fh:
+        prod_ver = fh.read().strip()
+
+# Count runtime file diffs against /usr/lib/fogg if installed
+drift = "n/a"
+if os.path.isdir("/usr/lib/fogg"):
+    diff_cnt = 0
+    for rel in ("fogg", "providers.py", "config.toml", "manifest.json", "BarWidget.qml", "Service.qml"):
+        a, b = os.path.join("/usr/lib/fogg", rel), os.path.join(repo, rel)
+        if os.path.isfile(a) and os.path.isfile(b):
+            if open(a, "rb").read() != open(b, "rb").read():
+                diff_cnt += 1
+        elif os.path.isfile(a) != os.path.isfile(b):
+            diff_cnt += 1
+    for sub in ("fogg_core", "ui", "overlay", "voice", "pipewire", "assets"):
+        sdir = os.path.join(repo, sub)
+        if not os.path.isdir(sdir):
+            continue
+        for root, dirs, files in os.walk(sdir):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for fn in files:
+                if fn.endswith((".pyc", ".pyo")):
+                    continue
+                b = os.path.join(root, fn)
+                rel = os.path.relpath(b, repo)
+                a = os.path.join("/usr/lib/fogg", rel)
+                if not os.path.isfile(a) or open(a, "rb").read() != open(b, "rb").read():
+                    diff_cnt += 1
+    drift = "in sync" if diff_cnt == 0 else f"{diff_cnt} runtime file(s) differ"
+
+frag = os.path.join(repo, "overlay", "spark.frag")
+qsb = os.path.join(repo, "overlay", "spark.frag.qsb")
+shader_st = "fresh" if (os.path.isfile(qsb) and os.path.getmtime(qsb) >= os.path.getmtime(frag) - 0.001) else "STALE (run ./bin/dev shader)"
+
+wt_raw = git("worktree", "list", "--porcelain")
+wt_count = sum(1 for ln in wt_raw.splitlines() if ln.startswith("worktree "))
+
+print(f"checkout:    {repo} ({'linked worktree' if rp['is_worktree'] else 'primary repo'})")
+print(f"git:         {branch} @ {sha} (r{rev}, dirty={len(dirty_lines)}, origin/master +{ahead_origin}/-{behind_origin})")
+print(f"version:     {expected_ver}  |  prod: {prod_ver} ({drift})")
+print(f"sandbox:     {rp['profile']} (env={rp['env']}, units={rp['unit_prefix']}*.service)")
+print(f"paths:       config={rp['config_dir']}")
+print(f"             state={rp['state_dir']}")
+print(f"             runtime={rp['run_dir']}")
+print(f"             data={rp['data_dir']}")
+print(f"ports:       voice=127.0.0.1:{rp['voice_port']}  stt=127.0.0.1:{rp['stt_port']}")
+print(f"shader:      {shader_st}")
+print(f"worktrees:   {wt_count} total (inspect with `./bin/dev worktrees`)")
+PY
+}
+
+cmd_overlay() {
+  local state="${1:-}"
+  if [[ "$REPO_ROOT/overlay/spark.frag" -nt "$REPO_ROOT/overlay/spark.frag.qsb" ]]; then
+    ui_step "Shader source changed; rebuilding overlay/spark.frag.qsb…"
+    cmd_shader
+  fi
+  if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
+    echo "ERROR: No graphical display (WAYLAND_DISPLAY/DISPLAY unset)." >&2
+    exit 1
+  fi
+  if ! "$REPO_ROOT/fogg" show --for 1 "" >/dev/null 2>&1; then
+    ui_step "Starting sandboxed dev overlay…"
+    nohup "$REPO_ROOT/fogg" overlay >/dev/null 2>&1 &
+    for _ in $(seq 1 30); do
+      "$REPO_ROOT/fogg" hide >/dev/null 2>&1 && break
+      sleep 0.1
+    done
+  fi
+  case "$state" in
+    "")
+      ui_ok "Sandboxed dev overlay is running (test states: ./bin/dev overlay listening|thinking|done|error|hide)"
+      ;;
+    listening)
+      "$REPO_ROOT/fogg" show --heard --for 4 "Listening in dev sandbox…"
+      ui_ok "Sent listening preview to dev overlay"
+      ;;
+    thinking)
+      python3 - "$REPO_ROOT" <<'PY'
+import importlib.machinery, importlib.util, os, sys
+repo = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("fogg_ov", os.path.join(repo, "fogg"))
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("fogg_ov", loader))
+loader.exec_module(mod)
+mod.overlay("thinking", text="Thinking in dev sandbox…", hold=4000)
+PY
+      ui_ok "Sent thinking preview to dev overlay"
+      ;;
+    done)
+      "$REPO_ROOT/fogg" show --done --for 4 "Dev sandbox reply preview"
+      ui_ok "Sent done preview to dev overlay"
+      ;;
+    error)
+      "$REPO_ROOT/fogg" show --error --for 4 "Dev sandbox error preview"
+      ui_ok "Sent error preview to dev overlay"
+      ;;
+    hide)
+      "$REPO_ROOT/fogg" hide
+      ui_ok "Hid dev overlay"
+      ;;
+    *)
+      echo "Unknown overlay state: $state (expected: listening|thinking|done|error|hide)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cmd_look() {
+  local out=""
+  local extra_args=()
+  if [[ $# -gt 0 && "$1" != --* ]]; then
+    out="$1"
+    shift
+  fi
+  extra_args=("$@")
+  if [[ -z "$out" ]]; then
+    out="${TMPDIR:-/tmp}/fogg-plugin-look.png"
+  fi
+  if ! command -v omarchy >/dev/null 2>&1; then
+    echo "ERROR: omarchy CLI not found; cannot run 'omarchy agent look plugin'." >&2
+    exit 1
+  fi
+  ui_step "Rendering plugin preview to $out…"
+  omarchy agent look plugin "$REPO_ROOT" --out "$out" "${extra_args[@]}"
+  ui_ok "Rendered BarWidget preview: $out"
+}
+
+cmd_worktrees() {
+  local prune_clean=0
+  for arg in "$@"; do
+    case "$arg" in
+      --prune-clean) prune_clean=1 ;;
+      *) echo "Unknown option for worktrees: $arg" >&2; exit 1 ;;
+    esac
+  done
+  python3 - "$REPO_ROOT" "$prune_clean" <<'PY'
+import os, subprocess, sys
+
+repo = os.path.realpath(sys.argv[1])
+prune_clean = bool(int(sys.argv[2]))
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+rc, out, err = git(repo, "worktree", "list", "--porcelain")
+if rc != 0:
+    print(f"ERROR: git worktree list failed: {err}", file=sys.stderr)
+    sys.exit(1)
+
+entries = []
+cur = {}
+for ln in out.splitlines() + [""]:
+    if not ln.strip():
+        if cur:
+            entries.append(cur)
+            cur = {}
+    elif ln.startswith("worktree "):
+        cur["path"] = os.path.realpath(ln[9:].strip())
+    elif ln.startswith("branch "):
+        cur["branch"] = ln[7:].strip().removeprefix("refs/heads/")
+    elif ln == "detached":
+        cur["branch"] = "(detached)"
+
+primary = entries[0]["path"] if entries else repo
+prunable = []
+for idx, e in enumerate(entries):
+    wt = e["path"]
+    br = e.get("branch", "?")
+    is_main = idx == 0
+    is_cur = wt == repo
+    if not os.path.isdir(wt):
+        print(f"  MISSING       {br:38s}  {wt}")
+        continue
+    _, st_out, _ = git(wt, "status", "--porcelain")
+    dirty = len([l for l in st_out.splitlines() if l.strip()])
+    _, ah_s, _ = git(wt, "rev-list", "--count", "master..HEAD")
+    _, bh_s, _ = git(wt, "rev-list", "--count", "HEAD..master")
+    ahead = int(ah_s) if ah_s.isdigit() else 0
+    behind = int(bh_s) if bh_s.isdigit() else 0
+    if is_main:
+        tag = "MAIN"
+    elif is_cur:
+        tag = "CURRENT"
+    elif dirty == 0 and ahead == 0:
+        tag = "CLEAN+MERGED"
+        prunable.append((wt, br))
+    elif dirty > 0:
+        tag = "DIRTY"
+    else:
+        tag = "UNMERGED"
+    print(f"  {tag:12s}  {br:38s}  dirty={dirty:<2d}  ahead={ahead:<2d}  behind={behind:<2d}  {wt}")
+
+if prune_clean:
+    if not prunable:
+        print("\nNo clean, merged worktrees to prune.")
+    else:
+        for wt, br in prunable:
+            rc_rm, _, err_rm = git(primary, "worktree", "remove", wt)
+            if rc_rm == 0:
+                print(f"  ✓ pruned clean+merged worktree: {wt} ({br})")
+            else:
+                print(f"  ! could not remove {wt}: {err_rm}", file=sys.stderr)
+        git(primary, "worktree", "prune")
+elif prunable:
+    print(f"\nTip: {len(prunable)} clean+merged worktree(s) can be safely pruned with `./bin/dev worktrees --prune-clean`.")
+PY
+}
+
+cmd_hooks() {
+  local uninstall=0
+  for arg in "$@"; do
+    case "$arg" in
+      --uninstall) uninstall=1 ;;
+      *) echo "Unknown option for hooks: $arg" >&2; exit 1 ;;
+    esac
+  done
+  local common_dir hooks_dir
+  common_dir="$(git -C "$REPO_ROOT" rev-parse --git-common-dir)"
+  if [[ "$common_dir" != /* ]]; then
+    common_dir="$(cd "$REPO_ROOT" && readlink -f "$common_dir")"
+  fi
+  hooks_dir="$common_dir/hooks"
+  mkdir -p "$hooks_dir"
+
+  if (( uninstall )); then
+    for h in pre-commit pre-push; do
+      if [[ -f "$hooks_dir/$h" ]] && grep -q "FOGG_MANAGED_HOOK" "$hooks_dir/$h"; then
+        rm -f "$hooks_dir/$h"
+        ui_ok "Removed Fogg git hook: $hooks_dir/$h"
+      fi
+    done
+    return 0
+  fi
+
+  cat > "$hooks_dir/pre-commit" <<'EOF'
+#!/bin/bash
+# FOGG_MANAGED_HOOK — fast syntax & shader freshness guard
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if [[ -x "$REPO_ROOT/bin/check" ]]; then
+  "$REPO_ROOT/bin/check" --quick --skip-tests
+fi
+EOF
+  chmod 755 "$hooks_dir/pre-commit"
+
+  cat > "$hooks_dir/pre-push" <<'EOF'
+#!/bin/bash
+# FOGG_MANAGED_HOOK — guard accidental unbatched pushes to origin/master
+set -euo pipefail
+REMOTE_NAME="${1:-}"
+if [[ "${FOGG_ALLOW_MASTER_PUSH:-0}" == "1" ]]; then
+  exit 0
+fi
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ "$remote_ref" == "refs/heads/master" && "$REMOTE_NAME" == "origin" ]]; then
+    echo "Blocked push to origin/master (plugins.omarchy.org pins exact master SHA)." >&2
+    echo "Batch marketplace changes, run ./bin/release, then push with:" >&2
+    echo "  FOGG_ALLOW_MASTER_PUSH=1 git push origin master" >&2
+    exit 1
+  fi
+done
+EOF
+  chmod 755 "$hooks_dir/pre-push"
+
+  ui_ok "Installed Fogg git hooks in $hooks_dir (pre-commit, pre-push)"
+}
+
+case "$CMD" in
+  status) cmd_status "$@" ;;
+  shader) cmd_shader "$@" ;;
+  overlay) cmd_overlay "$@" ;;
+  look) cmd_look "$@" ;;
+  worktrees) cmd_worktrees "$@" ;;
+  hooks) cmd_hooks "$@" ;;
+  -h|--help|help)
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    echo "Unknown dev subcommand: $CMD (run ./bin/dev --help)" >&2
+    exit 1
+    ;;
+esac

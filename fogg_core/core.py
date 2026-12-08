@@ -6,13 +6,45 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 PROD_INSTALL_DIR = os.path.realpath(os.path.expanduser(os.environ.get("FOGG_PROD_DIR") or "/usr/lib/fogg"))
 
 
+def _dev_sandbox_profile(cur, environ):
+    """Derive a deterministic dev sandbox profile name.
+
+    Primary checkouts use `fogg-dev`; linked git worktrees (where `.git` is a file)
+    get a worktree-scoped `fogg-dev-<6char>` profile so parallel worktrees never
+    collide on config, state, runtime sockets, ports, or systemd units.
+    """
+    import hashlib
+    import re
+    raw = str(environ.get("FOGG_DEV_PROFILE") or "").strip()
+    if raw:
+        clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw).strip("-")
+        if clean:
+            return clean if clean.startswith("fogg-dev") else f"fogg-dev-{clean}"
+    if os.path.isfile(os.path.join(cur, ".git")):
+        digest = hashlib.sha256(cur.encode("utf-8")).hexdigest()[:6]
+        return f"fogg-dev-{digest}"
+    return "fogg-dev"
+
+
+def _sandbox_default_ports(is_dev, profile):
+    """Return deterministic (voice_port, stt_port) disjoint from prod 8177/8179 in dev."""
+    import hashlib
+    if not is_dev:
+        return 8177, 8179
+    if profile == "fogg-dev":
+        return 18177, 18179
+    slot = int(hashlib.sha256(profile.encode("utf-8")).hexdigest()[:4], 16) % 2000
+    return 18200 + slot * 2, 18201 + slot * 2
+
+
 def resolve_runtime_paths(here=None, *, prod_dir=None, env=None):
     """Resolve runtime environment ('prod' | 'dev') and sandboxed paths.
 
     When Fogg is installed as a system package at `prod_dir` (/usr/lib/fogg),
     running from any other checkout (such as ~/Work/fogg or a git worktree)
-    automatically isolates runtime/config/state dirs and systemd unit names
-    into the `fogg-dev` profile unless FOGG_ENV=prod is explicitly set.
+    automatically isolates runtime/config/state/data dirs, ports, and systemd
+    unit names into `fogg-dev` (or `fogg-dev-<hash>` for linked worktrees)
+    unless FOGG_ENV=prod is explicitly set.
     """
     environ = os.environ if env is None else env
     cur = os.path.realpath(here or HERE)
@@ -27,17 +59,22 @@ def resolve_runtime_paths(here=None, *, prod_dir=None, env=None):
     else:
         env_name, is_dev = "prod", False
 
-    profile = "fogg-dev" if is_dev else "fogg"
-    unit_prefix = "fogg-dev-" if is_dev else "fogg-"
+    is_worktree = os.path.isfile(os.path.join(cur, ".git"))
+    profile = _dev_sandbox_profile(cur, environ) if is_dev else "fogg"
+    unit_prefix = f"{profile}-"
+    voice_port, stt_port = _sandbox_default_ports(is_dev, profile)
     runtime_base = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     xdg_config = environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     xdg_state = environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    xdg_data = environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
     run_dir = os.path.expanduser(environ.get("FOGG_RUNTIME_DIR") or os.path.join(runtime_base, profile))
     cfg_dir = os.path.expanduser(environ.get("FOGG_CONFIG_DIR") or os.path.join(xdg_config, profile))
     state_dir = os.path.expanduser(environ.get("FOGG_STATE_DIR") or os.path.join(xdg_state, profile))
+    data_dir = os.path.expanduser(environ.get("FOGG_DATA_DIR") or os.path.join(xdg_data, profile))
     return {
         "env": env_name,
         "is_dev": is_dev,
+        "is_worktree": is_worktree,
         "profile": profile,
         "unit_prefix": unit_prefix,
         "prod_dir": pdir,
@@ -46,17 +83,24 @@ def resolve_runtime_paths(here=None, *, prod_dir=None, env=None):
         "run_dir": run_dir,
         "config_dir": cfg_dir,
         "state_dir": state_dir,
+        "data_dir": data_dir,
+        "voice_port": voice_port,
+        "stt_port": stt_port,
     }
 
 
 _RUNTIME_PATHS = resolve_runtime_paths()
 RUNTIME_ENV = _RUNTIME_PATHS["env"]
 IS_DEV_SANDBOX = _RUNTIME_PATHS["is_dev"]
+PROFILE = _RUNTIME_PATHS["profile"]
 _UNIT_PREFIX = _RUNTIME_PATHS["unit_prefix"]
 RUNTIME = _RUNTIME_PATHS["runtime_base"]
 RUN = _RUNTIME_PATHS["run_dir"]
 CONFIG_DIR = _RUNTIME_PATHS["config_dir"]
 STATE_DIR = _RUNTIME_PATHS["state_dir"]
+DATA_DIR = _RUNTIME_PATHS["data_dir"]
+DEFAULT_VOICE_PORT = _RUNTIME_PATHS["voice_port"]
+DEFAULT_STT_PORT = _RUNTIME_PATHS["stt_port"]
 HEARD = os.path.join(RUN, "heard.txt")
 SOCK = os.path.join(RUN, "overlay.sock")
 LOG = os.path.join(STATE_DIR, "log.jsonl")

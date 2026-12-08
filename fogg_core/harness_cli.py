@@ -2918,69 +2918,72 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
 
     # 3. Hyprland talk & dictation keys (default: Right Alt = Fogg, Left Alt = dictation).
     keys_info = resolve_primary_keys()
-    broken_binds = diagnose_hyprland_fogg_bindings()
-    bound_already = bool(keys_info["talk_bound"]) or ui_onb.check_hyprland_binding()
-    use_lua = os.path.isfile(ui_onb.HYPR_BINDINGS_LUA_PATH)
-    bind_file_label = "~/.config/hypr/bindings.lua" if use_lua else "~/.config/hypr/bindings.conf"
-    if broken_binds:
-        b0 = broken_binds[0]
-        short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
-        if all(b.get("in_fenced_block") for b in broken_binds):
-            rep = ui_onb.repair_broken_hyprland_binding(broken_binds)
-            if rep.get("reload_error"):
-                output_fn(_format_init_row("!", "Hyprland keys", f"updated {short_f}, reload failed: {rep['reload_error']}", kind="warn", color=color))
-            else:
-                keys_info = resolve_primary_keys()
-                output_fn(_format_init_row("✓", "Hyprland keys", f"repaired stale path ({b0['target']}) in {short_f}", kind="ok", color=color))
-        elif skip_keys:
-            output_fn(_format_init_row("!", "Hyprland keys", f"{short_f}:{b0['line']} points to missing {b0['target']}", kind="warn", color=color))
-        else:
-            output_fn("")
-            output_fn(_format_init_row("!", "Hyprland keys", f"{short_f}:{b0['line']} points to missing {b0['target']} (keys won't fire)", kind="warn", color=color))
-            if _interactive_confirm(
-                f"Update {os.path.basename(short_f)}:{b0['line']} to auto-resolve fogg and reload Hyprland?",
-                default_yes=True,
-                assume_yes=assume_yes,
-                input_fn=input_fn,
-                output_fn=output_fn,
-            ):
+    if IS_DEV_SANDBOX:
+        output_fn(_format_init_row("•", "Hyprland keys", "skipped in dev sandbox (live bindings untouched)", kind="muted", color=color))
+    else:
+        broken_binds = diagnose_hyprland_fogg_bindings()
+        bound_already = bool(keys_info["talk_bound"]) or ui_onb.check_hyprland_binding()
+        use_lua = os.path.isfile(ui_onb.HYPR_BINDINGS_LUA_PATH)
+        bind_file_label = "~/.config/hypr/bindings.lua" if use_lua else "~/.config/hypr/bindings.conf"
+        if broken_binds:
+            b0 = broken_binds[0]
+            short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
+            if all(b.get("in_fenced_block") for b in broken_binds):
                 rep = ui_onb.repair_broken_hyprland_binding(broken_binds)
                 if rep.get("reload_error"):
                     output_fn(_format_init_row("!", "Hyprland keys", f"updated {short_f}, reload failed: {rep['reload_error']}", kind="warn", color=color))
                 else:
                     keys_info = resolve_primary_keys()
-                    k_detail = f"{keys_info['talk']} (talk) · {keys_info['dictate']} (dictation)" if keys_info["dictate_bound"] else f"{keys_info['talk']} (talk)"
-                    output_fn(_format_init_row("✓", "Hyprland keys", f"{k_detail} (repaired {short_f})", kind="ok", color=color))
+                    output_fn(_format_init_row("✓", "Hyprland keys", f"repaired stale path ({b0['target']}) in {short_f}", kind="ok", color=color))
+            elif skip_keys:
+                output_fn(_format_init_row("!", "Hyprland keys", f"{short_f}:{b0['line']} points to missing {b0['target']}", kind="warn", color=color))
             else:
-                output_fn(_format_init_row("!", "Hyprland keys", f"Fix {short_f}:{b0['line']} (replace {b0['target']} with \"fogg\") and run `hyprctl reload`", kind="warn", color=color))
-    elif bound_already:
-        k_detail = f"{keys_info['talk']} (talk) · {keys_info['dictate']} (dictation)" if keys_info["dictate_bound"] else f"{keys_info['talk']} (talk)"
-        output_fn(_format_init_row("✓", "Hyprland keys", k_detail, kind="ok", color=color))
-    elif skip_keys:
-        output_fn(_format_init_row("•", "Hyprland keys", f"skipped ({bind_file_label})", kind="muted", color=color))
-    else:
-        output_fn("")
-        output_fn(f"  Suggested Hyprland keys ({bind_file_label}):")
-        output_fn(f"    {_bold_txt('Right Alt', color=color)}  →  Fogg voice assistant (hold to talk · tap to latch · 2× mute)")
-        output_fn(f"    {_bold_txt('Left Alt', color=color)}   →  Plain dictation at cursor (hold or tap · 0 AI)")
-        if _interactive_confirm(
-            f"Bind Right Alt (Fogg) and Left Alt (Dictation) in {os.path.basename(bind_file_label)}?",
-            default_yes=True,
-            assume_yes=assume_yes,
-            input_fn=input_fn,
-            output_fn=output_fn,
-        ):
-            res = ui_onb.install_hyprland_binding()
-            if res.get("reload_error"):
-                output_fn(_format_init_row("!", "Hyprland keys", f"saved to {res['path']}, reload failed: {res['reload_error']}", kind="warn", color=color))
-            else:
-                output_fn(_format_init_row("✓", "Hyprland keys", f"Right Alt (talk) · Left Alt (dictation) in {bind_file_label}", kind="ok", color=color))
-                keys_info = resolve_primary_keys()
+                output_fn("")
+                output_fn(_format_init_row("!", "Hyprland keys", f"{short_f}:{b0['line']} points to missing {b0['target']} (keys won't fire)", kind="warn", color=color))
+                if _interactive_confirm(
+                    f"Update {os.path.basename(short_f)}:{b0['line']} to auto-resolve fogg and reload Hyprland?",
+                    default_yes=True,
+                    assume_yes=assume_yes,
+                    input_fn=input_fn,
+                    output_fn=output_fn,
+                ):
+                    rep = ui_onb.repair_broken_hyprland_binding(broken_binds)
+                    if rep.get("reload_error"):
+                        output_fn(_format_init_row("!", "Hyprland keys", f"updated {short_f}, reload failed: {rep['reload_error']}", kind="warn", color=color))
+                    else:
+                        keys_info = resolve_primary_keys()
+                        k_detail = f"{keys_info['talk']} (talk) · {keys_info['dictate']} (dictation)" if keys_info["dictate_bound"] else f"{keys_info['talk']} (talk)"
+                        output_fn(_format_init_row("✓", "Hyprland keys", f"{k_detail} (repaired {short_f})", kind="ok", color=color))
+                else:
+                    output_fn(_format_init_row("!", "Hyprland keys", f"Fix {short_f}:{b0['line']} (replace {b0['target']} with \"fogg\") and run `hyprctl reload`", kind="warn", color=color))
+        elif bound_already:
+            k_detail = f"{keys_info['talk']} (talk) · {keys_info['dictate']} (dictation)" if keys_info["dictate_bound"] else f"{keys_info['talk']} (talk)"
+            output_fn(_format_init_row("✓", "Hyprland keys", k_detail, kind="ok", color=color))
+        elif skip_keys:
+            output_fn(_format_init_row("•", "Hyprland keys", f"skipped ({bind_file_label})", kind="muted", color=color))
         else:
-            output_fn(_format_init_row("•", "Hyprland keys", "Skipped keybinding — add your own snippet anytime:", kind="muted", color=color))
-            snip = ui_onb.hyprland_lua_binding_snippet() if use_lua else ui_onb.hyprland_binding_snippet()
-            for ln in snip.strip().splitlines():
-                output_fn(f"      {ln}")
+            output_fn("")
+            output_fn(f"  Suggested Hyprland keys ({bind_file_label}):")
+            output_fn(f"    {_bold_txt('Right Alt', color=color)}  →  Fogg voice assistant (hold to talk · tap to latch · 2× mute)")
+            output_fn(f"    {_bold_txt('Left Alt', color=color)}   →  Plain dictation at cursor (hold or tap · 0 AI)")
+            if _interactive_confirm(
+                f"Bind Right Alt (Fogg) and Left Alt (Dictation) in {os.path.basename(bind_file_label)}?",
+                default_yes=True,
+                assume_yes=assume_yes,
+                input_fn=input_fn,
+                output_fn=output_fn,
+            ):
+                res = ui_onb.install_hyprland_binding()
+                if res.get("reload_error"):
+                    output_fn(_format_init_row("!", "Hyprland keys", f"saved to {res['path']}, reload failed: {res['reload_error']}", kind="warn", color=color))
+                else:
+                    output_fn(_format_init_row("✓", "Hyprland keys", f"Right Alt (talk) · Left Alt (dictation) in {bind_file_label}", kind="ok", color=color))
+                    keys_info = resolve_primary_keys()
+            else:
+                output_fn(_format_init_row("•", "Hyprland keys", "Skipped keybinding — add your own snippet anytime:", kind="muted", color=color))
+                snip = ui_onb.hyprland_lua_binding_snippet() if use_lua else ui_onb.hyprland_binding_snippet()
+                for ln in snip.strip().splitlines():
+                    output_fn(f"      {ln}")
 
     # 4. Auto-detect an already-working AI model provider (zero prompts if any works).
     prov, detail = detect_ready_provider(cfg)
@@ -4298,8 +4301,14 @@ def status_snapshot(cfg, *, light=False):
         "t3_project_title": t3_settings(cfg)["project_title"],
         "env": RUNTIME_ENV,
         "is_dev_sandbox": IS_DEV_SANDBOX,
+        "profile": PROFILE,
         "install_dir": HERE,
         "config_dir": CONFIG_DIR,
+        "state_dir": STATE_DIR,
+        "run_dir": RUN,
+        "data_dir": DATA_DIR,
+        "voice_port": DEFAULT_VOICE_PORT,
+        "stt_port": DEFAULT_STT_PORT,
     }
 
 

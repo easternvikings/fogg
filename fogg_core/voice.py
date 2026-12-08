@@ -42,9 +42,15 @@ def voice_settings(cfg):
     import urllib.parse
     v = cfg.get("voice", {})
     url = str(v.get("url") or "").strip()
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and url == "http://127.0.0.1:8177/stream":
+        url = f"http://127.0.0.1:{DEFAULT_VOICE_PORT}/stream"
     parsed = urllib.parse.urlsplit(url) if url else None
     host = (parsed.hostname if parsed and parsed.hostname else None) or str(v.get("host") or "127.0.0.1")
-    port = (parsed.port if parsed and parsed.port else None) or int(v.get("port", 8177))
+    default_port = DEFAULT_VOICE_PORT if IS_DEV_SANDBOX else 8177
+    raw_port = v.get("port")
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and raw_port in (None, 8177, "8177"):
+        raw_port = default_port
+    port = (parsed.port if parsed and parsed.port else None) or int(raw_port if raw_port is not None else default_port)
     default_idle = speech_settings(cfg)["idle_unload_s"]
     try:
         idle_s = max(0, min(86400, int(round(float(v.get("idle_unload_s", default_idle))))))
@@ -54,6 +60,13 @@ def voice_settings(cfg):
         backend = _parse_voice_backend(v.get("backend", DEFAULT_VOICE_BACKEND))
     except Problem:
         backend = DEFAULT_VOICE_BACKEND
+    default_py = os.path.join(DATA_DIR, "voice-venv", "bin", "python")
+    raw_py = str(v.get("python") or "").strip()
+    prod_default_py = os.path.expanduser("~/.local/share/fogg/voice-venv/bin/python")
+    if IS_DEV_SANDBOX and (not raw_py or os.path.expanduser(raw_py) == prod_default_py):
+        py_bin = default_py
+    else:
+        py_bin = os.path.expanduser(raw_py or default_py)
     return {
         "url": url,
         "command": v.get("command"),
@@ -70,7 +83,7 @@ def voice_settings(cfg):
         "device": str(v.get("device") or "cuda"),
         "timeout_s": float(v.get("timeout_s", 20)),
         "idle_unload_s": idle_s,
-        "python": os.path.expanduser(str(v.get("python") or "~/.local/share/fogg/voice-venv/bin/python")),
+        "python": py_bin,
     }
 
 
@@ -105,7 +118,7 @@ def voice_health(cfg, timeout=1.5):
     import urllib.parse
     import urllib.request
     vs = voice_settings(cfg)
-    if not vs["url"]:
+    if not vs["url"] or not _external_http_voice_allowed(cfg, vs["url"]):
         return None
     p = urllib.parse.urlsplit(vs["url"])
     if p.scheme not in ("http", "https") or not p.netloc:
@@ -1096,7 +1109,7 @@ def install_voice(cfg, *, start=True, backend=None):
     vs = voice_settings(cfg)
     req_backend = _parse_voice_backend(backend if backend is not None else vs.get("backend", "auto"))
     py_path = os.path.abspath(vs["python"])
-    venv_dir = os.path.dirname(os.path.dirname(py_path)) if os.path.basename(os.path.dirname(py_path)) == "bin" else os.path.expanduser("~/.local/share/fogg/voice-venv")
+    venv_dir = os.path.dirname(os.path.dirname(py_path)) if os.path.basename(os.path.dirname(py_path)) == "bin" else os.path.join(DATA_DIR, "voice-venv")
     uv_bin = _find_uv_bin()
     has_cuda = _has_nvidia_gpu()
 

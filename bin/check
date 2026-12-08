@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Unified, fast offline verification for Fogg (devs, agents, bin/install, and CI).
+
+Usage:
+    ./bin/check [options] [test_targets...]
+
+Options:
+    --quick        Skip omarchy plugin validate and qmllint checks
+    --skip-tests   Run static/syntax/shader/manifest/plugin checks only
+    --serial       Run unittest discover serially instead of parallel workers
+    --fix-shader   Rebuild overlay/spark.frag.qsb if overlay/spark.frag is newer
+    -h, --help     Show this help message
+"""
+
+import concurrent.futures
+import glob
+import json
+import os
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def ui_ok(msg):
+    if USE_COLOR:
+        print(f"  \033[1;38;2;68;255;136m✓\033[0m  {msg}")
+    else:
+        print(f"  ✓  {msg}")
+
+
+def ui_fail(msg):
+    if USE_COLOR:
+        print(f"  \033[1;38;2;255;85;85m✗\033[0m  {msg}", file=sys.stderr)
+    else:
+        print(f"  ✗  {msg}", file=sys.stderr)
+
+
+def ui_note(msg):
+    if USE_COLOR:
+        print(f"  \033[2m•  {msg}\033[0m")
+    else:
+        print(f"  •  {msg}")
+
+
+def _find_qsb():
+    for cand in ("/usr/lib/qt6/bin/qsb", shutil.which("qsb") or ""):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _find_qmllint():
+    for cand in ("/usr/lib/qt6/bin/qmllint", shutil.which("qmllint") or ""):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def check_python_syntax():
+    files = [
+        os.path.join(REPO_ROOT, "fogg"),
+        os.path.join(REPO_ROOT, "providers.py"),
+    ]
+    for pattern in (
+        "fogg_core/*.py",
+        "ui/*.py",
+        "voice/*.py",
+        "tests/*.py",
+    ):
+        files.extend(sorted(glob.glob(os.path.join(REPO_ROOT, pattern))))
+    for path in files:
+        if not os.path.isfile(path):
+            continue
+        try:
+            py_compile.compile(path, doraise=True)
+        except py_compile.PyCompileError as exc:
+            ui_fail(f"Python syntax error in {os.path.relpath(path, REPO_ROOT)}:\n{exc}")
+            return False
+    ui_ok(f"Python syntax verified ({len(files)} files)")
+    return True
+
+
+def check_shader_freshness(fix=False):
+    frag = os.path.join(REPO_ROOT, "overlay", "spark.frag")
+    qsb = os.path.join(REPO_ROOT, "overlay", "spark.frag.qsb")
+    if not os.path.isfile(frag):
+        ui_fail("Missing overlay/spark.frag")
+        return False
+    stale = (not os.path.isfile(qsb)) or (os.path.getmtime(frag) > os.path.getmtime(qsb) + 0.001)
+    if stale and fix:
+        qsb_bin = _find_qsb()
+        if not qsb_bin:
+            ui_fail("overlay/spark.frag.qsb is stale and qsb (/usr/lib/qt6/bin/qsb) was not found")
+            return False
+        r = subprocess.run([qsb_bin, "--qt6", "-o", qsb, frag], capture_output=True, text=True)
+        if r.returncode != 0:
+            ui_fail(f"Shader rebuild failed:\n{(r.stderr or r.stdout).strip()}")
+            return False
+        ui_ok("Rebuilt overlay/spark.frag.qsb from overlay/spark.frag")
+        return True
+    if not os.path.isfile(qsb):
+        ui_fail("Missing overlay/spark.frag.qsb — run `./bin/dev shader` (or `./bin/check --fix-shader`)")
+        return False
+    if stale:
+        ui_fail(
+            "Stale shader binary: overlay/spark.frag is newer than overlay/spark.frag.qsb — "
+            "run `./bin/dev shader` (or `./bin/check --fix-shader`)"
+        )
+        return False
+    ui_ok("Shader binary fresh (overlay/spark.frag.qsb)")
+    return True
+
+
+def check_manifest_and_packaging():
+    manifest_path = os.path.join(REPO_ROOT, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as exc:
+        ui_fail(f"Invalid manifest.json: {exc}")
+        return False
+
+    errs = []
+    if data.get("schemaVersion") != 1:
+        errs.append("manifest.json: schemaVersion must be 1")
+    if data.get("id") != "easternvikings.fogg":
+        errs.append(f"manifest.json: id must remain 'easternvikings.fogg' (got {data.get('id')!r})")
+    ver = str(data.get("version") or "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", ver):
+        errs.append(f"manifest.json: invalid semver version {ver!r}")
+    desc = str(data.get("description") or "")
+    if not desc or len(desc) > 500:
+        errs.append(f"manifest.json: description must be 1..500 chars (got {len(desc)})")
+    for key, rel in (data.get("entryPoints") or {}).items():
+        ep_path = os.path.join(REPO_ROOT, str(rel))
+        if not os.path.isfile(ep_path) or os.path.islink(ep_path):
+            errs.append(f"manifest.json: entryPoints.{key} ({rel}) missing or is a symlink")
+    for req_file in ("README.md", "LICENSE", "pkgbuild/PKGBUILD"):
+        if not os.path.isfile(os.path.join(REPO_ROOT, req_file)):
+            errs.append(f"Missing required root file: {req_file}")
+
+    pkgbuild_path = os.path.join(REPO_ROOT, "pkgbuild", "PKGBUILD")
+    if os.path.isfile(pkgbuild_path):
+        with open(pkgbuild_path, encoding="utf-8") as fh:
+            pb = fh.read()
+        m = re.search(r"^pkgver=([^\s#]+)", pb, re.M)
+        if m and m.group(1) != ver:
+            errs.append(f"pkgbuild/PKGBUILD pkgver ({m.group(1)}) != manifest.json version ({ver})")
+
+    if errs:
+        for e in errs:
+            ui_fail(e)
+        return False
+    ui_ok(f"Manifest & packaging consistent (easternvikings.fogg v{ver})")
+    return True
+
+
+def check_omarchy_plugin():
+    omarchy_bin = shutil.which("omarchy")
+    if not omarchy_bin:
+        ui_note("omarchy CLI not installed; skipping plugin validate")
+        return True
+    r = subprocess.run([omarchy_bin, "plugin", "validate", REPO_ROOT], capture_output=True, text=True)
+    if r.returncode != 0:
+        ui_fail(f"omarchy plugin validate failed:\n{(r.stderr or r.stdout).strip()}")
+        return False
+    ui_ok("Omarchy plugin manifest valid")
+    return True
+
+
+def check_qml_syntax():
+    qmllint = _find_qmllint()
+    if not qmllint:
+        ui_note("qmllint not installed; skipping QML syntax check")
+        return True
+    qml_files = [
+        os.path.join(REPO_ROOT, rel)
+        for rel in (
+            "Service.qml",
+            "BarWidget.qml",
+            "overlay/SparkOverlay.qml",
+            "overlay/Soundcheck.qml",
+            "overlay/shell.qml",
+        )
+        if os.path.isfile(os.path.join(REPO_ROOT, rel))
+    ]
+    r = subprocess.run([qmllint, "--bare", *qml_files], capture_output=True, text=True)
+    combined = "\n".join(s for s in (r.stdout, r.stderr) if s)
+    error_lines = [ln for ln in combined.splitlines() if ln.startswith("Error:")]
+    if error_lines:
+        ui_fail("QML syntax errors found:\n" + "\n".join(error_lines[:20]))
+        return False
+    ui_ok(f"QML syntax verified ({len(qml_files)} files)")
+    return True
+
+
+def _resolve_test_targets(raw_targets):
+    if not raw_targets:
+        return sorted(glob.glob(os.path.join(REPO_ROOT, "tests", "test_*.py")))
+    resolved = []
+    for tok in raw_targets:
+        cand = tok
+        if os.path.isfile(os.path.join(REPO_ROOT, cand)):
+            resolved.append(os.path.join(REPO_ROOT, cand))
+        elif os.path.isfile(os.path.join(REPO_ROOT, "tests", cand)):
+            resolved.append(os.path.join(REPO_ROOT, "tests", cand))
+        elif os.path.isfile(os.path.join(REPO_ROOT, "tests", f"{cand}.py")):
+            resolved.append(os.path.join(REPO_ROOT, "tests", f"{cand}.py"))
+        else:
+            resolved.append(tok)
+    return resolved
+
+
+def run_unit_tests(targets, serial=False):
+    t0 = time.monotonic()
+    if serial:
+        cmd = [sys.executable, "-W", "ignore::ResourceWarning", "-m", "unittest"]
+        if targets:
+            cmd.extend(targets)
+        else:
+            cmd.extend(["discover", "-s", "tests"])
+        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+        dt = time.monotonic() - t0
+        if r.returncode != 0:
+            ui_fail(f"Offline unit tests failed ({dt:.2f}s)")
+            sys.stderr.write(r.stderr or r.stdout)
+            return False
+        m = re.search(r"Ran (\d+) tests?", r.stderr)
+        summary = m.group(0) if m else "Offline unit tests passed"
+        ui_ok(f"{summary} · OK ({dt:.2f}s, serial)")
+        return True
+
+    test_files = _resolve_test_targets(targets)
+    if not test_files:
+        ui_fail("No test files found under tests/")
+        return False
+
+    def _run_one(target):
+        m0 = time.monotonic()
+        rel = os.path.relpath(target, REPO_ROOT) if os.path.isabs(target) else target
+        r = subprocess.run(
+            [sys.executable, "-W", "ignore::ResourceWarning", "-m", "unittest", rel],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        m = re.search(r"Ran (\d+) tests?", r.stderr)
+        cnt = int(m.group(1)) if m else 0
+        return rel, r.returncode, cnt, time.monotonic() - m0, r.stdout, r.stderr
+
+    workers = min(len(test_files), max(1, os.cpu_count() or 4))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_run_one, test_files))
+
+    dt = time.monotonic() - t0
+    total = sum(r[2] for r in results)
+    failures = [r for r in results if r[1] != 0]
+    if failures:
+        ui_fail(f"Unit tests failed ({len(failures)}/{len(results)} modules, {total} tests in {dt:.2f}s)")
+        for rel, _rc, _cnt, mdt, out, err in failures:
+            print(f"\n--- FAILED: {rel} ({mdt:.2f}s) ---", file=sys.stderr)
+            if err:
+                sys.stderr.write(err)
+            elif out:
+                sys.stderr.write(out)
+        return False
+    ui_ok(f"Ran {total} tests across {len(results)} modules · OK ({dt:.2f}s)")
+    return True
+
+
+def main(argv):
+    quick = False
+    skip_tests = False
+    serial = False
+    fix_shader = False
+    targets = []
+
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if arg == "--quick":
+            quick = True
+        elif arg == "--skip-tests":
+            skip_tests = True
+        elif arg == "--serial":
+            serial = True
+        elif arg == "--fix-shader":
+            fix_shader = True
+        elif arg.startswith("-"):
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            return 2
+        else:
+            targets.append(arg)
+
+    t_all = time.monotonic()
+    ok = True
+    ok = check_python_syntax() and ok
+    ok = check_shader_freshness(fix=fix_shader) and ok
+    ok = check_manifest_and_packaging() and ok
+    if not quick:
+        ok = check_omarchy_plugin() and ok
+        ok = check_qml_syntax() and ok
+    if ok and not skip_tests:
+        ok = run_unit_tests(targets, serial=serial)
+
+    if ok:
+        ui_note(f"All checks passed in {time.monotonic() - t_all:.2f}s")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

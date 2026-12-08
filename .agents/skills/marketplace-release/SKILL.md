@@ -43,19 +43,19 @@ Before pushing `master` for a marketplace update:
    - Every `entryPoints` file exists as a safe relative path (no symlinks).
 3. **Repo root docs:**
    - `README.md` and `LICENSE` exist in the repo root; `README.md` includes accurate install, uninstall, and dependency notes.
-4. **Validate locally:**
+4. **Validate locally & run release preflight:**
    ```bash
-   python3 -m unittest discover -s tests
-   omarchy plugin validate .
+   ./bin/release
    ```
+   (`./bin/release` runs `./bin/check`, verifies `manifest.json`, `preview.png`, `README.md`, and `LICENSE`, summarizes commits since `origin/master`, and prints exact push/tag/verification commands without modifying remotes.)
 
 ## 4. Push & Submit Verification Update
 
 After the user confirms pushing `master`:
 
-1. Push `master` and capture the exact 40-character HEAD SHA:
+1. Push `master` (use `FOGG_ALLOW_MASTER_PUSH=1` if `./bin/dev hooks` is installed) and capture the exact 40-character HEAD SHA:
    ```bash
-   git push origin master
+   FOGG_ALLOW_MASTER_PUSH=1 git push origin master
    SHA="$(git rev-parse origin/master)"
    echo "$SHA"
    ```

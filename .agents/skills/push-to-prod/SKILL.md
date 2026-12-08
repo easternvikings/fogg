@@ -10,19 +10,19 @@ description: >-
 
 Only run this workflow when the user **explicitly asks** to push, promote, or install Fogg to production (`/usr/lib/fogg`). Never prompt for a sudo password or push to prod automatically after finishing a coding task.
 
-## Step 1: Verify Branch (`master`-only by default)
+## Step 1: Verify Branch & Clean Tree (`master`/`dev`-only by default)
 
-Check the current checkout and branch:
+Check the current checkout, branch, and working tree:
 
 ```bash
-git rev-parse --show-toplevel && git rev-parse --abbrev-ref HEAD
+git rev-parse --show-toplevel && git rev-parse --abbrev-ref HEAD && git status -s
 ```
 
-- **On `master`** (typically `/home/teo/Work/fogg`): proceed to Step 2.
-- **On a non-`master` branch / feature worktree**: do **not** silently install it, because installing an unmerged worktree overwrites any other unmerged changes in `/usr/lib/fogg`.
+- **On clean `master` or `dev`**: proceed to Step 2.
+- **On a feature branch / worktree or dirty tree**: `./bin/install` refuses by default unless `--allow-branch` / `--allow-dirty` are passed, because installing an unmerged worktree overwrites other changes in `/usr/lib/fogg` and stamps `.dirty` into `/usr/lib/fogg/VERSION`.
   - Ask the user concisely whether to:
-    1. Promote `master` from `/home/teo/Work/fogg` instead (recommended — merge this branch first if they want its changes included), or
-    2. Install this feature branch to prod anyway for temporary testing.
+    1. Promote clean `master` / `dev` from `/home/teo/Work/fogg` instead (recommended — merge this branch first if they want its changes included), or
+    2. Install this feature branch / dirty tree anyway (`--allow-branch` / `--allow-dirty`) for temporary dogfooding (recoverable anytime via `./bin/install --rollback`).
 
 ## Step 2: Sudo Auth & Install
 
@@ -41,7 +41,8 @@ sudo -n true 2>/dev/null
     ```bash
     ./bin/install --sudo-pass-file "$SECRET_FILE"
     ```
-  - Pass `--skip-tests` only if `python3 -m unittest discover -s tests` already passed in this turn with zero edits since.
+  - Pass `--skip-tests` only if `./bin/check` already passed in this turn with zero edits since.
+  - To revert prod to the previous cached package (`~/.cache/fogg/pkg`), run `./bin/install --rollback` (with `--sudo-pass-file "$SECRET_FILE"` if needed).
   - If the user cancels `request_secret`, leave prod untouched and finish cleanly.
 
 ## Step 3: Verify & Report
