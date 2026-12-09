@@ -748,7 +748,7 @@ action = "model"
 map = { status = "status", list = "list", switch = "switch" }
 optional = true
 [route.args.provider]
-description = "claude/codex/opencode/antigravity/anthropic/gemini/openai/openrouter/local"
+description = "claude/codex/opencode/antigravity(Gemini)/anthropic/gemini/openai/openrouter/local"
 optional = true
 [route.args.model]
 description = "model name/alias"

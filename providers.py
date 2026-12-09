@@ -1083,7 +1083,12 @@ _SPOKEN_PROVIDER_ALIASES = {
     "claude api": "anthropic",
     "anthropic api": "anthropic",
     "google gemini": "gemini",
+    "gemini api": "gemini",
+    "google gemini api": "gemini",
+    "google api": "gemini",
     "open ai": "openai",
+    "openai api": "openai",
+    "open ai api": "openai",
     "chatgpt": "openai",
     "open router": "openrouter",
     "lm studio": "local",
@@ -1094,6 +1099,34 @@ _SPOKEN_PROVIDER_ALIASES = {
     "self hosted": "local",
     "self-hosted": "local",
     "local model": "local",
+}
+
+_EXPLICIT_API_TOKENS = {
+    "gemini api",
+    "google gemini api",
+    "google api",
+    "openai api",
+    "open ai api",
+    "anthropic api",
+    "claude api",
+}
+
+_EXPLICIT_CLI_TOKENS = {
+    "claude code",
+    "claude cli",
+    "codex cli",
+}
+
+# API-key providers that have a zero-key local subscription CLI serving the same family.
+_API_TO_READY_CLI = {
+    "gemini": ("antigravity", "gemini"),
+    "openai": ("codex", "openai"),
+    "anthropic": ("claude", "claude"),
+}
+
+_CLI_TO_READY_API = {
+    "claude": "anthropic",
+    "codex": "openai",
 }
 
 _PROVIDER_PREFIXES = tuple(
@@ -1109,9 +1142,72 @@ def _compact_token(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
 
 
+def _normalized_provider_query(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9._-]+", " ", str(text or "").lower()).split()).strip()
+
+
+def _is_explicit_api_query(text: str) -> bool:
+    norm = _normalized_provider_query(text)
+    return bool(norm) and (
+        norm in _EXPLICIT_API_TOKENS
+        or norm.endswith(" api")
+        or norm.endswith("-api")
+        or norm.endswith("_api")
+    )
+
+
+def _is_explicit_cli_query(text: str) -> bool:
+    norm = _normalized_provider_query(text)
+    return bool(norm) and (
+        norm in _EXPLICIT_CLI_TOKENS
+        or norm.endswith(" cli")
+        or norm.endswith("-cli")
+        or norm.endswith("_cli")
+    )
+
+
+def cli_sibling_status(cfg: dict, provider: str) -> tuple[str, bool, bool]:
+    """Return `(cli_provider, installed, ready)` for an API provider's zero-key CLI sibling."""
+    prov = normalize_provider(provider)
+    entry = _API_TO_READY_CLI.get(prov)
+    if not entry:
+        return "", False, False
+    cli_prov = entry[0]
+    spec = PROVIDERS[cli_prov]
+    ps = provider_settings(cfg, cli_prov)
+    cmd = (ps.get("command") or spec.get("default_command") or [cli_prov])[0]
+    if not shutil.which(os.path.expanduser(str(cmd))):
+        return cli_prov, False, False
+    ost = omarchy_agent_status(cli_prov)
+    ready = not (ost is not None and ost["needs_auth"])
+    return cli_prov, True, ready
+
+
+def ready_cli_sibling(cfg: dict, provider: str) -> str:
+    """Return ready zero-key CLI sibling provider ID for an API provider, or ''."""
+    cli_prov, _installed, ready = cli_sibling_status(cfg, provider)
+    return cli_prov if ready else ""
+
+
+def cli_sibling_hint(cfg: dict, provider: str) -> str:
+    """Return a concise zero-key CLI hint when an API provider is missing its key."""
+    prov = normalize_provider(provider)
+    cli_prov, installed, ready = cli_sibling_status(cfg, prov)
+    if not cli_prov or not installed:
+        return ""
+    cli_lbl = PROVIDERS[cli_prov]["short_label"]
+    prov_lbl = PROVIDERS[prov]["short_label"]
+    if ready:
+        return f"or switch to {cli_lbl} for {prov_lbl} without an API key"
+    return (
+        f"Sign in to {cli_lbl} with fogg model login {cli_prov} for {prov_lbl} without an API key, "
+        f"or add one in Fogg Settings."
+    )
+
+
 def _match_provider_name(text: str) -> str:
     """Return canonical provider ID if `text` names a known provider, else ''."""
-    raw = " ".join(re.sub(r"[^a-z0-9._-]+", " ", str(text or "").lower()).split()).strip()
+    raw = _normalized_provider_query(text)
     if not raw:
         return ""
     if raw in PROVIDERS:
@@ -1128,8 +1224,8 @@ def _match_provider_name(text: str) -> str:
     return ""
 
 
-def _split_provider_prefix(text: str) -> tuple[str, str]:
-    """Split strings like 'openai gpt-4.1' or 'claude sonnet' into (provider, rest)."""
+def _split_provider_prefix(text: str) -> tuple[str, str, str]:
+    """Split strings like 'openai gpt-4.1' or 'claude sonnet' into (provider, rest, matched_prefix)."""
     low = " ".join(str(text or "").strip().split())
     low_l = low.lower()
     for pref in _PROVIDER_PREFIXES:
@@ -1137,8 +1233,8 @@ def _split_provider_prefix(text: str) -> tuple[str, str]:
             prov = _match_provider_name(pref)
             rest = low[len(pref):].strip()
             if prov and rest:
-                return prov, rest
-    return "", ""
+                return prov, rest, pref
+    return "", "", ""
 
 
 def _match_model_for_provider(cfg: dict, prov: str, query: str) -> str:
@@ -1185,7 +1281,7 @@ def _match_model_for_provider(cfg: dict, prov: str, query: str) -> str:
         if re.match(r"^o4[\s-]*mini$", q_low):
             return "o4-mini"
     elif prov == "antigravity":
-        if re.match(r"^gemini(?:\s+4)?[\s-]+neon$", q_low):
+        if re.match(r"^gemini(?:[\s-]+4(?:[\s-]+neon)?|[\s-]+neon)$", q_low):
             return "gemini-4-neon"
         if re.match(r"^gemini(?:\s+4)?[\s-]+carbon$", q_low):
             return "gemini-4-carbon"
@@ -1248,12 +1344,16 @@ def resolve_provider_and_model(cfg: dict, provider: str = "", model: str = "", c
     raw_prov = str(provider or "").strip()
     raw_model = str(model or "").strip()
     active_prov = provider_of(cfg)
+    matched_prov_token = ""
 
     explicit_prov = _match_provider_name(raw_prov) if raw_prov else ""
-    if raw_prov and not explicit_prov:
-        pref_prov, pref_rest = _split_provider_prefix(raw_prov)
+    if explicit_prov:
+        matched_prov_token = raw_prov
+    elif raw_prov:
+        pref_prov, pref_rest, pref_tok = _split_provider_prefix(raw_prov)
         if pref_prov:
             explicit_prov = pref_prov
+            matched_prov_token = pref_tok
             if not raw_model:
                 # Keep full string for families like "gemini 2.5 pro", strip pure provider word for "openai gpt-4.1".
                 raw_model = raw_prov if pref_prov == "gemini" else pref_rest
@@ -1265,17 +1365,93 @@ def resolve_provider_and_model(cfg: dict, provider: str = "", model: str = "", c
         as_prov = _match_provider_name(raw_model)
         if as_prov:
             explicit_prov = as_prov
+            matched_prov_token = raw_model
             raw_model = ""
         else:
-            pref_prov, pref_rest = _split_provider_prefix(raw_model)
+            pref_prov, pref_rest, pref_tok = _split_provider_prefix(raw_model)
             if pref_prov and pref_prov not in ("claude", "gemini"):
                 explicit_prov = pref_prov
+                matched_prov_token = pref_tok
                 raw_model = pref_rest
 
     if not explicit_prov and not raw_model:
         return {"ok": False, "error": "missing", "query": ""}
 
+    def _is_ready(pid: str) -> bool:
+        if PROVIDERS[pid].get("is_cli"):
+            return _provider_ready_for_fallback(cfg, pid, config_dir, explicit=False, probe_local=False)
+        ks = provider_key_status(cfg, pid, config_dir)
+        return (not ks["needs_key"]) or ks["configured"]
+
     if explicit_prov:
+        explicit_api_req = _is_explicit_api_query(matched_prov_token)
+        explicit_cli_req = _is_explicit_cli_query(matched_prov_token)
+
+        # When a spoken provider maps to an API-key provider (e.g. "gemini", "openai", "anthropic")
+        # without an explicit "... API" qualifier, route to a ready zero-key subscription CLI
+        # sibling (e.g. Antigravity `agy` for Gemini, Codex for OpenAI, Claude Code for Anthropic)
+        # whenever no API key is configured — or when the requested model specifically belongs to
+        # that CLI sibling (e.g. `provider="gemini", model="gemini-4-neon"`).
+        if explicit_prov in _API_TO_READY_CLI and not explicit_api_req:
+            cli_prov, family = _API_TO_READY_CLI[explicit_prov]
+            if _is_ready(cli_prov):
+                api_ready = _is_ready(explicit_prov)
+                cli_matched = _match_model_for_provider(cfg, cli_prov, raw_model) if raw_model else ""
+                api_matched = _match_model_for_provider(cfg, explicit_prov, raw_model) if raw_model else ""
+                if (not api_ready) or (cli_matched and not api_matched):
+                    if cli_matched:
+                        return {
+                            "ok": True,
+                            "provider": cli_prov,
+                            "model": cli_matched,
+                            "effective_model": cli_matched,
+                        }
+                    cur_cli_model = provider_settings(cfg, cli_prov)["model"]
+                    if family == "gemini":
+                        # Antigravity hosts both Gemini and Claude models; ensure we pick
+                        # a Gemini model when its current setting is "default" or non-Gemini.
+                        if "gemini" in cur_cli_model.lower():
+                            return {
+                                "ok": True,
+                                "provider": cli_prov,
+                                "model": "",
+                                "effective_model": cur_cli_model,
+                            }
+                        fam_default = PROVIDERS[cli_prov]["default_model"]
+                        return {
+                            "ok": True,
+                            "provider": cli_prov,
+                            "model": fam_default,
+                            "effective_model": fam_default,
+                        }
+                    return {
+                        "ok": True,
+                        "provider": cli_prov,
+                        "model": "",
+                        "effective_model": cur_cli_model,
+                    }
+
+        # Mirror direction: if a spoken CLI provider isn't installed/authed, fall back
+        # to its configured API-key sibling (e.g. "claude" -> "anthropic") when ready.
+        if explicit_prov in _CLI_TO_READY_API and not explicit_cli_req and not _is_ready(explicit_prov):
+            api_prov = _CLI_TO_READY_API[explicit_prov]
+            if _is_ready(api_prov):
+                if not raw_model:
+                    return {
+                        "ok": True,
+                        "provider": api_prov,
+                        "model": "",
+                        "effective_model": provider_settings(cfg, api_prov)["model"],
+                    }
+                api_matched = _match_model_for_provider(cfg, api_prov, raw_model)
+                chosen_api = api_matched or raw_model
+                return {
+                    "ok": True,
+                    "provider": api_prov,
+                    "model": chosen_api,
+                    "effective_model": chosen_api,
+                }
+
         if not raw_model:
             return {
                 "ok": True,
@@ -1293,10 +1469,6 @@ def resolve_provider_and_model(cfg: dict, provider: str = "", model: str = "", c
         }
 
     # No explicit provider: infer from the model name, preferring active/ready providers.
-    def _is_ready(pid: str) -> bool:
-        ks = provider_key_status(cfg, pid, config_dir)
-        return (not ks["needs_key"]) or ks["configured"]
-
     ordered = [active_prov] + [pid for pid in PROVIDER_ORDER if pid != active_prov]
     ready_first = [pid for pid in ordered if _is_ready(pid)] + [pid for pid in ordered if not _is_ready(pid)]
 

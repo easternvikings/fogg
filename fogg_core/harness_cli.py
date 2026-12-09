@@ -3506,7 +3506,15 @@ def cmd_model(cfg, argv):
         print(f"Switched model to {model_client(new_cfg).describe()}.")
         ks = provider_key_status(new_cfg, prov)
         if ks["needs_key"] and not ks["configured"]:
-            print(f"Note: no API key found yet. Run `fogg model key set {prov}` or open `fogg settings --page model`.")
+            cli_prov = p.ready_cli_sibling(new_cfg, prov)
+            if cli_prov:
+                lbl = p.PROVIDERS[prov]["short_label"]
+                print(
+                    f"Note: no API key found yet. Run `fogg model key set {prov}` or open `fogg settings --page model` "
+                    f"(or run `fogg model use {cli_prov}` to use {lbl} without an API key)."
+                )
+            else:
+                print(f"Note: no API key found yet. Run `fogg model key set {prov}` or open `fogg settings --page model`.")
         return 0
     if what == "key":
         sub = rest[0].lower() if rest else "status"

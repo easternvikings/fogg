@@ -497,13 +497,15 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
         self.assertEqual(meta_loc.get("source"), "ddg")
 
     def test_voice_model_route_status_list_and_live_switch(self):
-        import providers as prov_mod
+        prov_mod = fogg._providers()
 
         with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as src, \
                 open(self.cfg_path, "w", encoding="utf-8") as dst:
             dst.write(src.read())
 
-        with mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}):
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}), \
+             mock.patch.object(prov_mod.shutil, "which", side_effect=lambda cmd: "/usr/bin/claude" if cmd == "claude" else None), \
+             mock.patch.object(prov_mod, "omarchy_agent_status", return_value=None):
             cfg = fogg.load_config()
             routes = fogg.routes_of(cfg)
             self.assertIn("model", routes)
@@ -518,8 +520,8 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
             self.assertEqual((r3["ok"], r3["provider"], r3["model"]), (True, "claude", "sonnet"))
             r4 = prov_mod.resolve_provider_and_model(cfg, provider="openai gpt-4.1", config_dir=self.cfg_dir)
             self.assertEqual((r4["ok"], r4["provider"], r4["model"]), (True, "openai", "gpt-4.1"))
-            r5 = prov_mod.resolve_provider_and_model(cfg, provider="gemini", model="gemini-4-neon", config_dir=self.cfg_dir)
-            self.assertEqual((r5["ok"], r5["provider"], r5["model"]), (True, "gemini", "gemini-4-neon"))
+            r5 = prov_mod.resolve_provider_and_model(cfg, provider="gemini", model="gemini-2.5-pro-exp-03-25", config_dir=self.cfg_dir)
+            self.assertEqual((r5["ok"], r5["provider"], r5["model"]), (True, "gemini", "gemini-2.5-pro-exp-03-25"))
             r6 = prov_mod.resolve_provider_and_model(cfg, provider="claude", model="claude-opus-4-5-20251101", config_dir=self.cfg_dir)
             self.assertEqual((r6["ok"], r6["provider"], r6["model"]), (True, "claude", "claude-opus-4-5-20251101"))
             r7 = prov_mod.resolve_provider_and_model(cfg, model="Neon", config_dir=self.cfg_dir)
@@ -590,6 +592,122 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
             self.assertIn("Neon", ev_unk["did"][0]["answer"])
             self.assertIn("Claude Code", ev_unk["did"][0]["answer"])
             self.assertEqual(fogg.provider_of(fogg.load_config()), "claude")
+
+    def test_voice_model_switch_gemini_uses_ready_antigravity_without_api_key(self):
+        import contextlib
+        import io
+        prov_mod = fogg._providers()
+
+        with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as src, \
+                open(self.cfg_path, "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+
+        def fake_which_all(cmd):
+            return f"/usr/bin/{cmd}" if cmd in ("claude", "agy", "codex") else None
+
+        def fake_omarchy_ready(pid, **_kw):
+            if pid in ("claude", "antigravity", "codex"):
+                return {"provider": pid, "ready": True, "needs_auth": False, "exhausted": False}
+            return None
+
+        clean_env = {
+            "FOGG_CONFIG": self.cfg_path,
+            "GEMINI_API_KEY": "",
+            "GOOGLE_API_KEY": "",
+            "OPENAI_API_KEY": "",
+            "ANTHROPIC_API_KEY": "",
+        }
+        with mock.patch.dict(os.environ, clean_env), \
+             mock.patch.object(prov_mod.shutil, "which", side_effect=fake_which_all), \
+             mock.patch.object(prov_mod, "omarchy_agent_status", side_effect=fake_omarchy_ready):
+            # 1) Even when [model.antigravity] is set to "default" or "claude-opus-5-5",
+            # asking for Gemini (router or harness) switches to Antigravity + gemini-4-neon with NO API key.
+            fogg.update_config({("model.antigravity", "model"): "default"})
+            cfg = fogg.load_config()
+            cfg["voice"] = {"enabled": False}
+
+            res_harness = fogg.model_run(cfg, op="switch", provider="gemini", target="harness")
+            self.assertTrue(res_harness.get("model_switched"))
+            self.assertEqual(res_harness.get("harness_provider"), "antigravity")
+            self.assertEqual(res_harness.get("harness_model"), "gemini-4-neon")
+            self.assertIn("Antigravity", res_harness["label"])
+            self.assertNotIn("API key", res_harness["label"])
+            hs = fogg.harness_settings(fogg.load_config())
+            self.assertEqual((hs["provider"], hs["model"]), ("antigravity", "gemini-4-neon"))
+
+            # Switching router by spoken model="gemini" when antigravity is on Claude Opus still selects gemini-4-neon.
+            fogg.update_config({("model.antigravity", "model"): "claude-opus-5-5"})
+            cfg_cl = fogg.load_config()
+            res_router = fogg.model_run(cfg_cl, op="switch", model="gemini")
+            self.assertTrue(res_router.get("model_switched"))
+            self.assertEqual(res_router.get("model_provider"), "antigravity")
+            self.assertEqual(res_router.get("model_name"), "gemini-4-neon")
+            self.assertEqual(fogg.provider_of(fogg.load_config()), "antigravity")
+            self.assertEqual(fogg.provider_default_model(fogg.load_config(), "antigravity"), "gemini-4-neon")
+
+            # Preserves an already-configured Gemini model on Antigravity (e.g. gemini-4-carbon).
+            fogg.update_config({("model", "provider"): "claude", ("model.antigravity", "model"): "gemini-4-carbon"})
+            r_carbon = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="gemini", config_dir=self.cfg_dir)
+            self.assertEqual((r_carbon["ok"], r_carbon["provider"], r_carbon["effective_model"]), (True, "antigravity", "gemini-4-carbon"))
+
+            # Spoken Gemini 4 / Neon / Carbon variants also resolve directly to Antigravity.
+            r_g4 = prov_mod.resolve_provider_and_model(fogg.load_config(), model="Gemini 4", config_dir=self.cfg_dir)
+            self.assertEqual((r_g4["ok"], r_g4["provider"], r_g4["model"]), (True, "antigravity", "gemini-4-neon"))
+            r_g4n = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="gemini", model="gemini-4-neon", config_dir=self.cfg_dir)
+            self.assertEqual((r_g4n["ok"], r_g4n["provider"], r_g4n["model"]), (True, "antigravity", "gemini-4-neon"))
+            r_g4c = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="gemini", model="gemini 4 carbon", config_dir=self.cfg_dir)
+            self.assertEqual((r_g4c["ok"], r_g4c["provider"], r_g4c["model"]), (True, "antigravity", "gemini-4-carbon"))
+
+            # Even if the router guessed a Gemini REST model name alongside provider="gemini" with no API key,
+            # redirect cleanly to Antigravity's Gemini model instead of passing an invalid model or asking for an API key.
+            r_guess = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="gemini", model="gemini-2.5-flash", config_dir=self.cfg_dir)
+            self.assertEqual((r_guess["ok"], r_guess["provider"], r_guess["effective_model"]), (True, "antigravity", "gemini-4-carbon"))
+
+            # 2) Same zero-key CLI redirect works for OpenAI -> Codex and Anthropic -> Claude Code when ready.
+            r_oai = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="Open AI", config_dir=self.cfg_dir)
+            self.assertEqual((r_oai["ok"], r_oai["provider"]), (True, "codex"))
+            r_ant = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="anthropic", config_dir=self.cfg_dir)
+            self.assertEqual((r_ant["ok"], r_ant["provider"]), (True, "claude"))
+
+            # 3) Explicit "Gemini API" still targets the REST provider and mentions Antigravity as a zero-key option.
+            res_api = fogg.model_run(fogg.load_config(), op="switch", provider="Gemini API")
+            self.assertFalse(res_api.get("model_switched"))
+            self.assertIn("no API key", res_api["label"])
+            self.assertIn("Antigravity", res_api["label"])
+
+            # Voice list labels Antigravity as Antigravity (Gemini) and REST provider as Gemini API.
+            res_list = fogg.model_run(fogg.load_config(), op="list")
+            self.assertIn("Antigravity (Gemini)", res_list["label"])
+            self.assertIn("Gemini API", res_list["label"])
+
+            # CLI `fogg model use gemini` still honors explicit provider ID but tips off Antigravity.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(fogg.cmd_model(fogg.load_config(), ["use", "gemini"]), 0)
+            self.assertIn("fogg model use antigravity", buf.getvalue())
+
+            # 4) Once GEMINI_API_KEY is configured, explicit "gemini" uses the REST API while "gemini-4-neon" still routes to Antigravity.
+            fogg.set_provider_api_key("gemini", "AIzaSyConfiguredKey1234567890")
+            r_api_ok = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="gemini", config_dir=self.cfg_dir)
+            self.assertEqual((r_api_ok["ok"], r_api_ok["provider"]), (True, "gemini"))
+            r_neon_still_agy = prov_mod.resolve_provider_and_model(fogg.load_config(), provider="gemini", model="gemini-4-neon", config_dir=self.cfg_dir)
+            self.assertEqual((r_neon_still_agy["ok"], r_neon_still_agy["provider"], r_neon_still_agy["model"]), (True, "antigravity", "gemini-4-neon"))
+            fogg.set_provider_api_key("gemini", "")
+
+        # 5) When agy is installed but needs sign-in, refuse cleanly with the `fogg model login antigravity` hint.
+        def fake_omarchy_needs_auth(pid, **_kw):
+            if pid == "antigravity":
+                return {"provider": "antigravity", "ready": False, "needs_auth": True, "exhausted": False}
+            return None
+
+        with mock.patch.dict(os.environ, clean_env), \
+             mock.patch.object(prov_mod.shutil, "which", side_effect=lambda cmd: "/usr/bin/agy" if cmd == "agy" else None), \
+             mock.patch.object(prov_mod, "omarchy_agent_status", side_effect=fake_omarchy_needs_auth):
+            fogg.update_config({("model", "provider"): "claude"})
+            res_login = fogg.model_run(fogg.load_config(), op="switch", provider="gemini")
+            self.assertFalse(res_login.get("model_switched"))
+            self.assertIn("no API key", res_login["label"])
+            self.assertIn("fogg model login antigravity", res_login["label"])
 
     def test_subscription_cli_providers_codex_opencode_antigravity(self):
         import contextlib

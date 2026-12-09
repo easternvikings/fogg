@@ -2411,14 +2411,22 @@ def _join_spoken_list(items):
 def _model_availability_summary(cfg):
     """Return (ready_labels, needs_key_labels) across all configured providers."""
     p = _providers()
+    cur_prov = provider_of(cfg)
+    agy_ready = p._provider_ready_for_fallback(cfg, "antigravity", CONFIG_DIR, explicit=False, probe_local=False)
     ready, need_key = [], []
     for pid in p.PROVIDER_ORDER:
-        lbl = p.PROVIDERS[pid]["short_label"]
+        spec = p.PROVIDERS[pid]
+        lbl = spec["short_label"]
+        if spec.get("is_cli"):
+            cli_ready = p._provider_ready_for_fallback(cfg, pid, CONFIG_DIR, explicit=False, probe_local=False)
+            if cli_ready or pid == cur_prov:
+                ready.append("Antigravity (Gemini)" if pid == "antigravity" else lbl)
+            continue
         ks = provider_key_status(cfg, pid)
         if not ks["needs_key"] or ks["configured"]:
             ready.append(lbl)
         else:
-            need_key.append(lbl)
+            need_key.append("Gemini API" if (pid == "gemini" and agy_ready) else lbl)
     return ready, need_key
 
 
@@ -2496,11 +2504,16 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False):
 
     ks = provider_key_status(cfg, target_prov)
     if ks["needs_key"] and not ks["configured"]:
-        return _ans(
-            f"{target_spec['label']} has no API key configured yet. Add one in Fogg Settings or run fogg model key set {target_prov}.",
-            model_provider=cur_prov,
-            model_name=cur_model,
-        )
+        _cli_prov, cli_installed, cli_ready = p.cli_sibling_status(cfg, target_prov)
+        if cli_installed and not cli_ready:
+            hint = p.cli_sibling_hint(cfg, target_prov)
+            msg = f"{target_spec['label']} has no API key configured yet. {hint}"
+        elif cli_ready:
+            hint = p.cli_sibling_hint(cfg, target_prov)
+            msg = f"{target_spec['label']} has no API key configured yet. Add one in Fogg Settings or run fogg model key set {target_prov} ({hint})."
+        else:
+            msg = f"{target_spec['label']} has no API key configured yet. Add one in Fogg Settings or run fogg model key set {target_prov}."
+        return _ans(msg, model_provider=cur_prov, model_name=cur_model)
 
     if tgt == "harness":
         if target_prov == hs["provider"] and effective_model == hs["model"] and harness_split:
