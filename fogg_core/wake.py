@@ -2759,6 +2759,9 @@ def cmd_listen(cfg, argv):
     state = {"brain": None, "cfg": cfg}
     prev_auto_refill = _CLAUDE_ROUTER_POOL.auto_refill
     _CLAUDE_ROUTER_POOL.auto_refill = not dry
+    agy_pool = _providers()._AGY_ROUTER_POOL
+    prev_agy_refill = agy_pool.auto_refill
+    agy_pool.auto_refill = not dry
 
     def let_go():
         if state["brain"]:
@@ -3895,6 +3898,8 @@ def cmd_listen(cfg, argv):
         let_go()
         _CLAUDE_ROUTER_POOL.auto_refill = prev_auto_refill
         _CLAUDE_ROUTER_POOL.close()
+        agy_pool.auto_refill = prev_agy_refill
+        agy_pool.close()
         spark.close()
         remove("stay")
         remove("followup")

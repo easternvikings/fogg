@@ -3074,8 +3074,11 @@ def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_del
         if stop and stop():
             raise TalkedOn()
         facts.update(more)
-        if facts.get("fallback_from") != "claude":
+        used_prov = facts.get("provider") or client.provider
+        if used_prov == "claude":
             _CLAUDE_ROUTER_POOL.maybe_refill(cfg, sys_prompt)
+        elif used_prov == "antigravity":
+            _providers()._AGY_ROUTER_POOL.maybe_refill(cfg, talked_on_cls=TalkedOn)
     except TalkedOn:
         if brain:
             brain.close()

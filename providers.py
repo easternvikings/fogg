@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -1958,6 +1959,33 @@ class SubprocessCLIAdapter(BaseAdapter):
                 pass
 
     @staticmethod
+    def _kill_proc_group(proc: subprocess.Popen, *, wait: bool = False) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if wait:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+
+    @staticmethod
     def _clean_agy_env(base_env=None) -> dict:
         env = dict(os.environ if base_env is None else base_env)
         env.pop("AGY_ACP_FORCE_FILE_STORAGE", None)
@@ -1969,6 +1997,157 @@ class SubprocessCLIAdapter(BaseAdapter):
             if k.startswith("ANTIGRAVITY_"):
                 env.pop(k, None)
         return env
+
+    @classmethod
+    def _read_agy_stream_turn(
+        cls,
+        proc: subprocess.Popen,
+        *,
+        timeout_s: float,
+        stop=None,
+        talked_on_cls=RuntimeError,
+        auth_abort: threading.Event,
+        err_chunks: list[str],
+        on_delta=None,
+    ) -> tuple[str, dict]:
+        """Read one streaming turn from `agy --output-format stream-json` with live deltas."""
+        q: queue.Queue = queue.Queue()
+        cancelled = threading.Event()
+
+        def _pump():
+            try:
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        if cancelled.is_set():
+                            break
+                        q.put(("line", raw_line))
+            except BaseException as exc:
+                if not cancelled.is_set():
+                    q.put(("err", exc))
+            finally:
+                q.put(("eof", None))
+
+        threading.Thread(target=_pump, daemon=True).start()
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        streamed: list[str] = []
+        raw_lines: list[str] = []
+        facts: dict = {}
+
+        try:
+            while True:
+                if stop and stop():
+                    cancelled.set()
+                    cls._kill_proc_group(proc, wait=False)
+                    raise talked_on_cls()
+                if auth_abort.is_set():
+                    cancelled.set()
+                    cls._kill_proc_group(proc, wait=False)
+                    raise RuntimeError(
+                        "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+                    )
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    cancelled.set()
+                    cls._kill_proc_group(proc, wait=False)
+                    raise TimeoutError(f"{PROVIDERS['antigravity']['label']} timed out after {int(timeout_s)}s")
+                try:
+                    kind, payload = q.get(timeout=min(0.05, rem))
+                except queue.Empty:
+                    continue
+                if kind == "err":
+                    raise payload
+                if kind == "eof":
+                    break
+
+                line = str(payload or "").strip()
+                if not line:
+                    continue
+                raw_lines.append(line)
+                low_line = line.lower()
+                if "authentication required" in low_line or "please visit the url to log in" in low_line:
+                    cancelled.set()
+                    cls._kill_proc_group(proc, wait=False)
+                    raise RuntimeError(
+                        "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+                    )
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+
+                ev_type = str(ev.get("event") or "")
+                if ev_type == "step_update":
+                    su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
+                    if su.get("step_type") == "agent_response":
+                        delta = su.get("text_delta")
+                        if isinstance(delta, str) and delta:
+                            streamed.append(delta)
+                            if on_delta is not None:
+                                on_delta(delta)
+                    usage = su.get("usage")
+                    if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                        facts["tokens"] = [usage.get("input_tokens"), usage.get("output_tokens")]
+                    continue
+
+                if ev_type == "result":
+                    res = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+                    usage = res.get("usage")
+                    if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                        facts["tokens"] = [usage.get("input_tokens"), usage.get("output_tokens")]
+                    status = str(res.get("status") or "").upper()
+                    err = str(res.get("error") or "").strip()
+                    resp = str(res.get("response") or "").strip()
+                    if status and status != "SUCCESS" and not resp and not streamed:
+                        cancelled.set()
+                        low_err = (err + " " + "".join(err_chunks)).lower()
+                        if "sign in" in low_err or "authentication required" in low_err:
+                            raise RuntimeError(
+                                "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+                            )
+                        raise RuntimeError(f"Antigravity CLI (agy) error ({_redact(err or status)[:220]})")
+                    text = resp or "".join(streamed).strip()
+                    if not streamed and text and on_delta is not None:
+                        on_delta(text)
+                    cancelled.set()
+                    return text, facts
+
+                # Single-envelope JSON fallback (e.g. non-streaming response or mock scripts).
+                if "status" in ev or "response" in ev:
+                    usage = ev.get("usage")
+                    if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                        facts["tokens"] = [usage.get("input_tokens"), usage.get("output_tokens")]
+                    status = str(ev.get("status") or "").upper()
+                    err = str(ev.get("error") or "").strip()
+                    resp = str(ev.get("response") or "").strip()
+                    if status and status != "SUCCESS" and not resp:
+                        cancelled.set()
+                        raise RuntimeError(f"Antigravity CLI (agy) error ({_redact(err or status)[:220]})")
+                    if not streamed and resp and on_delta is not None:
+                        on_delta(resp)
+                    cancelled.set()
+                    return resp, facts
+        finally:
+            cancelled.set()
+
+        if streamed:
+            return "".join(streamed).strip(), facts
+        err_text = "".join(err_chunks).strip()
+        combined = (err_text + " " + "\n".join(raw_lines)).lower()
+        if "sign in" in combined or "authentication required" in combined:
+            raise RuntimeError(
+                "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+            )
+        detail = ""
+        for ln in reversed((err_text + "\n" + "\n".join(raw_lines)).splitlines()):
+            if ln.strip():
+                detail = ln.strip()
+                break
+        rc = proc.poll()
+        raise RuntimeError(f"Antigravity CLI (agy) error ({_redact(detail or f'exit code {rc}')[:220]})")
 
     def _run_process(self, argv: list[str], *, stdin_text: str | None, cwd: str,
                      timeout_s: float, stop=None) -> tuple[int, str, str]:
@@ -2154,6 +2333,107 @@ class SubprocessCLIAdapter(BaseAdapter):
             return resp, facts, err
         return raw, {}, ""
 
+    def _run_antigravity_stream(
+        self,
+        exe_argv: list[str],
+        prompt: str,
+        img_paths: list[str],
+        workdir: str,
+        timeout_s: float,
+        *,
+        stop=None,
+        on_delta=None,
+    ) -> tuple[str, dict]:
+        full_prompt = prompt
+        if img_paths:
+            refs = "\n".join(f"- {p}" for p in img_paths)
+            full_prompt = f"{prompt}\n\nAttached image files:\n{refs}"
+        model = self._model_arg()
+        effort = self._effective_effort()
+        argv = list(exe_argv) + [
+            "-p", full_prompt,
+            "--output-format", "stream-json",
+            "--disable-slash-commands",
+            "--print-timeout", f"{int(max(5, round(timeout_s)))}s",
+        ]
+        if model:
+            argv += ["--model", model]
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            argv += ["--effort", effort]
+
+        env = self._clean_agy_env()
+        env["NO_COLOR"] = "1"
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=workdir,
+                env=env,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            raise RuntimeError(f"{PROVIDERS['antigravity']['label']} command not found ({argv[0]})") from None
+
+        err_chunks: list[str] = []
+        auth_abort = threading.Event()
+
+        def _drain_err():
+            try:
+                if proc.stderr is not None:
+                    for line in proc.stderr:
+                        err_chunks.append(line)
+                        low = line.lower()
+                        if "authentication required" in low or "please visit the url to log in" in low:
+                            auth_abort.set()
+            except Exception:
+                pass
+
+        t_err = threading.Thread(target=_drain_err, daemon=True)
+        t_err.start()
+        try:
+            return self._read_agy_stream_turn(
+                proc,
+                timeout_s=timeout_s,
+                stop=stop,
+                talked_on_cls=self.client.talked_on_cls,
+                auth_abort=auth_abort,
+                err_chunks=err_chunks,
+                on_delta=on_delta,
+            )
+        finally:
+            self._kill_proc_group(proc, wait=False)
+            for s in (proc.stdout, proc.stderr):
+                try:
+                    if s is not None:
+                        s.close()
+                except Exception:
+                    pass
+
+    def prepare(self, system_prompt: str = "", settle: float = 0.0):
+        if self.provider_id != "antigravity":
+            return None
+        exe_argv = self._command()
+        if not shutil.which(exe_argv[0]):
+            return None
+        try:
+            brain = _AGY_ROUTER_POOL.acquire(
+                exe_argv,
+                model=self._model_arg(),
+                effort=self._effective_effort(),
+                timeout_s=self._effective_timeout(),
+                talked_on_cls=self.client.talked_on_cls,
+            )
+        except OSError:
+            return None
+        if settle:
+            time.sleep(settle)
+        return brain
+
     def chat(self, messages, *, system_prompt="", json_mode=False, max_tokens=None,
              timeout_s=None, extra=None, stop=None, on_delta=None) -> tuple[str, dict]:
         exe_argv = self._command()
@@ -2169,6 +2449,10 @@ class SubprocessCLIAdapter(BaseAdapter):
             except OSError:
                 pass
             img_paths = self._write_temp_images(images, workdir) if images else []
+            if self.provider_id == "antigravity" and on_delta is not None:
+                return self._run_antigravity_stream(
+                    exe_argv, prompt, img_paths, workdir, eff_timeout, stop=stop, on_delta=on_delta,
+                )
             argv, stdin_text, last_msg_file = self._build_invocation(
                 exe_argv, prompt, img_paths, workdir, eff_timeout
             )
@@ -2240,6 +2524,265 @@ class SubprocessCLIAdapter(BaseAdapter):
             return (True, f"{spec['label']} ({model}) via {cmd}", "")
 
         return (True, f"{spec['label']} ({model}) via {cmd}", "")
+
+
+class AgyBrain:
+    """Prewarmed single-turn Antigravity (`agy`) process using streaming JSON stdio.
+
+    Starts `agy --input-format stream-json --output-format stream-json` in an isolated
+    empty working directory while the user speaks, hiding the ~2s CLI/language-server
+    cold boot before the prompt arrives and streaming `text_delta` chunks live.
+    """
+
+    provider_id = "antigravity"
+
+    def __init__(
+        self,
+        exe_argv: list[str],
+        *,
+        model: str = "",
+        effort: str = "low",
+        timeout_s: float = 20.0,
+        talked_on_cls=RuntimeError,
+    ):
+        self.timeout = max(5.0, float(timeout_s or 20.0))
+        self.talked_on_cls = talked_on_cls
+        self.asked = False
+        self._closed = False
+        self._workdir = tempfile.mkdtemp(prefix="fogg-agy-")
+        try:
+            os.chmod(self._workdir, 0o700)
+        except OSError:
+            pass
+
+        argv = list(exe_argv) + [
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--disable-slash-commands",
+            "--print-timeout", f"{int(max(5, round(self.timeout)))}s",
+        ]
+        if model:
+            argv += ["--model", model]
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            argv += ["--effort", effort]
+
+        env = SubprocessCLIAdapter._clean_agy_env()
+        env["NO_COLOR"] = "1"
+        try:
+            self.proc = subprocess.Popen(
+                argv,
+                cwd=self._workdir,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+                env=env,
+            )
+        except OSError:
+            shutil.rmtree(self._workdir, ignore_errors=True)
+            raise
+
+        self._err_chunks: list[str] = []
+        self._auth_abort = threading.Event()
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+    def _drain_stderr(self) -> None:
+        try:
+            if self.proc.stderr is not None:
+                for line in self.proc.stderr:
+                    self._err_chunks.append(line)
+                    low = line.lower()
+                    if "authentication required" in low or "please visit the url to log in" in low:
+                        self._auth_abort.set()
+        except Exception:
+            pass
+
+    def ask(self, prompt: str, *, timeout_s: float | None = None, stop=None, on_delta=None, images=None) -> tuple[str, dict]:
+        """Send one prompt to the prewarmed `agy` process and stream its response."""
+        self.asked = True
+        full_prompt = str(prompt or "")
+        if images:
+            enc = encode_images_b64(images)
+            img_paths = SubprocessCLIAdapter._write_temp_images(enc, self._workdir) if enc else []
+            if img_paths:
+                refs = "\n".join(f"- {p}" for p in img_paths)
+                full_prompt = f"{full_prompt}\n\nAttached image files:\n{refs}"
+
+        eff_timeout = float(timeout_s) if timeout_s is not None else self.timeout
+        if self._auth_abort.is_set():
+            raise RuntimeError(
+                "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+            )
+        if self.proc.poll() is not None or self.proc.stdin is None:
+            detail = "".join(self._err_chunks).strip()
+            low = detail.lower()
+            if "sign in" in low or "authentication required" in low:
+                raise RuntimeError(
+                    "Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`)."
+                )
+            raise RuntimeError(f"Antigravity CLI (agy) exited early ({_redact(detail or f'exit code {self.proc.returncode}')[:200]})")
+
+        payload = {"event": "user", "message": {"content": full_prompt}}
+        try:
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise RuntimeError(f"Antigravity CLI (agy) stdin error ({_redact(str(exc))[:180]})") from None
+
+        try:
+            return SubprocessCLIAdapter._read_agy_stream_turn(
+                self.proc,
+                timeout_s=eff_timeout,
+                stop=stop,
+                talked_on_cls=self.talked_on_cls,
+                auth_abort=self._auth_abort,
+                err_chunks=self._err_chunks,
+                on_delta=on_delta,
+            )
+        except Exception as exc:
+            if self.talked_on_cls is not RuntimeError and isinstance(exc, self.talked_on_cls):
+                self.asked = False
+            raise
+
+    def close(self, wait: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        if self.proc.poll() is None:
+            SubprocessCLIAdapter._kill_proc_group(self.proc, wait=wait)
+        for s in (self.proc.stdout, self.proc.stderr):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        shutil.rmtree(self._workdir, ignore_errors=True)
+
+
+class AgyRouterPool:
+    """Single-slot warm standby pool of unused `AgyBrain` processes (mirrors `ClaudeRouterPool`)."""
+
+    def __init__(self, idle_s: float = 45.0):
+        self.idle_s = max(5.0, float(idle_s))
+        self.auto_refill = False
+        self._lock = threading.Lock()
+        self._key = None
+        self._brain: AgyBrain | None = None
+        self._timer: threading.Timer | None = None
+        atexit.register(self.close)
+
+    @staticmethod
+    def _make_key(exe_argv: list[str], model: str, effort: str) -> tuple:
+        return (tuple(exe_argv), str(model or ""), str(effort or "low"))
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            try:
+                self._timer.cancel()
+            except Exception:
+                pass
+            self._timer = None
+
+    def _schedule_idle_locked(self) -> None:
+        self._cancel_timer_locked()
+        t = threading.Timer(self.idle_s, self.close)
+        t.daemon = True
+        t.start()
+        self._timer = t
+
+    def acquire(
+        self,
+        exe_argv: list[str],
+        *,
+        model: str = "",
+        effort: str = "low",
+        timeout_s: float = 20.0,
+        talked_on_cls=RuntimeError,
+    ) -> AgyBrain:
+        key = self._make_key(exe_argv, model, effort)
+        stale: AgyBrain | None = None
+        with self._lock:
+            if self._brain is not None:
+                if self._key == key and self._brain.proc.poll() is None and not self._brain.asked and not self._brain._auth_abort.is_set():
+                    brain = self._brain
+                    self._brain = None
+                    self._key = None
+                    self._cancel_timer_locked()
+                    brain.timeout = max(5.0, float(timeout_s or 20.0))
+                    brain.talked_on_cls = talked_on_cls
+                    return brain
+                stale = self._brain
+                self._brain = None
+                self._key = None
+                self._cancel_timer_locked()
+        if stale is not None:
+            stale.close()
+        return AgyBrain(exe_argv, model=model, effort=effort, timeout_s=timeout_s, talked_on_cls=talked_on_cls)
+
+    def warm(self, cfg: dict, *, talked_on_cls=RuntimeError) -> None:
+        ps = provider_settings(cfg, "antigravity")
+        cmd = ps.get("command") or PROVIDERS["antigravity"].get("default_command") or ["agy"]
+        exe_argv = [os.path.expanduser(str(x)) for x in cmd if str(x).strip()]
+        if not exe_argv or not shutil.which(exe_argv[0]):
+            return
+        raw_m = str(ps.get("model") or "").strip()
+        model = "" if (not raw_m or raw_m.lower() == "default") else raw_m
+        effort = str(ps.get("effort") or "low").strip().lower()
+        key = self._make_key(exe_argv, model, effort)
+        stale: AgyBrain | None = None
+        with self._lock:
+            if self._brain is not None:
+                if self._key == key and self._brain.proc.poll() is None and not self._brain.asked and not self._brain._auth_abort.is_set():
+                    self._schedule_idle_locked()
+                    return
+                stale = self._brain
+                self._brain = None
+                self._key = None
+                self._cancel_timer_locked()
+        if stale is not None:
+            stale.close()
+        try:
+            fresh = AgyBrain(exe_argv, model=model, effort=effort, timeout_s=ps["timeout_s"], talked_on_cls=talked_on_cls)
+        except Exception:
+            return
+        extra: AgyBrain | None = None
+        with self._lock:
+            if self._brain is None:
+                self._brain = fresh
+                self._key = key
+                self._schedule_idle_locked()
+            else:
+                extra = fresh
+        if extra is not None:
+            extra.close()
+
+    def maybe_refill(self, cfg: dict, *, talked_on_cls=RuntimeError) -> None:
+        if not self.auto_refill:
+            return
+        threading.Thread(target=self.warm, args=(cfg,), kwargs={"talked_on_cls": talked_on_cls}, daemon=True).start()
+
+    def close(self) -> None:
+        with self._lock:
+            brain = self._brain
+            self._brain = None
+            self._key = None
+            self._cancel_timer_locked()
+        if brain is not None:
+            try:
+                brain.close()
+            except Exception:
+                pass
+
+
+_AGY_ROUTER_POOL = AgyRouterPool()
 
 
 class AnthropicAdapter(BaseAdapter):
@@ -2957,7 +3500,7 @@ class ModelClient:
                     pass
                 live_brain = None
 
-        for prov in order:
+        for idx, prov in enumerate(order):
             emitted = [0]
             if on_delta is not None:
                 def _delta(chunk, _em=emitted):
@@ -2968,8 +3511,9 @@ class ModelClient:
             else:
                 delta_cb = None
 
-            use_brain = live_brain if prov == "claude" else None
-            if prov != "claude" and live_brain is not None:
+            brain_prov = getattr(live_brain, "provider_id", "claude") if live_brain is not None else ""
+            use_brain = live_brain if (live_brain is not None and brain_prov == prov) else None
+            if live_brain is not None and brain_prov not in order[idx:]:
                 _close_brain()
 
             child = self._child_client(prov)
@@ -3028,7 +3572,7 @@ class ModelClient:
         if self.allow_fallback and not self.bypass_cooldown:
             order, primary_cd = self._ordered_attempt_providers()
             if primary_cd and order and order[0] != self.provider:
-                return None
+                return self._child_client(order[0]).adapter.prepare(system_prompt, settle=settle)
         return self.adapter.prepare(system_prompt, settle=settle)
 
     def chat(self, messages, *, system_prompt="", json_mode=False, max_tokens=None,
@@ -3068,6 +3612,11 @@ class ModelClient:
             if child.provider == "claude" and use_brain is not None:
                 return use_brain.ask(user_prompt, stop=stop, on_delta=delta_cb)
             tuned = tune_routing_prompt(child.provider, system_prompt, child.cfg)
+            if child.provider == "antigravity" and use_brain is not None:
+                full_prompt, _ = SubprocessCLIAdapter._compose_prompt(
+                    [{"role": "user", "content": user_prompt}], tuned,
+                )
+                return use_brain.ask(full_prompt, timeout_s=timeout_s, stop=stop, on_delta=delta_cb)
             return child.adapter.chat(
                 [{"role": "user", "content": user_prompt}],
                 system_prompt=tuned,

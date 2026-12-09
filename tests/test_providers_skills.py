@@ -2847,8 +2847,12 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
             cands = fogg.fallback_candidates(cfg, "claude", probe_local=False)
             self.assertEqual(cands, ["antigravity", "opencode"])
 
-            # 2) ready_brain() skips prewarming exhausted Claude.
-            self.assertIsNone(fogg.ready_brain(cfg, routes))
+            # 2) ready_brain() skips prewarming exhausted Claude and prewarms Antigravity fallback instead!
+            with mock.patch.object(fogg, "Claude", side_effect=AssertionError("must not prewarm exhausted Claude")):
+                fb_brain = fogg.ready_brain(cfg, routes)
+            self.assertIsNotNone(fb_brain)
+            self.assertEqual(getattr(fb_brain, "provider_id", ""), "antigravity")
+            fb_brain.close()
 
             # 3) decide() bypasses exhausted Claude on Turn 1 (0 calls to Claude!) -> Antigravity (gemini-4-neon) answers directly.
             with mock.patch.object(fogg, "Claude", side_effect=AssertionError("must bypass exhausted Claude")):
@@ -2877,6 +2881,86 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
             st_reset = fogg.omarchy_agent_status("claude")
             self.assertIsNotNone(st_reset)
             self.assertFalse(st_reset["exhausted"])
+
+    def test_antigravity_prewarm_brain_and_live_streaming(self):
+        # Fake `agy` supporting both `--input-format stream-json --output-format stream-json`
+        # (prewarmed AgyBrain) and `-p ... --output-format stream-json` (cold streaming).
+        log_file = os.path.join(self.tmp.name, "agy_stream.log")
+        fake_agy = os.path.join(self.tmp.name, "fake-agy-stream")
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write(f"""#!/usr/bin/env python3
+import json, sys
+with open({log_file!r}, "a", encoding="utf-8") as lf:
+    lf.write("ARGV:" + " ".join(sys.argv[1:]) + "\\n")
+if "--input-format" in sys.argv:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-1", "init": {{"model": "gemini-4-neon"}}}}), flush=True)
+    raw = sys.stdin.readline()
+    ev = json.loads(raw)
+    assert ev.get("event") == "user", f"unexpected input event: {{ev}}"
+    content = ev["message"]["content"]
+    with open({log_file!r}, "a", encoding="utf-8") as lf:
+        lf.write("PROMPT:" + str(len(content)) + "\\n")
+    c1 = '{{"route": "answer", "args": {{"text": "Warm '
+    c2 = 'stream!"}}}}'
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "state": "ACTIVE", "text_delta": c1}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "state": "DONE", "text_delta": c2}}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": c1 + c2, "usage": {{"input_tokens": 30, "output_tokens": 9}}}}}}), flush=True)
+else:
+    c1 = '{{"route": "answer", "args": {{"text": "Cold '
+    c2 = 'stream!"}}}}'
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "state": "ACTIVE", "text_delta": c1}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "state": "DONE", "text_delta": c2}}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": c1 + c2, "usage": {{"input_tokens": 25, "output_tokens": 7}}}}}}), flush=True)
+""")
+        os.chmod(fake_agy, 0o755)
+
+        routes = {"answer": {"action": "answer", "args": {"text": "reply"}}}
+        cfg = {
+            "model": {
+                "provider": "claude",
+                "fallback": "antigravity",
+                "antigravity": {"command": [fake_agy], "model": "gemini-4-neon", "effort": "low"},
+            }
+        }
+        # Put Claude on cooldown so ready_brain() prewarms AgyBrain for fallback!
+        fogg.record_provider_cooldown("claude", "You've hit your 5-hour limit")
+        p_mod = fogg._providers()
+        p_mod._AGY_ROUTER_POOL.close()
+        try:
+            # 1) ready_brain() prewarms AgyBrain; decide() uses it and receives incremental live deltas!
+            brain = fogg.ready_brain(cfg, routes)
+            self.assertIsNotNone(brain)
+            self.assertEqual(brain.provider_id, "antigravity")
+            deltas = []
+            with mock.patch.object(fogg, "Claude", side_effect=AssertionError("must bypass cooled Claude")):
+                calls, facts = fogg.decide(cfg, routes, "how fast?", {}, brain=brain, on_delta=deltas.append)
+            self.assertEqual(calls, [("answer", {"text": "Warm stream!"})])
+            self.assertEqual(facts.get("provider"), "antigravity")
+            self.assertEqual(facts.get("fallback_from"), "claude")
+            self.assertEqual(facts.get("tokens"), [30, 9])
+            self.assertEqual(len(deltas), 2)
+            self.assertEqual("".join(deltas), '{"route": "answer", "args": {"text": "Warm stream!"}}')
+
+            # 2) Cold streaming call (no prewarmed brain) also streams incremental deltas via --output-format stream-json.
+            deltas_cold = []
+            calls2, facts2 = fogg.decide(cfg, routes, "cold check", {}, brain=None, on_delta=deltas_cold.append)
+            self.assertEqual(calls2, [("answer", {"text": "Cold stream!"})])
+            self.assertEqual(facts2.get("tokens"), [25, 7])
+            self.assertEqual(len(deltas_cold), 2)
+
+            # 3) AgyRouterPool reuses a warmed standby AgyBrain cleanly.
+            p_mod._AGY_ROUTER_POOL.warm(cfg, talked_on_cls=fogg.TalkedOn)
+            b1 = p_mod._AGY_ROUTER_POOL.acquire([fake_agy], model="gemini-4-neon", effort="low")
+            self.assertIsInstance(b1, p_mod.AgyBrain)
+            b1.close()
+        finally:
+            p_mod._AGY_ROUTER_POOL.close()
+
+        with open(log_file, encoding="utf-8") as fh:
+            logged = fh.read()
+        self.assertIn("--input-format stream-json --output-format stream-json", logged)
+        self.assertIn("--output-format stream-json", logged)
+        self.assertIn("PROMPT:", logged)
 
 
 if __name__ == "__main__":

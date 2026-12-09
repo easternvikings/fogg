@@ -2550,6 +2550,7 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False):
     update_config(updates)
     clear_provider_cooldown(target_prov)
     _CLAUDE_ROUTER_POOL.close()
+    _providers()._AGY_ROUTER_POOL.close()
     _harness_clear_session()
     return _ans(
         f"Switched to {target_spec['short_label']} with {effective_model}.",
