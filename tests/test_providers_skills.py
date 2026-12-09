@@ -2674,6 +2674,103 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
         self.assertEqual(res_h2["answer"], "Skipped cooled Claude.")
         self.assertEqual(res_h2.get("fallback_from"), "claude")
 
+    def test_agy_never_gets_none_model_or_orphan_effort(self):
+        # Regression for issue #1: `agy --model "None" --effort "medium"` was rejected by agy.
+        import providers as fp
+
+        self.assertEqual(fp.agy_model_args(None, "medium"), [])
+        self.assertEqual(fp.agy_model_args("None", "medium"), [])
+        self.assertEqual(fp.agy_model_args("default", "high"), [])
+        self.assertEqual(fp.agy_model_args("", "low"), [])
+        self.assertEqual(fp.agy_model_args("gemini-4-neon", "medium"), ["--model", "gemini-4-neon", "--effort", "medium"])
+        self.assertEqual(fp.agy_model_args("gemini-4-neon", "bogus"), ["--model", "gemini-4-neon"])
+        self.assertEqual(fp.clean_model_name(None), "")
+        self.assertEqual(fp.clean_model_name(" null "), "")
+
+        # A stringified None override falls back to the provider's own default model.
+        client = fp.ModelClient({"model": {"provider": "antigravity"}}, model="None", effort="medium")
+        self.assertIsNone(client.model_override)
+        argv, _, _ = client.adapter._build_invocation(["agy"], "hi", [], self.tmp.name, 20)
+        self.assertIn("gemini-4-neon", argv)
+        self.assertNotIn("None", argv)
+
+        # CLI-default model: neither --model nor --effort is sent.
+        client_d = fp.ModelClient({"model": {"provider": "antigravity", "antigravity": {"model": "default"}}}, effort="medium")
+        argv_d, _, _ = client_d.adapter._build_invocation(["agy"], "hi", [], self.tmp.name, 20)
+        self.assertNotIn("--model", argv_d)
+        self.assertNotIn("--effort", argv_d)
+
+    def test_harness_claude_fallback_to_antigravity_uses_agy_default_model(self):
+        # Mirrors the issue #1 config: router on Claude/opus, harness inherits the provider with model "opus".
+        log_file = os.path.join(self.tmp.name, "agy_argv.log")
+        fake_agy = os.path.join(self.tmp.name, "fake-agy-harness")
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                f"open({log_file!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                'print(json.dumps({"status": "SUCCESS", "response": "{\\"answer\\": \\"Fixed via Antigravity.\\"}"}))\n'
+            )
+        os.chmod(fake_agy, 0o755)
+        cfg = {
+            "model": {
+                "provider": "claude",
+                "fallback": "antigravity",
+                "claude": {"model": "opus"},
+                "antigravity": {"command": [fake_agy]},
+            },
+            "harness": {"enabled": True, "provider": "", "model": "opus", "effort": "medium",
+                        "cwd": self.tmp.name, "max_steps": 2},
+            "memory": {"enabled": False},
+        }
+        fogg.clear_all_provider_cooldowns()
+        with mock.patch.object(fogg, "_harness_run_claude",
+                               side_effect=RuntimeError("You've hit your 5-hour limit")):
+            res = fogg.harness_run(cfg, "fix it")
+        self.assertEqual(res["answer"], "Fixed via Antigravity.")
+        self.assertEqual(res.get("provider"), "antigravity")
+        self.assertEqual(res.get("fallback_from"), "claude")
+        with open(log_file, encoding="utf-8") as fh:
+            argv = json.loads(fh.readline())
+        self.assertNotIn("None", argv)
+        self.assertNotIn("opus", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon")
+        fogg.clear_all_provider_cooldowns()
+
+    def test_router_provider_switch_moves_inherited_harness(self):
+        import contextlib
+        import shutil
+
+        self.assertEqual(fogg.harness_provider_switch_updates(
+            {"model": {"provider": "claude"}, "harness": {"provider": "", "model": "opus"}}, "antigravity"),
+            {("harness", "model"): ""})
+        # Same provider, pinned harness provider, or no override: nothing to change.
+        self.assertEqual(fogg.harness_provider_switch_updates(
+            {"model": {"provider": "claude"}, "harness": {"provider": "", "model": "opus"}}, "claude"), {})
+        self.assertEqual(fogg.harness_provider_switch_updates(
+            {"model": {"provider": "claude"}, "harness": {"provider": "claude", "model": "opus"}}, "antigravity"), {})
+        self.assertEqual(fogg.harness_provider_switch_updates(
+            {"model": {"provider": "claude"}, "harness": {"provider": "", "model": ""}}, "antigravity"), {})
+
+        shutil.copy2(os.path.join(HERE, "config.toml"), self.cfg_path)
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}):
+            fogg.update_config({("model", "provider"): "claude", ("harness", "provider"): "",
+                                ("harness", "model"): "opus"})
+            self.assertEqual(fogg.harness_settings(fogg.load_config())["model"], "opus")
+
+            # `fogg model use antigravity` (CLI + bar widget path).
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(fogg.cmd_model(fogg.load_config(), ["use", "antigravity"]), 0)
+            hs = fogg.harness_settings(fogg.load_config())
+            self.assertEqual((hs["provider"], hs["model"]), ("antigravity", "gemini-4-neon"))
+
+            # Voice "switch to Claude Code" router switch: harness follows to Claude.
+            fogg.update_config({("harness", "model"): "gemini-4-carbon"})
+            with mock.patch.object(fogg, "_harness_clear_session", lambda **kw: None):
+                res = fogg.model_run(fogg.load_config(), op="switch", provider="claude")
+            self.assertTrue(res.get("model_switched"))
+            hs2 = fogg.harness_settings(fogg.load_config())
+            self.assertEqual((hs2["provider"], hs2["model"]), ("claude", "opus"))
+
     def test_model_fallback_cli_and_settings_helpers(self):
         import contextlib
         import shutil

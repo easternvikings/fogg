@@ -351,6 +351,28 @@ def normalize_provider(name: str | None, default: str = "claude") -> str:
     return canon if canon in PROVIDERS else default
 
 
+def clean_model_name(model) -> str:
+    """Strip a model name; a stringified Python None/null means "unset"."""
+    m = str(model or "").strip()
+    return "" if m.lower() in ("none", "null") else m
+
+
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def agy_model_args(model, effort) -> list[str]:
+    """`--model`/`--effort` flags for `agy`.
+
+    An unset model ("", "default", "None") is omitted so agy uses its own default, and
+    `--effort` is only sent alongside an explicit model: agy rejects `--effort` otherwise.
+    """
+    m = clean_model_name(model)
+    if not m or m.lower() == "default":
+        return []
+    e = str(effort or "").strip().lower()
+    return ["--model", m] + (["--effort", e] if e in AGY_EFFORTS else [])
+
+
 def provider_spec(provider: str) -> dict:
     return PROVIDERS[normalize_provider(provider)]
 
@@ -1852,7 +1874,7 @@ class SubprocessCLIAdapter(BaseAdapter):
         return [os.path.expanduser(str(x)) for x in cmd if str(x).strip()]
 
     def _model_arg(self) -> str:
-        m = self._effective_model().strip()
+        m = clean_model_name(self._effective_model())
         return "" if (not m or m.lower() == "default") else m
 
     @staticmethod
@@ -1938,10 +1960,7 @@ class SubprocessCLIAdapter(BaseAdapter):
             "--disable-slash-commands",
             "--print-timeout", f"{int(max(5, round(timeout_s)))}s",
         ]
-        if model:
-            argv += ["--model", model]
-        if effort in ("low", "medium", "high", "xhigh", "max"):
-            argv += ["--effort", effort]
+        argv += agy_model_args(model, effort)
         return argv, None, ""
 
     @staticmethod
@@ -2356,10 +2375,7 @@ class SubprocessCLIAdapter(BaseAdapter):
             "--disable-slash-commands",
             "--print-timeout", f"{int(max(5, round(timeout_s)))}s",
         ]
-        if model:
-            argv += ["--model", model]
-        if effort in ("low", "medium", "high", "xhigh", "max"):
-            argv += ["--effort", effort]
+        argv += agy_model_args(model, effort)
 
         env = self._clean_agy_env()
         env["NO_COLOR"] = "1"
@@ -2561,10 +2577,7 @@ class AgyBrain:
             "--disable-slash-commands",
             "--print-timeout", f"{int(max(5, round(self.timeout)))}s",
         ]
-        if model:
-            argv += ["--model", model]
-        if effort in ("low", "medium", "high", "xhigh", "max"):
-            argv += ["--effort", effort]
+        argv += agy_model_args(model, effort)
 
         env = SubprocessCLIAdapter._clean_agy_env()
         env["NO_COLOR"] = "1"
@@ -2733,8 +2746,8 @@ class AgyRouterPool:
         exe_argv = [os.path.expanduser(str(x)) for x in cmd if str(x).strip()]
         if not exe_argv or not shutil.which(exe_argv[0]):
             return
-        raw_m = str(ps.get("model") or "").strip()
-        model = "" if (not raw_m or raw_m.lower() == "default") else raw_m
+        raw_m = clean_model_name(ps.get("model"))
+        model = "" if raw_m.lower() == "default" else raw_m
         effort = str(ps.get("effort") or "low").strip().lower()
         key = self._make_key(exe_argv, model, effort)
         stale: AgyBrain | None = None
@@ -3413,7 +3426,7 @@ class ModelClient:
     ):
         self.cfg = cfg or {}
         self.provider = normalize_provider(provider) if provider else provider_of(self.cfg)
-        self.model_override = str(model or "").strip() or None
+        self.model_override = clean_model_name(model) or None
         self.effort_override = str(effort or "").strip() or None
         self.timeout_override = float(timeout_s) if timeout_s is not None else None
         self.config_dir = config_dir or os.path.join(

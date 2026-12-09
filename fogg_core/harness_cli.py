@@ -144,6 +144,21 @@ def harness_settings(cfg):
     }
 
 
+def harness_provider_switch_updates(cfg, new_provider):
+    """Config updates keeping an inherited harness consistent with a router provider switch.
+
+    A harness that inherits the router provider (`harness.provider = ""`) but overrides the
+    model (e.g. "opus") would otherwise hand that model to the new provider (`agy --model opus`).
+    Clear the stale override so the harness follows the new provider and its own model.
+    """
+    h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
+    if str(h.get("provider") or "").strip() or not str(h.get("model") or "").strip():
+        return {}
+    if normalize_provider(new_provider) == provider_of(cfg):
+        return {}
+    return {("harness", "model"): ""}
+
+
 def set_harness_ask_permissions(ask, path=None):
     """Atomically toggle between asking before running commands (manual) and permissionless (bypassPermissions)."""
     if bool(ask):
@@ -1077,7 +1092,8 @@ def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_del
     """Provider-agnostic multi-step JSON tool loop (Anthropic API, Gemini, OpenAI, OpenRouter, Local)."""
     hs = harness_settings(cfg)
     eff_prov = normalize_provider(provider) if provider else hs["provider"]
-    eff_model = (str(model).strip() or None) if provider else hs["model"]
+    # Fallback callers pass model=None to mean "that provider's own default model".
+    eff_model = (str(model or "").strip() or None) if provider else hs["model"]
     tool_guide = (
         _harness_system_prompt(cfg)
         + "\n\nTo use a tool, reply with ONLY JSON: {\"tool\": \"shell\"|\"read_file\"|\"write_file\"|\"inspect_logs\"|\"see_screen\", \"args\": {...}}.\n"
@@ -3481,7 +3497,7 @@ def cmd_model(cfg, argv):
         prov = p.PROVIDER_ALIASES.get(raw_p, raw_p)
         if prov not in p.PROVIDERS:
             raise Problem(f"Unknown provider {rest[0]!r}. Choose one of: {', '.join(p.PROVIDER_ORDER)}")
-        updates = {("model", "provider"): prov}
+        updates = {("model", "provider"): prov, **harness_provider_switch_updates(cfg, prov)}
         if len(rest) >= 2 and rest[1].strip():
             updates[(f"model.{prov}", "model")] = rest[1].strip()
         update_config(updates)

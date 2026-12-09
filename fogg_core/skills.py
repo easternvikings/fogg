@@ -2541,7 +2541,7 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False):
             model_name=effective_model,
         )
 
-    updates = {("model", "provider"): target_prov}
+    updates = {("model", "provider"): target_prov, **harness_provider_switch_updates(cfg, target_prov)}
     if target_model:
         updates[(f"model.{target_prov}", "model")] = target_model
     if tgt == "both":
