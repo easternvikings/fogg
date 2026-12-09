@@ -603,7 +603,17 @@ def update_config(updates, path=None):
 
 def apply_setting(section, key, value, path=None):
     """Persist a single setting to config.toml and sync live runtime state flags."""
-    applied = update_config({(section, key): value}, path=path)
+    updates = {(section, key): value}
+    if section == "model" and key == "provider":
+        import tomllib
+        target = path or user_config_path(create=True)
+        try:
+            with open(target, "rb") as f:
+                cur_cfg = tomllib.load(f)
+            updates.update(harness_provider_switch_updates(cur_cfg, value))
+        except (OSError, ValueError):
+            pass
+    applied = update_config(updates, path=path)
     val = applied[(section, key)]
     if section == "voice" and key == "enabled":
         set_voice(bool(val))
@@ -2147,6 +2157,25 @@ def _providers():
 
 def normalize_provider(name, default="claude"):
     return _providers().normalize_provider(name, default=default)
+
+
+def clean_model_name(model):
+    return _providers().clean_model_name(model)
+
+
+def harness_provider_switch_updates(cfg, new_provider):
+    """Config updates keeping an inherited harness consistent with a router provider switch.
+
+    A harness that inherits the router provider (`harness.provider = ""`) but overrides the
+    model (e.g. "opus") would otherwise hand that model to the new provider (`agy --model opus`).
+    Clear the stale override so the harness follows the new provider and its own model.
+    """
+    h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
+    if str(h.get("provider") or "").strip() or not str(h.get("model") or "").strip():
+        return {}
+    if normalize_provider(new_provider) == provider_of(cfg):
+        return {}
+    return {("harness", "model"): ""}
 
 
 def provider_spec(provider):

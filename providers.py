@@ -405,7 +405,7 @@ def provider_settings(cfg: dict, provider: str | None = None) -> dict:
         sec = m if (prov == "openai" and m.get("endpoint")) else {}
 
     endpoint = str(sec.get("endpoint") or spec["default_endpoint"]).strip()
-    model = str(sec.get("model") or spec["default_model"]).strip()
+    model = clean_model_name(sec.get("model")) or spec["default_model"]
     api_key_env = str(sec["api_key_env"]).strip() if "api_key_env" in sec else spec["default_api_key_env"]
     api_key_file = str(sec.get("api_key_file") or "").strip()
     api_key = str(sec.get("api_key") or "").strip()

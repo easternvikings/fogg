@@ -2818,6 +2818,18 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
         self.assertNotIn("--model", argv_d)
         self.assertNotIn("--effort", argv_d)
 
+        # Settings loaders never pass through stringified None/null model names.
+        none_cfg = {
+            "model": {"provider": "antigravity", "antigravity": {"model": "None"}},
+            "harness": {"provider": "", "model": "null"},
+            "vision": {"provider": "", "model": "None"},
+            "web": {"provider": "", "model": "None"},
+        }
+        self.assertEqual(fp.provider_settings(none_cfg, "antigravity")["model"], "gemini-4-neon")
+        self.assertEqual(fogg.harness_settings(none_cfg)["model"], "gemini-4-neon")
+        self.assertEqual(fogg.vision_settings(none_cfg)["model"], "gemini-4-neon")
+        self.assertEqual(fogg.web_settings(none_cfg)["model"], "gemini-4-neon")
+
     def test_harness_claude_fallback_to_antigravity_uses_agy_default_model(self):
         # Mirrors the issue #1 config: router on Claude/opus, harness inherits the provider with model "opus".
         log_file = os.path.join(self.tmp.name, "agy_argv.log")
@@ -2852,6 +2864,23 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
         self.assertNotIn("None", argv)
         self.assertNotIn("opus", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon")
+
+        # When [model.antigravity] model = "default", fallback omits both --model and --effort.
+        cfg_default = {
+            **cfg,
+            "model": {**cfg["model"], "antigravity": {"command": [fake_agy], "model": "default"}},
+        }
+        fogg.clear_all_provider_cooldowns()
+        with mock.patch.object(fogg, "_harness_run_claude",
+                               side_effect=RuntimeError("You've hit your 5-hour limit")):
+            res_def = fogg.harness_run(cfg_default, "fix it")
+        self.assertEqual(res_def["answer"], "Fixed via Antigravity.")
+        with open(log_file, encoding="utf-8") as fh:
+            lines = [json.loads(ln) for ln in fh if ln.strip()]
+        argv_def = lines[-1]
+        self.assertNotIn("--model", argv_def)
+        self.assertNotIn("--effort", argv_def)
+        self.assertNotIn("None", argv_def)
         fogg.clear_all_provider_cooldowns()
 
     def test_router_provider_switch_moves_inherited_harness(self):
@@ -2888,6 +2917,19 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
             self.assertTrue(res.get("model_switched"))
             hs2 = fogg.harness_settings(fogg.load_config())
             self.assertEqual((hs2["provider"], hs2["model"]), ("claude", "opus"))
+
+            # Settings UI / `fogg set` (`apply_setting`) router switch also clears stale inherited harness.model.
+            fogg.update_config({("harness", "provider"): "", ("harness", "model"): "opus"})
+            fogg.apply_setting("model", "provider", "antigravity", path=self.cfg_path)
+            hs3 = fogg.harness_settings(fogg.load_config())
+            self.assertEqual((hs3["provider"], hs3["model"]), ("antigravity", "gemini-4-neon"))
+
+            # Pinned harness.provider stays intact through apply_setting.
+            fogg.update_config({("model", "provider"): "claude", ("harness", "provider"): "claude",
+                                ("harness", "model"): "opus"})
+            fogg.apply_setting("model", "provider", "antigravity", path=self.cfg_path)
+            hs4 = fogg.harness_settings(fogg.load_config())
+            self.assertEqual((hs4["provider"], hs4["model"]), ("claude", "opus"))
 
     def test_model_fallback_cli_and_settings_helpers(self):
         import contextlib

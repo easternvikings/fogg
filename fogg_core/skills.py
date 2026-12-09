@@ -211,7 +211,7 @@ def vision_settings(cfg):
     fmt = "png" if str(v.get("format") or "jpeg").strip().lower() == "png" else "jpeg"
     return {
         "enabled": bool(v.get("enabled", True)), "provider": prov,
-        "model": str(v.get("model") or default_model).strip(),
+        "model": clean_model_name(v.get("model")) or default_model,
         "effort": str(v.get("effort") or "low").strip(),
         "timeout_s": max(5.0, float(v.get("timeout_s", 25))),
         "default_scope": _normalize_vision_scope(v.get("default_scope"), "window"),
@@ -1113,7 +1113,7 @@ def web_settings(cfg):
     default_model = provider_default_web_model(cfg, prov)
     return {
         "enabled": bool(w.get("enabled", True)), "provider": prov,
-        "model": str(w.get("model") or default_model).strip(),
+        "model": clean_model_name(w.get("model")) or default_model,
         "effort": str(w.get("effort") or "low").strip(),
         "timeout_s": max(5.0, float(w.get("timeout_s", 25))),
     }

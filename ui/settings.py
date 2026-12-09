@@ -643,11 +643,29 @@ def run_app(argv: list[str]) -> int:
 
         def _commit_setting(self, section: str, key: str, value) -> None:
             try:
+                extra = (
+                    self.fogg.harness_provider_switch_updates(self.cfg, value)
+                    if section == "model" and key == "provider" and hasattr(self.fogg, "harness_provider_switch_updates")
+                    else {}
+                )
                 applied = self.fogg.apply_setting(section, key, value)
                 cur = self.cfg
                 for part in section.split("."):
                     cur = cur.setdefault(part, {})
                 cur[key] = applied
+                for (esec, ekey), eval_ in extra.items():
+                    ecur = self.cfg
+                    for part in esec.split("."):
+                        ecur = ecur.setdefault(part, {})
+                    ecur[ekey] = eval_
+                    syncer = self._bound_syncers.get((esec, ekey))
+                    if syncer:
+                        prev_loading = self._loading
+                        self._loading = True
+                        try:
+                            syncer(eval_)
+                        finally:
+                            self._loading = prev_loading
                 if section == "speech" and key == "reply_window_s":
                     self._sync_reply_listen_subtitle()
                 elif section == "harness" and key in ("permission_mode", "allow_bypass_permissions"):

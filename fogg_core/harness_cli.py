@@ -126,7 +126,7 @@ def harness_settings(cfg):
         max_concurrent = 3
     return {
         "enabled": bool(h.get("enabled", True)), "provider": prov,
-        "model": str(h.get("model") or default_model).strip(),
+        "model": clean_model_name(h.get("model")) or default_model,
         "effort": str(h.get("effort") or "medium").strip(),
         "permission_mode": perm,
         "requested_permission_mode": requested_perm,
@@ -142,21 +142,6 @@ def harness_settings(cfg):
         "on_interrupt": on_interrupt,
         "max_concurrent": max_concurrent,
     }
-
-
-def harness_provider_switch_updates(cfg, new_provider):
-    """Config updates keeping an inherited harness consistent with a router provider switch.
-
-    A harness that inherits the router provider (`harness.provider = ""`) but overrides the
-    model (e.g. "opus") would otherwise hand that model to the new provider (`agy --model opus`).
-    Clear the stale override so the harness follows the new provider and its own model.
-    """
-    h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
-    if str(h.get("provider") or "").strip() or not str(h.get("model") or "").strip():
-        return {}
-    if normalize_provider(new_provider) == provider_of(cfg):
-        return {}
-    return {("harness", "model"): ""}
 
 
 def set_harness_ask_permissions(ask, path=None):
@@ -1872,6 +1857,7 @@ def run_onboarding_cli(cfg, input_fn=input, output_fn=print):
     raw_prov = ask(f"Model provider ({prov_choices})", cur_prov).lower()
     prov = normalize_provider(raw_prov, default=cur_prov)
     updates[("model", "provider")] = prov
+    updates.update(harness_provider_switch_updates(cfg, prov))
     spec = provider_spec(prov)
     if prov == "claude":
         cur_m = str(get_setting(cfg, "model.claude", "model", "opus"))
@@ -2446,7 +2432,7 @@ def _prompt_model_setup(cfg, *, input_fn=None, output_fn=print):
                 return False
         try:
             claude_login(cfg)
-            update_config({("model", "provider"): "claude"})
+            update_config({("model", "provider"): "claude", **harness_provider_switch_updates(cfg, "claude")})
             return True
         except Problem as e:
             output_fn(f"! Claude sign-in incomplete: {e}")
@@ -2475,7 +2461,7 @@ def _prompt_model_setup(cfg, *, input_fn=None, output_fn=print):
             output_fn("• No key entered — skipped.")
             return False
         set_provider_api_key(prov, key)
-        update_config({("model", "provider"): prov})
+        update_config({("model", "provider"): prov, **harness_provider_switch_updates(cfg, prov)})
         output_fn(f"✓ Saved {spec['short_label']} API key and switched provider to {spec['short_label']}.")
         return True
 
@@ -2491,6 +2477,7 @@ def _prompt_model_setup(cfg, *, input_fn=None, output_fn=print):
             ("model", "provider"): "local",
             ("model.local", "endpoint"): ep,
             ("model.local", "model"): mod,
+            **harness_provider_switch_updates(cfg, "local"),
         })
         output_fn(f"✓ Configured local provider ({mod} @ {ep}).")
         return True
@@ -3038,7 +3025,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     prov, detail = detect_ready_provider(cfg)
     if prov:
         if prov != provider_of(cfg):
-            update_config({("model", "provider"): prov})
+            update_config({("model", "provider"): prov, **harness_provider_switch_updates(cfg, prov)})
             cfg = load_config()
         output_fn(_format_init_row("✓", "AI model", _format_model_summary(cfg, prov, detail), kind="ok", color=color))
     elif assume_yes:
