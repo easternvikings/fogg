@@ -258,6 +258,25 @@ qml_fingerprint() {
 
 QML_FP_BEFORE="$(qml_fingerprint)"
 
+is_confirmed_fogg_legacy_link() {
+  local link="$1"
+  [[ -L "$link" ]] || return 1
+  local raw_target canon_target
+  raw_target="$(readlink "$link" 2>/dev/null || true)"
+  canon_target="$(readlink -f "$link" 2>/dev/null || true)"
+  if [[ -n "$canon_target" && -d "$canon_target" ]]; then
+    if [[ "$canon_target" == "$REPO_ROOT" || "$canon_target" == "/usr/lib/fogg" ]]; then
+      return 0
+    fi
+    if [[ -f "$canon_target/fogg" && -f "$canon_target/manifest.json" ]] \
+        && grep -Eq '"id"[[:space:]]*:[[:space:]]*"(easternvikings|suns|ev)\.fogg"' "$canon_target/manifest.json" 2>/dev/null; then
+      return 0
+    fi
+    return 1
+  fi
+  [[ ! -e "$link" ]] && [[ "$raw_target" == "$REPO_ROOT" || "$raw_target" == "/usr/lib/fogg" || "$raw_target" == "$HOME/.local/share/fogg/live" || "$raw_target" == "$HOME/.local/share/fogg/live/"* ]]
+}
+
 LEGACY_PLUGIN_IDS=(suns.fogg ev.fogg)
 LEGACY_PLUGIN_FOUND=0
 LEGACY_PLUGIN_ENABLED=0
@@ -265,7 +284,7 @@ LEGACY_PLUGIN_SECTION=""
 SHELL_JSON="$HOME/.config/omarchy/shell.json"
 for legacy_id in "${LEGACY_PLUGIN_IDS[@]}"; do
   legacy_path="$HOME/.config/omarchy/plugins/$legacy_id"
-  if [[ -e "$legacy_path" || -L "$legacy_path" ]]; then
+  if is_confirmed_fogg_legacy_link "$legacy_path"; then
     LEGACY_PLUGIN_FOUND=1
     if command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 \
         && omarchy-plugin-list --json 2>/dev/null | jq -e --arg id "$legacy_id" 'any(.[]; .id == $id and .enabled == true)' >/dev/null 2>&1; then
@@ -274,12 +293,12 @@ for legacy_id in "${LEGACY_PLUGIN_IDS[@]}"; do
         && jq -e --arg id "$legacy_id" 'any(((.bar.layout // {} | to_entries[] | .value[]? | if type == "object" then .id else . end), (.plugins // [] | .[] | if type == "object" then .id else . end)); . == $id)' "$SHELL_JSON" >/dev/null 2>&1; then
       LEGACY_PLUGIN_ENABLED=1
     fi
-  fi
-  if [[ -z "$LEGACY_PLUGIN_SECTION" && -f "$SHELL_JSON" ]] && command -v jq >/dev/null 2>&1; then
-    sec="$(jq -r --arg id "$legacy_id" '(.bar.layout // {} | to_entries[] | select(any(.value[]?; (if type == "object" then .id else . end) == $id)) | .key) // empty' "$SHELL_JSON" 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$sec" ]]; then
-      LEGACY_PLUGIN_SECTION="$sec"
-      LEGACY_PLUGIN_ENABLED=1
+    if [[ -z "$LEGACY_PLUGIN_SECTION" && -f "$SHELL_JSON" ]] && command -v jq >/dev/null 2>&1; then
+      sec="$(jq -r --arg id "$legacy_id" '(.bar.layout // {} | to_entries[] | select(any(.value[]?; (if type == "object" then .id else . end) == $id)) | .key) // empty' "$SHELL_JSON" 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$sec" ]]; then
+        LEGACY_PLUGIN_SECTION="$sec"
+        LEGACY_PLUGIN_ENABLED=1
+      fi
     fi
   fi
 done
@@ -331,22 +350,18 @@ PLUGIN_LINK="$HOME/.config/omarchy/plugins/easternvikings.fogg"
 PLUGIN_FRESHLY_ENABLED=0
 PLUGIN_MIGRATED=0
 
-if (( LEGACY_PLUGIN_FOUND || LEGACY_PLUGIN_ENABLED )); then
-  for legacy_id in "${LEGACY_PLUGIN_IDS[@]}"; do
-    legacy_path="$HOME/.config/omarchy/plugins/$legacy_id"
+for legacy_id in "${LEGACY_PLUGIN_IDS[@]}"; do
+  legacy_path="$HOME/.config/omarchy/plugins/$legacy_id"
+  if is_confirmed_fogg_legacy_link "$legacy_path"; then
     if command -v omarchy-shell >/dev/null 2>&1; then
       omarchy-shell shell setPluginEnabled "$legacy_id" false >/dev/null 2>&1 || true
     fi
-    if [[ -L "$legacy_path" ]]; then
-      rm -f "$legacy_path"
-    elif [[ -d "$legacy_path/.git" ]]; then
-      rm -rf "$legacy_path"
-    elif [[ -e "$legacy_path" ]] && command -v omarchy >/dev/null 2>&1; then
-      omarchy plugin remove "$legacy_id" --yes >/dev/null 2>&1 || true
-    fi
-  done
-  PLUGIN_MIGRATED=1
-fi
+    rm -f "$legacy_path"
+    PLUGIN_MIGRATED=1
+  elif [[ ! -L "$legacy_path" && -d "$legacy_path" ]]; then
+    ui_note "Kept existing directory at $legacy_path (will not delete real checkout/directory; remove manually if no longer needed)"
+  fi
+done
 
 rescan_and_wait_plugin() {
   if command -v omarchy-shell >/dev/null 2>&1; then

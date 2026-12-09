@@ -277,6 +277,11 @@ class TestDevFlowScriptsAndGuards(unittest.TestCase):
         self.assertIn("Icon=fogg-symbolic", ish)
         self.assertNotIn("Icon=audio-input-microphone", ish)
         self.assertIn("suns.fogg ev.fogg", ish)
+        self.assertNotIn("rm -rf", ish)
+        with open(os.path.join(HERE, "bin", "install"), encoding="utf-8") as fh:
+            bi = fh.read()
+        self.assertNotIn('rm -rf "$legacy_path"', bi)
+        self.assertNotIn('omarchy plugin remove "$legacy_id" --yes', bi)
 
     def test_bin_dev_and_bin_release_readonly_subcommands(self):
         r_st = subprocess.run([os.path.join(HERE, "bin", "dev"), "status"], capture_output=True, text=True, timeout=15)

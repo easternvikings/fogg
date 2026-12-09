@@ -1080,6 +1080,12 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
                 fh.write('[model]\nprovider = "local"\n')
             legacy_link = os.path.join(plugin_parent, "suns.fogg")
             os.symlink(pkg_dir, legacy_link)
+            # A real Git checkout at legacy ev.fogg must be preserved intact (never rm -rf'd).
+            legacy_checkout = os.path.join(plugin_parent, "ev.fogg")
+            os.makedirs(os.path.join(legacy_checkout, ".git"))
+            local_note = os.path.join(legacy_checkout, "uncommitted.txt")
+            with open(local_note, "w", encoding="utf-8") as fh:
+                fh.write("keep my local work\n")
 
             omarchy_stub = (
                 "#!/bin/sh\n"
@@ -1121,12 +1127,45 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
 
             self.assertEqual(r.returncode, 0, f"stderr:\n{r.stderr}\nstdout:\n{r.stdout}")
             self.assertFalse(os.path.lexists(legacy_link))
+            self.assertTrue(os.path.isdir(os.path.join(legacy_checkout, ".git")))
+            self.assertTrue(os.path.isfile(local_note))
+            with open(local_note, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "keep my local work\n")
             self.assertTrue(os.path.lexists(os.path.join(plugin_parent, "easternvikings.fogg")))
             with open(log_file, encoding="utf-8") as fh:
                 calls = fh.read()
             self.assertIn("omarchy-shell shell setPluginEnabled suns.fogg false", calls)
+            self.assertNotIn("setPluginEnabled ev.fogg false", calls)
             self.assertIn("omarchy plugin enable easternvikings.fogg", calls)
+            self.assertIn("Kept existing directory at", r.stdout)
             self.assertIn("Omarchy plugin easternvikings.fogg is active", r.stdout)
+
+            # An unrelated symlink at ev.fogg must not be unlinked or disabled.
+            shutil.rmtree(legacy_checkout)
+            unrelated_dir = os.path.join(td, "unrelated-plugin")
+            os.makedirs(unrelated_dir)
+            os.symlink(unrelated_dir, legacy_checkout)
+            with open(log_file, "w", encoding="utf-8") as fh:
+                fh.write("")
+            sock2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                os.unlink(os.path.join(run_dir, "fogg", "overlay.sock"))
+                sock2.bind(os.path.join(run_dir, "fogg", "overlay.sock"))
+                r2 = subprocess.run(
+                    [os.path.join(pkg_dir, "install.sh"), "--no-init"],
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+            finally:
+                sock2.close()
+            self.assertEqual(r2.returncode, 0, f"stderr:\n{r2.stderr}\nstdout:\n{r2.stdout}")
+            self.assertTrue(os.path.islink(legacy_checkout))
+            self.assertEqual(os.path.realpath(legacy_checkout), os.path.realpath(unrelated_dir))
+            with open(log_file, encoding="utf-8") as fh:
+                calls2 = fh.read()
+            self.assertNotIn("setPluginEnabled ev.fogg false", calls2)
 
     def test_dev_auto_sandbox_and_prod_package_isolation(self):
         import subprocess
