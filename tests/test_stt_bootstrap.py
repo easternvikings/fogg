@@ -63,10 +63,12 @@ def _load_stt_server_module():
         def __init__(self, *args, **kwargs):
             self.args = args
             self.kwargs = kwargs
+            self.calls = []
 
         def transcribe(self, audio, **kwargs):
+            self.calls.append(dict(kwargs))
             seg = types.SimpleNamespace(text="fix bluetooth now")
-            return [seg], types.SimpleNamespace(language="en")
+            return [seg], types.SimpleNamespace(language=kwargs.get("language", "en"))
 
     fake_fw.WhisperModel = _FakeModel
 
@@ -328,6 +330,77 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
         self.assertEqual(snap["setup_missing"], [])
         self.assertTrue(snap["stt_installing"])
         self.assertEqual(snap["stt_install_percent"], 42)
+
+    def test_multilingual_model_and_infer_url_pin_english_by_default(self):
+        import io
+        import wave
+
+        srv_mod = _load_stt_server_module()
+        fogg = _load_fogg_module()
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x01" * 1600)
+        wav_bytes = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            # Multilingual model defaults to language="en" (skips per-chunk language detection).
+            state = srv_mod._STTState("large-v3-turbo", "cpu", "int8", td, 2)
+            state.load()
+            self.assertEqual(state.transcribe(wav_bytes, prompt="Fogg."), "fix bluetooth now")
+            self.assertEqual(state.model.calls[-1]["language"], "en")
+            self.assertEqual(state.model.calls[-1]["initial_prompt"], "Fogg.")
+
+            # Explicit language="auto" omits language on multilingual models, while .en stays pinned.
+            state.transcribe(wav_bytes, language="auto")
+            self.assertNotIn("language", state.model.calls[-1])
+
+            en_state = srv_mod._STTState("base.en", "cpu", "int8", td, 2)
+            en_state.load()
+            en_state.transcribe(wav_bytes, language="auto")
+            self.assertEqual(en_state.model.calls[-1]["language"], "en")
+
+            # whisper_infer_url sends language=en in multipart form data over HTTP as well.
+            seen_fields = {}
+
+            class _CaptureHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = self.rfile.read(length)
+                    fields, file_bytes = srv_mod._parse_multipart(self.headers.get("Content-Type") or "", body)
+                    seen_fields.update(fields)
+                    seen_fields["_has_file"] = bool(file_bytes)
+                    raw = b'{"text":"hello world"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                text = fogg.whisper_infer_url(
+                    f"http://127.0.0.1:{port}/inference",
+                    b"\x00\x01" * 1600,
+                    hint="Fogg.",
+                    timeout=3.0,
+                )
+                self.assertEqual(text, "hello world")
+                self.assertEqual(seen_fields.get("language"), "en")
+                self.assertEqual(seen_fields.get("prompt"), "Fogg.")
+                self.assertTrue(seen_fields.get("_has_file"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

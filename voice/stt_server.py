@@ -124,7 +124,7 @@ class _STTState:
             self.error = str(exc)
             raise
 
-    def transcribe(self, wav_bytes: bytes, prompt: str = "", temperature: float = 0.0) -> str:
+    def transcribe(self, wav_bytes: bytes, prompt: str = "", temperature: float = 0.0, language: str = "en") -> str:
         if not self.ready or self.model is None:
             raise RuntimeError(self.error or "Model still loading")
         audio = _wav_to_audio_input(wav_bytes)
@@ -137,8 +137,11 @@ class _STTState:
             "vad_filter": True,
             "condition_on_previous_text": False,
         }
+        lang = (language or "en").strip().lower()
         if self.model_name.endswith(".en"):
             kwargs["language"] = "en"
+        elif lang and lang != "auto":
+            kwargs["language"] = lang
         if prompt:
             kwargs["initial_prompt"] = prompt
         with self.infer_lock:
@@ -248,17 +251,18 @@ def _make_handler(state: _STTState):
             if "multipart/form-data" in ctype:
                 fields, file_bytes = _parse_multipart(ctype, body)
                 prompt = fields.get("prompt", "")
+                language = fields.get("language", "en").strip() or "en"
                 try:
                     temperature = float(fields.get("temperature", "0.0"))
                 except ValueError:
                     temperature = 0.0
             else:
-                file_bytes, prompt, temperature = body, "", 0.0
+                file_bytes, prompt, temperature, language = body, "", 0.0, "en"
             if not file_bytes:
                 self._send_json(400, {"error": "missing audio file"})
                 return
             try:
-                text = state.transcribe(file_bytes, prompt=prompt, temperature=temperature)
+                text = state.transcribe(file_bytes, prompt=prompt, temperature=temperature, language=language)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
                 return

@@ -2669,7 +2669,7 @@ def subtitles_endpoint(cfg):
     return None
 
 
-def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15):
+def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en"):
     """POST 16 kHz mono s16le PCM to a verified whisper.cpp or private authenticated Unix STT endpoint."""
     import io
     import json
@@ -2685,7 +2685,11 @@ def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15):
         f.setframerate(RATE)
         f.writeframes(pcm)
     mark = uuid.uuid4().hex
-    fields = [("response_format", "json"), ("temperature", "0.0")] + ([("prompt", hint)] if hint else [])
+    fields = [("response_format", "json"), ("temperature", "0.0")]
+    if language:
+        fields.append(("language", str(language)))
+    if hint:
+        fields.append(("prompt", hint))
     body = b"".join(f'--{mark}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{v}\r\n'.encode() for n, v in fields)
     body += (f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
              "Content-Type: audio/wav\r\n\r\n").encode() + buf.getvalue() + f"\r\n--{mark}--\r\n".encode()
