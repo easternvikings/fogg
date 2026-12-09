@@ -66,7 +66,7 @@ def _task_focus_load_locked():
 
 def _task_focus_save_locked(st):
     os.makedirs(RUN, mode=0o700, exist_ok=True)
-    _write_json_atomic(_task_focus_path(), st, indent=2)
+    _write_json_atomic(_task_focus_path(), st, mode=0o600, indent=2)
 
 
 def _task_next_seat_locked(items, st):
@@ -162,7 +162,8 @@ def _tasks_load():
 
 
 def _tasks_save(items):
-    _write_json_atomic(tasks_path(), items, indent=2)
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    _write_json_atomic(tasks_path(), items, mode=0o600, indent=2)
 
 
 def tasks_list():

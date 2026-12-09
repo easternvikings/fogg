@@ -321,6 +321,17 @@ if [[ -n "$sync_out" ]]; then
   ui_note "$sync_out"
 fi
 
+# Tighten state/memory archive permissions on upgrade.
+FOGG_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/fogg"
+if [[ -d "$FOGG_STATE_DIR" && ! -L "$FOGG_STATE_DIR" ]]; then
+  chmod 700 "$FOGG_STATE_DIR" 2>/dev/null || true
+  for f in memory.db memory.db-wal memory.db-shm memory.db-journal working_tasks.json tasks.json t3_offer.json; do
+    if [[ -f "$FOGG_STATE_DIR/$f" && ! -L "$FOGG_STATE_DIR/$f" ]]; then
+      chmod 600 "$FOGG_STATE_DIR/$f" 2>/dev/null || true
+    fi
+  done
+fi
+
 # Clean stale ~/.local/bin/fogg symlink if it points to a dev checkout or old live worktree
 if [[ -L "$HOME/.local/bin/fogg" ]]; then
   link_target="$(readlink -f "$HOME/.local/bin/fogg" || true)"

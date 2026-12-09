@@ -803,6 +803,62 @@ class TestThreeTierMemory(unittest.TestCase):
         self.assertEqual(parsed["archive_count"], 3)
         self.assertEqual(parsed["working_count"], 0)
 
+    def test_memory_archive_and_state_enforce_private_permissions_and_upgrade(self):
+        import sqlite3
+        import stat
+        cfg = {"memory": {"enabled": True}}
+        state_dir = os.path.join(self.tmp.name, "private-state")
+        with mock.patch.object(fogg, "STATE_DIR", state_dir):
+            # 1. Fresh creation: archive dir is 0700, DB + live WAL/SHM sidecars + working_tasks.json are 0600.
+            self.assertTrue(fogg.memory_archive_entry(cfg, task_id="p1", goal="Secret local path", summary="Edited /home/u/.ssh/config"))
+            db_path = fogg.memory_db_path()
+            # Keep a reader open so WAL/SHM sidecars remain materialized for permission assertions.
+            holder = sqlite3.connect(db_path)
+            try:
+                holder.execute("SELECT COUNT(*) FROM entries").fetchone()
+                self.assertTrue(fogg.memory_archive_entry(cfg, task_id="p2", goal="Second secret", summary="Checked ~/work/private"))
+                self.assertEqual(stat.S_IMODE(os.stat(state_dir).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+                self.assertTrue(os.path.exists(f"{db_path}-wal"))
+                self.assertTrue(os.path.exists(f"{db_path}-shm"))
+                self.assertEqual(stat.S_IMODE(os.stat(f"{db_path}-wal").st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(f"{db_path}-shm").st_mode), 0o600)
+
+                # 2. Upgrade path: loosen dir, DB, sidecars, journal, and working_tasks.json to 0755/0644,
+                #    then verify read/write paths tighten all of them back to 0700/0600.
+                fogg.memory_update_slot(cfg, goal="Active private task", last_answer="Working on it.")
+                wpath = fogg.memory_working_path()
+                jpath = f"{db_path}-journal"
+                with open(jpath, "wb") as fh:
+                    fh.write(b"")
+                os.chmod(state_dir, 0o755)
+                for fp in (db_path, f"{db_path}-wal", f"{db_path}-shm", jpath, wpath):
+                    os.chmod(fp, 0o644)
+
+                hits = fogg.memory_search(cfg, "Secret")
+                self.assertGreaterEqual(len(hits), 1)
+                self.assertEqual(len(fogg.memory_working_slots(cfg)), 1)
+
+                self.assertEqual(stat.S_IMODE(os.stat(state_dir).st_mode), 0o700)
+                for fp in (db_path, f"{db_path}-wal", f"{db_path}-shm", jpath, wpath):
+                    self.assertEqual(stat.S_IMODE(os.stat(fp).st_mode), 0o600, f"expected 0600 on {fp}")
+            finally:
+                holder.close()
+
+            # 3. Symlink safety: refuse to open or chmod a symlinked memory.db target.
+            decoy_dir = os.path.join(self.tmp.name, "decoy")
+            os.makedirs(decoy_dir, mode=0o755)
+            decoy_file = os.path.join(decoy_dir, "target.txt")
+            with open(decoy_file, "w", encoding="utf-8") as fh:
+                fh.write("untouched")
+            os.chmod(decoy_file, 0o644)
+            sym_state = os.path.join(self.tmp.name, "sym-state")
+            os.makedirs(sym_state, mode=0o755)
+            os.symlink(decoy_file, os.path.join(sym_state, "memory.db"))
+            with mock.patch.object(fogg, "STATE_DIR", sym_state):
+                self.assertFalse(fogg.memory_archive_entry(cfg, task_id="s1", goal="Nope", summary="Blocked"))
+            self.assertEqual(stat.S_IMODE(os.stat(decoy_file).st_mode), 0o644)
+
     def test_tool_loop_continuation_after_max_steps(self):
         seen_prompts = []
 

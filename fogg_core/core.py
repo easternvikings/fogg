@@ -945,7 +945,11 @@ def _write_json_atomic(filepath, data, mode=None, indent=None):
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     tmp = filepath + ".part"
     if mode is not None:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=indent)
     else:

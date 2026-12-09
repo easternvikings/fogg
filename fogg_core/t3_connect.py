@@ -42,8 +42,8 @@ def _t3_load_offer_state():
 
 def _t3_save_offer_state(state):
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        _write_json_atomic(t3_offer_state_path(), state, indent=2)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        _write_json_atomic(t3_offer_state_path(), state, mode=0o600, indent=2)
     except OSError:
         pass
 
