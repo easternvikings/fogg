@@ -2,13 +2,13 @@
 
 **Local Whisper dictation + a screen-aware Omarchy voice agent** (`easternvikings.fogg`).
 
-**Works with your existing coding subscription — no API key required:** **Claude Code** is enabled by default, with first-class **Codex CLI (`codex`)**, **OpenCode (`opencode`)**, and **Antigravity (`agy`)** CLI subscription support built in, plus **Google Gemini** (Gemini 2.5 Flash / Pro / Flash-Lite with native JSON routing, vision, and Google Search grounding), Anthropic, OpenAI, OpenRouter, and 100% local models. Every risky shell or agent action goes through a **per-action approval card** by default.
-
-Trigger **Dictate** (bar widget or `Left Alt`) to type cleanly at your cursor with 100% local Whisper (zero LLM calls). Trigger **Speak** (bar widget or `Right Alt`) to talk to an agent that sees your active Hyprland window, screen, and clipboard—fixing OS/Omarchy annoyances and gluing apps together without leaving your window.
+- **Zero-sudo one-command install:** auto-provisions local Whisper in user space (or reuses `voxtype` / `whisper-server`), runs on **any GPU or CPU** (NVIDIA, AMD, Intel, or CPU-only), and **automatically unloads VRAM when idle** so your GPU drops back to low power.
+- **No API key required — with automatic quota fallback:** uses your signed-in **Claude Code**, **Codex (`codex`)**, **OpenCode (`opencode`)**, or **Antigravity (`agy`)** CLI subscription — plus **Google Gemini**, Anthropic, OpenAI, OpenRouter, or 100% local Ollama. When a provider hits quota or rate limits, Fogg **automatically fails over** to your next ready provider.
+- **Two modes, safe by default:** click **Dictate** (or hold/tap `Left Alt`) to type anywhere with 100% local Whisper (zero LLM calls). Click **Speak** (or hold/tap `Right Alt`) for a multi-task agent that sees your active Hyprland window, screen, and clipboard — and asks via a **per-action approval card** before running risky commands.
 
 ![Fogg local dictation and screen-aware Omarchy voice agent](docs/preview.gif)
 
-[Quick Start](#quick-start) · [Models (Subscriptions, Gemini & Local)](#models-subscriptions-gemini--local) · [Two Modes](#two-modes-two-jobs) · [Real Workflows](#what-people-actually-use-it-for-on-omarchy) · [Safety & Privacy](#core-architecture--safety) · [CLI Reference](#cli-reference)
+[Quick Start](#quick-start) · [Models & Fallback](#models-subscriptions-fallback-gemini--local) · [Two Modes](#two-modes-two-jobs) · [Real Workflows](#what-people-actually-use-it-for-on-omarchy) · [Architecture & Safety](#core-architecture--safety) · [CLI Reference](#cli-reference)
 
 ---
 
@@ -21,27 +21,41 @@ omarchy plugin add https://github.com/easternvikings/fogg --enable
 ```
 
 That's it for standard installation:
-- Mounts the reactive spark overlay directly inside `omarchy-shell` (no second Quickshell process) and adds the **Fogg** widget to your bar.
-- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if neither `whisper-server` nor `voxtype` is already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`) on a private owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt.sock`).
+- Mounts the reactive, self-molding multi-task orb directly inside `omarchy-shell` (no second Quickshell process) and adds the **Fogg** widget to your bar.
+- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if neither `whisper-server` nor `voxtype` is already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`, pinned English decoding) on a private owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt.sock`).
+- **GPU & laptop friendly:** Works across NVIDIA (CUDA/Vulkan), AMD/Intel (`ggml-vulkan`), and CPU-only hardware, and automatically unloads Whisper & Kokoro VRAM after 5 minutes idle (`fogg gpu-idle`).
 - **Both modes work straight from the Fogg bar widget** once local Whisper finishes warming up: click **Dictate** (`D`) or **Speak** (`S`) — or right-click the Fogg bar icon to speak.
 
 ---
 
-## Models: Subscriptions, Gemini & Local
+## Models: Subscriptions, Fallback, Gemini & Local
 
-Fogg uses your signed-in **Claude Code CLI (`claude`) by default** — zero API keys needed — and auto-detects signed-in **Codex**, **OpenCode**, **Antigravity (`agy`)**, configured API keys, or local servers. Switch anytime from the CLI, by voice (*"use Codex"*, *"use Gemini"*, *"use Antigravity"*), or in `fogg settings --page model` (config reloads fresh on every press, no restart):
+Fogg uses your signed-in **Claude Code CLI (`claude`) by default** — zero API keys needed — and auto-detects signed-in **Codex**, **OpenCode**, **Antigravity (`agy`)**, configured API keys, or local servers. Switch anytime from the **Fogg bar widget**, the CLI, by voice (*"use Codex"*, *"use Gemini"*, *"use Antigravity"*), or in `fogg settings --page model` (config reloads fresh on every press, no restart):
 
 | Provider | Auth | Highlights |
 | :--- | :--- | :--- |
 | **`claude` (default)** | Signed-in `claude` CLI — **no API key** | Claude Code subscription (`opus`, `sonnet`, `haiku`) |
 | **`codex`** | Signed-in `codex` CLI — **no API key** | ChatGPT / Codex subscription (`default`, `gpt-5.4`, `gpt-5.3-codex`, `o4-mini`) |
 | **`opencode`** | Local `opencode` CLI — **no API key** | Uses your configured OpenCode providers/models (`default` or `provider/model`) |
-| **`antigravity`** | Signed-in `agy` CLI — **no API key** | Google Antigravity subscription (`default`, `gemini-4-neon`, `gemini-3-pro`, `claude-sonnet`) |
+| **`antigravity`** | Signed-in `agy` CLI — **no API key** | Google Antigravity subscription with prewarmed standby & live streaming (`gemini-4-neon`, `claude-opus-5-5`, `claude-sonnet-5-5`, `gemini-4-carbon`, `default`) |
 | **`gemini`** | `GEMINI_API_KEY` / `GOOGLE_API_KEY` or saved key | Native **Gemini 2.5 Flash / Pro / Flash-Lite** with JSON routing, screen **vision**, and **Google Search grounding** |
 | **`anthropic`** | `ANTHROPIC_API_KEY` or saved key | Direct Anthropic Messages API (`claude-opus-4-5`, `claude-sonnet-4-5`, `claude-haiku-4-5`) |
 | **`openai`** | `OPENAI_API_KEY` or saved key | GPT-4.1 / GPT-4o / o4-mini or custom OpenAI-compatible endpoints |
 | **`openrouter`** | `OPENROUTER_API_KEY` or saved key | 200+ models (Claude, Gemini, GPT, DeepSeek, Llama) via one key |
 | **`local`** | None required | 100% offline with Ollama, llama.cpp, vLLM, or LM Studio (`http://127.0.0.1:11434/v1`) |
+
+### Automatic Fallback & Quota Bypass
+
+Hit a Claude/Codex rate limit mid-flow? `model.fallback = "auto"` is **enabled by default**:
+- **Automatic failover:** when your primary provider hits quota, rate limits, or an error, Fogg transparently fails over to your next ready subscription CLI, API key, or local server and applies a temporary cooldown so you don't wait on repeated failures.
+- **Omarchy widget quota awareness:** reads Omarchy's native agent quota status to proactively bypass exhausted providers before a failed call.
+- **Priority editor:** reorder your exact fallback chain visually in the **Fogg bar widget** or `fogg settings --page model`, or set it via CLI:
+
+```bash
+fogg config set model.fallback auto                       # default: try any ready provider
+fogg config set model.fallback "codex,antigravity,gemini" # explicit priority order
+fogg config set model.fallback off                        # disable automatic fallback
+```
 
 ### Use Codex, OpenCode, or Antigravity (no API key)
 
@@ -77,12 +91,12 @@ fogg model list                              # inspect all providers, keys, and 
 | Trigger | Mode | What it does |
 | :--- | :--- | :--- |
 | **Bar widget `Dictate` (`D`) / optional `Left Alt`** | **Instant local dictation** | Fast 100% local Whisper speech-to-text typed straight at your cursor (0 LLM calls, never logged) |
-| **Bar widget `Speak` (`S`) / optional `Right Alt`** | **Omarchy OS & cross-app agent** | Screen-, window-, and clipboard-aware voice agent with per-action approval cards |
-| **Tap `Right Alt`** *(when bound)* | **Latch / dismiss** | Latch listening from idle, or dismiss an active reply |
-| **Double-tap `Right Alt`** *(when bound)* | **Mute voice** | Toggle spoken Kokoro TTS replies on/off (captions stay live) |
+| **Bar widget `Speak` (`S`) / optional `Right Alt`** | **Omarchy OS & cross-app agent** | Screen-, window-, and clipboard-aware multi-task voice agent with per-action approval cards |
+| **Hold or tap `Left Alt` / `Right Alt`** *(when bound)* | **Hybrid push-to-talk & auto-latch** | Hold for push-to-talk, or quick-tap to latch hands-free (the orb auto-gathers and sends after you pause, or tap again to send/dismiss) |
+| **Double-tap `Right Alt`** *(when bound)* | **Mute voice** | Toggle spoken Kokoro TTS replies on/off (captions stay live); interrupt spoken replies naturally with `barge_in = "auto"` |
 | **Click the orb** | **Settings** | Open Fogg Settings (`fogg settings`) |
 
-Fogg's assistant layer never injects words into your focused window unless you explicitly ask it to type or draft text.
+Fogg's assistant layer never injects words into your focused window unless you explicitly ask it to type or draft text, and unambiguous local commands execute on an **instant fast-path (`<20ms`, 0 LLM tokens)**.
 
 ---
 
@@ -132,19 +146,24 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
 
 ## Core Architecture & Safety
 
-- **Native Omarchy shell integration**: theme-aware `BarWidget.qml` (horizontal & vertical bars) + `Service.qml` hosting the reactive spark overlay with live subtitles, word-by-word captions, and click-to-copy bubbles.
-- **Zero-sudo local STT**: auto-provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` via `uv` (`voice/stt_server.py`) on first load when neither `whisper-server` nor `voxtype` is running; automatically uses native `whisper-server` (`fogg-stt.service`) or `voxtype` if already installed.
-- **Subscription CLIs + Gemini & multi-provider**: uses your signed-in `claude` CLI by default (no API key required), plus first-class `codex`, `opencode`, and `agy` (Antigravity) CLI subscriptions, native Google Gemini (JSON routing, vision, Google Search grounding), Anthropic, OpenAI, OpenRouter, or a 100% local server.
+- **Native Omarchy shell integration**: theme-aware `BarWidget.qml` (horizontal & vertical bars, live provider/fallback switcher, task controls) + `Service.qml` hosting the reactive, self-molding multi-task orb with live subtitles, word-by-word captions, and click-to-copy bubbles.
+- **Zero-sudo local STT + portable hardware**: auto-provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` via `uv` (`voice/stt_server.py`, pinned English decoding) on first load when neither `whisper-server` nor `voxtype` is running; supports NVIDIA (CUDA/Vulkan), AMD/Intel (`ggml-vulkan`), and automatic CPU fallback, plus lightweight **Kokoro-ONNX** TTS on CPU or PyTorch on GPU.
+- **Zero idle GPU drain**: both Whisper and Kokoro automatically unload VRAM after 5 minutes of inactivity (`idle_unload_s = 300`, configurable via `fogg gpu-idle`) so desktop GPUs drop to P8 idle power and laptops stay cool, reloading automatically on your next press.
+- **Subscription CLIs, automatic fallback & local fast-path**: uses your signed-in `claude` CLI by default (no API key required), plus first-class `codex`, `opencode`, and `agy` (Antigravity) CLI subscriptions, native Google Gemini (JSON routing, vision, Google Search grounding), Anthropic, OpenAI, OpenRouter, or a 100% local server — with automatic quota/error failover (`model.fallback = "auto"`) and a `<20ms` zero-token local fast-path.
+- **Multi-task agent, 3-tier memory & live T3 Code threads**: run concurrent background agent tasks you can queue follow-ups onto, steer mid-flight, or switch focus between; retain context automatically across active working task slots, permanent learned rules, and a searchable SQLite FTS5 archive (`fogg memory`); optionally connect [T3 Code](https://t3.codes) (`fogg t3 connect`) so voice tasks run as live threads you can watch and steer (`fogg task open`), falling back locally when T3 Code is offline.
 - **Active desktop context**: on-demand Hyprland window/monitor capture (`grim`), Wayland clipboard/selection (`wl-clipboard`), focused window metadata, and systemd/app log inspection.
 - **Explicit safety by default**: interactive GTK4 tool-approval cards and spoken confirmations guard risky shell/agent actions (never silent bypass flags); API keys live in `~/.config/fogg/keys/` (`0600`); `~/.config/hypr/bindings.lua` is never edited without confirmation; custom vocabulary (`fogg vocab`) handles technical terms deterministically.
 
 <details>
-<summary>Additional built-in skills & optional features (wake word, timers, weather, media, self-evolve)</summary>
+<summary>Additional built-in skills & optional features (T3 Connect, 3-tier memory, multi-task steering, wake word, timers, weather, media, self-evolve)</summary>
 
 | Feature / Skill | What it does |
 | :--- | :--- |
+| `t3` / `task` | Run concurrent background tasks, queue follow-ups, steer mid-flight, or connect [T3 Code](https://t3.codes) (`fogg t3 connect`) to watch & steer live threads (`fogg task open`) |
+| `memory` | 3-tier task memory: active working slots (Tier 1), permanent learned rules (Tier 2), and searchable SQLite FTS5 archive (`fogg memory search`, Tier 3) |
 | `vision` | On-demand Hyprland window/monitor capture (`grim`) to inspect your screen or draft/copy/type from it |
 | `clipboard` / `fogg copy` | Read, explain, translate, rewrite, copy, or type Wayland clipboard/selection; click any bubble or say *"copy that"* |
+| `history` / `talkback` | Searchable voice conversation history (`fogg history`) and optional post-reply listening window (`fogg talkback`) with speaker-safe barge-in |
 | `windows` / `device` | Focus/list/move/close Hyprland windows; audio outputs, mic mute, brightness, DND, Bluetooth |
 | `logs` / `harness` | Inspect systemd journal, Steam/Proton, and Fogg logs; run multi-step agent tasks with live progress above the orb |
 | `evolve` | Voice self-upgrades dispatched to [T3 Code](https://t3.codes) (`omarchy-pkg-add t3code-bin`) or your terminal coding agent (`claude`, `codex`, `opencode`) |
@@ -187,13 +206,13 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 
 | Dependency | Feature |
 | :--- | :--- |
-| **`whisper-server`** (`whisper.cpp`) or **`voxtype`** | Optional native C++ STT backend (`fogg-stt.service`) used automatically when present instead of the user-space `faster-whisper` runtime |
-| **Kokoro-82M TTS** (`voice/server.py`) | Local neural spoken replies (`fogg-voice.service`); falls back to live captions when unavailable |
+| **`whisper-server`** (`whisper.cpp`) or **`voxtype`** | Optional native C++ STT backend (`fogg-stt.service`, with `ggml-vulkan` / `ggml-cuda` GPU acceleration or automatic CPU fallback) used automatically when present instead of the user-space `faster-whisper` runtime |
+| **Kokoro-82M TTS** (`voice/server.py`) | Local neural spoken replies (`fogg-voice.service`, auto-selecting lightweight `kokoro-onnx` on CPU or PyTorch on GPU, with idle VRAM unload); falls back to live captions when unavailable |
 | **`grim`** | On-demand Hyprland screen/window capture for `vision` (included in stock Omarchy) |
 | **GTK4 + Libadwaita + `python-gobject`** | Graphical `fogg settings`, approval cards, and `fogg tutorial` (`fogg config` and `fogg setup --cli` work without GTK) |
 | **`playerctl`** | MPRIS media control and auto-pause while speaking |
 | **LLM provider** | `claude`, `codex`, `opencode`, or `agy` CLI (no API key), API key for Gemini / Anthropic / OpenAI / OpenRouter, or local OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio) |
-| **T3 Code** (`t3code-bin`) | Optional companion for background `fogg evolve` self-upgrade threads |
+| **T3 Code** (`t3code-bin`) | Optional companion for live `fogg t3 connect` agent threads and background `fogg evolve` self-upgrade threads |
 
 ---
 
@@ -201,7 +220,9 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 
 Settings live in `~/.config/fogg/config.toml` and reload fresh on every press. Edit via `fogg settings`, `fogg config set SECTION.KEY VALUE`, or directly in the file.
 
-- **Providers (`[model]`)**: `"claude"`, `"codex"`, `"opencode"`, `"antigravity"`, `"gemini"`, `"anthropic"`, `"openai"`, `"openrouter"`, or `"local"`. API keys are stored locally in `~/.config/fogg/keys/` (`0600`). Switch anytime with `fogg model use PROVIDER [MODEL]` or `fogg settings --page model`.
+- **Providers & fallback (`[model]`)**: `"claude"`, `"codex"`, `"opencode"`, `"antigravity"`, `"gemini"`, `"anthropic"`, `"openai"`, `"openrouter"`, or `"local"`, with `fallback = "auto"` (or an explicit priority list / `"off"`). API keys are stored locally in `~/.config/fogg/keys/` (`0600`). Switch anytime with `fogg model use PROVIDER [MODEL]` or `fogg settings --page model`.
+- **T3 Code (`[t3]`) & 3-tier memory (`[memory]`)**: connect live T3 Code threads via `fogg t3 connect` (with `fallback_to_local = true`); configure working-task slot caps, TTL, learned rules, and SQLite FTS5 archive retention under `[memory]`.
+- **Power & responsiveness**: tune GPU idle unload (`idle_unload_s = 300` or `fogg gpu-idle`), local fast-path (`fast_path = true`), hybrid latch timing (`latch_grace_s`, `latch_gather_s`), and speaker-safe barge-in (`barge_in = "auto"`).
 - **Custom routes (`[[route]]`)**: define in `config.toml` or drop `.toml` files into `~/.config/fogg/routes.d/`.
 - **Echo cancellation (hands-free over speakers)**: copy `pipewire/99-fogg-echo-cancel.conf` to `~/.config/pipewire/pipewire.conf.d/` and restart PipeWire.
 
@@ -218,6 +239,9 @@ fogg settings [--page NAME]                # GTK4/Adwaita settings window
 fogg tutorial [--window|--reset|--status]  # interactive orb voice tour
 fogg say [-n] TEXT...                      # dry-run (-n) or run a spoken phrase
 fogg model status | list | use PROVIDER [MODEL] | login [PROVIDER] | test
+fogg t3 connect | status | open | disconnect   # run agent tasks as live T3 Code threads
+fogg memory status | search QUERY... | drop    # inspect/search 3-tier task memory
+fogg gpu-idle [5m | never | unload | status]   # GPU VRAM idle-unload for Whisper & Kokoro
 fogg wake on | off | status                # hands-free wake word service
 fogg voice on | off | mute | unmute | test # local Kokoro TTS controls
 fogg copy [N | --list]                     # copy recent reply to clipboard
@@ -237,11 +261,13 @@ fogg settings [--page NAME]
 fogg check
 fogg status [--json]
 
-# Voice, subtitles, wake word & audio
+# Voice, subtitles, wake word, power & audio
 fogg wake on | off | status | heard
 fogg listen [-v] [-n]
-fogg voice on | off | mute | unmute | toggle | start | stop | restart | status | test
+fogg voice on | off | mute | unmute | toggle | install | start | stop | restart | unload | idle | status | test
+fogg gpu-idle [status | never | unload | DURATION]
 fogg mute [on|off|toggle|status] | unmute
+fogg talkback [on | off | toggle | status | SECONDS]
 fogg subtitles on | off | start | stop | restart | status
 fogg audio music | aec | pause | resume | restore | status | verify [ARGS...]
 fogg overlay
@@ -255,10 +281,11 @@ fogg say [-n] TEXT...
 fogg do [-n] ROUTE [KEY=VAL ...]
 fogg routes | log [N]
 
-# Desktop skills, tasks & overlay helpers
+# Desktop skills, tasks, memory, T3 Code & overlay helpers
 fogg vision status | capture | ask ...
 fogg clipboard get | set | last | ask ...
 fogg copy [N | --list] [--print] [--quiet]
+fogg history [open | list [N] | --json [N]]
 fogg web [-n] [--weather [PLACE]] QUERY...
 fogg windows list | focus | move | close ...
 fogg device audio | mic | brightness | dnd | bluetooth ...
@@ -267,7 +294,9 @@ fogg timer set | status | cancel
 fogg watch list | cancel | process | port | file ...
 fogg logs [auto|steam|journal|system|fogg|all] [--query Q] [--since T] [--ask Q]
 fogg harness status | reset | run | log
-fogg task list | cancel [ID|NAME|all] | mode [background|abort|toggle|status]
+fogg task list | open [ID|NAME] | cancel [ID|NAME|all] | mode [background|abort|toggle|status]
+fogg t3 status | connect [--project PATH|ID] [--title T] [--provider P] [--model M] | disconnect | open [ID|THREAD_ID]
+fogg memory status | list | search [--limit N] QUERY... | drop [ID|all] | clear [--working|--archive|--all]
 fogg evolve on | off | status | now | cancel | rules | forget | clear | thread | reset | log
 fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]
 fogg show [--heard|--done|--error] [--for SECONDS] TEXT...
