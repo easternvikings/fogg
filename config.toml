@@ -15,6 +15,7 @@
 #   "local"       Local / custom OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio)
 # API keys can be entered per provider in `fogg settings --page model` or `fogg model key set`.
 provider = "claude"
+fallback = "auto"           # "auto" (try other ready providers on limits/errors), "off", a provider id (e.g. "codex"), or list ["codex", "antigravity"]
 timeout_s = 20
 
 prompt = """
@@ -34,7 +35,7 @@ Rules:
 """
 
 [model.claude]
-model = "opus"              # opus, sonnet, haiku, or full model name
+model = "opus"              # opus (Opus 5.5), sonnet, haiku, or full model name
 effort = "low"              # low, medium, high
 # command = ["claude"]
 
@@ -48,7 +49,7 @@ model = "default"           # default (CLI config), or provider/model (e.g. anth
 # command = ["opencode"]
 
 [model.antigravity]
-model = "default"           # default (CLI config), gemini-4-neon, gemini-3-pro, claude-sonnet, or custom
+model = "gemini-4-neon"     # gemini-4-neon, claude-opus-5-5, claude-sonnet-5-5, gemini-4-carbon, default, or custom
 effort = "low"              # low, medium, high
 # command = ["agy"]
 

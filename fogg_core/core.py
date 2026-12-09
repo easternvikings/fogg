@@ -206,6 +206,7 @@ SETTING_RULES = {
     ("subtitles", "timeout_s"): ("float", 0.5, 60.0, 1),
     ("subtitles", "idle_unload_s"): ("int", 0, 86400, None),
     ("model", "timeout_s"): ("int", 1, 300, None),
+    ("model", "fallback"): ("model_fallback", None, None, None),
     ("model.anthropic", "temperature"): ("float", 0.0, 1.0, 2),
     ("model.anthropic", "max_tokens"): ("int", 16, 32768, None),
     ("model.gemini", "temperature"): ("float", 0.0, 2.0, 2),
@@ -358,6 +359,41 @@ def normalize_setting(section, key, value):
         return _parse_dictation_trailing(value)
     if kind == "voice_backend":
         return _parse_voice_backend(value)
+    if kind == "model_fallback":
+        p = _providers()
+        if isinstance(value, bool):
+            return "auto" if value else "off"
+        if isinstance(value, (list, tuple)):
+            raw_items = [str(x).strip().lower() for x in value if str(x).strip()]
+            if not raw_items:
+                return "off"
+            if raw_items == ["auto"]:
+                return "auto"
+            if all(x in ("off", "none", "disabled", "false") for x in raw_items):
+                return "off"
+            out = []
+            for tok in raw_items:
+                canon = p.PROVIDER_ALIASES.get(tok, tok)
+                if canon not in p.PROVIDERS:
+                    raise Problem(f"Unknown fallback provider {tok!r}. Use auto, off, or one of: {', '.join(p.PROVIDER_ORDER)}")
+                if canon not in out:
+                    out.append(canon)
+            return out[0] if len(out) == 1 else out
+        s = str(value or "").strip().lower()
+        if not s or s in ("off", "none", "disabled", "false"):
+            return "off"
+        if s in ("auto", "true"):
+            return "auto"
+        import re
+        parts = [tok.strip() for tok in re.split(r"[\s,]+", s) if tok.strip()]
+        out = []
+        for tok in parts:
+            canon = p.PROVIDER_ALIASES.get(tok, tok)
+            if canon not in p.PROVIDERS:
+                raise Problem(f"Unknown fallback provider {tok!r}. Use auto, off, or one of: {', '.join(p.PROVIDER_ORDER)}")
+            if canon not in out:
+                out.append(canon)
+        return out[0] if len(out) == 1 else out
     return value
 
 
@@ -2154,7 +2190,55 @@ def provider_key_status(cfg, provider):
     return _providers().provider_key_status(cfg, provider, CONFIG_DIR)
 
 
-def model_client(cfg, *, provider=None, model=None, effort=None, timeout_s=None):
+def fallback_setting_of(cfg):
+    return _providers().fallback_setting_of(cfg)
+
+
+def fallback_candidates(cfg, primary=None, *, probe_local=True):
+    return _providers().fallback_candidates(cfg, primary=primary, config_dir=CONFIG_DIR, probe_local=probe_local)
+
+
+def omarchy_agent_status(provider):
+    return _providers().omarchy_agent_status(provider)
+
+
+def omarchy_agents_summary():
+    return _providers().omarchy_agents_summary()
+
+
+def provider_paused_info(provider):
+    """Return cooldown or Omarchy Agents exhausted-quota info for `provider`, or None."""
+    cd = provider_cooldown(provider)
+    if cd:
+        return cd
+    ost = omarchy_agent_status(provider)
+    if ost and ost.get("exhausted"):
+        return {"provider": normalize_provider(provider), "reason": ost["exhausted_reason"], "kind": "quota", "source": "omarchy_agents"}
+    return None
+
+
+def provider_cooldown(provider):
+    return _providers().get_provider_cooldown(provider, RUN)
+
+
+def active_provider_cooldowns():
+    return _providers().active_provider_cooldowns(RUN)
+
+
+def record_provider_cooldown(provider, reason, *, duration_s=None):
+    return _providers().record_provider_cooldown(provider, reason, RUN, duration_s=duration_s)
+
+
+def clear_provider_cooldown(provider):
+    return _providers().clear_provider_cooldown(provider, RUN)
+
+
+def clear_all_provider_cooldowns():
+    return _providers().clear_all_provider_cooldowns(RUN)
+
+
+def model_client(cfg, *, provider=None, model=None, effort=None, timeout_s=None,
+                 allow_fallback=True, bypass_cooldown=False):
     """Build the single provider-agnostic ModelClient for any LLM call in fogg."""
     p = _providers()
     return p.ModelClient(
@@ -2164,8 +2248,11 @@ def model_client(cfg, *, provider=None, model=None, effort=None, timeout_s=None)
         effort=effort,
         timeout_s=timeout_s,
         config_dir=CONFIG_DIR,
+        run_dir=RUN,
         claude_brain_factory=lambda c, system_prompt=None: _CLAUDE_ROUTER_POOL.acquire(c, system_prompt=system_prompt),
         talked_on_cls=TalkedOn,
+        allow_fallback=allow_fallback,
+        bypass_cooldown=bypass_cooldown,
     )
 
 
@@ -2960,7 +3047,8 @@ def fast_path_run(cfg, state="", dry=False):
     return _ans("Local fast-path enabled." if want else "Local fast-path disabled.")
 
 
-def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None):
+def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None,
+           *, allow_fallback=True, bypass_cooldown=False):
     """Ask the model where `heard` goes. Returns ([(route name, args)], facts).
     `brain` is a prewarmed Claude handle if one was started earlier; it is used
     up here either way. `history` is recent_exchanges(), for follow-ups.
@@ -2974,7 +3062,7 @@ def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_del
     facts, said, sys_prompt = {}, "", ""
     t0 = time.monotonic()
     try:
-        client = model_client(cfg)
+        client = model_client(cfg, allow_fallback=allow_fallback, bypass_cooldown=bypass_cooldown)
         sys_prompt = instructions(cfg, routes)
         said, more = client.route(
             sys_prompt,
@@ -2986,13 +3074,17 @@ def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_del
         if stop and stop():
             raise TalkedOn()
         facts.update(more)
-        _CLAUDE_ROUTER_POOL.maybe_refill(cfg, sys_prompt)
+        if facts.get("fallback_from") != "claude":
+            _CLAUDE_ROUTER_POOL.maybe_refill(cfg, sys_prompt)
     except TalkedOn:
         if brain:
             brain.close()
         raise
     except Exception as e:  # not signed in, offline, timed out, refused: fall back below
         facts["model_error"] = f"{type(e).__name__}: {e}"[:200]
+        fb_errs = getattr(e, "fogg_fallback_errors", None)
+        if fb_errs:
+            facts["fallback_errors"] = [f"{p}: {msg}" for p, msg in fb_errs]
     facts["model_ms"] = int((time.monotonic() - t0) * 1000)
     if brain:
         brain.close()
@@ -4157,11 +4249,13 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     if not calls:
         why = facts.get("model_error", "")
         low_why = why.lower()
+        is_rate_limit = _providers().is_rate_limit_error(why)
         is_unconfigured = any(tok in low_why for tok in (
             "not logged in", "claude login", "api key", "not installed",
             "unauthorized", "401", "no provider", "missing key", "auth",
         ))
         failed = ("The model took too long · nothing done" if "Timeout" in why or "timed out" in why
+                  else "Model limit reached · add a fallback in Settings › Model" if is_rate_limit
                   else "Connect an AI model in Settings › Model (Left Alt dictation works now)" if is_unconfigured
                   else "Could not reach the model · nothing done" if why
                   else "The model's reply made no sense · nothing done")

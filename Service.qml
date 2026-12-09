@@ -82,6 +82,8 @@ Item {
   property string modelLabel: ""
   property string modelProvider: "claude"
   property string modelId: ""
+  property string modelFallbackMode: "auto"
+  property var modelFallbackOrder: []
   property var providers: []
   property var activationKeys: []
   property string activationKey: ""
@@ -315,6 +317,35 @@ Item {
     runAction(args)
   }
 
+  function setModelFallback(modeOrList) {
+    if (Array.isArray(modeOrList)) {
+      var clean = []
+      for (var i = 0; i < modeOrList.length && clean.length < 12; i++) {
+        var pid = String(modeOrList[i] || "").trim().slice(0, 32)
+        if (pid && clean.indexOf(pid) === -1) clean.push(pid)
+      }
+      if (clean.length === 0) {
+        root.modelFallbackMode = "off"
+        root.modelFallbackOrder = []
+        runAction(["model", "fallback", "off"])
+        return
+      }
+      root.modelFallbackMode = "custom"
+      root.modelFallbackOrder = clean
+      runAction(["model", "fallback"].concat(clean))
+      return
+    }
+    var m = String(modeOrList || "").trim().toLowerCase()
+    if (m === "off") {
+      root.modelFallbackMode = "off"
+      root.modelFallbackOrder = []
+      runAction(["model", "fallback", "off"])
+    } else {
+      root.modelFallbackMode = "auto"
+      runAction(["model", "fallback", "auto"])
+    }
+  }
+
   function setActivePress(mode) {
     var val = String(mode || "").trim().slice(0, 24)
     if (val !== "deactivate" && val !== "interrupt") return
@@ -542,6 +573,29 @@ Item {
         root.modelLabel = String(data.model_label || "").slice(0, 80)
         root.modelProvider = String(data.model_provider || "claude").slice(0, 32)
         root.modelId = String(data.model_id || "").slice(0, 96)
+        const rawFb = data.model_fallback
+        const rawFbReady = Array.isArray(data.model_fallback_ready) ? data.model_fallback_ready : []
+        const cleanFb = function(arr) {
+          var out = []
+          for (var fi = 0; fi < arr.length && out.length < 12; fi++) {
+            var s = String(arr[fi] || "").trim().slice(0, 32)
+            if (s && s !== root.modelProvider && out.indexOf(s) === -1) out.push(s)
+          }
+          return out
+        }
+        if (rawFb === "off") {
+          root.modelFallbackMode = "off"
+          root.modelFallbackOrder = []
+        } else if (Array.isArray(rawFb)) {
+          root.modelFallbackMode = "custom"
+          root.modelFallbackOrder = cleanFb(rawFb)
+        } else if (typeof rawFb === "string" && rawFb !== "" && rawFb !== "auto") {
+          root.modelFallbackMode = "custom"
+          root.modelFallbackOrder = cleanFb([rawFb])
+        } else {
+          root.modelFallbackMode = "auto"
+          root.modelFallbackOrder = cleanFb(rawFbReady)
+        }
         const rawProviders = Array.isArray(data.providers) ? data.providers : []
         const boundedProviders = []
         for (var pr = 0; pr < rawProviders.length && boundedProviders.length < 12; pr++) {

@@ -1073,9 +1073,11 @@ def _harness_authorize_tool_loop_call(cfg, name, args, *, state, cwd="", heard="
 
 
 def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_delta=None,
-                           confirmed=False, heard=""):
+                           confirmed=False, heard="", provider=None, model=None):
     """Provider-agnostic multi-step JSON tool loop (Anthropic API, Gemini, OpenAI, OpenRouter, Local)."""
     hs = harness_settings(cfg)
+    eff_prov = normalize_provider(provider) if provider else hs["provider"]
+    eff_model = (str(model).strip() or None) if provider else hs["model"]
     tool_guide = (
         _harness_system_prompt(cfg)
         + "\n\nTo use a tool, reply with ONLY JSON: {\"tool\": \"shell\"|\"read_file\"|\"write_file\"|\"inspect_logs\"|\"see_screen\", \"args\": {...}}.\n"
@@ -1088,7 +1090,7 @@ def _harness_run_tool_loop(cfg, user_prompt, stop=None, on_progress=None, on_del
         "reply with ONLY JSON: {\"answer\": \"plain spoken text\"}, or {\"silent\": true} when the task has a visible "
         "on-screen result and nothing extra needs to be reported."
     )
-    client = model_client(cfg, provider=hs["provider"], model=hs["model"], effort=hs["effort"])
+    client = model_client(cfg, provider=eff_prov, model=eff_model, effort=hs["effort"])
     messages = [{"role": "user", "content": user_prompt}]
     tools_used = []
     files_used = []
@@ -1264,31 +1266,74 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
 
         if res is None:
             if hs["provider"] == "claude":
-                try:
-                    res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
-                                              on_progress=on_progress, on_delta=delta_cb,
-                                              on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
-                except RuntimeError:
-                    if resume_id:
-                        # Saved session may have been purged or belong to another dir: roll over with Tier 1 state.
-                        _harness_clear_session(sync_memory=False)
-                        if mem_on and eff_slot_id:
-                            memory_clear_slot_session(eff_slot_id)
-                        rolled_over = True
-                        prev_turns = 0
-                        retry_ctx = memory_harness_context(cfg, active_slot) if (mem_on and active_slot) else ""
-                        retry_prompt = _harness_user_prompt(
-                            task, heard=heard, window=window, history=history,
-                            confirmed=confirmed, working_state=retry_ctx,
-                        )
-                        if gate is not None:
-                            gate.reset_buffered()
-                        run_state.clear()
-                        res = _harness_run_claude(cfg, retry_prompt, resume_id="", stop=stop,
+                fb_cands = fallback_candidates(cfg, "claude")
+                cd = provider_paused_info("claude") if fb_cands else None
+                healthy_fb = [p for p in fb_cands if not provider_paused_info(p)]
+
+                def _run_claude_fallback(fb_prov, reason):
+                    if gate is not None:
+                        gate.reset_buffered()
+                    run_state.clear()
+                    if on_progress is not None:
+                        lbl = provider_spec(fb_prov)["short_label"]
+                        on_progress(f"Claude unavailable · using {lbl}…")
+                    fb_res = _harness_run_tool_loop(
+                        cfg, user_prompt, stop=stop, on_progress=on_progress,
+                        on_delta=delta_cb, confirmed=confirmed, heard=heard,
+                        provider=fb_prov, model=None,
+                    )
+                    if isinstance(fb_res, dict):
+                        fb_res.setdefault("provider", fb_prov)
+                        fb_res["fallback_from"] = "claude"
+                        if reason:
+                            fb_res["fallback_reason"] = str(reason)[:200]
+                    return fb_res
+
+                if cd and healthy_fb:
+                    res = _run_claude_fallback(healthy_fb[0], str(cd.get("reason") or ""))
+                else:
+                    try:
+                        res = _harness_run_claude(cfg, user_prompt, resume_id=resume_id, stop=stop,
                                                   on_progress=on_progress, on_delta=delta_cb,
                                                   on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
-                    else:
-                        raise
+                        clear_provider_cooldown("claude")
+                    except RuntimeError as claude_err:
+                        p_mod = _providers()
+                        non_session_err = p_mod.is_rate_limit_error(claude_err) or p_mod.is_auth_error(claude_err)
+                        if resume_id and not non_session_err:
+                            # Saved session may have been purged or belong to another dir: roll over with Tier 1 state.
+                            _harness_clear_session(sync_memory=False)
+                            if mem_on and eff_slot_id:
+                                memory_clear_slot_session(eff_slot_id)
+                            rolled_over = True
+                            prev_turns = 0
+                            retry_ctx = memory_harness_context(cfg, active_slot) if (mem_on and active_slot) else ""
+                            retry_prompt = _harness_user_prompt(
+                                task, heard=heard, window=window, history=history,
+                                confirmed=confirmed, working_state=retry_ctx,
+                            )
+                            if gate is not None:
+                                gate.reset_buffered()
+                            run_state.clear()
+                            try:
+                                res = _harness_run_claude(cfg, retry_prompt, resume_id="", stop=stop,
+                                                          on_progress=on_progress, on_delta=delta_cb,
+                                                          on_tool_reset=tool_reset_cb, state_out=run_state, heard=heard)
+                                clear_provider_cooldown("claude")
+                            except RuntimeError as retry_err:
+                                record_provider_cooldown("claude", str(retry_err))
+                                next_fb = healthy_fb[0] if healthy_fb else (fb_cands[0] if fb_cands else "")
+                                if next_fb and not run_state.get("tools"):
+                                    res = _run_claude_fallback(next_fb, str(retry_err))
+                                else:
+                                    raise
+                        else:
+                            record_provider_cooldown("claude", str(claude_err))
+                            next_fb = healthy_fb[0] if healthy_fb else (fb_cands[0] if fb_cands else "")
+                            if next_fb and not run_state.get("tools"):
+                                res = _run_claude_fallback(next_fb, str(claude_err))
+                            else:
+                                raise
             else:
                 res = _harness_run_openai(cfg, user_prompt, stop=stop, on_progress=on_progress,
                                           on_delta=delta_cb, confirmed=confirmed, heard=heard)
@@ -1696,7 +1741,8 @@ def cli_provider_auth_status(cfg, provider, *, timeout=3.0):
     if prov == "antigravity":
         try:
             r = subprocess.run([exe, "models"], stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=max(timeout, 4.0))
+                               capture_output=True, text=True, timeout=max(timeout, 4.0),
+                               env=_providers().SubprocessCLIAdapter._clean_agy_env())
             combined = ((r.stdout or "") + " " + (r.stderr or "")).strip()
             low = combined.lower()
             if r.returncode == 0 and "please sign in" not in low and "authentication required" not in low:
@@ -3344,20 +3390,40 @@ def cmd_config(cfg, argv):
 
 
 def cmd_model(cfg, argv):
-    """fogg model [status | list | use PROVIDER [MODEL] | key status|set|clear [PROVIDER] | test]"""
+    """fogg model [status | list | use PROVIDER [MODEL] | fallback [auto|off|PROVIDER...] | key status|set|clear [PROVIDER] | test]"""
     import getpass
     p = _providers()
     what = (argv[0].lower() if argv else "status")
     rest = argv[1:]
     if what in ("-h", "--help", "help"):
-        print("Usage: fogg model [status | list | use PROVIDER [MODEL] | key status [PROVIDER] | key set PROVIDER [KEY] | key clear PROVIDER | test]")
+        print("Usage: fogg model [status | list | use PROVIDER [MODEL] | fallback [auto|off|PROVIDER...] | key status [PROVIDER] | key set PROVIDER [KEY] | key clear PROVIDER | test]")
         return 0
     if what == "status":
         client = model_client(cfg)
         ps = provider_settings(cfg, client.provider)
         ks = provider_key_status(cfg, client.provider)
+        fb_mode = fallback_setting_of(cfg)
+        fb_cands = fallback_candidates(cfg, client.provider, probe_local=False)
+        fb_names = ", ".join(provider_spec(pid)["short_label"] for pid in fb_cands)
+        if fb_mode == "off":
+            fb_desc = "off"
+        elif fb_mode == "auto":
+            fb_desc = f"auto ({fb_names})" if fb_names else "auto (none ready)"
+        else:
+            want_names = ", ".join(provider_spec(pid)["short_label"] for pid in fb_mode)
+            fb_desc = want_names if fb_cands else f"{want_names} (not ready)"
         print(f"Active model: {client.describe()}")
         print(f"Provider:     {client.provider}  |  model: {client.model}  |  timeout: {int(ps['timeout_s'])}s")
+        print(f"Fallback:     {fb_desc}")
+        cd = provider_cooldown(client.provider)
+        if cd:
+            rem = max(1, int(round(cd["remaining_s"])))
+            rem_txt = f"{rem // 60}m {rem % 60}s" if rem >= 60 else f"{rem}s"
+            print(f"Cooldown:     {client.provider} paused (~{rem_txt} left: {cd['reason']})")
+        else:
+            ost = omarchy_agent_status(client.provider)
+            if ost and ost.get("exhausted"):
+                print(f"Quota:        {ost['exhausted_reason']} (from Omarchy Agents)")
         if provider_spec(client.provider)["supports_endpoint"]:
             print(f"Endpoint:     {ps['endpoint']}")
         if ks["configured"]:
@@ -3366,6 +3432,33 @@ def cmd_model(cfg, argv):
             print(f"API key:      NOT SET (run `fogg model key set {client.provider}` or export {ks['env_var']})")
         else:
             print("API key:      not required")
+        return 0
+    if what == "fallback":
+        if not rest:
+            cur_prov = provider_of(cfg)
+            fb_mode = fallback_setting_of(cfg)
+            fb_cands = fallback_candidates(cfg, cur_prov, probe_local=False)
+            if fb_mode == "off":
+                print("Fallback: off")
+            elif fb_mode == "auto":
+                ready = ", ".join(provider_spec(pid)["label"] for pid in fb_cands) or "none ready"
+                print(f"Fallback: auto ({ready})")
+            else:
+                print(f"Fallback: {', '.join(fb_mode)}")
+            return 0
+        raw_val = rest[0] if len(rest) == 1 else list(rest)
+        applied = apply_setting("model", "fallback", raw_val)
+        clear_all_provider_cooldowns()
+        new_cfg = load_config()
+        fb_cands = fallback_candidates(new_cfg, provider_of(new_cfg), probe_local=False)
+        if applied == "off":
+            print("Model fallback disabled.")
+        elif applied == "auto":
+            ready = ", ".join(provider_spec(pid)["short_label"] for pid in fb_cands) or "none ready"
+            print(f"Model fallback set to auto ({ready}).")
+        else:
+            shown = ", ".join(applied) if isinstance(applied, list) else str(applied)
+            print(f"Model fallback set to {shown}.")
         return 0
     if what == "list":
         active = provider_of(cfg)
@@ -3392,6 +3485,7 @@ def cmd_model(cfg, argv):
         if len(rest) >= 2 and rest[1].strip():
             updates[(f"model.{prov}", "model")] = rest[1].strip()
         update_config(updates)
+        clear_provider_cooldown(prov)
         new_cfg = load_config()
         print(f"Switched model to {model_client(new_cfg).describe()}.")
         ks = provider_key_status(new_cfg, prov)
@@ -3421,6 +3515,7 @@ def cmd_model(cfg, argv):
             if not key_val:
                 raise Problem("Empty API key; use `fogg model key clear` to remove a saved key.")
             fp = set_provider_api_key(prov, key_val)
+            clear_provider_cooldown(prov)
             print(f"Saved {p.PROVIDERS[prov]['label']} API key to {fp} ({p.mask_api_key(key_val)}).")
             return 0
         if sub == "clear":
@@ -3437,20 +3532,39 @@ def cmd_model(cfg, argv):
         print("Usage: fogg model key status|set|clear [PROVIDER]", file=sys.stderr)
         return 1
     if what == "login":
-        return cli_provider_login(cfg, rest[0] if rest else None)
+        rc = cli_provider_login(cfg, rest[0] if rest else None)
+        if rc == 0:
+            clear_provider_cooldown(normalize_provider(rest[0]) if rest else provider_of(cfg))
+        return rc
     if what == "test":
         routes = routes_of(cfg)
-        client = model_client(cfg)
-        calls, facts = decide(cfg, routes, "hello", {}, ready_brain(cfg, routes, 1.0))
+        use_fb = "--fallback" in rest
+        client = model_client(cfg, allow_fallback=use_fb, bypass_cooldown=True)
+        calls, facts = decide(
+            cfg, routes, "hello", {}, ready_brain(cfg, routes, 1.0),
+            allow_fallback=use_fb, bypass_cooldown=True,
+        )
         if facts.get("model_error"):
             print(f"FAIL {client.describe()}: {facts['model_error']}", file=sys.stderr)
+            for fbe in facts.get("fallback_errors") or ():
+                print(f"  fallback {fbe}", file=sys.stderr)
+            if not use_fb:
+                fb_cands = fallback_candidates(cfg, client.provider, probe_local=False)
+                if fb_cands:
+                    names = ", ".join(provider_spec(pid)["short_label"] for pid in fb_cands)
+                    print(f"Note: automatic fallback ready ({names}).", file=sys.stderr)
             return 1
         if facts.get("fallback"):
             print(f"FAIL {client.describe()}: unusable reply {facts.get('model_said', '')!r}", file=sys.stderr)
             return 1
-        print(f"OK {client.describe()} answered in {facts['model_ms']} ms -> {calls[0][0]}")
+        used = (
+            f"{provider_spec(facts['provider'])['label']} ({facts.get('model') or provider_default_model(cfg, facts['provider'])})"
+            f" [fallback from {facts['fallback_from']}]"
+            if facts.get("fallback_from") else client.describe()
+        )
+        print(f"OK {used} answered in {facts['model_ms']} ms -> {calls[0][0]}")
         return 0
-    print("Usage: fogg model [status|list|use|key|test]", file=sys.stderr)
+    print("Usage: fogg model [status|list|use|fallback|key|test]", file=sys.stderr)
     return 1
 
 
@@ -4274,6 +4388,9 @@ def status_snapshot(cfg, *, light=False):
         "model_label": client.describe(),
         "model_provider": str(client.provider or ""),
         "model_id": str(client.model or ""),
+        "model_fallback": fallback_setting_of(cfg),
+        "model_fallback_ready": fallback_candidates(cfg, client.provider, probe_local=False),
+        "model_cooldown": provider_paused_info(client.provider),
         "providers": providers,
         "last_reply": reply_text[:160],
         "has_last_reply": bool(reply_text),
@@ -4364,6 +4481,17 @@ def cmd_status(cfg, argv):
     print(f"barge-in:    {snap['barge_in_mode']} ({'active' if snap['barge_in_active'] else 'inactive'})")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
     print(f"model:       {snap['model_label']}")
+    fb_mode = snap.get("model_fallback", "auto")
+    fb_ready = snap.get("model_fallback_ready") or []
+    if fb_mode == "off":
+        fb_txt = "off"
+    elif fb_mode == "auto":
+        fb_txt = f"auto ({', '.join(fb_ready)})" if fb_ready else "auto (none ready)"
+    else:
+        fb_txt = ", ".join(fb_mode) if isinstance(fb_mode, list) else str(fb_mode)
+    if snap.get("model_cooldown"):
+        fb_txt += f" · primary paused ({snap['model_cooldown'].get('kind') or 'cooldown'})"
+    print(f"fallback:    {fb_txt}")
     act_keys = snap.get("activation_keys") or []
     print(f"activation:  {', '.join(act_keys) if act_keys else 'not bound'}")
     dict_keys = snap.get("dictation_keys") or []

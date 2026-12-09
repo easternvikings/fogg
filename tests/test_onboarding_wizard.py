@@ -488,9 +488,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertNotIn("Alt_R", after_rem)
         self.assertIn("SUPER + X", after_rem)
 
-        # 2. detect_ready_provider auto-detects env API key when Claude is not signed in.
+        # 2. detect_ready_provider auto-detects env API key when no CLI provider is signed in.
         cfg = {"model": {"provider": "claude", "gemini": {"api_key_env": "GEMINI_API_KEY"}}}
-        with mock.patch.object(fogg, "claude_auth_status", return_value={"installed": False, "logged_in": False}), \
+        with mock.patch.object(fogg, "cli_provider_auth_status", return_value={"installed": False, "logged_in": False}), \
              mock.patch.object(fogg, "_local_endpoint_reachable", return_value=False), \
              mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-gem-key-1234"}, clear=False):
             prov, detail = fogg.detect_ready_provider(cfg)

@@ -162,6 +162,71 @@ def provider_combo_options(include_inherit: bool = False) -> list[tuple[str, str
     return ([("Inherit from [model]", "")] + opts) if include_inherit else opts
 
 
+def fallback_provider_combo_options() -> list[tuple[str, str]]:
+    """Build (display_label, value) dropdown options for [model].fallback."""
+    import providers as fogg_providers
+    return [
+        ("Automatic (Other Ready Providers)", "auto"),
+        ("Off (Primary Only)", "off"),
+    ] + [(fogg_providers.PROVIDERS[pid]["label"], pid) for pid in fogg_providers.FALLBACK_PROVIDER_ORDER]
+
+
+def serialize_fallback_order(items: list[str]) -> str | list[str]:
+    """Serialize an ordered fallback provider list to the canonical config value."""
+    clean: list[str] = []
+    for pid in items or ():
+        p = str(pid or "").strip().lower()
+        if p and p not in clean:
+            clean.append(p)
+    if not clean:
+        return "off"
+    return clean[0] if len(clean) == 1 else clean
+
+
+def fallback_chain_for_ui(fogg_mod, cfg: dict, active_prov: str | None = None) -> dict:
+    """Compute structured fallback priority state for Settings UI rendering."""
+    import providers as fogg_providers
+    prim = fogg_mod.normalize_provider(active_prov) if active_prov else fogg_mod.provider_of(cfg)
+    fb = fogg_mod.fallback_setting_of(cfg)
+    order_all = [pid for pid in fogg_providers.FALLBACK_PROVIDER_ORDER if pid != prim]
+    if fb == "off":
+        mode = "off"
+        items: list[str] = []
+    elif fb == "auto":
+        mode = "auto"
+        items = list(fogg_mod.fallback_candidates(cfg, prim, probe_local=False))
+    else:
+        mode = "custom"
+        items = [pid for pid in fb if pid != prim and pid in fogg_providers.PROVIDERS]
+    available = [pid for pid in order_all if pid not in items]
+    return {"mode": mode, "primary": prim, "items": items, "available": available}
+
+
+def move_fallback_item(items: list[str], index: int, delta: int) -> list[str]:
+    """Return a new fallback list with `items[index]` shifted by `delta` (-1 or +1)."""
+    out = list(items)
+    target = index + delta
+    if not (0 <= index < len(out)) or not (0 <= target < len(out)):
+        return out
+    out[index], out[target] = out[target], out[index]
+    return out
+
+
+def add_fallback_item(items: list[str], provider_id: str) -> list[str]:
+    """Return a new fallback list with `provider_id` appended if not already present."""
+    pid = str(provider_id or "").strip().lower()
+    out = list(items)
+    if pid and pid not in out:
+        out.append(pid)
+    return out
+
+
+def remove_fallback_item(items: list[str], provider_id: str) -> list[str]:
+    """Return a new fallback list without `provider_id`."""
+    pid = str(provider_id or "").strip().lower()
+    return [p for p in items if p != pid]
+
+
 def music_player_combo_options(fogg_mod=None) -> list[tuple[str, str]]:
     """Build (display_label, player_id) dropdown options for Default Music Player."""
     fm = fogg_mod or load_fogg()
@@ -1837,6 +1902,48 @@ def run_app(argv: list[str]) -> int:
             g_main.add(self._model_effort_row)
             page.add(g_main)
 
+            self._fb_group = Adw.PreferencesGroup(
+                title="Fallback Priority",
+                description="Tried in order when your primary model hits usage limits or is unreachable",
+            )
+            self._fb_reset_btn = Gtk.Button(
+                label="Reset to Default",
+                valign=Gtk.Align.CENTER,
+                tooltip_text="Restore automatic quality-first fallback order",
+            )
+            self._fb_reset_btn.add_css_class("flat")
+            self._fb_reset_btn.connect("clicked", lambda _b: self._on_fallback_reset())
+            self._fb_group.set_header_suffix(self._fb_reset_btn)
+
+            self._fb_enable_row = Adw.SwitchRow(
+                title=format_title_with_shortcut("Automatic Fallback", "Alt+F"),
+                subtitle="",
+            )
+            self._fb_enable_row.connect("notify::active", self._on_fallback_enabled_toggled)
+            self._bind_shortcut("Alt+F", self._fb_enable_row)
+            self._fb_group.add(self._fb_enable_row)
+
+            self._fb_dynamic_rows: list = []
+            self._fb_items: list[str] = []
+            self._fb_add_opts: list[tuple[str, str]] = []
+
+            add_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            for side, px in (("top", 8), ("bottom", 8), ("start", 14), ("end", 14)):
+                getattr(add_box, f"set_margin_{side}")(px)
+            self._fb_add_dropdown = Gtk.DropDown(hexpand=True, valign=Gtk.Align.CENTER)
+            self._fb_add_btn = Gtk.Button(
+                label="Add",
+                valign=Gtk.Align.CENTER,
+                tooltip_text="Add selected provider to the fallback priority list",
+            )
+            self._fb_add_btn.add_css_class("suggested-action")
+            self._fb_add_btn.connect("clicked", lambda _b: self._on_fallback_add_clicked())
+            add_box.append(self._fb_add_dropdown)
+            add_box.append(self._fb_add_btn)
+            self._fb_add_row = Adw.PreferencesRow(child=add_box, activatable=False)
+            self._fb_group.add(self._fb_add_row)
+            page.add(self._fb_group)
+
             self._perm_syncing = False
             g_agent = Adw.PreferencesGroup(title="Agent &amp; Safety")
             g_agent.add(self._switch_row(
@@ -2129,6 +2236,115 @@ def run_app(argv: list[str]) -> int:
                     self._model_temp_row.set_value(max(0.0, min(2.0, float(ps["temperature"]))))
                     self._model_max_tok_row.set_value(max(64, min(32768, int(ps["max_tokens"]))))
                     self._model_prewarm_row.set_active(bool(ps.get("prewarm", False)))
+
+                self._sync_model_fallback_widget(prov)
+            finally:
+                self._model_syncing = False
+
+        def _fallback_item_subtitle(self, pid: str) -> str:
+            ps = self.fogg.provider_settings(self.cfg, pid)
+            spec = self.fogg.provider_spec(pid)
+            model = str(ps.get("model") or spec.get("default_model") or "")
+            if spec.get("is_cli"):
+                ost = self.fogg.omarchy_agent_status(pid) if hasattr(self.fogg, "omarchy_agent_status") else None
+                if ost and ost.get("exhausted"):
+                    status = "100% limit"
+                elif ost and ost.get("needs_auth"):
+                    status = "Needs sign-in"
+                else:
+                    import shutil
+                    cmd = (ps.get("command") or [pid])[0]
+                    status = "Ready" if shutil.which(os.path.expanduser(str(cmd))) else "CLI not installed"
+            elif pid == "local":
+                status = str(ps.get("endpoint") or "Local server")
+            else:
+                ks = self.fogg.provider_key_status(self.cfg, pid)
+                status = "Ready" if (not ks["needs_key"] or ks["configured"]) else "Needs API key"
+            return f"{model} · {status}" if model else status
+
+        def _sync_model_fallback_widget(self, active_prov: str) -> None:
+            if not hasattr(self, "_fb_group"):
+                return
+            state = fallback_chain_for_ui(self.fogg, self.cfg, active_prov)
+            mode = state["mode"]
+            items = state["items"]
+            avail = state["available"]
+            self._fb_items = list(items)
+
+            self._fb_enable_row.set_active(mode != "off")
+            if mode == "off":
+                self._fb_enable_row.set_subtitle("Disabled — only your primary provider will be used")
+            elif mode == "auto":
+                if items:
+                    names = " → ".join(self.fogg.provider_spec(p)["short_label"] for p in items)
+                    self._fb_enable_row.set_subtitle(f"Default priority · {names}")
+                else:
+                    self._fb_enable_row.set_subtitle("Default priority · no other ready providers detected yet")
+            else:
+                names = " → ".join(self.fogg.provider_spec(p)["short_label"] for p in items)
+                self._fb_enable_row.set_subtitle(f"Custom priority · {names}" if names else "Custom priority")
+            self._fb_reset_btn.set_visible(mode != "auto")
+
+            for old_row in self._fb_dynamic_rows:
+                self._fb_group.remove(old_row)
+            self._fb_dynamic_rows.clear()
+            if self._fb_add_row.get_parent() is not None:
+                self._fb_group.remove(self._fb_add_row)
+
+            if mode != "off":
+                for idx, pid in enumerate(items):
+                    spec = self.fogg.provider_spec(pid)
+                    row = Adw.ActionRow(
+                        title=GLib.markup_escape_text(f"{idx + 1}. {spec['label']}"),
+                        subtitle=GLib.markup_escape_text(self._fallback_item_subtitle(pid)),
+                    )
+                    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2, valign=Gtk.Align.CENTER)
+                    up_btn = Gtk.Button(
+                        icon_name="go-up-symbolic",
+                        valign=Gtk.Align.CENTER,
+                        tooltip_text="Move up in priority",
+                        sensitive=(idx > 0),
+                    )
+                    up_btn.add_css_class("flat")
+                    up_btn.connect("clicked", lambda _b, i=idx: self._on_fallback_move(i, -1))
+                    dn_btn = Gtk.Button(
+                        icon_name="go-down-symbolic",
+                        valign=Gtk.Align.CENTER,
+                        tooltip_text="Move down in priority",
+                        sensitive=(idx < len(items) - 1),
+                    )
+                    dn_btn.add_css_class("flat")
+                    dn_btn.connect("clicked", lambda _b, i=idx: self._on_fallback_move(i, 1))
+                    rm_btn = Gtk.Button(
+                        icon_name="list-remove-symbolic",
+                        valign=Gtk.Align.CENTER,
+                        tooltip_text=f"Remove {spec['short_label']} from fallback priority",
+                    )
+                    rm_btn.add_css_class("flat")
+                    rm_btn.connect("clicked", lambda _b, p=pid: self._on_fallback_remove(p))
+                    btn_box.append(up_btn)
+                    btn_box.append(dn_btn)
+                    btn_box.append(rm_btn)
+                    row.add_suffix(btn_box)
+                    self._fb_group.add(row)
+                    self._fb_dynamic_rows.append(row)
+
+                self._fb_add_opts = [(self.fogg.provider_spec(p)["label"], p) for p in avail]
+                if self._fb_add_opts:
+                    self._fb_add_dropdown.set_model(Gtk.StringList.new([lbl for lbl, _ in self._fb_add_opts]))
+                    self._fb_add_dropdown.set_selected(0)
+                    self._fb_add_row.set_visible(True)
+                    self._fb_group.add(self._fb_add_row)
+                else:
+                    self._fb_add_row.set_visible(False)
+
+        def _commit_fallback_value(self, val) -> None:
+            self._save_now("model", "fallback", val)
+            if hasattr(self.fogg, "clear_all_provider_cooldowns"):
+                self.fogg.clear_all_provider_cooldowns()
+            self._model_syncing = True
+            try:
+                self._sync_model_fallback_widget(self._active_model_prov)
             finally:
                 self._model_syncing = False
 
@@ -2148,7 +2364,41 @@ def run_app(argv: list[str]) -> int:
                 return
             prov = self._model_prov_opts[idx][1]
             self._save_now("model", "provider", prov)
+            if hasattr(self.fogg, "clear_provider_cooldown"):
+                self.fogg.clear_provider_cooldown(prov)
             self._sync_model_provider_widgets(prov)
+
+        def _on_fallback_enabled_toggled(self, row, _p) -> None:
+            if self._loading or self._model_syncing:
+                return
+            self._commit_fallback_value("auto" if row.get_active() else "off")
+
+        def _on_fallback_reset(self) -> None:
+            if self._loading or self._model_syncing:
+                return
+            self._commit_fallback_value("auto")
+
+        def _on_fallback_move(self, index: int, delta: int) -> None:
+            if self._loading or self._model_syncing:
+                return
+            new_items = move_fallback_item(self._fb_items, index, delta)
+            self._commit_fallback_value(serialize_fallback_order(new_items))
+
+        def _on_fallback_remove(self, pid: str) -> None:
+            if self._loading or self._model_syncing:
+                return
+            new_items = remove_fallback_item(self._fb_items, pid)
+            self._commit_fallback_value(serialize_fallback_order(new_items))
+
+        def _on_fallback_add_clicked(self) -> None:
+            if self._loading or self._model_syncing:
+                return
+            idx = self._fb_add_dropdown.get_selected()
+            if not (0 <= idx < len(self._fb_add_opts)):
+                return
+            pid = self._fb_add_opts[idx][1]
+            new_items = add_fallback_item(self._fb_items, pid)
+            self._commit_fallback_value(serialize_fallback_order(new_items))
 
         def _on_model_preset_selected(self, row, _p) -> None:
             if self._loading or self._model_syncing:

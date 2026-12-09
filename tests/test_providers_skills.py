@@ -2358,5 +2358,526 @@ class OpusOptimizationTests(unittest.TestCase):
                 third = fogg.desktop_apps()
                 self.assertEqual([a["name"] for a in third], ["AlphaApp", "BetaApp"])
 
+
+class TestModelFallbackAndCooldown(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_dir = os.path.join(self.tmp.name, "cfg")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.run_dir = os.path.join(self.tmp.name, "run")
+        os.makedirs(self.cfg_dir, exist_ok=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+        os.makedirs(self.run_dir, exist_ok=True)
+        self.cfg_path = os.path.join(self.cfg_dir, "config.toml")
+        self.patchers = [
+            mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
+            mock.patch.object(fogg, "STATE_DIR", self.state_dir),
+            mock.patch.object(fogg, "RUN", self.run_dir),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patchers):
+            p.stop()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _fake_json_resp(payload):
+        raw = json.dumps(payload).encode("utf-8")
+
+        class _R:
+            headers = {"Content-Type": "application/json"}
+
+            def read(self):
+                return raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _R()
+
+    def test_model_fallback_auto_and_cooldown_on_claude_limit(self):
+        fogg.set_provider_api_key("gemini", "AIzaSyFallbackTestKey12345678")
+        routes = {"answer": {"action": "answer", "args": {"text": "reply"}}}
+        cfg = {
+            "model": {
+                "provider": "claude",
+                "claude": {"model": "opus", "effort": "low"},
+                "gemini": {"model": "gemini-2.5-flash", "effort": "low"},
+            }
+        }
+        claude_calls = []
+        gemini_urls = []
+        limit_msg = "You've hit your 5-hour limit · resets 2:50pm (Europe/Vilnius) · out of usage credits"
+
+        class _FailingBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                self.closed = False
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                claude_calls.append(text)
+                raise RuntimeError(limit_msg)
+
+            def close(self, wait=False):
+                self.closed = True
+
+        def fake_urlopen(req, timeout=None):
+            gemini_urls.append(req.full_url)
+            return self._fake_json_resp({
+                "candidates": [{"content": {"parts": [{"text": '{"route": "answer", "args": {"text": "Gurdjieff was a mystic and composer."}}'}]}}],
+            })
+
+        # Ensure auto-discovery only sees gemini (no accidental host codex/agy on PATH).
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _FailingBrain), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            # Turn 1: Claude hits 5-hour limit -> immediately falls back to Gemini.
+            prewarmed = _FailingBrain(cfg)
+            calls, facts = fogg.decide(cfg, routes, "Who is Gurdjieff?", {}, brain=prewarmed)
+            self.assertTrue(prewarmed.closed)
+            self.assertEqual(calls, [("answer", {"text": "Gurdjieff was a mystic and composer."})])
+            self.assertEqual(facts.get("provider"), "gemini")
+            self.assertEqual(facts.get("model"), "gemini-2.5-flash")
+            self.assertEqual(facts.get("fallback_from"), "claude")
+            self.assertIn("5-hour limit", facts.get("fallback_reason", ""))
+            self.assertNotIn("model_error", facts)
+            self.assertEqual(len(claude_calls), 1)
+            self.assertIn("gemini-2.5-flash", gemini_urls[0])
+
+            # Cooldown is persisted for Claude.
+            cd = fogg.provider_cooldown("claude")
+            self.assertIsNotNone(cd)
+            self.assertEqual(cd["kind"], "quota")
+            self.assertGreater(cd["remaining_s"], 300)
+
+            # ready_brain() skips prewarming Claude while Claude is cooled down and Gemini is healthy.
+            self.assertIsNone(fogg.ready_brain(cfg, routes))
+
+            # Turn 2: skips rate-limited Claude completely (0 new calls) and goes straight to Gemini!
+            calls2, facts2 = fogg.decide(cfg, routes, "Was he a composer?", {})
+            self.assertEqual(calls2, [("answer", {"text": "Gurdjieff was a mystic and composer."})])
+            self.assertEqual(len(claude_calls), 1)
+            self.assertEqual(facts2.get("provider"), "gemini")
+            self.assertEqual(facts2.get("fallback_from"), "claude")
+            self.assertIn("5-hour limit", facts2.get("fallback_reason", ""))
+
+        # After clearing cooldown, primary Claude is tried again and succeeds cleanly.
+        fogg.clear_provider_cooldown("claude")
+        self.assertIsNone(fogg.provider_cooldown("claude"))
+
+        class _HealthyBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                pass
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                claude_calls.append("ok:" + text)
+                return '{"route": "answer", "args": {"text": "Back on Claude."}}', {}
+
+            def close(self, wait=False):
+                pass
+
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _HealthyBrain):
+            calls3, facts3 = fogg.decide(cfg, routes, "Hello again", {})
+        self.assertEqual(calls3, [("answer", {"text": "Back on Claude."})])
+        self.assertNotIn("fallback_from", facts3)
+        self.assertEqual(len(claude_calls), 2)
+
+        # If ALL providers are on cooldown, primary is still retried so recovery works immediately.
+        fogg.record_provider_cooldown("claude", limit_msg)
+        fogg.record_provider_cooldown("gemini", "HTTP 429: rate limit")
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _HealthyBrain):
+            calls4, facts4 = fogg.decide(cfg, routes, "Recovered?", {})
+        self.assertEqual(calls4, [("answer", {"text": "Back on Claude."})])
+        self.assertIsNone(fogg.provider_cooldown("claude"))
+
+    def test_model_fallback_off_list_talked_on_and_partial_stream_guards(self):
+        fogg.set_provider_api_key("gemini", "AIzaSyFallbackGuardKey123456")
+        routes = {"answer": {"action": "answer", "args": {"text": "reply"}}}
+
+        # 1) fallback = "off" disables fallback and surfaces a helpful rate-limit error message.
+        cfg_off = {
+            "model": {"provider": "claude", "fallback": "off"},
+            "fallback": {"route": ""},
+            "route": [{"name": "answer", "action": "answer", "args": {"text": "reply"}}],
+        }
+
+        class _RateLimitedBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                pass
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                raise RuntimeError("You've hit your 5-hour limit · out of usage credits")
+
+            def close(self, wait=False):
+                pass
+
+        seen_overlay = []
+        with mock.patch.object(fogg, "Claude", _RateLimitedBrain), \
+             mock.patch.object(fogg, "overlay", side_effect=lambda *a, **kw: seen_overlay.append((a, kw))), \
+             mock.patch.object(fogg, "log_event"):
+            ev = fogg.handle(cfg_off, "hello", window={})
+        self.assertIn("5-hour limit", ev.get("model_error", ""))
+        self.assertTrue(any("limit reached" in kw.get("text", "").lower() for _, kw in seen_overlay))
+
+        # 2) Explicit list fallback = ["codex", "gemini"] cascades from failing codex to healthy gemini.
+        fake_codex = os.path.join(self.tmp.name, "fail-codex")
+        with open(fake_codex, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nimport sys\nprint('Not logged in', file=sys.stderr)\nsys.exit(1)\n")
+        os.chmod(fake_codex, 0o755)
+        cfg_list = {
+            "model": {
+                "provider": "claude",
+                "fallback": ["codex", "gemini"],
+                "codex": {"command": [fake_codex], "model": "default"},
+                "gemini": {"model": "gemini-2.5-flash"},
+            }
+        }
+        fogg.clear_all_provider_cooldowns()
+        with mock.patch.object(fogg, "Claude", _RateLimitedBrain), \
+             mock.patch("urllib.request.urlopen", return_value=self._fake_json_resp({
+                 "candidates": [{"content": {"parts": [{"text": '{"route": "answer", "args": {"text": "Cascaded to Gemini."}}'}]}}],
+             })):
+            calls, facts = fogg.decide(cfg_list, routes, "cascade test", {})
+        self.assertEqual(calls, [("answer", {"text": "Cascaded to Gemini."})])
+        self.assertEqual(facts.get("provider"), "gemini")
+        self.assertEqual(facts.get("fallback_from"), "claude")
+        self.assertIsNotNone(fogg.provider_cooldown("codex"))
+
+        # 3) TalkedOn NEVER triggers fallback.
+        class _TalkedOnBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                pass
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                raise fogg.TalkedOn()
+
+            def close(self, wait=False):
+                pass
+
+        fogg.clear_all_provider_cooldowns()
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _TalkedOnBrain), \
+             mock.patch("urllib.request.urlopen", side_effect=AssertionError("must not fall back on TalkedOn")):
+            with self.assertRaises(fogg.TalkedOn):
+                fogg.decide({"model": {"provider": "claude", "fallback": "gemini"}}, routes, "interrupt me", {})
+
+        # 4) Partial stream emitted before error does NOT double-stream via fallback.
+        class _PartialCrashBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                pass
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                if on_delta:
+                    on_delta('{"route": "answer", "args": {"text": "Half')
+                raise RuntimeError("stream reset mid-reply")
+
+            def close(self, wait=False):
+                pass
+
+        fogg.clear_all_provider_cooldowns()
+        deltas = []
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _PartialCrashBrain), \
+             mock.patch("urllib.request.urlopen", side_effect=AssertionError("must not fall back after streaming chunks")):
+            calls_p, facts_p = fogg.decide(
+                {"model": {"provider": "claude", "fallback": "gemini"}}, routes, "partial", {}, on_delta=deltas.append,
+            )
+        self.assertEqual(calls_p, [])
+        self.assertIn("stream reset", facts_p.get("model_error", ""))
+        self.assertTrue(deltas)
+
+    def test_model_fallback_ask_text_web_lookup_and_harness(self):
+        fogg.set_provider_api_key("gemini", "AIzaSyFallbackSkillsKey12345")
+        cfg = {
+            "model": {
+                "provider": "claude",
+                "fallback": "gemini",
+                "claude": {"model": "opus"},
+                "gemini": {"model": "gemini-2.5-flash"},
+            },
+            "harness": {"enabled": True, "cwd": self.tmp.name, "max_steps": 3},
+            "memory": {"enabled": False},
+        }
+        limit_err = RuntimeError("You've hit your 5-hour limit · out of usage credits")
+
+        class _LimitBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                pass
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                raise limit_err
+
+            def close(self, wait=False):
+                pass
+
+        # 1) ask_text() (vision/clipboard/logs) falls back to Gemini using Gemini's own model (not "opus").
+        seen_urls = []
+
+        def fake_gemini_text(req, timeout=None):
+            seen_urls.append(req.full_url)
+            return self._fake_json_resp({
+                "candidates": [{"content": {"parts": [{"text": "Plain text from Gemini fallback."}]}}],
+            })
+
+        with mock.patch.object(fogg, "Claude", _LimitBrain), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_gemini_text):
+            txt, facts = fogg.ask_text(cfg, "sys", "describe this", provider="claude", model="opus")
+        self.assertEqual(txt, "Plain text from Gemini fallback.")
+        self.assertEqual(facts.get("provider"), "gemini")
+        self.assertEqual(facts.get("fallback_from"), "claude")
+        self.assertIn("gemini-2.5-flash", seen_urls[0])
+        self.assertNotIn("opus", seen_urls[0])
+
+        # 2) web_lookup() falls back from rate-limited Claude web search to Gemini native search.
+        fogg.clear_all_provider_cooldowns()
+        with mock.patch.object(fogg, "_web_lookup_claude", side_effect=limit_err), \
+             mock.patch("urllib.request.urlopen", return_value=self._fake_json_resp({
+                 "candidates": [{"content": {"parts": [{"text": "It is 12 degrees in Vilnius."}]}}],
+             })):
+            ans_w, meta_w = fogg.web_lookup(cfg, "what is the latest news in Vilnius", kind="facts")
+        self.assertEqual(ans_w, "It is 12 degrees in Vilnius.")
+        self.assertEqual(meta_w.get("fallback_from"), "claude")
+        self.assertEqual(meta_w.get("provider"), "gemini")
+
+        # 3) harness_run() falls back from rate-limited Claude CLI to Gemini tool loop (skipping resume retry!).
+        fogg.clear_all_provider_cooldowns()
+        claude_harness_calls = []
+        progress_msgs = []
+
+        def failing_claude_harness(*a, **kw):
+            claude_harness_calls.append(kw.get("resume_id"))
+            raise limit_err
+
+        with mock.patch.object(fogg, "_harness_run_claude", side_effect=failing_claude_harness), \
+             mock.patch("urllib.request.urlopen", return_value=self._fake_json_resp({
+                 "candidates": [{"content": {"parts": [{"text": '{"answer": "Checked via Gemini fallback."}'}]}}],
+             })):
+            res_h = fogg.harness_run(cfg, "check uptime", on_progress=progress_msgs.append)
+        self.assertEqual(res_h["answer"], "Checked via Gemini fallback.")
+        self.assertEqual(res_h.get("fallback_from"), "claude")
+        self.assertEqual(res_h.get("provider"), "gemini")
+        self.assertEqual(len(claude_harness_calls), 1)
+        self.assertTrue(any("Gemini" in m for m in progress_msgs))
+
+        # 4) Next harness_run() while Claude is cooled down skips _harness_run_claude completely!
+        with mock.patch.object(fogg, "_harness_run_claude", side_effect=AssertionError("should skip cooled Claude")), \
+             mock.patch("urllib.request.urlopen", return_value=self._fake_json_resp({
+                 "candidates": [{"content": {"parts": [{"text": '{"answer": "Skipped cooled Claude."}'}]}}],
+             })):
+            res_h2 = fogg.harness_run(cfg, "check disk")
+        self.assertEqual(res_h2["answer"], "Skipped cooled Claude.")
+        self.assertEqual(res_h2.get("fallback_from"), "claude")
+
+    def test_model_fallback_cli_and_settings_helpers(self):
+        import contextlib
+        import shutil
+        shutil.copy2(os.path.join(HERE, "config.toml"), self.cfg_path)
+        fogg.set_provider_api_key("gemini", "AIzaSyFallbackCliKey12345678")
+
+        # `fogg model fallback` sets off, single provider, multi-provider list, auto, and rejects unknown.
+        cfg = fogg.load_config()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fogg.cmd_model(cfg, ["fallback", "off"]), 0)
+        self.assertEqual(fogg.fallback_setting_of(fogg.load_config()), "off")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fogg.cmd_model(fogg.load_config(), ["fallback", "codex", "gemini"]), 0)
+        self.assertEqual(fogg.fallback_setting_of(fogg.load_config()), ["codex", "gemini"])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fogg.cmd_model(fogg.load_config(), ["fallback", "auto"]), 0)
+        self.assertEqual(fogg.fallback_setting_of(fogg.load_config()), "auto")
+
+        with self.assertRaises(fogg.Problem):
+            fogg.cmd_model(fogg.load_config(), ["fallback", "not-a-provider"])
+
+        # `fogg model status` reports Fallback and active Cooldown.
+        fogg.record_provider_cooldown("claude", "You've hit your 5-hour limit")
+        buf = io.StringIO()
+        with mock.patch("shutil.which", return_value=None), contextlib.redirect_stdout(buf):
+            self.assertEqual(fogg.cmd_model(fogg.load_config(), ["status"]), 0)
+        out = buf.getvalue()
+        self.assertIn("Fallback:", out)
+        self.assertIn("Gemini", out)
+        self.assertIn("Cooldown:", out)
+        self.assertIn("5-hour limit", out)
+
+        # `fogg model test` tests primary directly (reporting fallback note on fail),
+        # while `fogg model test --fallback` succeeds via fallback.
+        class _FailBrain:
+            def __init__(self, _cfg, system_prompt=None):
+                pass
+
+            def ask(self, text, stop=None, on_delta=None, images=None):
+                raise RuntimeError("You've hit your 5-hour limit")
+
+            def close(self, wait=False):
+                pass
+
+        err_buf = io.StringIO()
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _FailBrain), \
+             contextlib.redirect_stderr(err_buf):
+            rc_prim = fogg.cmd_model(fogg.load_config(), ["test"])
+        self.assertEqual(rc_prim, 1)
+        self.assertIn("automatic fallback ready (Gemini)", err_buf.getvalue())
+
+        ok_buf = io.StringIO()
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "Claude", _FailBrain), \
+             mock.patch("urllib.request.urlopen", return_value=self._fake_json_resp({
+                 "candidates": [{"content": {"parts": [{"text": '{"route": "answer", "args": {"text": "Hi!"}}'}]}}],
+             })), \
+             contextlib.redirect_stdout(ok_buf):
+            rc_fb = fogg.cmd_model(fogg.load_config(), ["test", "--fallback"])
+        self.assertEqual(rc_fb, 0)
+        self.assertIn("[fallback from claude]", ok_buf.getvalue())
+
+        # Settings fallback priority helpers support reorder, add, remove, serialize, and auto/off modes.
+        spec = importlib.util.spec_from_file_location("fogg_settings_fb_test", os.path.join(HERE, "ui", "settings.py"))
+        smod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(smod)
+        opts = smod.fallback_provider_combo_options()
+        vals = [v for _, v in opts]
+        self.assertEqual(vals[:4], ["auto", "off", "claude", "antigravity"])
+        for pid in ("claude", "codex", "antigravity", "gemini", "openai"):
+            self.assertIn(pid, vals)
+
+        with mock.patch("shutil.which", return_value=None):
+            st_auto = smod.fallback_chain_for_ui(fogg, {"model": {"provider": "claude", "fallback": "auto"}})
+        self.assertEqual(st_auto["mode"], "auto")
+        self.assertEqual(st_auto["items"], ["gemini"])
+        self.assertIn("antigravity", st_auto["available"])
+        self.assertNotIn("claude", st_auto["available"])
+        self.assertNotIn("gemini", st_auto["available"])
+
+        added = smod.add_fallback_item(st_auto["items"], "antigravity")
+        self.assertEqual(added, ["gemini", "antigravity"])
+        moved = smod.move_fallback_item(added, 1, -1)
+        self.assertEqual(moved, ["antigravity", "gemini"])
+        self.assertEqual(smod.serialize_fallback_order(moved), ["antigravity", "gemini"])
+        removed = smod.remove_fallback_item(moved, "gemini")
+        self.assertEqual(smod.serialize_fallback_order(removed), "antigravity")
+        self.assertEqual(smod.serialize_fallback_order(smod.remove_fallback_item(removed, "antigravity")), "off")
+
+        st_custom = smod.fallback_chain_for_ui(fogg, {"model": {"provider": "claude", "fallback": ["antigravity", "openai"]}})
+        self.assertEqual(st_custom["mode"], "custom")
+        self.assertEqual(st_custom["items"], ["antigravity", "openai"])
+        st_off = smod.fallback_chain_for_ui(fogg, {"model": {"provider": "claude", "fallback": "off"}})
+        self.assertEqual(st_off["mode"], "off")
+        self.assertEqual(st_off["items"], [])
+
+    def test_omarchy_agents_widget_readiness_and_quota_bypass(self):
+        import contextlib
+        from datetime import datetime, timedelta, timezone
+
+        usage_dir = os.path.join(self.tmp.name, "omarchy-usage")
+        os.makedirs(usage_dir, exist_ok=True)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        future_iso = (now_dt + timedelta(hours=2)).isoformat()
+        past_iso = (now_dt - timedelta(minutes=5)).isoformat()
+
+        def write_rec(agent_id, payload):
+            with open(os.path.join(usage_dir, f"{agent_id}.json"), "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+
+        # Mirror real Omarchy Agents widget state: Claude 100% session, Codex waiting for auth,
+        # Antigravity (agy) ready at 65%, OpenCode ready at 0% (lower usage must NOT outrank Gemini Neon!).
+        write_rec("claude", {
+            "id": "claude", "name": "Claude", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [{"label": "Session (5-hour)", "percent": 1.0, "resetsAt": future_iso}],
+        })
+        write_rec("codex", {
+            "id": "codex", "name": "Codex", "ready": False, "updatedAt": now_iso,
+            "limitsStale": True, "usageStatusText": "Waiting for auth", "limits": [],
+        })
+        write_rec("agy", {
+            "id": "agy", "name": "Gemini", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [{"label": "Session (5-hour)", "percent": 0.65, "resetsAt": future_iso}],
+        })
+        write_rec("opencode", {
+            "id": "opencode", "name": "OpenCode", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [{"label": "Session", "percent": 0.0, "resetsAt": future_iso}],
+        })
+
+        fake_agy = os.path.join(self.tmp.name, "fake-agy")
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\nimport json\n"
+                'print(json.dumps({"status": "SUCCESS", "response": "{\\"route\\":\\"answer\\",\\"args\\":{\\"text\\":\\"Answered via Antigravity.\\"}}"}))\n'
+            )
+        os.chmod(fake_agy, 0o755)
+        fake_codex = os.path.join(self.tmp.name, "fake-codex")
+        fake_opencode = os.path.join(self.tmp.name, "fake-opencode")
+        for p in (fake_codex, fake_opencode):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(p, 0o755)
+
+        cfg = {
+            "model": {
+                "provider": "claude",
+                "fallback": "auto",
+                "codex": {"command": [fake_codex]},
+                "opencode": {"command": [fake_opencode]},
+                "antigravity": {"command": [fake_agy]},
+            }
+        }
+        routes = {"answer": {"action": "answer", "args": {"text": "reply"}}}
+
+        self.assertEqual(fogg.provider_default_model(cfg, "claude"), "opus")
+        self.assertEqual(fogg.provider_default_model(cfg, "antigravity"), "gemini-4-neon")
+
+        with mock.patch.dict(os.environ, {"FOGG_OMARCHY_AGENTS_DIR": usage_dir}):
+            # 1) Codex (ready=False) is filtered out; Antigravity (65% used) stays ahead of
+            # OpenCode (0% used) because priority order beats lowest-usage sorting.
+            cands = fogg.fallback_candidates(cfg, "claude", probe_local=False)
+            self.assertEqual(cands, ["antigravity", "opencode"])
+
+            # 2) ready_brain() skips prewarming exhausted Claude.
+            self.assertIsNone(fogg.ready_brain(cfg, routes))
+
+            # 3) decide() bypasses exhausted Claude on Turn 1 (0 calls to Claude!) -> Antigravity (gemini-4-neon) answers directly.
+            with mock.patch.object(fogg, "Claude", side_effect=AssertionError("must bypass exhausted Claude")):
+                calls, facts = fogg.decide(cfg, routes, "Who is Gurdjieff?", {})
+            self.assertEqual(calls, [("answer", {"text": "Answered via Antigravity."})])
+            self.assertEqual(facts.get("provider"), "antigravity")
+            self.assertEqual(facts.get("model"), "gemini-4-neon")
+            self.assertEqual(facts.get("fallback_from"), "claude")
+            self.assertIn("100%", facts.get("fallback_reason", ""))
+
+            # 4) `fogg model status` shows Antigravity (not Codex) and Omarchy Agents quota status.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(fogg.cmd_model(cfg, ["status"]), 0)
+            out = buf.getvalue()
+            self.assertIn("Antigravity", out)
+            self.assertNotIn("Codex", out)
+            self.assertIn("from Omarchy Agents", out)
+
+            # 5) Once Claude's reset window passes, Claude is no longer marked exhausted.
+            write_rec("claude", {
+                "id": "claude", "name": "Claude", "ready": True, "updatedAt": now_iso,
+                "limitsStale": False, "usageStatusText": "",
+                "limits": [{"label": "Session (5-hour)", "percent": 1.0, "resetsAt": past_iso}],
+            })
+            st_reset = fogg.omarchy_agent_status("claude")
+            self.assertIsNotNone(st_reset)
+            self.assertFalse(st_reset["exhausted"])
+
+
 if __name__ == "__main__":
     unittest.main()

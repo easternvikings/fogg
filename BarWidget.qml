@@ -58,6 +58,8 @@ BarWidget {
   readonly property string modelLabel: foggService ? foggService.modelLabel : ""
   readonly property string modelProvider: foggService && foggService.modelProvider ? foggService.modelProvider : "claude"
   readonly property string modelId: foggService && foggService.modelId ? foggService.modelId : ""
+  readonly property string modelFallbackMode: foggService && foggService.modelFallbackMode ? foggService.modelFallbackMode : "auto"
+  readonly property var modelFallbackOrder: foggService && foggService.modelFallbackOrder ? foggService.modelFallbackOrder : []
   readonly property var providers: foggService && foggService.providers ? foggService.providers : []
   readonly property string bugId: {
     if (foggService && foggService.bugId) return foggService.bugId
@@ -412,6 +414,65 @@ BarWidget {
   function triggerUseModel(provId, modId) {
     if (root.foggService) root.foggService.setModel(provId, modId)
     else root.runFallback(modId ? ["model", "use", provId, modId] : ["model", "use", provId])
+  }
+
+  function providerMeta(provId) {
+    var list = root.providers || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === provId) return list[i]
+    }
+    return null
+  }
+
+  function providerShortLabel(provId) {
+    var meta = root.providerMeta(provId)
+    return meta ? String(meta.short_label || meta.label || provId) : String(provId || "")
+  }
+
+  function providerModelName(provId) {
+    var meta = root.providerMeta(provId)
+    return meta && meta.model ? String(meta.model) : ""
+  }
+
+  readonly property bool canAddBrowsedToFallback: {
+    if (!browsedProvider || !browsedProvider.id) return false
+    var pid = String(browsedProvider.id)
+    if (pid === modelProvider) return false
+    var list = modelFallbackOrder || []
+    return list.indexOf(pid) === -1
+  }
+
+  function triggerSetFallback(modeOrList) {
+    if (root.foggService) {
+      root.foggService.setModelFallback(modeOrList)
+    } else if (Array.isArray(modeOrList)) {
+      root.runFallback(modeOrList.length > 0 ? ["model", "fallback"].concat(modeOrList) : ["model", "fallback", "off"])
+    } else {
+      root.runFallback(["model", "fallback", String(modeOrList || "auto")])
+    }
+  }
+
+  function triggerMoveFallback(index, delta) {
+    var list = (root.modelFallbackOrder || []).slice()
+    var target = index + delta
+    if (index < 0 || index >= list.length || target < 0 || target >= list.length) return
+    var tmp = list[index]
+    list[index] = list[target]
+    list[target] = tmp
+    root.triggerSetFallback(list)
+  }
+
+  function triggerRemoveFallback(provId) {
+    var list = (root.modelFallbackOrder || []).filter(function(p) { return p !== provId })
+    root.triggerSetFallback(list)
+  }
+
+  function triggerAddFallback(provId) {
+    var pid = String(provId || "").trim()
+    if (!pid || pid === root.modelProvider) return
+    var list = (root.modelFallbackOrder || []).slice()
+    if (list.indexOf(pid) === -1) list.push(pid)
+    root.triggerSetFallback(list)
   }
 
   function triggerSetCommandPermissions(mode) {
@@ -2385,6 +2446,256 @@ BarWidget {
             hasCursor: root.hasKey("sub", "apiKey")
             onHovered: function(on) { if (on) root.pointAt("sub", "apiKey") }
             onClicked: root.triggerOpenSettings("model")
+          }
+        }
+
+        PanelSeparator {
+          foreground: root.popupForeground
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(fallbackHeader.implicitHeight, fallbackHeaderActions.implicitHeight)
+
+            PanelSectionHeader {
+              id: fallbackHeader
+              text: "Fallback priority"
+              foreground: root.popupForeground
+              fontFamily: root.widgetFontFamily
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Row {
+              id: fallbackHeaderActions
+              spacing: Style.space(4)
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+
+              Rectangle {
+                visible: root.modelFallbackMode === "custom"
+                height: Style.space(20)
+                width: resetFbLbl.implicitWidth + Style.space(12)
+                radius: height / 2
+                color: resetFbMa.containsMouse ? Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.14) : "transparent"
+                border.width: 1
+                border.color: Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.18)
+
+                Text {
+                  id: resetFbLbl
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: "Auto"
+                  color: root.dimForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                MouseArea {
+                  id: resetFbMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.triggerSetFallback("auto")
+                }
+              }
+
+              Rectangle {
+                height: Style.space(20)
+                width: toggleFbLbl.implicitWidth + Style.space(12)
+                radius: height / 2
+                color: root.modelFallbackMode !== "off"
+                  ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, toggleFbMa.containsMouse ? 0.28 : 0.18)
+                  : (toggleFbMa.containsMouse ? Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.14) : "transparent")
+                border.width: 1
+                border.color: root.modelFallbackMode !== "off"
+                  ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
+                  : Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.18)
+
+                Text {
+                  id: toggleFbLbl
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: root.modelFallbackMode === "off" ? "Off" : (root.modelFallbackMode === "custom" ? "Custom" : "Auto")
+                  color: root.modelFallbackMode !== "off" ? root.popupForeground : root.dimForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: root.modelFallbackMode !== "off"
+                }
+
+                MouseArea {
+                  id: toggleFbMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.triggerSetFallback(root.modelFallbackMode === "off" ? "auto" : "off")
+                }
+              }
+            }
+          }
+
+          Column {
+            visible: root.modelFallbackMode !== "off" && (root.modelFallbackOrder || []).length > 0
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: root.modelFallbackOrder
+
+              Rectangle {
+                required property var modelData
+                required property int index
+                readonly property string provId: String(modelData || "")
+                readonly property string modName: root.providerModelName(provId)
+                width: parent.width
+                height: Style.space(28)
+                radius: Style.space(6)
+                color: Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.05)
+                border.width: 1
+                border.color: Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.10)
+
+                Text {
+                  id: fbRankText
+                  textFormat: Text.PlainText
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: String(index + 1) + "."
+                  color: root.dimForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.left: fbRankText.right
+                  anchors.leftMargin: Style.space(6)
+                  anchors.right: fbRowBtns.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  elide: Text.ElideRight
+                  text: root.providerShortLabel(provId) + (modName !== "" ? (" · " + modName) : "")
+                  color: root.popupForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Row {
+                  id: fbRowBtns
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(4)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  Rectangle {
+                    width: Style.space(20)
+                    height: Style.space(20)
+                    radius: Style.space(4)
+                    opacity: index > 0 ? 1.0 : 0.3
+                    color: fbUpMa.containsMouse && index > 0 ? Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.14) : "transparent"
+
+                    Text {
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: "↑"
+                      color: root.popupForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    MouseArea {
+                      id: fbUpMa
+                      anchors.fill: parent
+                      enabled: index > 0
+                      hoverEnabled: true
+                      cursorShape: index > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: root.triggerMoveFallback(index, -1)
+                    }
+                  }
+
+                  Rectangle {
+                    width: Style.space(20)
+                    height: Style.space(20)
+                    radius: Style.space(4)
+                    opacity: index < (root.modelFallbackOrder || []).length - 1 ? 1.0 : 0.3
+                    color: fbDnMa.containsMouse && index < (root.modelFallbackOrder || []).length - 1 ? Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.14) : "transparent"
+
+                    Text {
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: "↓"
+                      color: root.popupForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    MouseArea {
+                      id: fbDnMa
+                      anchors.fill: parent
+                      enabled: index < (root.modelFallbackOrder || []).length - 1
+                      hoverEnabled: true
+                      cursorShape: index < (root.modelFallbackOrder || []).length - 1 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: root.triggerMoveFallback(index, 1)
+                    }
+                  }
+
+                  Rectangle {
+                    width: Style.space(20)
+                    height: Style.space(20)
+                    radius: Style.space(4)
+                    color: fbRmMa.containsMouse ? Qt.rgba(root.popupForeground.r, root.popupForeground.g, root.popupForeground.b, 0.14) : "transparent"
+
+                    Text {
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: "×"
+                      color: root.dimForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    MouseArea {
+                      id: fbRmMa
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.triggerRemoveFallback(provId)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          Text {
+            visible: root.modelFallbackMode === "off" || (root.modelFallbackOrder || []).length === 0
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.modelFallbackMode === "off"
+              ? "Fallback disabled · click Off to re-enable"
+              : "No ready fallback · select a provider above to add one"
+            color: root.dimForeground
+            font.family: root.widgetFontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          Button {
+            visible: root.canAddBrowsedToFallback
+            width: parent.width
+            iconText: "+"
+            text: "Add " + (root.browsedProvider ? String(root.browsedProvider.short_label || root.browsedProvider.label || "") : "") + " to fallback"
+            foreground: root.popupForeground
+            accent: Commons.Color.accent
+            fontFamily: root.widgetFontFamily
+            verticalPadding: Style.space(6)
+            bordered: true
+            onClicked: root.triggerAddFallback(root.browsedProvider ? root.browsedProvider.id : "")
           }
         }
 

@@ -29,6 +29,8 @@ for _stub_name in ("qs", "omarchy", "omarchy-shell", "pw-play", "paplay", "parec
 os.environ["PATH"] = _STUB_BIN + os.pathsep + os.environ.get("PATH", "")
 # Never spawn a real GTK4 approval card on the user's desktop during unit tests.
 os.environ["FOGG_APPROVAL_UI"] = "0"
+# Isolate unit tests from the host's live Omarchy Agents widget usage directory.
+os.environ["FOGG_OMARCHY_AGENTS_DIR"] = os.path.join(_TEST_SANDBOX.name, "omarchy-agents-usage")
 
 
 def load_fogg_module():

@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import atexit
 import base64
+from datetime import datetime, timezone
 import http.client
 import json
 import os
 import queue
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -34,6 +36,9 @@ import urllib.request
 
 CLI_PROVIDERS = ("claude", "codex", "opencode", "antigravity")
 PROVIDER_ORDER = ("claude", "codex", "opencode", "antigravity", "gemini", "anthropic", "openai", "openrouter", "local")
+# Quality-first priority order for automatic fallback (never sorted by lowest usage %):
+# Opus 5.5 (`claude`) -> Gemini 4 Neon (`antigravity`) -> Codex -> direct APIs -> aggregators -> local.
+FALLBACK_PROVIDER_ORDER = ("claude", "antigravity", "codex", "anthropic", "gemini", "openai", "opencode", "openrouter", "local")
 
 PROVIDER_ALIASES = {
     "claude-code": "claude",
@@ -88,7 +93,7 @@ PROVIDERS = {
         "default_max_tokens": 2048,
         "default_temperature": 0.0,
         "presets": [
-            ("Opus (Most Capable)", "opus"),
+            ("Opus 5.5 (Most Capable)", "opus"),
             ("Sonnet (Balanced)", "sonnet"),
             ("Haiku (Fastest)", "haiku"),
         ],
@@ -155,17 +160,18 @@ PROVIDERS = {
         "supports_effort": True,
         "supports_prewarm": False,
         "default_endpoint": "",
-        "default_model": "default",
+        "default_model": "gemini-4-neon",
         "default_web_model": "",
         "default_api_key_env": "",
         "fallback_api_key_envs": (),
         "default_max_tokens": 2048,
         "default_temperature": 0.0,
         "presets": [
-            ("CLI Default", "default"),
             ("Gemini 4 Neon", "gemini-4-neon"),
-            ("Gemini 3 Pro", "gemini-3-pro"),
-            ("Claude Sonnet", "claude-sonnet"),
+            ("Claude Opus 5.5", "claude-opus-5-5"),
+            ("Claude Sonnet 5.5", "claude-sonnet-5-5"),
+            ("Gemini 4 Carbon", "gemini-4-carbon"),
+            ("CLI Default", "default"),
         ],
     },
     "anthropic": {
@@ -561,6 +567,484 @@ def provider_key_status(cfg: dict, provider: str, config_dir: str) -> dict:
     }
 
 
+# ------------------------------------------- Model fallback & cooldowns --
+
+_HARD_QUOTA_PATTERNS = (
+    "5-hour limit",
+    "5 hour limit",
+    "weekly limit",
+    "daily limit",
+    "monthly limit",
+    "out of usage credits",
+    "credit balance",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "usage cap",
+    "limit reached",
+    "hit your limit",
+    "billing",
+)
+
+_RATE_LIMIT_PATTERNS = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "http 429",
+    "429",
+    "http 529",
+    "529",
+    "overloaded",
+    "resource_exhausted",
+    "usage limit",
+    "quota",
+    "throttl",
+    "capacity",
+)
+
+_AUTH_ERROR_PATTERNS = (
+    "not logged in",
+    "not signed in",
+    "authentication required",
+    "please sign in",
+    "claude login",
+    "codex login",
+    "invalid api key",
+    "no api key",
+    "api key",
+    "unauthorized",
+    "http 401",
+    "http 403",
+    "forbidden",
+    "token expired",
+)
+
+_COOLDOWN_LOCK = threading.Lock()
+
+
+def is_rate_limit_error(err) -> bool:
+    """Return True when `err` looks like a quota, credit, or rate-limit failure."""
+    low = str(err or "").lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _HARD_QUOTA_PATTERNS) or any(tok in low for tok in _RATE_LIMIT_PATTERNS)
+
+
+def is_auth_error(err) -> bool:
+    """Return True when `err` looks like missing/expired login or API key auth."""
+    low = str(err or "").lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _AUTH_ERROR_PATTERNS)
+
+
+def classify_provider_cooldown_s(err) -> tuple[float, str]:
+    """Return (cooldown_seconds, kind) for a failed provider error."""
+    low = str(err or "").lower()
+    if any(tok in low for tok in _HARD_QUOTA_PATTERNS):
+        return 600.0, "quota"
+    if any(tok in low for tok in _RATE_LIMIT_PATTERNS):
+        return 180.0, "rate_limit"
+    if any(tok in low for tok in _AUTH_ERROR_PATTERNS):
+        return 300.0, "auth"
+    if "timeout" in low or "timed out" in low:
+        return 60.0, "timeout"
+    return 60.0, "error"
+
+
+def normalize_fallback_setting(raw) -> str | list[str]:
+    """Normalize `[model].fallback` to `'auto'`, `'off'`, or a deduplicated list of provider IDs."""
+    if raw is None or raw is True:
+        return "auto"
+    if raw is False:
+        return "off"
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw:
+            tok = str(item or "").strip().lower()
+            if not tok or tok in ("off", "none", "disabled", "false"):
+                continue
+            if tok == "auto":
+                return "auto"
+            canon = PROVIDER_ALIASES.get(tok, tok)
+            if canon in PROVIDERS and canon not in out:
+                out.append(canon)
+        return out if out else "off"
+    s = str(raw).strip().lower()
+    if not s or s in ("off", "none", "disabled", "false"):
+        return "off"
+    if s in ("auto", "true"):
+        return "auto"
+    parts = [p.strip() for p in re.split(r"[\s,]+", s) if p.strip()]
+    out = []
+    for tok in parts:
+        canon = PROVIDER_ALIASES.get(tok, tok)
+        if canon in PROVIDERS and canon not in out:
+            out.append(canon)
+    return out if out else "off"
+
+
+def fallback_setting_of(cfg: dict) -> str | list[str]:
+    """Return normalized model fallback setting: `'auto'`, `'off'`, or `[provider_id, ...]`."""
+    m = (cfg or {}).get("model", {}) if isinstance(cfg, dict) else {}
+    if "fallback" not in m:
+        return "auto"
+    return normalize_fallback_setting(m.get("fallback"))
+
+
+def _local_endpoint_tcp_reachable(url: str, timeout: float = 0.15) -> bool:
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+        host = p.hostname or ""
+        if not host:
+            return False
+        port = p.port or (443 if p.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+_OMARCHY_AGENT_ID_MAP = {
+    "claude": "claude",
+    "antigravity": "agy",
+    "codex": "codex",
+    "opencode": "opencode",
+    "openrouter": "openrouter",
+    "local": "local",
+}
+
+_OMARCHY_USAGE_FRESH_S = 1800.0
+
+
+def omarchy_agents_usage_dir() -> str:
+    """Return the Omarchy Agents widget usage directory (or sandbox override via env)."""
+    override = os.environ.get("FOGG_OMARCHY_AGENTS_DIR")
+    if override is not None:
+        return override.strip()
+    state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state_home, "omarchy", "agents", "usage")
+
+
+def _parse_iso_timestamp(value) -> float | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            v = float(value)
+            if v <= 0:
+                return None
+            return v / 1000.0 if v > 1e12 else v
+        s = str(value).strip()
+        if not s:
+            return None
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return ts if ts > 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def omarchy_agent_status(
+    provider: str,
+    *,
+    usage_dir: str | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """Read Omarchy Agents widget status/quota JSON for `provider`, if present.
+
+    Reads the public JSON records written by `omarchy-agent-usage-update` under
+    `$XDG_STATE_HOME/omarchy/agents/usage/<id>.json`. Returns None if absent.
+    """
+    prov = normalize_provider(provider)
+    agent_id = _OMARCHY_AGENT_ID_MAP.get(prov)
+    if not agent_id:
+        return None
+    udir = omarchy_agents_usage_dir() if usage_dir is None else str(usage_dir or "").strip()
+    if not udir:
+        return None
+    fp = os.path.join(udir, f"{agent_id}.json")
+    try:
+        with open(fp, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    ts = time.time() if now is None else float(now)
+    ready = data.get("ready") is True
+    usage_status = str(data.get("usageStatusText") or "").strip()
+    auth_help = str(data.get("authHelpText") or "").strip()
+    limits_stale = bool(data.get("limitsStale", False))
+    updated_at = _parse_iso_timestamp(data.get("updatedAt")) or 0.0
+    fetched_at = _parse_iso_timestamp(data.get("limitsFetchedAt")) or updated_at
+    fresh = (not limits_stale) and (fetched_at > 0) and ((ts - fetched_at) <= _OMARCHY_USAGE_FRESH_S)
+
+    low_st = usage_status.lower()
+    needs_auth = (not ready) or any(
+        tok in low_st for tok in ("waiting for auth", "not signed in", "sign in", "expired", "lapsed", "refused")
+    )
+
+    limits_out: list[dict] = []
+    max_percent = -1.0
+    exhausted = False
+    exhausted_reason = ""
+    for raw_lim in data.get("limits") or ():
+        if not isinstance(raw_lim, dict):
+            continue
+        pct = raw_lim.get("percent")
+        if pct is None or isinstance(pct, bool):
+            continue
+        try:
+            pct_f = float(pct)
+        except (TypeError, ValueError):
+            continue
+        label = str(raw_lim.get("label") or raw_lim.get("title") or "Usage").strip()
+        resets_ts = _parse_iso_timestamp(raw_lim.get("resetsAt"))
+        # Ignore a limit window whose reset time has already passed.
+        if resets_ts is not None and resets_ts <= ts:
+            continue
+        limits_out.append({"label": label, "percent": pct_f, "resets_at": resets_ts})
+        if pct_f > max_percent:
+            max_percent = pct_f
+        if fresh and pct_f >= 0.995 and not exhausted:
+            exhausted = True
+            exhausted_reason = f"{PROVIDERS[prov]['short_label']} {label} limit reached (100%)"
+
+    return {
+        "provider": prov,
+        "agent_id": agent_id,
+        "name": str(data.get("name") or PROVIDERS[prov]["short_label"]),
+        "ready": ready,
+        "needs_auth": needs_auth,
+        "usage_status": usage_status,
+        "auth_help": auth_help,
+        "limits_stale": limits_stale,
+        "fresh": fresh,
+        "limits": limits_out,
+        "max_percent": max_percent if max_percent >= 0 else None,
+        "exhausted": exhausted,
+        "exhausted_reason": exhausted_reason,
+    }
+
+
+def omarchy_agents_summary(*, usage_dir: str | None = None, now: float | None = None) -> dict[str, dict]:
+    """Return Omarchy Agents widget status dicts keyed by Fogg provider ID."""
+    out: dict[str, dict] = {}
+    for pid in _OMARCHY_AGENT_ID_MAP:
+        st = omarchy_agent_status(pid, usage_dir=usage_dir, now=now)
+        if st is not None:
+            out[pid] = st
+    return out
+
+
+def _provider_ready_for_fallback(
+    cfg: dict,
+    pid: str,
+    config_dir: str,
+    *,
+    explicit: bool = False,
+    probe_local: bool = True,
+    omarchy_map: dict[str, dict] | None = None,
+) -> bool:
+    spec = PROVIDERS[pid]
+    if spec.get("is_cli"):
+        ps = provider_settings(cfg, pid)
+        cmd = (ps.get("command") or spec.get("default_command") or [pid])[0]
+        if not shutil.which(os.path.expanduser(str(cmd))):
+            return False
+        if not explicit:
+            # Consult Omarchy Agents widget readiness when available so unauthenticated
+            # CLIs (e.g. codex "Waiting for auth") are skipped automatically.
+            ost = omarchy_map.get(pid) if omarchy_map is not None else omarchy_agent_status(pid)
+            if ost is not None and ost["needs_auth"]:
+                return False
+        return True
+    if pid == "local":
+        if explicit:
+            return True
+        if not probe_local:
+            return False
+        ep = provider_settings(cfg, "local").get("endpoint") or "http://127.0.0.1:11434/v1"
+        return _local_endpoint_tcp_reachable(ep)
+    ks = provider_key_status(cfg, pid, config_dir)
+    return (not ks["needs_key"]) or ks["configured"]
+
+
+def fallback_candidates(
+    cfg: dict,
+    primary: str | None = None,
+    config_dir: str = "",
+    *,
+    probe_local: bool = True,
+) -> list[str]:
+    """Return ordered list of ready fallback provider IDs for `primary`."""
+    prim = normalize_provider(primary) if primary else provider_of(cfg)
+    setting = fallback_setting_of(cfg)
+    if setting == "off":
+        return []
+    if setting == "auto":
+        omap = omarchy_agents_summary()
+        ready = [
+            pid for pid in FALLBACK_PROVIDER_ORDER
+            if pid != prim and _provider_ready_for_fallback(
+                cfg, pid, config_dir, explicit=False, probe_local=probe_local, omarchy_map=omap,
+            )
+        ]
+        if not omap or len(ready) <= 1:
+            return ready
+        # Preserve strict quality priority (FALLBACK_PROVIDER_ORDER); only demote
+        # providers whose Omarchy Agents widget reports an active 100% quota limit.
+        order_idx = {pid: i for i, pid in enumerate(FALLBACK_PROVIDER_ORDER)}
+        return sorted(
+            ready,
+            key=lambda pid: (1 if (omap.get(pid) or {}).get("exhausted") else 0, order_idx[pid]),
+        )
+    return [
+        pid for pid in setting
+        if pid != prim and pid in PROVIDERS and _provider_ready_for_fallback(cfg, pid, config_dir, explicit=True, probe_local=probe_local)
+    ]
+
+
+def cooldown_file_path(run_dir: str) -> str:
+    return os.path.join(run_dir, "provider_cooldowns.json") if run_dir else ""
+
+
+def _read_cooldowns_unlocked(run_dir: str) -> dict:
+    path = cooldown_file_path(run_dir)
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_cooldowns_unlocked(run_dir: str, data: dict) -> None:
+    path = cooldown_file_path(run_dir)
+    if not path:
+        return
+    try:
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        if not data:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return
+        fd, tmp = tempfile.mkstemp(prefix=".provider-cooldown-", suffix=".tmp", dir=run_dir)
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def active_provider_cooldowns(run_dir: str, now: float | None = None) -> dict[str, dict]:
+    """Return active (non-expired) cooldown entries keyed by provider ID."""
+    if not run_dir:
+        return {}
+    ts = time.time() if now is None else float(now)
+    with _COOLDOWN_LOCK:
+        raw = _read_cooldowns_unlocked(run_dir)
+        active: dict[str, dict] = {}
+        pruned = False
+        for pid, entry in raw.items():
+            if not isinstance(entry, dict):
+                pruned = True
+                continue
+            try:
+                until = float(entry.get("until") or 0.0)
+            except (TypeError, ValueError):
+                pruned = True
+                continue
+            if until > ts:
+                active[pid] = {
+                    "provider": pid,
+                    "until": until,
+                    "remaining_s": max(0.0, until - ts),
+                    "recorded_at": float(entry.get("recorded_at") or 0.0),
+                    "reason": str(entry.get("reason") or ""),
+                    "kind": str(entry.get("kind") or "error"),
+                }
+            else:
+                pruned = True
+        if pruned:
+            _write_cooldowns_unlocked(run_dir, {k: {kk: vv for kk, vv in v.items() if kk != "remaining_s"} for k, v in active.items()})
+        return active
+
+
+def get_provider_cooldown(provider: str, run_dir: str, now: float | None = None) -> dict | None:
+    if not run_dir:
+        return None
+    prov = normalize_provider(provider)
+    return active_provider_cooldowns(run_dir, now=now).get(prov)
+
+
+def record_provider_cooldown(
+    provider: str,
+    reason: str,
+    run_dir: str,
+    *,
+    duration_s: float | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """Temporarily mark `provider` in cooldown so follow-up turns skip it immediately."""
+    if not run_dir:
+        return None
+    prov = normalize_provider(provider)
+    ts = time.time() if now is None else float(now)
+    auto_s, kind = classify_provider_cooldown_s(reason)
+    dur = float(duration_s) if duration_s is not None else auto_s
+    if dur <= 0:
+        return None
+    entry = {
+        "provider": prov,
+        "until": ts + dur,
+        "recorded_at": ts,
+        "reason": _redact(str(reason or ""))[:200],
+        "kind": kind,
+    }
+    with _COOLDOWN_LOCK:
+        data = _read_cooldowns_unlocked(run_dir)
+        data = {
+            k: v for k, v in data.items()
+            if isinstance(v, dict) and float(v.get("until") or 0.0) > ts
+        }
+        data[prov] = entry
+        _write_cooldowns_unlocked(run_dir, data)
+    return {**entry, "remaining_s": dur}
+
+
+def clear_provider_cooldown(provider: str, run_dir: str) -> None:
+    if not run_dir:
+        return
+    prov = normalize_provider(provider)
+    with _COOLDOWN_LOCK:
+        data = _read_cooldowns_unlocked(run_dir)
+        if prov in data:
+            data.pop(prov, None)
+            _write_cooldowns_unlocked(run_dir, data)
+
+
+def clear_all_provider_cooldowns(run_dir: str) -> None:
+    if not run_dir:
+        return
+    with _COOLDOWN_LOCK:
+        _write_cooldowns_unlocked(run_dir, {})
+
+
 _SPOKEN_PROVIDER_ALIASES = {
     **PROVIDER_ALIASES,
     "claude code": "claude",
@@ -678,8 +1162,14 @@ def _match_model_for_provider(cfg: dict, prov: str, query: str) -> str:
         if re.match(r"^o4[\s-]*mini$", q_low):
             return "o4-mini"
     elif prov == "antigravity":
-        if re.match(r"^gemini[\s-]+4[\s-]+neon$", q_low):
+        if re.match(r"^gemini(?:\s+4)?[\s-]+neon$", q_low):
             return "gemini-4-neon"
+        if re.match(r"^gemini(?:\s+4)?[\s-]+carbon$", q_low):
+            return "gemini-4-carbon"
+        if re.match(r"^(?:claude\s+)?opus(?:\s+5\.?5)?$", q_low):
+            return "claude-opus-5-5"
+        if re.match(r"^(?:claude\s+)?sonnet(?:\s+5\.?5)?$", q_low):
+            return "claude-sonnet-5-5"
         if re.match(r"^gemini[\s-]+3[\s-]+pro$", q_low):
             return "gemini-3-pro"
     elif prov == "anthropic":
@@ -1467,9 +1957,22 @@ class SubprocessCLIAdapter(BaseAdapter):
             except Exception:
                 pass
 
+    @staticmethod
+    def _clean_agy_env(base_env=None) -> dict:
+        env = dict(os.environ if base_env is None else base_env)
+        env.pop("AGY_ACP_FORCE_FILE_STORAGE", None)
+        env.pop("GEMINI_HOME", None)
+        if env.get("DBUS_SESSION_BUS_ADDRESS"):
+            for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                env.pop(k, None)
+        for k in list(env):
+            if k.startswith("ANTIGRAVITY_"):
+                env.pop(k, None)
+        return env
+
     def _run_process(self, argv: list[str], *, stdin_text: str | None, cwd: str,
                      timeout_s: float, stop=None) -> tuple[int, str, str]:
-        env = dict(os.environ)
+        env = self._clean_agy_env() if self.provider_id == "antigravity" else dict(os.environ)
         env["NO_COLOR"] = "1"
         stdin_mode = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
         try:
@@ -1685,7 +2188,12 @@ class SubprocessCLIAdapter(BaseAdapter):
                 lines = [ln.strip() for ln in (stderr or stdout or "").splitlines() if ln.strip()]
                 detail = lines[-1] if lines else f"exit code {rc}"
             low = (detail + " " + stderr + " " + stdout).lower()
-            if self.provider_id == "codex" and ("not logged in" in low or "login" in low and "auth" in low):
+            if self.provider_id == "codex" and (
+                "not logged in" in low
+                or ("login" in low and "auth" in low)
+                or "401 unauthorized" in low
+                or "missing bearer" in low
+            ):
                 raise RuntimeError("Codex CLI is not signed in. Run `codex login` (or `fogg model login codex`).")
             if self.provider_id == "antigravity" and ("sign in" in low or "authentication required" in low):
                 raise RuntimeError("Antigravity CLI is not signed in. Run `agy` once in a terminal (or `fogg model login antigravity`).")
@@ -1720,7 +2228,10 @@ class SubprocessCLIAdapter(BaseAdapter):
 
         if self.provider_id == "antigravity":
             try:
-                r = subprocess.run([exe, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4.0)
+                r = subprocess.run(
+                    [exe, "models"], stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, timeout=4.0, env=self._clean_agy_env(),
+                )
                 combined = ((r.stdout or "") + " " + (r.stderr or "")).strip().lower()
                 if r.returncode != 0 or "please sign in" in combined or "authentication required" in combined:
                     return (False, f"{spec['label']} ({model}): not signed in", "Run `agy` once in a terminal (or `fogg model login antigravity`).")
@@ -2351,8 +2862,11 @@ class ModelClient:
         effort: str | None = None,
         timeout_s: float | None = None,
         config_dir: str = "",
+        run_dir: str = "",
         claude_brain_factory=None,
         talked_on_cls=RuntimeError,
+        allow_fallback: bool = False,
+        bypass_cooldown: bool = False,
     ):
         self.cfg = cfg or {}
         self.provider = normalize_provider(provider) if provider else provider_of(self.cfg)
@@ -2362,8 +2876,11 @@ class ModelClient:
         self.config_dir = config_dir or os.path.join(
             os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "fogg"
         )
+        self.run_dir = run_dir
         self.claude_brain_factory = claude_brain_factory
         self.talked_on_cls = talked_on_cls
+        self.allow_fallback = bool(allow_fallback)
+        self.bypass_cooldown = bool(bypass_cooldown)
         self.adapter = self._build_adapter()
 
     def _build_adapter(self) -> BaseAdapter:
@@ -2377,6 +2894,129 @@ class ModelClient:
             return GeminiAdapter(self)
         return OpenAICompatAdapter(self, self.provider)
 
+    def _child_client(self, prov: str) -> "ModelClient":
+        if prov == self.provider:
+            return self
+        return ModelClient(
+            self.cfg,
+            provider=prov,
+            model=None,
+            effort=self.effort_override,
+            timeout_s=self.timeout_override,
+            config_dir=self.config_dir,
+            run_dir=self.run_dir,
+            claude_brain_factory=self.claude_brain_factory,
+            talked_on_cls=self.talked_on_cls,
+            allow_fallback=False,
+            bypass_cooldown=True,
+        )
+
+    def _ordered_attempt_providers(self) -> tuple[list[str], dict | None]:
+        if not self.allow_fallback:
+            return [self.provider], None
+        cands = fallback_candidates(self.cfg, self.provider, self.config_dir)
+        if self.claude_brain_factory is None:
+            cands = [p for p in cands if p != "claude"]
+        if not cands:
+            return [self.provider], None
+        all_provs = [self.provider] + cands
+        if self.bypass_cooldown:
+            return all_provs, None
+        cds = active_provider_cooldowns(self.run_dir) if self.run_dir else {}
+        omap = omarchy_agents_summary()
+
+        def _paused_info(pid: str) -> dict | None:
+            if pid in cds:
+                return cds[pid]
+            ost = omap.get(pid)
+            if ost and ost.get("exhausted"):
+                return {"provider": pid, "reason": ost["exhausted_reason"], "kind": "quota", "source": "omarchy_agents"}
+            return None
+
+        primary_cd = _paused_info(self.provider)
+        healthy = [p for p in all_provs if _paused_info(p) is None]
+        paused = [p for p in all_provs if _paused_info(p) is not None]
+        if healthy:
+            return healthy + paused, primary_cd
+        return all_provs, primary_cd
+
+    def _run_with_fallback(self, call_fn, *, on_delta=None, brain=None) -> tuple[str, dict]:
+        order, primary_cd = self._ordered_attempt_providers()
+        primary_err: Exception | None = None
+        first_err: Exception | None = None
+        fallback_errors: list[tuple[str, str]] = []
+        skipped_reason = str((primary_cd or {}).get("reason") or "")
+        live_brain = brain
+
+        def _close_brain():
+            nonlocal live_brain
+            if live_brain is not None:
+                try:
+                    live_brain.close()
+                except Exception:
+                    pass
+                live_brain = None
+
+        for prov in order:
+            emitted = [0]
+            if on_delta is not None:
+                def _delta(chunk, _em=emitted):
+                    if chunk:
+                        _em[0] += len(chunk)
+                    on_delta(chunk)
+                delta_cb = _delta
+            else:
+                delta_cb = None
+
+            use_brain = live_brain if prov == "claude" else None
+            if prov != "claude" and live_brain is not None:
+                _close_brain()
+
+            child = self._child_client(prov)
+            try:
+                text, facts = call_fn(child, delta_cb, use_brain)
+                if use_brain is not None:
+                    live_brain = None
+                if self.run_dir:
+                    clear_provider_cooldown(prov, self.run_dir)
+                out_facts = dict(facts or {})
+                if prov != self.provider:
+                    out_facts["provider"] = prov
+                    out_facts["model"] = child.model
+                    out_facts["fallback_from"] = self.provider
+                    reason = str(primary_err) if primary_err is not None else skipped_reason
+                    if reason:
+                        out_facts["fallback_reason"] = _redact(reason)[:200]
+                return text, out_facts
+            except (KeyboardInterrupt, SystemExit):
+                _close_brain()
+                raise
+            except Exception as exc:
+                if self.talked_on_cls is not RuntimeError and isinstance(exc, self.talked_on_cls):
+                    _close_brain()
+                    raise
+                if use_brain is not None:
+                    _close_brain()
+                if first_err is None:
+                    first_err = exc
+                if prov == self.provider:
+                    primary_err = exc
+                else:
+                    fallback_errors.append((prov, _redact(str(exc))[:180]))
+                if self.run_dir and not self.bypass_cooldown:
+                    record_provider_cooldown(prov, str(exc), self.run_dir)
+                if emitted[0] > 0 or len(order) == 1:
+                    raise
+
+        _close_brain()
+        final_err = primary_err if primary_err is not None else first_err
+        if final_err is not None and fallback_errors:
+            try:
+                setattr(final_err, "fogg_fallback_errors", fallback_errors)
+            except Exception:
+                pass
+        raise final_err  # type: ignore[misc]
+
     @property
     def model(self) -> str:
         return self.adapter._effective_model()
@@ -2385,18 +3025,25 @@ class ModelClient:
         return self.adapter.describe()
 
     def prepare(self, system_prompt: str, settle: float = 0.0):
+        if self.allow_fallback and not self.bypass_cooldown:
+            order, primary_cd = self._ordered_attempt_providers()
+            if primary_cd and order and order[0] != self.provider:
+                return None
         return self.adapter.prepare(system_prompt, settle=settle)
 
     def chat(self, messages, *, system_prompt="", json_mode=False, max_tokens=None,
              timeout_s=None, extra=None, stop=None, on_delta=None) -> tuple[str, dict]:
-        return self.adapter.chat(
-            messages,
-            system_prompt=system_prompt,
-            json_mode=json_mode,
-            max_tokens=max_tokens,
-            timeout_s=timeout_s,
-            extra=extra,
-            stop=stop,
+        return self._run_with_fallback(
+            lambda child, delta_cb, _brain: child.adapter.chat(
+                messages,
+                system_prompt=system_prompt,
+                json_mode=json_mode,
+                max_tokens=max_tokens,
+                timeout_s=timeout_s,
+                extra=extra,
+                stop=stop,
+                on_delta=delta_cb,
+            ),
             on_delta=on_delta,
         )
 
@@ -2417,19 +3064,22 @@ class ModelClient:
 
     def route(self, system_prompt: str, user_prompt: str, *, brain=None,
               max_tokens=None, timeout_s=None, extra=None, stop=None, on_delta=None) -> tuple[str, dict]:
-        tuned = tune_routing_prompt(self.provider, system_prompt, self.cfg)
-        if self.provider == "claude" and brain is not None:
-            return brain.ask(user_prompt, stop=stop, on_delta=on_delta)
-        return self.chat(
-            [{"role": "user", "content": user_prompt}],
-            system_prompt=tuned,
-            json_mode=True,
-            max_tokens=max_tokens,
-            timeout_s=timeout_s,
-            extra=extra,
-            stop=stop,
-            on_delta=on_delta,
-        )
+        def _call(child: "ModelClient", delta_cb, use_brain):
+            if child.provider == "claude" and use_brain is not None:
+                return use_brain.ask(user_prompt, stop=stop, on_delta=delta_cb)
+            tuned = tune_routing_prompt(child.provider, system_prompt, child.cfg)
+            return child.adapter.chat(
+                [{"role": "user", "content": user_prompt}],
+                system_prompt=tuned,
+                json_mode=True,
+                max_tokens=max_tokens,
+                timeout_s=timeout_s,
+                extra=extra,
+                stop=stop,
+                on_delta=delta_cb,
+            )
+
+        return self._run_with_fallback(_call, on_delta=on_delta, brain=brain)
 
     def web_search(self, system_prompt: str, user_prompt: str, *, timeout_s=None, stop=None, on_delta=None):
         return self.adapter.web_search(

@@ -1310,23 +1310,76 @@ def web_lookup(cfg, query, kind="auto", location="", heard="", history="", stop=
     _append_learned_rules(cfg, parts)
     sys_prompt = "\n\n".join(parts)
     user_prompt = f"{f'Earlier conversation:\n{history}\n\n' if history else ''}Today: {time.strftime('%A %d %B %Y, %H:%M')}\nQuestion: {q}"
+    def _web_via_provider(prov_id, mod_id, *, fallback_from="", fallback_reason=""):
+        eff_mod = mod_id or provider_default_web_model(cfg, prov_id)
+        native = model_client(
+            cfg, provider=prov_id, model=eff_mod, effort=ws["effort"], timeout_s=ws["timeout_s"],
+            allow_fallback=False,
+        ).web_search(sys_prompt, user_prompt, timeout_s=ws["timeout_s"], stop=stop, on_delta=on_delta)
+        if native is not None:
+            meta_out = dict(native[1] or {})
+            if fallback_from:
+                meta_out.update({"provider": prov_id, "fallback_from": fallback_from})
+                if fallback_reason:
+                    meta_out["fallback_reason"] = fallback_reason[:200]
+            return _clean_web_spoken(native[0]), meta_out
+        snippets = _ddg_search(q)
+        if not snippets:
+            raise Problem("Could not reach web search")
+        raw, ask_facts = ask_text(
+            cfg, sys_prompt,
+            user_prompt + "\n\nWeb search snippets:\n" + "\n".join(f"- {s}" for s in snippets),
+            stop=stop, on_delta=on_delta, max_tokens=300, timeout_s=ws["timeout_s"],
+            provider=prov_id, model=mod_id or None,
+        )
+        meta_out = {"source": "ddg"}
+        if isinstance(ask_facts, dict) and ask_facts.get("fallback_from"):
+            meta_out["provider"] = ask_facts.get("provider", prov_id)
+            meta_out["fallback_from"] = ask_facts["fallback_from"]
+            if ask_facts.get("fallback_reason"):
+                meta_out["fallback_reason"] = ask_facts["fallback_reason"]
+        elif fallback_from:
+            meta_out["provider"] = prov_id
+            meta_out["fallback_from"] = fallback_from
+            if fallback_reason:
+                meta_out["fallback_reason"] = fallback_reason[:200]
+        return _clean_web_spoken(raw), meta_out
+
     try:
         if ws["provider"] == "claude":
-            ans, meta = _web_lookup_claude(cfg, ws, sys_prompt, user_prompt, stop=stop, on_delta=on_delta)
-        else:
-            native = model_client(
-                cfg, provider=ws["provider"], model=ws["model"], effort=ws["effort"], timeout_s=ws["timeout_s"]
-            ).web_search(sys_prompt, user_prompt, timeout_s=ws["timeout_s"], stop=stop, on_delta=on_delta)
-            if native is not None:
-                ans, meta = _clean_web_spoken(native[0]), native[1]
+            fb_cands = fallback_candidates(cfg, "claude")
+            cd = provider_paused_info("claude") if fb_cands else None
+            healthy_fb = [p for p in fb_cands if not provider_paused_info(p)]
+            if cd and healthy_fb:
+                ans, meta = _web_via_provider(
+                    healthy_fb[0], "", fallback_from="claude", fallback_reason=str(cd.get("reason") or ""),
+                )
             else:
-                snippets = _ddg_search(q)
-                if not snippets:
-                    raise Problem("Could not reach web search")
-                raw, _ = ask_text(cfg, sys_prompt, user_prompt + "\n\nWeb search snippets:\n" + "\n".join(f"- {s}" for s in snippets),
-                                  stop=stop, on_delta=on_delta, max_tokens=300, timeout_s=ws["timeout_s"],
-                                  provider=ws["provider"], model=ws["model"])
-                ans, meta = _clean_web_spoken(raw), {"source": "ddg"}
+                emitted = [0]
+                if on_delta is not None:
+                    def _web_delta(chunk):
+                        if chunk:
+                            emitted[0] += len(chunk)
+                        on_delta(chunk)
+                    delta_cb = _web_delta
+                else:
+                    delta_cb = None
+                try:
+                    ans, meta = _web_lookup_claude(cfg, ws, sys_prompt, user_prompt, stop=stop, on_delta=delta_cb)
+                    clear_provider_cooldown("claude")
+                except (TalkedOn, Problem):
+                    raise
+                except Exception as claude_err:
+                    record_provider_cooldown("claude", str(claude_err))
+                    next_fb = healthy_fb[0] if healthy_fb else (fb_cands[0] if fb_cands else "")
+                    if emitted[0] == 0 and next_fb:
+                        ans, meta = _web_via_provider(
+                            next_fb, "", fallback_from="claude", fallback_reason=str(claude_err),
+                        )
+                    else:
+                        raise
+        else:
+            ans, meta = _web_via_provider(ws["provider"], ws["model"])
     except (TalkedOn, Problem):
         raise
     except Exception as e:
@@ -2495,6 +2548,7 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False):
         updates[("harness", "provider")] = ""
         updates[("harness", "model")] = ""
     update_config(updates)
+    clear_provider_cooldown(target_prov)
     _CLAUDE_ROUTER_POOL.close()
     _harness_clear_session()
     return _ans(
