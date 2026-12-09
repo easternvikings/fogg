@@ -2776,10 +2776,9 @@ OMARCHY_PLUGINS_DIR = os.path.expanduser("~/.config/omarchy/plugins")
 
 
 def _overlay_host_label():
-    for pid in ("easternvikings.fogg", "suns.fogg"):
-        plugin_link = os.path.join(OMARCHY_PLUGINS_DIR, pid)
-        if os.path.lexists(plugin_link) and not IS_DEV_SANDBOX:
-            return f"Omarchy plugin · {pid}"
+    plugin_link = os.path.join(OMARCHY_PLUGINS_DIR, "easternvikings.fogg")
+    if os.path.lexists(plugin_link) and not IS_DEV_SANDBOX:
+        return "Omarchy plugin · easternvikings.fogg"
     return "standalone"
 
 
@@ -2809,20 +2808,8 @@ def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
     if shutil.which("omarchy"):
         plugin_dir = OMARCHY_PLUGINS_DIR
         plugin_link = os.path.join(plugin_dir, "easternvikings.fogg")
-        legacy_link = os.path.join(plugin_dir, "suns.fogg")
         src = "/usr/lib/fogg" if os.path.isfile("/usr/lib/fogg/manifest.json") else HERE
         if os.path.isfile(os.path.join(src, "manifest.json")):
-            if os.path.islink(legacy_link):
-                try:
-                    if shutil.which("omarchy-shell"):
-                        subprocess.run(
-                            ["omarchy-shell", "shell", "setPluginEnabled", "suns.fogg", "false"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            timeout=5,
-                        )
-                    os.unlink(legacy_link)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
             if not os.path.lexists(plugin_link):
                 try:
                     os.makedirs(plugin_dir, exist_ok=True)

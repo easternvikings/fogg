@@ -149,17 +149,12 @@ if removed and shutil.which("hyprctl"):
 PY
 
 if (( REMOVE_PLUGIN )) && command -v omarchy >/dev/null 2>&1; then
-  for pid in easternvikings.fogg suns.fogg; do
-    if [[ -e "$HOME/.config/omarchy/plugins/$pid" || -L "$HOME/.config/omarchy/plugins/$pid" ]]; then
-      omarchy plugin remove "$pid" || true
-    fi
-  done
+  if [[ -e "$HOME/.config/omarchy/plugins/easternvikings.fogg" || -L "$HOME/.config/omarchy/plugins/easternvikings.fogg" ]]; then
+    omarchy plugin remove easternvikings.fogg || true
+  fi
 elif [[ -e "$HOME/.config/omarchy/plugins/easternvikings.fogg" || -L "$HOME/.config/omarchy/plugins/easternvikings.fogg" ]]; then
   echo "To remove the Omarchy shell plugin as well, run:"
   echo "  omarchy plugin remove easternvikings.fogg"
-elif [[ -e "$HOME/.config/omarchy/plugins/suns.fogg" || -L "$HOME/.config/omarchy/plugins/suns.fogg" ]]; then
-  echo "To remove the Omarchy shell plugin as well, run:"
-  echo "  omarchy plugin remove suns.fogg"
 fi
 
 if (( PURGE )); then

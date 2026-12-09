@@ -121,35 +121,6 @@ if (( ! STANDALONE )) && command -v omarchy >/dev/null 2>&1; then
   if [[ -L "$plugin_link" && ! -e "$plugin_link" ]]; then
     rm -f "$plugin_link"
   fi
-  is_confirmed_fogg_legacy_link() {
-    local link="$1"
-    [[ -L "$link" ]] || return 1
-    local raw_target canon_target
-    raw_target="$(readlink "$link" 2>/dev/null || true)"
-    canon_target="$(readlink -f "$link" 2>/dev/null || true)"
-    if [[ -n "$canon_target" && -d "$canon_target" ]]; then
-      if [[ "$canon_target" == "$here" || "$canon_target" == "/usr/lib/fogg" ]]; then
-        return 0
-      fi
-      if [[ -f "$canon_target/fogg" && -f "$canon_target/manifest.json" ]] \
-          && grep -Eq '"id"[[:space:]]*:[[:space:]]*"(easternvikings|suns|ev)\.fogg"' "$canon_target/manifest.json" 2>/dev/null; then
-        return 0
-      fi
-      return 1
-    fi
-    [[ ! -e "$link" ]] && [[ "$raw_target" == "$here" || "$raw_target" == "/usr/lib/fogg" || "$raw_target" == "$HOME/.local/share/fogg/live" || "$raw_target" == "$HOME/.local/share/fogg/live/"* ]]
-  }
-  for legacy_id in suns.fogg ev.fogg; do
-    legacy_link="$HOME/.config/omarchy/plugins/$legacy_id"
-    if is_confirmed_fogg_legacy_link "$legacy_link"; then
-      if command -v omarchy-shell >/dev/null 2>&1; then
-        omarchy-shell shell setPluginEnabled "$legacy_id" false >/dev/null 2>&1 || true
-      fi
-      rm -f "$legacy_link"
-    elif [[ ! -L "$legacy_link" && -d "$legacy_link" ]]; then
-      echo "Kept existing directory at $legacy_link (will not delete real checkout/directory; remove it manually if no longer needed)."
-    fi
-  done
   if [[ ! -e "$plugin_link" && ! -L "$plugin_link" ]]; then
     mkdir -p "$(dirname "$plugin_link")"
     ln -sfn "$plugin_src" "$plugin_link"

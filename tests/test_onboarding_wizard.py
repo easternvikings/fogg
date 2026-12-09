@@ -711,12 +711,11 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertIn("installing Kokoro in background", buf.getvalue())
         self.assertIn("PipeWire echo cancellation (optional", buf.getvalue())
 
-        # 5. Installer scripts auto-enable easternvikings.fogg, migrate legacy suns.fogg, support --no-init / --ensure-services, and install wtype.
+        # 5. Installer scripts auto-enable easternvikings.fogg, support --no-init / --ensure-services, and install wtype.
         with open(os.path.join(HERE, "bin", "install"), encoding="utf-8") as fh:
             bin_inst = fh.read()
         self.assertIn("PLUGIN_FRESHLY_ENABLED", bin_inst)
         self.assertIn("omarchy plugin enable easternvikings.fogg", bin_inst)
-        self.assertIn("PLUGIN_MIGRATED", bin_inst)
         self.assertIn("fogg init --ensure-services", bin_inst)
         self.assertIn("--no-init", bin_inst)
         with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
