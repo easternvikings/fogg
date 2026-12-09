@@ -30,8 +30,8 @@
 //          lattice that steps on a beat, the light is terminal green.
 //   scan   searching. The outline undulates, two currents sweep round inside.
 //   ask    waiting on the user. Warm, a heartbeat, leaning.
-//   lens   plain dictation. One long breath of ice, drawn out to a point at
-//          either end; whatever the lobe was doing keeps moving underneath
+//   lens   plain dictation. The same round bead with the colour taken out into
+//          cool white ice; whatever the lobe was doing keeps moving underneath
 //          it, deeper in the same glass, in its own colour.
 //
 // With one lobe and none of these it is the round bead it has always been.
@@ -192,39 +192,31 @@ float mold(vec2 p, vec4 L, vec4 V, vec4 F, vec4 P, float tk, float fl, vec3 hold
         q = rot(qd, PI * 0.25);
     }
 
-    // Dictation: one long breath, longer the louder the voice.
-    vec2 s = vec2(1.0 + lens * (0.38 + 0.10 * level), 1.0 - lens * (0.38 - 0.06 * level));
-    vec2 e = q / max(s, vec2(0.05));
-    float th = safeAtan(e.y, e.x);
-    float xs = e.x / max(r, 0.001);
-    float pin = clamp(1.0 - xs * xs, 0.0, 1.0);
+    float th = safeAtan(q.y, q.x);
 
     // The surface ripples a little when the voice is loud.
-    float m = sleek * level * (L.z / 0.5) * (0.020 * sin(th * 3.0 + time * 2.1) + 0.012 * sin(th * 5.0 - time * 3.3));
-    // On the lens the voice travels along it instead, end to end.
-    m += lens * pin * (0.020 * sin(xs * 4.0 - time * 1.5)
-                       + level * (0.075 * sin(xs * 6.5 - time * 5.2) + 0.045 * sin(xs * 11.0 + time * 3.7 + 1.0)));
+    float m = level * (L.z / 0.5) * (0.020 * sin(th * 3.0 + time * 2.1) + 0.012 * sin(th * 5.0 - time * 3.3));
     // Searching: the outline swims round with the current.
-    m += scan * (0.040 * sin(th * 2.0 - F.x) + 0.024 * sin(th * 3.0 + F.x * 1.6 + 1.3));
+    m += scan * sleek * (0.040 * sin(th * 2.0 - F.x) + 0.024 * sin(th * 3.0 + F.x * 1.6 + 1.3));
     m += askv * 0.018 * sin(th * 2.0 + time * 0.9);
     // Leaning: toward the words it is taking in, the cursor, or the lobe it came from.
     float rl = length(P.xy);
     if (rl > 0.0001) {
-        float b = 0.5 + 0.5 * dot(e, P.xy) / (max(length(e), 0.0001) * rl);
+        float b = 0.5 + 0.5 * dot(q, P.xy) / (max(length(q), 0.0001) * rl);
         m += rl * b * b * b;
     }
 
-    // Code squares the outline off; the lens draws its ends to a point.
-    float n = clamp(2.0 + 0.80 * code * sleek - 0.28 * lens, 1.2, 3.5);
+    // Code squares the outline off; plain dictation stays round.
+    float n = clamp(2.0 + 0.80 * code * sleek, 1.2, 3.5);
     float ln;
     if (abs(n - 2.0) < 0.0005) {
-        ln = length(e);
+        ln = length(q);
     } else {
-        vec2 a = abs(e) + 0.0001;
+        vec2 a = abs(q) + 0.0001;
         ln = pow(max(pow(a.x, n) + pow(a.y, n), 1e-8), 1.0 / n);
     }
     rr = max(r * (1.0 - 0.030 * code * sleek) * (1.0 + m), 0.001);
-    u = e / rr;
+    u = q / rr;
     return ln - rr;
 }
 
@@ -267,10 +259,6 @@ vec3 glowOf(vec2 u, vec2 q, vec4 L, vec4 V, vec4 F, float tk, float und, float f
         q = rot(q, 1.9 * tq * (1.0 - smoothstep(0.0, 1.1, ru)));
     q += 0.11 * (0.6 + lv) * (1.0 - 0.8 * code * (1.0 - lens))
        * vec2(sin(q.y * 2.6 + time * 0.9), cos(q.x * 2.3 - time * 0.7));
-
-    // Seen through the lens, it bends like something under water.
-    q.y += lens * 0.09 * sin(q.x * 3.4 + time * 1.4);
-    q.x += lens * 0.05 * sin(q.y * 4.1 - time * 1.1);
 
     float task = clamp(code + scan, 0.0, 1.0);
     float busy = clamp(task + und, 0.0, 1.0);
@@ -476,7 +464,7 @@ float glintOf(vec2 p, vec4 L, vec4 V, vec4 F, float tk, float fl, vec3 hold, flo
     float sc = L.z / 0.5;
     float lens = clamp(V.w, 0.0, 1.0);
     float task = clamp(V.x + V.y, 0.0, 1.0);
-    vec2 g0 = (p - L.xy) / (sc * vec2(1.0 + 0.45 * lens, 1.0));
+    vec2 g0 = (p - L.xy) / sc;
     vec2 g = rot(g0 - vec2(0.0, 0.95 * wane * rr / sc), 0.12 * sin(time * 0.35) * (1.0 - V.x * (1.0 - lens)));
     vec2 gd = rot(g, PI * 0.25);
     float beam = exp(-abs(g.y) * 64.0) * exp(-abs(g.x) * 3.0)
