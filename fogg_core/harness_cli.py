@@ -3416,10 +3416,13 @@ def cmd_model(cfg, argv):
         return 0
     if what == "status":
         client = model_client(cfg)
-        ps = provider_settings(cfg, client.provider)
-        ks = provider_key_status(cfg, client.provider)
+        eff = effective_model_status(cfg, primary=client.provider, model=client.model, probe_local=False)
+        eff_prov = eff["provider"]
+        eff_model = eff["model"]
+        ps = provider_settings(cfg, eff_prov)
+        ks = provider_key_status(cfg, eff_prov)
         fb_mode = fallback_setting_of(cfg)
-        fb_cands = fallback_candidates(cfg, client.provider, probe_local=False)
+        fb_cands = eff["fallback_candidates"]
         fb_names = ", ".join(provider_spec(pid)["short_label"] for pid in fb_cands)
         if fb_mode == "off":
             fb_desc = "off"
@@ -3428,8 +3431,12 @@ def cmd_model(cfg, argv):
         else:
             want_names = ", ".join(provider_spec(pid)["short_label"] for pid in fb_mode)
             fb_desc = want_names if fb_cands else f"{want_names} (not ready)"
-        print(f"Active model: {client.describe()}")
-        print(f"Provider:     {client.provider}  |  model: {client.model}  |  timeout: {int(ps['timeout_s'])}s")
+        if eff["fallback_active"]:
+            print(f"Active model: {eff['label']} [fallback from {client.provider}]")
+            print(f"Primary:      {client.describe()}")
+        else:
+            print(f"Active model: {client.describe()}")
+        print(f"Provider:     {eff_prov}  |  model: {eff_model}  |  timeout: {int(ps['timeout_s'])}s")
         print(f"Fallback:     {fb_desc}")
         cd = provider_cooldown(client.provider)
         if cd:
@@ -3440,12 +3447,12 @@ def cmd_model(cfg, argv):
             ost = omarchy_agent_status(client.provider)
             if ost and ost.get("exhausted"):
                 print(f"Quota:        {ost['exhausted_reason']} (from Omarchy Agents)")
-        if provider_spec(client.provider)["supports_endpoint"]:
+        if provider_spec(eff_prov)["supports_endpoint"]:
             print(f"Endpoint:     {ps['endpoint']}")
         if ks["configured"]:
             print(f"API key:      configured ({ks['source']}, {ks['masked']})")
         elif ks["needs_key"]:
-            print(f"API key:      NOT SET (run `fogg model key set {client.provider}` or export {ks['env_var']})")
+            print(f"API key:      NOT SET (run `fogg model key set {eff_prov}` or export {ks['env_var']})")
         else:
             print("API key:      not required")
         return 0
@@ -3685,8 +3692,9 @@ def record_bug_report(cfg, *, kind="bug", error="", error_type="", heard="", win
     prov, mod = "", ""
     try:
         if isinstance(cfg, dict) and cfg:
-            prov = provider_of(cfg)
-            mod = provider_default_model(cfg, prov)
+            eff = effective_model_status(cfg, probe_local=False)
+            prov = eff["provider"]
+            mod = eff["model"]
     except Exception:
         pass
     win = window if isinstance(window, dict) else {}
@@ -4333,6 +4341,11 @@ def status_snapshot(cfg, *, light=False):
     hs = harness_settings(cfg)
     rtasks = tasks_snapshot()
     client = model_client(cfg)
+    eff_model = effective_model_status(cfg, primary=client.provider, model=client.model, probe_local=False)
+    model_label = (
+        f"{eff_model['short_label']} ({eff_model['model']}) · fallback"
+        if eff_model["fallback_active"] else client.describe()
+    )
     open_bug = latest_bug_report(only_open=True)
     open_bug_id = str(open_bug.get("id") or "") if isinstance(open_bug, dict) else ""
     raw_wake = str(wake_cfg.get("word") or (wake_cfg.get("words") or ["Fogg"])[0] or "Fogg").strip() or "Fogg"
@@ -4409,12 +4422,17 @@ def status_snapshot(cfg, *, light=False):
         "pause_other": bool(audio_cfg.get("pause_other", True)),
         "overlay_live": overlay_send({"state": "ping"}),
         "onboarding_completed": onboarding_completed(),
-        "model_label": client.describe(),
+        "model_label": model_label,
         "model_provider": str(client.provider or ""),
         "model_id": str(client.model or ""),
+        "model_configured_label": client.describe(),
+        "model_effective_label": eff_model["label"],
+        "model_effective_provider": eff_model["provider"],
+        "model_effective_id": eff_model["model"],
+        "model_fallback_active": eff_model["fallback_active"],
         "model_fallback": fallback_setting_of(cfg),
-        "model_fallback_ready": fallback_candidates(cfg, client.provider, probe_local=False),
-        "model_cooldown": provider_paused_info(client.provider),
+        "model_fallback_ready": eff_model["fallback_candidates"],
+        "model_cooldown": eff_model["paused"],
         "providers": providers,
         "last_reply": reply_text[:160],
         "has_last_reply": bool(reply_text),
@@ -4504,7 +4522,11 @@ def cmd_status(cfg, argv):
     print(f"talkback:    {'on (' + str(snap['talkback_window_s']) + 's)' if snap['talkback_enabled'] else 'off'}")
     print(f"barge-in:    {snap['barge_in_mode']} ({'active' if snap['barge_in_active'] else 'inactive'})")
     print(f"pause media: {'on' if snap['pause_other'] else 'off'}")
-    print(f"model:       {snap['model_label']}")
+    model_line = (
+        f"{snap['model_effective_label']} [fallback from {snap['model_configured_label']}]"
+        if snap.get("model_fallback_active") else snap["model_label"]
+    )
+    print(f"model:       {model_line}")
     fb_mode = snap.get("model_fallback", "auto")
     fb_ready = snap.get("model_fallback_ready") or []
     if fb_mode == "off":

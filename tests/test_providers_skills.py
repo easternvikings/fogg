@@ -3177,6 +3177,173 @@ else:
         self.assertIn("--output-format stream-json", logged)
         self.assertIn("PROMPT:", logged)
 
+    def test_model_status_reports_active_fallback_when_primary_exhausted(self):
+        import contextlib
+        from datetime import datetime, timedelta, timezone
+
+        usage_dir = os.path.join(self.tmp.name, "omarchy-usage-status")
+        os.makedirs(usage_dir, exist_ok=True)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        future_iso = (now_dt + timedelta(hours=2)).isoformat()
+        past_iso = (now_dt - timedelta(minutes=5)).isoformat()
+
+        def write_rec(agent_id, payload):
+            with open(os.path.join(usage_dir, f"{agent_id}.json"), "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+
+        write_rec("claude", {
+            "id": "claude", "name": "Claude", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [{"label": "Session (5-hour)", "percent": 1.0, "resetsAt": future_iso}],
+        })
+        write_rec("agy", {
+            "id": "agy", "name": "Gemini", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [{"label": "Session (5-hour)", "percent": 0.07, "resetsAt": future_iso}],
+        })
+
+        fake_agy = os.path.join(self.tmp.name, "fake-agy-status")
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\nimport json\n"
+                'print(json.dumps({"status": "SUCCESS", "response": "{\\"route\\":\\"model\\",\\"args\\":{\\"op\\":\\"status\\"}}"}))\n'
+            )
+        os.chmod(fake_agy, 0o755)
+
+        cfg = {
+            "voice": {"enabled": False},
+            "model": {
+                "provider": "claude",
+                "fallback": "auto",
+                "claude": {"model": "opus"},
+                "antigravity": {"command": [fake_agy], "model": "gemini-4-neon"},
+            },
+        }
+        routes = {
+            "model": {
+                "name": "model",
+                "action": "model",
+                "args": {
+                    "op": {"optional": True},
+                    "provider": {"optional": True},
+                    "model": {"optional": True},
+                    "target": {"optional": True},
+                },
+            },
+        }
+
+        with mock.patch.dict(os.environ, {"FOGG_OMARCHY_AGENTS_DIR": usage_dir}), \
+             mock.patch.object(fogg, "routes_of", return_value=routes):
+            # 1) Full voice handle(): Claude exhausted -> Antigravity (gemini-4-neon) routes
+            #    and model status reports the active fallback instead of "Claude Code with opus".
+            with mock.patch.object(fogg, "Claude", side_effect=AssertionError("must bypass exhausted Claude")):
+                ev = fogg.handle(cfg, "what model are you using?")
+            ans = ev["did"][0]["answer"]
+            self.assertIn("Antigravity", ans)
+            self.assertIn("gemini-4-neon", ans)
+            self.assertIn("fallback", ans.lower())
+            self.assertIn("hit its limit", ans.lower())
+            self.assertNotIn("Currently using Claude Code with opus", ans)
+            self.assertEqual(ev["did"][0].get("model_provider"), "antigravity")
+            self.assertEqual(ev["did"][0].get("model_name"), "gemini-4-neon")
+            self.assertEqual(ev["did"][0].get("configured_provider"), "claude")
+            self.assertEqual(ev["did"][0].get("fallback_from"), "claude")
+
+            # 2) Voice `model list` also reflects active fallback.
+            res_list = fogg.model_run(cfg, op="list")
+            self.assertIn("Antigravity", res_list["answer"])
+            self.assertIn("gemini-4-neon", res_list["answer"])
+            self.assertEqual(res_list.get("model_provider"), "antigravity")
+
+            # 3) CLI `fogg model status` reports Antigravity (gemini-4-neon) as Active model
+            #    with Primary Claude Code CLI (opus) and Omarchy quota note.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(fogg.cmd_model(cfg, ["status"]), 0)
+            cli_out = buf.getvalue()
+            self.assertIn("Active model: Antigravity CLI (agy) (gemini-4-neon) [fallback from claude]", cli_out)
+            self.assertIn("Primary:      Claude Code CLI (opus)", cli_out)
+            self.assertIn("Provider:     antigravity  |  model: gemini-4-neon", cli_out)
+            self.assertIn("from Omarchy Agents", cli_out)
+
+            # 4) `status_snapshot()` and `fogg status` expose effective fallback while keeping
+            #    configured `model_provider`/`model_id` intact for picker/priority editing.
+            snap = fogg.status_snapshot(cfg, light=False)
+            self.assertTrue(snap["model_fallback_active"])
+            self.assertEqual(snap["model_provider"], "claude")
+            self.assertEqual(snap["model_id"], "opus")
+            self.assertEqual(snap["model_effective_provider"], "antigravity")
+            self.assertEqual(snap["model_effective_id"], "gemini-4-neon")
+            self.assertIn("Antigravity (gemini-4-neon)", snap["model_label"])
+            self.assertIn("fallback", snap["model_label"])
+
+            st_buf = io.StringIO()
+            with mock.patch.object(fogg, "status_snapshot", return_value=snap), \
+                 contextlib.redirect_stdout(st_buf):
+                self.assertEqual(fogg.cmd_status(cfg, []), 0)
+            self.assertIn(
+                "model:       Antigravity CLI (agy) (gemini-4-neon) [fallback from Claude Code CLI (opus)]",
+                st_buf.getvalue(),
+            )
+
+            # 5) Fallback disabled while Claude is exhausted reports primary paused + no fallback.
+            cfg_off = {**cfg, "model": {**cfg["model"], "fallback": "off"}}
+            res_off = fogg.model_run(cfg_off, op="status")
+            self.assertIn("Claude Code", res_off["answer"])
+            self.assertIn("hit its limit", res_off["answer"])
+            self.assertIn("no fallback", res_off["answer"].lower())
+
+            # 6) Once Claude's quota resets, status cleanly returns to Claude Code with opus.
+            write_rec("claude", {
+                "id": "claude", "name": "Claude", "ready": True, "updatedAt": now_iso,
+                "limitsStale": False, "usageStatusText": "",
+                "limits": [{"label": "Session (5-hour)", "percent": 1.0, "resetsAt": past_iso}],
+            })
+            res_ok = fogg.model_run(cfg, op="status")
+            self.assertEqual(res_ok["answer"], "Currently using Claude Code with opus.")
+            self.assertEqual(res_ok.get("model_provider"), "claude")
+            self.assertEqual(res_ok.get("model_name"), "opus")
+
+        # 7) Runtime cooldown on Claude with Gemini API key reports Gemini fallback in voice & CLI.
+        fogg.set_provider_api_key("gemini", "AIzaSyStatusRegressionKey12345")
+        fogg.record_provider_cooldown("claude", "You've hit your 5-hour limit")
+        try:
+            with mock.patch("shutil.which", return_value=None):
+                res_gem = fogg.model_run(cfg, op="status")
+                self.assertIn("Gemini", res_gem["answer"])
+                self.assertIn("gemini-2.5-flash", res_gem["answer"])
+                self.assertIn("fallback", res_gem["answer"].lower())
+                self.assertEqual(res_gem.get("model_provider"), "gemini")
+
+                buf_gem = io.StringIO()
+                with contextlib.redirect_stdout(buf_gem):
+                    self.assertEqual(fogg.cmd_model(cfg, ["status"]), 0)
+                self.assertIn("Active model: Google Gemini (gemini-2.5-flash) [fallback from claude]", buf_gem.getvalue())
+        finally:
+            fogg.clear_all_provider_cooldowns()
+
+        # 8) Live turn fallback facts (e.g., local fallback when probe_local=False) are honored in voice status.
+        with mock.patch.object(fogg, "routes_of", return_value=routes), \
+             mock.patch.object(
+                 fogg, "decide",
+                 return_value=(
+                     [("model", {"op": "status"})],
+                     {
+                         "model_ms": 12,
+                         "provider": "gemini",
+                         "model": "gemini-2.5-pro",
+                         "fallback_from": "claude",
+                         "fallback_reason": "You've hit your 5-hour limit",
+                     },
+                 ),
+             ):
+            ev_tf = fogg.handle(cfg, "what model are you using?")
+        self.assertIn("Gemini", ev_tf["did"][0]["answer"])
+        self.assertIn("gemini-2.5-pro", ev_tf["did"][0]["answer"])
+        self.assertEqual(ev_tf["did"][0].get("model_provider"), "gemini")
+        self.assertEqual(ev_tf["did"][0].get("model_name"), "gemini-2.5-pro")
+
 
 if __name__ == "__main__":
     unittest.main()

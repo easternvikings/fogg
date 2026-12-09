@@ -1068,6 +1068,87 @@ def clear_all_provider_cooldowns(run_dir: str) -> None:
         _write_cooldowns_unlocked(run_dir, {})
 
 
+def _provider_paused_state(
+    pid: str,
+    cds: dict[str, dict],
+    omap: dict[str, dict],
+) -> dict | None:
+    if pid in cds:
+        return cds[pid]
+    ost = omap.get(pid)
+    if ost and ost.get("exhausted"):
+        return {
+            "provider": pid,
+            "reason": ost["exhausted_reason"],
+            "kind": "quota",
+            "source": "omarchy_agents",
+        }
+    return None
+
+
+def _describe_provider_model(cfg: dict, provider: str, model: str | None = None) -> str:
+    prov = normalize_provider(provider)
+    spec = PROVIDERS[prov]
+    ps = provider_settings(cfg, prov)
+    eff_model = (str(model).strip() if model else "") or str(ps.get("model") or spec["default_model"] or "")
+    if spec["supports_endpoint"] and prov == "local":
+        return f"{spec['label']} ({eff_model} at {ps['endpoint']})"
+    return f"{spec['label']} ({eff_model})"
+
+
+def effective_model_status(
+    cfg: dict,
+    *,
+    primary: str | None = None,
+    model: str | None = None,
+    config_dir: str = "",
+    run_dir: str = "",
+    probe_local: bool = False,
+) -> dict:
+    """Resolve the active runtime provider/model, accounting for paused primary + automatic fallback."""
+    configured_prov = normalize_provider(primary) if primary else provider_of(cfg)
+    configured_model = (str(model).strip() if model else "") or provider_default_model(cfg, configured_prov)
+    configured_spec = PROVIDERS[configured_prov]
+    configured_label = _describe_provider_model(cfg, configured_prov, configured_model)
+
+    cds = active_provider_cooldowns(run_dir) if run_dir else {}
+    omap = omarchy_agents_summary()
+    paused = _provider_paused_state(configured_prov, cds, omap)
+    cands = fallback_candidates(cfg, configured_prov, config_dir, probe_local=probe_local)
+    healthy_cands = [pid for pid in cands if _provider_paused_state(pid, cds, omap) is None]
+
+    if paused is not None and healthy_cands:
+        eff_prov = healthy_cands[0]
+        eff_model = provider_default_model(cfg, eff_prov)
+        fallback_active = True
+        fallback_from = configured_prov
+        fallback_reason = str(paused.get("reason") or "")
+    else:
+        eff_prov = configured_prov
+        eff_model = configured_model
+        fallback_active = False
+        fallback_from = ""
+        fallback_reason = ""
+
+    eff_spec = PROVIDERS[eff_prov]
+    eff_label = _describe_provider_model(cfg, eff_prov, eff_model)
+    return {
+        "provider": eff_prov,
+        "model": eff_model,
+        "label": eff_label,
+        "short_label": eff_spec["short_label"],
+        "configured_provider": configured_prov,
+        "configured_model": configured_model,
+        "configured_label": configured_label,
+        "configured_short_label": configured_spec["short_label"],
+        "fallback_active": fallback_active,
+        "fallback_from": fallback_from,
+        "fallback_reason": fallback_reason,
+        "paused": paused,
+        "fallback_candidates": cands,
+    }
+
+
 _SPOKEN_PROVIDER_ALIASES = {
     **PROVIDER_ALIASES,
     "claude code": "claude",
@@ -3653,17 +3734,9 @@ class ModelClient:
         cds = active_provider_cooldowns(self.run_dir) if self.run_dir else {}
         omap = omarchy_agents_summary()
 
-        def _paused_info(pid: str) -> dict | None:
-            if pid in cds:
-                return cds[pid]
-            ost = omap.get(pid)
-            if ost and ost.get("exhausted"):
-                return {"provider": pid, "reason": ost["exhausted_reason"], "kind": "quota", "source": "omarchy_agents"}
-            return None
-
-        primary_cd = _paused_info(self.provider)
-        healthy = [p for p in all_provs if _paused_info(p) is None]
-        paused = [p for p in all_provs if _paused_info(p) is not None]
+        primary_cd = _provider_paused_state(self.provider, cds, omap)
+        healthy = [p for p in all_provs if _provider_paused_state(p, cds, omap) is None]
+        paused = [p for p in all_provs if _provider_paused_state(p, cds, omap) is not None]
         if healthy:
             return healthy + paused, primary_cd
         return all_provs, primary_cd

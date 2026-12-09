@@ -2217,6 +2217,13 @@ def provider_paused_info(provider):
     return None
 
 
+def effective_model_status(cfg, *, primary=None, model=None, probe_local=False):
+    """Return effective runtime provider/model info, accounting for paused primary + fallback."""
+    return _providers().effective_model_status(
+        cfg, primary=primary, model=model, config_dir=CONFIG_DIR, run_dir=RUN, probe_local=probe_local,
+    )
+
+
 def provider_cooldown(provider):
     return _providers().get_provider_cooldown(provider, RUN)
 
@@ -3589,7 +3596,8 @@ def _said_line(cfg, heard):
 
 
 def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
-            history="", stop=None, abort_check=None, on_answer_delta=None, confirmed=False):
+            history="", stop=None, abort_check=None, on_answer_delta=None, confirmed=False,
+            turn_facts=None):
     """Carry out one decision. Returns {'label', 'kind'} for the spark."""
     name, action = route["name"], route.get("action")
     effective_args = _fill_action_arg_fallbacks(route, raw_args, heard)
@@ -3696,7 +3704,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(timer_run(cfg, op=val("op", "start").lower(), duration=val("duration"), label=val("label"), dry=dry))
     elif action == "model":
         result.update(model_run(cfg, op=val("op"), provider=val("provider"),
-                                model=val("model"), target=val("target"), dry=dry))
+                                model=val("model"), target=val("target"), dry=dry,
+                                turn_facts=turn_facts))
     elif action == "harness":
         if not harness_enabled(cfg):
             raise Problem("Voice harness is disabled")
@@ -4193,7 +4202,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
                                      window=exec_window, history=history, stop=_stop_or_barged,
                                      abort_check=abort_check, on_answer_delta=on_ans_delta,
-                                     confirmed=exec_confirmed)
+                                     confirmed=exec_confirmed, turn_facts=facts)
                     if txt_stream is not None and voice_stream is not None:
                         for piece in txt_stream.finish():
                             voice_stream.push(piece, txt_stream.text)
@@ -4213,7 +4222,9 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                                        "vision_scope", "vision_output", "vision_ms", "vision_bytes",
                                        "harness_task", "harness_tools", "harness_session", "harness_slot",
                                        "harness_backend", "t3_thread_id", "t3_link", "silent",
-                                       "model_switched", "model_provider", "model_name", "media_verify",
+                                       "model_switched", "model_provider", "model_name",
+                                       "configured_provider", "configured_model", "fallback_from",
+                                       "media_verify",
                                        "bug_report_id", "bug_report_action",
                                        "voice_muted", "voice_toggle")})
                 if result["kind"] == "answer":

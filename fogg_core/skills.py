@@ -2430,7 +2430,18 @@ def _model_availability_summary(cfg):
     return ready, need_key
 
 
-def model_run(cfg, op="", provider="", model="", target="", dry=False):
+def _paused_reason_phrase(paused, prov_label):
+    kind = str((paused or {}).get("kind") or "").strip().lower()
+    if kind == "quota":
+        return f"{prov_label} hit its limit"
+    if kind == "rate_limit":
+        return f"{prov_label} is rate-limited"
+    if kind == "auth":
+        return f"{prov_label} needs sign-in"
+    return f"{prov_label} is paused"
+
+
+def model_run(cfg, op="", provider="", model="", target="", dry=False, turn_facts=None):
     """Voice route for checking, listing, or live-switching fogg's active LLM provider/model.
 
     Supports `target` = 'router' (default), 'harness' (agent tasks only), or 'both' so users
@@ -2454,36 +2465,101 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False):
     cur_prov = provider_of(cfg)
     cur_spec = provider_spec(cur_prov)
     cur_model = provider_default_model(cfg, cur_prov)
+    eff = effective_model_status(cfg, primary=cur_prov, model=cur_model, probe_local=False)
+    if not eff["fallback_active"] and isinstance(turn_facts, dict):
+        tf_from = str(turn_facts.get("fallback_from") or "").strip()
+        tf_prov = str(turn_facts.get("provider") or "").strip()
+        if tf_from == cur_prov and tf_prov and tf_prov != cur_prov and tf_prov in p.PROVIDERS:
+            tf_spec = provider_spec(tf_prov)
+            tf_model = str(turn_facts.get("model") or "").strip() or provider_default_model(cfg, tf_prov)
+            tf_reason = str(turn_facts.get("fallback_reason") or "").strip()
+            paused_info = eff.get("paused")
+            if paused_info is None and tf_reason:
+                _, kind = p.classify_provider_cooldown_s(tf_reason)
+                paused_info = {"provider": cur_prov, "reason": tf_reason, "kind": kind}
+            eff = {
+                **eff,
+                "provider": tf_prov,
+                "model": tf_model,
+                "short_label": tf_spec["short_label"],
+                "fallback_active": True,
+                "fallback_from": cur_prov,
+                "fallback_reason": tf_reason,
+                "paused": paused_info,
+            }
+    eff_prov = eff["provider"]
+    eff_spec = provider_spec(eff_prov)
+    eff_model = eff["model"]
+
     hs = harness_settings(cfg)
     h_cfg = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
     harness_split = bool(str(h_cfg.get("provider") or "").strip() or str(h_cfg.get("model") or "").strip()) and (
         hs["provider"] != cur_prov or hs["model"] != cur_model
     )
+    h_eff = (
+        effective_model_status(cfg, primary=hs["provider"], model=hs["model"], probe_local=False)
+        if harness_split else eff
+    )
 
     if op_low == "status":
         extra = ""
         if harness_split:
-            h_spec = provider_spec(hs["provider"])
-            h_desc = hs["model"] if hs["provider"] == cur_prov else f"{h_spec['short_label']} {hs['model']}"
-            extra = f" Agent tasks use {h_desc}."
+            if h_eff["fallback_active"]:
+                if h_eff["provider"] != eff_prov or h_eff["model"] != eff_model:
+                    h_eff_spec = provider_spec(h_eff["provider"])
+                    h_desc = h_eff["model"] if h_eff["provider"] == eff_prov else f"{h_eff_spec['short_label']} {h_eff['model']}"
+                    extra = f" Agent tasks are falling back to {h_desc}."
+            else:
+                h_spec = provider_spec(hs["provider"])
+                h_desc = hs["model"] if hs["provider"] == eff_prov else f"{h_spec['short_label']} {hs['model']}"
+                extra = f" Agent tasks use {h_desc}."
+        if eff["fallback_active"]:
+            why = _paused_reason_phrase(eff.get("paused"), cur_spec["short_label"])
+            return _ans(
+                f"Currently running on {eff_spec['short_label']} with {eff_model} as fallback because {why}.{extra}",
+                model_provider=eff_prov,
+                model_name=eff_model,
+                configured_provider=cur_prov,
+                configured_model=cur_model,
+                fallback_from=cur_prov,
+                harness_provider=h_eff["provider"],
+                harness_model=h_eff["model"],
+            )
+        if eff.get("paused"):
+            why = _paused_reason_phrase(eff.get("paused"), cur_spec["short_label"])
+            return _ans(
+                f"Configured for {cur_spec['short_label']} with {cur_model}, but {why} and no fallback is ready.{extra}",
+                model_provider=cur_prov,
+                model_name=cur_model,
+                harness_provider=h_eff["provider"],
+                harness_model=h_eff["model"],
+            )
         return _ans(
             f"Currently using {cur_spec['short_label']} with {cur_model}.{extra}",
             model_provider=cur_prov,
             model_name=cur_model,
-            harness_provider=hs["provider"],
-            harness_model=hs["model"],
+            harness_provider=h_eff["provider"],
+            harness_model=h_eff["model"],
         )
 
     if op_low == "list":
         ready, need_key = _model_availability_summary(cfg)
-        parts = [f"Active is {cur_spec['short_label']} with {cur_model}."]
+        if eff["fallback_active"]:
+            why = _paused_reason_phrase(eff.get("paused"), cur_spec["short_label"])
+            parts = [f"Active is {eff_spec['short_label']} with {eff_model}, falling back because {why}."]
+        else:
+            parts = [f"Active is {cur_spec['short_label']} with {cur_model}."]
         if harness_split:
-            parts.append(f"Agent tasks use {provider_spec(hs['provider'])['short_label']} with {hs['model']}.")
+            if h_eff["fallback_active"]:
+                if h_eff["provider"] != eff_prov or h_eff["model"] != eff_model:
+                    parts.append(f"Agent tasks are falling back to {provider_spec(h_eff['provider'])['short_label']} with {h_eff['model']}.")
+            else:
+                parts.append(f"Agent tasks use {provider_spec(hs['provider'])['short_label']} with {hs['model']}.")
         if ready:
             parts.append(f"Ready now: {_join_spoken_list(ready)}.")
         if need_key:
             parts.append(f"Need an API key: {_join_spoken_list(need_key)}.")
-        return _ans(" ".join(parts), model_provider=cur_prov, model_name=cur_model)
+        return _ans(" ".join(parts), model_provider=eff_prov, model_name=eff_model)
 
     res = p.resolve_provider_and_model(cfg, provider=prov_arg, model=model_arg, config_dir=CONFIG_DIR)
     if not res.get("ok"):
