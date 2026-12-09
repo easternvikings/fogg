@@ -288,6 +288,13 @@ class TestDevFlowScriptsAndGuards(unittest.TestCase):
         self.assertEqual(r_wt.returncode, 0, r_wt.stderr)
         self.assertIn("MAIN", r_wt.stdout)
 
+        r_cl = subprocess.run(
+            [os.path.join(HERE, "bin", "dev"), "clean", "--dry-run"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+        self.assertIn("[dry-run]", r_cl.stdout)
+
         r_rel = subprocess.run(
             [os.path.join(HERE, "bin", "release"), "--skip-check"],
             capture_output=True, text=True, timeout=15,

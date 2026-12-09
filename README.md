@@ -296,7 +296,8 @@ Running `./fogg` directly from a git checkout automatically enables a **dev sand
 ./bin/dev shader                           # compile overlay/spark.frag -> overlay/spark.frag.qsb via Qt6 qsb
 ./bin/dev overlay [listening|done|hide]    # rebuild stale shader, run sandboxed orb, and send demo states
 ./bin/dev look [out.png]                   # headless BarWidget.qml preview via `omarchy agent look plugin`
-./bin/dev worktrees [--prune-clean]        # audit git worktrees (only prunes clean + merged worktrees)
+./bin/dev worktrees [--prune-clean]        # audit git worktrees (only prunes clean + merged worktrees & branches)
+./bin/dev clean [--dry-run]                # prune clean+merged worktrees, orphan dev sandboxes, and dead caches
 ./bin/dev hooks                            # install opt-in pre-commit & origin/master pre-push hooks
 tests/eval [--provider P] [--model MODEL]  # live routing evaluation on tests/phrases.tsv
 ```

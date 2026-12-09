@@ -6,7 +6,8 @@
 #   ./bin/dev shader                        Compile overlay/spark.frag -> overlay/spark.frag.qsb via Qt6 qsb
 #   ./bin/dev overlay [STATE]               Rebuild stale shader, start sandboxed orb, optionally send demo state
 #   ./bin/dev look [OUT.png] [--set K=V..]  Headless render of BarWidget.qml via `omarchy agent look plugin`
-#   ./bin/dev worktrees [--prune-clean]     Audit all git worktrees (only prunes clean + merged worktrees)
+#   ./bin/dev worktrees [--prune-clean]     Audit all git worktrees (only prunes clean + merged worktrees & branches)
+#   ./bin/dev clean [--dry-run]             Prune clean+merged worktrees, orphan dev sandboxes, and dead __pycache__ dirs
 #   ./bin/dev hooks [--uninstall]           Install/remove opt-in pre-commit & pre-push git hooks
 
 set -euo pipefail
@@ -278,11 +279,124 @@ if prune_clean:
             rc_rm, _, err_rm = git(primary, "worktree", "remove", wt)
             if rc_rm == 0:
                 print(f"  ✓ pruned clean+merged worktree: {wt} ({br})")
+                if br not in ("master", "dev", "(detached)"):
+                    rc_bd, _, _ = git(primary, "branch", "-d", br)
+                    if rc_bd == 0:
+                        print(f"  ✓ deleted merged branch: {br}")
             else:
                 print(f"  ! could not remove {wt}: {err_rm}", file=sys.stderr)
         git(primary, "worktree", "prune")
 elif prunable:
     print(f"\nTip: {len(prunable)} clean+merged worktree(s) can be safely pruned with `./bin/dev worktrees --prune-clean`.")
+PY
+}
+
+cmd_clean() {
+  local dry_run=0
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=1 ;;
+      *) echo "Unknown option for clean: $arg" >&2; exit 1 ;;
+    esac
+  done
+  python3 - "$REPO_ROOT" "$dry_run" <<'PY'
+import glob, hashlib, os, re, shutil, subprocess, sys
+
+repo = os.path.realpath(sys.argv[1])
+dry = bool(int(sys.argv[2]))
+prefix = "[dry-run] " if dry else ""
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+rc, out, _ = git(repo, "worktree", "list", "--porcelain")
+entries, cur = [], {}
+if rc == 0:
+    for ln in out.splitlines() + [""]:
+        if not ln.strip():
+            if cur:
+                entries.append(cur)
+                cur = {}
+        elif ln.startswith("worktree "):
+            cur["path"] = os.path.realpath(ln[9:].strip())
+        elif ln.startswith("branch "):
+            cur["branch"] = ln[7:].strip().removeprefix("refs/heads/")
+        elif ln == "detached":
+            cur["branch"] = "(detached)"
+
+primary = entries[0]["path"] if entries else repo
+live_profiles = {"fogg-dev"}
+pruned_wt = 0
+for idx, e in enumerate(entries):
+    wt = e["path"]
+    br = e.get("branch", "?")
+    if idx > 0 and os.path.isfile(os.path.join(wt, ".git")):
+        digest = hashlib.sha256(wt.encode("utf-8")).hexdigest()[:6]
+        live_profiles.add(f"fogg-dev-{digest}")
+    if idx == 0 or wt == repo or not os.path.isdir(wt):
+        continue
+    _, st_out, _ = git(wt, "status", "--porcelain")
+    dirty = len([l for l in st_out.splitlines() if l.strip()])
+    _, ah_s, _ = git(wt, "rev-list", "--count", "master..HEAD")
+    ahead = int(ah_s) if ah_s.isdigit() else 1
+    if dirty == 0 and ahead == 0:
+        pruned_wt += 1
+        print(f"  {prefix}prune clean+merged worktree: {wt} ({br})")
+        if not dry:
+            rc_rm, _, _ = git(primary, "worktree", "remove", wt)
+            if rc_rm == 0 and br not in ("master", "dev", "(detached)"):
+                git(primary, "branch", "-d", br)
+                live_profiles.discard(f"fogg-dev-{hashlib.sha256(wt.encode('utf-8')).hexdigest()[:6]}")
+
+if not dry and rc == 0:
+    git(primary, "worktree", "prune")
+
+# Sweep orphaned per-worktree dev sandbox directories (fogg-dev-<6hex> only; never prod fogg or active worktrees).
+orphan_re = re.compile(r"^fogg-dev-[0-9a-f]{6}$")
+sandbox_roots = [
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
+]
+pruned_sb = 0
+for base in sandbox_roots:
+    if not os.path.isdir(base):
+        continue
+    for p in sorted(glob.glob(os.path.join(base, "fogg-dev-*"))):
+        name = os.path.basename(p)
+        if not orphan_re.match(name) or name in live_profiles:
+            continue
+        pruned_sb += 1
+        print(f"  {prefix}remove orphan dev sandbox dir: {p}")
+        if not dry:
+            shutil.rmtree(p, ignore_errors=True)
+
+# Sweep orphaned __pycache__ directories inside the repo with no sibling .py files.
+pruned_pyc = 0
+for root, dirs, files in os.walk(repo):
+    if ".git" in dirs:
+        dirs.remove(".git")
+    if "__pycache__" in dirs:
+        has_py = any(f.endswith(".py") or f == "fogg" for f in files)
+        if not has_py:
+            pyc_dir = os.path.join(root, "__pycache__")
+            pruned_pyc += 1
+            print(f"  {prefix}remove orphan cache: {pyc_dir}")
+            if not dry:
+                shutil.rmtree(pyc_dir, ignore_errors=True)
+                try:
+                    if not os.listdir(root) and root != repo:
+                        os.rmdir(root)
+                except OSError:
+                    pass
+        dirs.remove("__pycache__")
+
+if pruned_wt == 0 and pruned_sb == 0 and pruned_pyc == 0:
+    print(f"  ✓ {prefix}Workspace already clean (0 stale worktrees, 0 orphan dev sandboxes, 0 orphan caches)")
+else:
+    print(f"  ✓ {prefix}Cleaned {pruned_wt} worktree(s), {pruned_sb} orphan dev sandbox dir(s), {pruned_pyc} orphan cache(s)")
 PY
 }
 
@@ -351,9 +465,10 @@ case "$CMD" in
   overlay) cmd_overlay "$@" ;;
   look) cmd_look "$@" ;;
   worktrees) cmd_worktrees "$@" ;;
+  clean) cmd_clean "$@" ;;
   hooks) cmd_hooks "$@" ;;
   -h|--help|help)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *)
     echo "Unknown dev subcommand: $CMD (run ./bin/dev --help)" >&2
