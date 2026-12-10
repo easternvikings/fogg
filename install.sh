@@ -114,6 +114,17 @@ else
   echo "Wrote ~/.config/fogg/config.toml"
 fi
 
+# Tighten state/memory archive permissions on fresh install and upgrade.
+FOGG_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/fogg"
+if [[ -d "$FOGG_STATE_DIR" && ! -L "$FOGG_STATE_DIR" ]]; then
+  chmod 700 "$FOGG_STATE_DIR" 2>/dev/null || true
+  for f in memory.db memory.db-wal memory.db-shm memory.db-journal working_tasks.json tasks.json t3_offer.json; do
+    if [[ -f "$FOGG_STATE_DIR/$f" && ! -L "$FOGG_STATE_DIR/$f" ]]; then
+      chmod 600 "$FOGG_STATE_DIR/$f" 2>/dev/null || true
+    fi
+  done
+fi
+
 if (( ! STANDALONE )) && command -v omarchy >/dev/null 2>&1; then
   plugin_link="$HOME/.config/omarchy/plugins/easternvikings.fogg"
   plugin_src="$here"

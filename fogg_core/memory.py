@@ -176,10 +176,57 @@ def _mem_infer_status(answer, *, interrupted=False, timed_out=False, hit_max_ste
 
 # ------------------------------------------- Tier 3: SQLite FTS5 archive --
 
+def _memory_db_sidecars(db_path):
+    return (db_path, f"{db_path}-wal", f"{db_path}-shm", f"{db_path}-journal")
+
+
+def _memory_ensure_private_dir(dir_path):
+    import stat
+    os.makedirs(dir_path, mode=0o700, exist_ok=True)
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return
+    if stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o777) != 0o700:
+        os.chmod(dir_path, 0o700)
+
+
+def _memory_chmod_private_file(file_path):
+    import stat
+    try:
+        st = os.lstat(file_path)
+    except OSError:
+        return
+    if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) != 0o600:
+        os.chmod(file_path, 0o600)
+
+
+def _memory_tighten_db_files(db_path=None):
+    p = db_path or memory_db_path()
+    _memory_ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    for fp in _memory_db_sidecars(p):
+        _memory_chmod_private_file(fp)
+
+
+def _memory_prepare_private_db(db_path=None):
+    """Ensure archive dir is 0700 and DB + SQLite sidecars are 0600 (including on upgrade)."""
+    p = db_path or memory_db_path()
+    _memory_ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(p, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    for fp in _memory_db_sidecars(p)[1:]:
+        _memory_chmod_private_file(fp)
+    return p
+
+
 def _memory_db_connect():
     import sqlite3
-    os.makedirs(STATE_DIR, exist_ok=True)
-    conn = sqlite3.connect(memory_db_path(), timeout=5.0)
+    db_path = _memory_prepare_private_db(memory_db_path())
+    conn = sqlite3.connect(db_path, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=3000")
@@ -219,6 +266,7 @@ def _memory_db_connect():
         END;
         """
     )
+    _memory_tighten_db_files(db_path)
     return conn
 
 
@@ -282,8 +330,10 @@ def memory_archive_entry(cfg, *, kind="task", task_id="", goal="", cwd="", summa
                 )
                 _memory_archive_prune_conn(conn, cfg, now=ts)
                 conn.commit()
+                _memory_tighten_db_files()
             finally:
                 conn.close()
+                _memory_tighten_db_files()
         return True
     except Exception:
         return False
@@ -383,6 +433,7 @@ def memory_search(cfg, query, limit=5):
             return out
         finally:
             conn.close()
+            _memory_tighten_db_files()
     except Exception:
         return []
 
@@ -397,6 +448,7 @@ def memory_archive_count():
             return int(row["c"]) if row else 0
         finally:
             conn.close()
+            _memory_tighten_db_files()
     except Exception:
         return 0
 
@@ -413,9 +465,11 @@ def memory_clear_archive():
                 cnt = int(row["c"]) if row else 0
                 conn.execute("DELETE FROM entries")
                 conn.commit()
+                _memory_tighten_db_files()
                 return cnt
             finally:
                 conn.close()
+                _memory_tighten_db_files()
     except Exception:
         return 0
 
@@ -423,7 +477,14 @@ def memory_clear_archive():
 # --------------------------------------- Tier 1: Active Working State --
 
 def _memory_load_raw():
-    data = _read_json(memory_working_path(), default={})
+    wpath = memory_working_path()
+    if os.path.lexists(wpath):
+        try:
+            _memory_ensure_private_dir(os.path.dirname(os.path.abspath(wpath)))
+            _memory_chmod_private_file(wpath)
+        except OSError:
+            pass
+    data = _read_json(wpath, default={})
     if not isinstance(data, dict):
         return {"slots": [], "last_slot_id": "", "focused_slot_id": ""}
     slots = data.get("slots")
@@ -436,7 +497,9 @@ def _memory_load_raw():
 
 
 def _memory_save_raw(data):
-    _write_json_atomic(memory_working_path(), data, indent=2)
+    wpath = memory_working_path()
+    _memory_ensure_private_dir(os.path.dirname(os.path.abspath(wpath)))
+    _write_json_atomic(wpath, data, mode=0o600, indent=2)
 
 
 def memory_set_focused_slot(slot_id=""):
