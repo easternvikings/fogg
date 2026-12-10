@@ -6,7 +6,7 @@
   "author": "Eastern Vikings",
   "license": "MIT",
   "homepage": "https://github.com/easternvikings/fogg",
-  "description": "Click the bar or hold Alt to dictate anywhere or control Omarchy by voice — always asks before running commands. Zero-sudo local Whisper on any GPU/CPU with your Claude, Codex, or local AI — no API key.",
+  "description": "Local voice dictation and commands — a theme-aware orb connected to your AI helps you get shit done. Left Alt to dictate, Right Alt to AI (asks first).",
   "kinds": [
     "service",
     "bar-widget"
