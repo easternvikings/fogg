@@ -1887,5 +1887,47 @@ class TestAnswerReplyWindow(unittest.TestCase):
 
         self.assertEqual(calls, [["wtype", "-d", "1", "--", "Plain"]])
 
+    def test_omarchy_orb_theme_config_and_wiring(self):
+        # 1. Default config.toml enables Omarchy theme adaptation for the orb.
+        import tomllib
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            defaults = tomllib.load(fh)
+        self.assertEqual(defaults["overlay"]["theme"], "omarchy")
+
+        # 2. Setting normalization accepts canonical values and aliases, and rejects garbage.
+        self.assertEqual(fogg.normalize_setting("overlay", "theme", "omarchy"), "omarchy")
+        self.assertEqual(fogg.normalize_setting("overlay", "theme", "auto"), "omarchy")
+        self.assertEqual(fogg.normalize_setting("overlay", "theme", "classic"), "classic")
+        self.assertEqual(fogg.normalize_setting("overlay", "theme", "prism"), "classic")
+        self.assertEqual(fogg.normalize_setting("overlay", "theme", "custom"), "custom")
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_setting("overlay", "theme", "neon-unicorn")
+
+        # 3. style_of(cfg) forwards normalized overlay.theme (and falls back safely if corrupt).
+        s_omarchy = fogg.style_of({"overlay": {"size": 180, "theme": "auto", "colors": ["#112233", "#445566", "#778899", "#aabbcc"]}})
+        self.assertEqual(s_omarchy["theme"], "omarchy")
+        s_classic = fogg.style_of({"overlay": {"theme": "classic"}})
+        self.assertEqual(s_classic["theme"], "classic")
+        s_custom = fogg.style_of({"overlay": {"theme": "custom"}})
+        self.assertEqual(s_custom["theme"], "custom")
+        s_bad = fogg.style_of({"overlay": {"theme": "bogus"}})
+        self.assertEqual(s_bad["theme"], "omarchy")
+
+        # 4. QML, Service.qml, and spark.frag wire live Omarchy theme syncing & shader uniforms.
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc = fh.read()
+        with open(os.path.join(HERE, "overlay", "spark.frag"), encoding="utf-8") as fh:
+            frag = fh.read()
+        self.assertIn('property string orbTheme: "omarchy"', qml)
+        self.assertIn("theme.generation", qml)
+        self.assertIn("colors.toml", qml)
+        self.assertIn("function reloadOmarchyTheme()", qml)
+        self.assertNotIn("import qs.Commons", qml)
+        self.assertIn("sparkOverlay.reloadOmarchyTheme()", svc)
+        for uniform_decl in ("float lightMode;", "vec4 bodyCol;", "vec4 rainCol;", "vec4 alarmCol;", "vec4 iceCol;"):
+            self.assertIn(uniform_decl, frag)
+
 if __name__ == "__main__":
     unittest.main()

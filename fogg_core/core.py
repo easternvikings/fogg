@@ -238,6 +238,7 @@ SETTING_RULES = {
     ("overlay", "sensitivity"): ("float", 0.1, 5.0, 2),
     ("overlay", "done_ms"): ("int", 200, 30000, None),
     ("overlay", "answer_ms_per_char"): ("int", 0, 500, None),
+    ("overlay", "theme"): ("overlay_theme", None, None, None),
     ("overlay", "tray_icon"): ("tray_icon", None, None, None),
     ("wake", "loudness"): ("float", 0.5, 10.0, 2),
     ("wake", "min_level"): ("float", 0.00005, 0.1, 5),
@@ -298,6 +299,18 @@ def _parse_bool_value(value):
     raise Problem(f"Invalid boolean value: {value!r}")
 
 
+def _parse_overlay_theme(raw):
+    """Normalize overlay.theme to 'omarchy', 'classic', or 'custom'."""
+    s = str(raw if raw is not None else "omarchy").strip().lower()
+    if s in ("omarchy", "auto", "theme", "system", "adaptive"):
+        return "omarchy"
+    if s in ("classic", "prism", "default", "rainbow", "original"):
+        return "classic"
+    if s in ("custom", "colors", "manual"):
+        return "custom"
+    raise Problem(f"Invalid overlay theme: {raw!r} (expected 'omarchy', 'classic', or 'custom').")
+
+
 def _as_str_list(value, lower=False):
     raw = value.split(",") if isinstance(value, str) else (value or ())
     out = [str(x).strip() for x in raw if str(x).strip()]
@@ -343,6 +356,8 @@ def normalize_setting(section, key, value):
         return "auto" if s == "auto" else _parse_bool_value(s)
     if kind == "music_player":
         return normalize_music_player(value, default="")
+    if kind == "overlay_theme":
+        return _parse_overlay_theme(value)
     if kind == "tray_icon":
         return _parse_tray_icon(value)
     if kind == "active_press":
@@ -1476,7 +1491,12 @@ def overlay_start():
 
 def style_of(cfg):
     o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
-    s = {k: o[k] for k in ("size", "bottom", "colors", "sensitivity") if k in o}
+    s = {k: o[k] for k in ("size", "bottom", "theme", "colors", "sensitivity") if k in o}
+    if "theme" in s:
+        try:
+            s["theme"] = _parse_overlay_theme(s["theme"])
+        except Problem:
+            s["theme"] = "omarchy"
     if isinstance(cfg, dict) and ("voice" in cfg or os.path.exists(voice_state_path())):
         s["voice_muted"] = not voice_enabled(cfg)
     return s

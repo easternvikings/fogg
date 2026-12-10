@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import "overlay" as Overlay
 
 // Omarchy shell service entry point for easternvikings.fogg.
@@ -411,6 +412,16 @@ Item {
     } else {
       Quickshell.execDetached([root.foggBin, "bug", "open"])
     }
+  }
+
+  // omarchy-shell is handed a new theme's colours the moment it is applied.
+  // The orb reads the theme for itself, so tell it to read again right then.
+  Connections {
+    target: Commons.Color
+    function onBackgroundChanged() { sparkOverlay.reloadOmarchyTheme() }
+    function onForegroundChanged() { sparkOverlay.reloadOmarchyTheme() }
+    function onAccentChanged() { sparkOverlay.reloadOmarchyTheme() }
+    function onUrgentChanged() { sparkOverlay.reloadOmarchyTheme() }
   }
 
   Overlay.SparkOverlay {

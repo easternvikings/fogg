@@ -5,7 +5,10 @@
 // It draws only what it is told. `fogg` sends one JSON object per line to
 // $XDG_RUNTIME_DIR/fogg/overlay.sock:
 //
-//   {"state": "listening", "style": {"size": 180, "colors": ["#..", ...]}}
+//   {"state": "listening", "style": {"size": 180, "theme": "omarchy", "colors": ["#..", ...]}}
+//       "theme" is whose colours the spark wears: "omarchy", the desktop theme's,
+//       followed live (the default); "classic", fogg's own; or "custom", the
+//       four "colors"
 //   {"state": "listening", "text": "an answer", "kind": "answer", "hold": 15000}
 //       with "clear": 9000, the text goes after that long and the spark stays
 //       (omit "clear" or pass 0 to keep the text visible until fogg hides)
@@ -123,8 +126,8 @@ Item {
     // goes out in fogg's colours.
     property string mode: "fogg"
     readonly property bool isDictate: mode === "dictate"
-    readonly property color ice: "#d6e8ff"   // dictation's one colour, as in spark.frag
-    readonly property color core: "#f7f4ff"  // the orb's bright centre, for the loading bar
+    readonly property color ice: ui.ice      // dictation's one colour, as in spark.frag
+    readonly property color core: ui.core    // the orb's bright centre, for the loading bar
     readonly property bool isCommand: caption.length > 0 && (phase !== "idle" || fadingOut)
                                       && phase !== "error" && !quietNotice && !isDictate
                                       && (kind === "command" || kind === "action")
@@ -242,8 +245,26 @@ Item {
     // Look, sent by fogg from the [overlay] section of its config.
     property real orbSize: 180
     property real bottomGap: 56
-    property var palette: ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
     property real sensitivity: 1.0
+    // Whose colours the spark wears: "omarchy", the desktop theme's, followed as
+    // it changes; "classic", fogg's own prism; "custom", the four in
+    // customPalette. With no theme to read, "omarchy" is the classic look.
+    property string orbTheme: "omarchy"
+    property var customPalette: ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
+    readonly property var classicPalette: ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
+    // The Omarchy theme in force, as parseOmarchyColors() read it; null when there is none.
+    property var omarchyColors: null
+    property string omarchyColorsKey: ""
+    property int themeTries: 0
+    // Goes up each time the theme in force turns out to have changed.
+    property int themeRevision: 0
+    readonly property string orbThemeInUse: orbTheme === "omarchy" ? (omarchyColors ? "omarchy" : "classic") : orbTheme
+    // Every colour drawn here, for the theme in use: see classicLook().
+    readonly property var look: lookFor(orbThemeInUse, omarchyColors, customPalette)
+    // The four ribbons in use.
+    property var palette: look.palette
+    // How long a colour takes to turn when the theme does.
+    readonly property int themeFade: reduceMotion ? 0 : 320
 
     // The runtime directory of the install that launched this overlay. `fogg overlay`
     // passes it in FOGG_RUNTIME_DIR, so one run from a checkout binds the dev sandbox's
@@ -384,8 +405,8 @@ Item {
         let i = Math.max(0, Math.min(t.length, n));
         while (i > 0 && i < t.length && !/\s/.test(t[i]))
             i++;
-        return '<font color="#ffffff">' + plain(t.slice(0, i)) + '</font>'
-             + '<font color="#878aa0">' + plain(t.slice(i)) + '</font>';
+        return '<font color="' + ui.litOn + '">' + plain(t.slice(0, i)) + '</font>'
+             + '<font color="' + ui.litOff + '">' + plain(t.slice(i)) + '</font>';
     }
 
     function formatElapsed(sec) {
@@ -534,6 +555,446 @@ Item {
             onContainsMouseChanged: if (!containsMouse) hit.away()
             onPressed: mouse => { if (inside(mouse)) hit.dipped(); }
             onClicked: mouse => { if (inside(mouse)) hit.chosen(); }
+        }
+    }
+
+    // ---- The theme ----
+    //
+    // The orb wears the desktop's colours. Omarchy keeps the theme in force in
+    // ~/.local/state/omarchy/current/theme/colors.toml, and omarchyLook() turns
+    // that file into everything drawn here: four ribbons, the glass, the rain,
+    // the alarm, the ice, and the colours of the bubble.
+    //
+    // A theme's hexes are made for text on its background. As light in dark
+    // glass most of them are too dim, too grey or too close together, so they
+    // are not used as they are. The work is done in OKLCH, where a colour can
+    // be made lighter or fuller without its hue drifting: each is brought into
+    // the range a ribbon needs, the four furthest apart are kept, and a theme
+    // with fewer than four colours of its own is given tones of the ones it has.
+
+    function hexRgb(s) {
+        const m = /^\s*#?([0-9a-fA-F]{6})\s*$/.exec(typeof s === "string" ? s : "");
+        if (!m)
+            return null;
+        const n = parseInt(m[1], 16);
+        return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+    }
+
+    function rgbHex(c) {
+        let s = "#";
+        for (let i = 0; i < 3; i++) {
+            const v = Math.round(Math.max(0, Math.min(1, c[i])) * 255).toString(16);
+            s += v.length < 2 ? "0" + v : v;
+        }
+        return s;
+    }
+
+    // sRGB to OKLCH: lightness 0..1, chroma, hue in degrees.
+    function lchOf(c) {
+        const f = v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        const r = f(c[0]), g = f(c[1]), b = f(c[2]);
+        const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+        const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+        const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+        const A = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        const B = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+                Math.hypot(A, B), (Math.atan2(B, A) * 180 / Math.PI + 360) % 360];
+    }
+
+    // And back. A colour no screen can show gives up chroma until one can.
+    function lchRgb(L, C, h) {
+        const f = v => v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+        const hr = h * Math.PI / 180;
+        const at = c => {
+            const A = c * Math.cos(hr), B = c * Math.sin(hr);
+            const l = Math.pow(L + 0.3963377774 * A + 0.2158037573 * B, 3);
+            const m = Math.pow(L - 0.1055613458 * A - 0.0638541728 * B, 3);
+            const s = Math.pow(L - 0.0894841775 * A - 1.2914855480 * B, 3);
+            return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s];
+        };
+        const fits = v => v[0] >= -0.0005 && v[0] <= 1.0005 && v[1] >= -0.0005 && v[1] <= 1.0005
+                          && v[2] >= -0.0005 && v[2] <= 1.0005;
+        L = Math.max(0, Math.min(1, L));
+        let v = at(Math.max(0, C));
+        if (!fits(v)) {
+            let lo = 0, hi = Math.max(0, C);
+            for (let i = 0; i < 16; i++) {
+                const mid = (lo + hi) / 2;
+                if (fits(at(mid)))
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            v = at(lo);
+        }
+        return [f(Math.max(0, Math.min(1, v[0]))), f(Math.max(0, Math.min(1, v[1]))), f(Math.max(0, Math.min(1, v[2])))];
+    }
+
+    // colors.toml as {name: "#rrggbb", mode: "dark" | "light"}, or null when it
+    // is not a theme: no file, or one without a background and a foreground.
+    function parseOmarchyColors(raw) {
+        const named = {};
+        const lines = String(raw || "").split("\n");
+        for (let i = 0; i < lines.length; i++) {
+            const mode = lines[i].match(/^\s*mode\s*=\s*["']?(light|dark)["']?\s*(?:#.*)?$/);
+            if (mode) {
+                named.mode = mode[1];
+                continue;
+            }
+            const m = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*["']?(#[0-9A-Fa-f]{6})["']?\s*(?:#.*)?$/);
+            if (m)
+                named[m[1]] = m[2];
+        }
+        // A Base16 theme names the same colours by number.
+        const alias = {
+            background: "color0", red: "color1", green: "color2", yellow: "color3", blue: "color4",
+            magenta: "color5", cyan: "color6", foreground: "color7", bright_red: "color9",
+            bright_green: "color10", bright_yellow: "color11", bright_blue: "color12",
+            bright_magenta: "color13", bright_cyan: "color14"
+        };
+        for (const k in alias)
+            if (!named[k] && named[alias[k]])
+                named[k] = named[alias[k]];
+        return named.background && named.foreground ? named : null;
+    }
+
+    // fogg's own look, as it has always been, around any four colours.
+    function classicLook(four) {
+        return {
+            light: 0, palette: four,
+            body: Qt.rgba(0.020, 0.022, 0.050, 1), rain: Qt.rgba(0.267, 1.0, 0.533, 1),
+            alarm: Qt.rgba(1.0, 0.26, 0.22, 1), frost: Qt.rgba(0.84, 0.91, 1.00, 1),
+            ice: "#d6e8ff", core: "#f7f4ff",
+            surface: Qt.rgba(0.035, 0.038, 0.065, 0.86), surfaceHover: Qt.rgba(0.052, 0.058, 0.095, 0.90),
+            cmdSurface: Qt.rgba(0.015, 0.042, 0.030, 0.90), cmdSurfaceHover: Qt.rgba(0.022, 0.056, 0.038, 0.94),
+            scanSurface: Qt.rgba(0.016, 0.035, 0.055, 0.90), scanSurfaceHover: Qt.rgba(0.022, 0.048, 0.072, 0.94),
+            line: Qt.rgba(1, 1, 1, 0.12), lineHover: Qt.rgba(1, 1, 1, 0.24),
+            cmdLine: Qt.rgba(0.24, 0.90, 0.48, 0.34), cmdLineHover: Qt.rgba(0.26, 0.92, 0.50, 0.50),
+            scanLine: Qt.rgba(0.28, 0.78, 1.0, 0.36), scanLineHover: Qt.rgba(0.28, 0.78, 1.0, 0.52),
+            copiedLine: Qt.rgba(0.18, 0.84, 1.0, 0.78), cmdCopiedLine: Qt.rgba(0.32, 1.0, 0.58, 0.85),
+            scanCopiedLine: Qt.rgba(0.37, 0.86, 1.0, 0.85), errorLine: Qt.rgba(1, 0.45, 0.4, 0.45),
+            text: "#ffffff", heardText: Qt.rgba(1, 1, 1, 0.6), writingText: "#f4f8ff", caret: "#8fa3bd",
+            saidText: Qt.rgba(1, 1, 1, 0.5), saidTextHover: Qt.rgba(1, 1, 1, 0.78),
+            litOn: "#ffffff", litOff: "#878aa0", errorText: "#ffb4ab",
+            cmdText: "#c8ffd8", scanText: "#d4f1ff", cmdDot: "#44ff88", scanDot: "#5fdcff",
+            cmdPrefix: Qt.rgba(0.27, 0.91, 0.51, 0.78), scanPrefix: Qt.rgba(0.38, 0.84, 1.0, 0.80),
+            cmdElapsed: Qt.rgba(0.55, 1.0, 0.72, 0.65), scanElapsed: Qt.rgba(0.59, 0.84, 1.0, 0.66),
+            selection: Qt.rgba(0.18, 0.84, 1.0, 0.36), selectedText: "#ffffff",
+            badgeSurface: Qt.rgba(0.05, 0.045, 0.075, 0.84), badgeLine: Qt.rgba(1, 0.55, 0.45, 0.40), badgeIcon: "#ffb4a6",
+            progressLabel: Qt.rgba(0.84, 0.94, 1.0, 0.80), progressDoneLabel: "#9dffbd", progressDone: "#44ff88",
+            track: Qt.rgba(1, 1, 1, 0.14),
+            reportFill: Qt.rgba(0.95, 0.42, 0.28, 0.34), reportFillHover: Qt.rgba(1.0, 0.48, 0.32, 0.52),
+            reportFillPressed: Qt.rgba(1.0, 0.42, 0.26, 0.68),
+            reportLine: Qt.rgba(1.0, 0.72, 0.56, 0.72), reportLineHover: Qt.rgba(1.0, 0.88, 0.78, 0.96),
+            reportIcon: "#fff2eb", reportIconHover: "#ffffff",
+            gearSurface: Qt.rgba(0.045, 0.05, 0.085, 1), gearOnLit: "#0b0c14", gearWarn: "#ff9d8a",
+            gearLabel: Qt.rgba(1, 1, 1, 0.84),
+            rainHead: Qt.rgba(218 / 255, 1, 232 / 255, 1), rainBody: Qt.rgba(68 / 255, 1, 136 / 255, 1),
+            rainTrail: Qt.rgba(46 / 255, 245 / 255, 106 / 255, 1), rainTail: Qt.rgba(10 / 255, 145 / 255, 42 / 255, 1),
+            rainShade: Qt.rgba(0, 14 / 255, 6 / 255, 1)
+        };
+    }
+
+    // The same, in the colours of an Omarchy theme. `t` is from parseOmarchyColors().
+    function omarchyLook(t) {
+        const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+        const lch = k => {
+            const c = hexRgb(t[k]);
+            return c ? lchOf(c) : null;
+        };
+        const rgb = c => lchRgb(c[0], c[1], c[2]);
+        const mix = (a, b, f) => [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+        const Q = (c, a) => Qt.rgba(c[0], c[1], c[2], a === undefined ? 1 : a);
+        // Degrees between two hues, and the distance between two colours.
+        const turn = (a, b) => {
+            const d = Math.abs(a - b) % 360;
+            return d > 180 ? 360 - d : d;
+        };
+        const apart = (a, b) => {
+            const ra = a[2] * Math.PI / 180, rb = b[2] * Math.PI / 180;
+            return Math.hypot(a[0] - b[0], a[1] * Math.cos(ra) - b[1] * Math.cos(rb),
+                              a[1] * Math.sin(ra) - b[1] * Math.sin(rb));
+        };
+
+        const bg = lch("background"), fg = lch("foreground");
+        const light = t.mode === "light" || (t.mode !== "dark" && bg[0] > 0.6);
+        const accent = lch("accent") || lch("blue") || fg;
+
+        // The ribbons. In dark glass they are light: bright, and no fuller than
+        // glows without going neon. In a pearl they are pigment: deeper, richer.
+        const lo = light ? 0.46 : 0.62, hi = light ? 0.70 : 0.88;
+        const lift = c => [clamp(c[0], lo, hi),
+                           Math.min(Math.max(c[1] * (light ? 1.3 : 1.2), Math.min(c[1] * 1.7, 0.065)), light ? 0.24 : 0.21), c[2]];
+        // What a theme has to offer, and how gladly each is taken: its green
+        // is the rain's and its red the alarm's, so those come last.
+        const slots = [["blue", 1], ["cyan", 1], ["magenta", 1], ["yellow", 1], ["orange", 1],
+                       ["bright_blue", 0.9], ["bright_cyan", 0.9], ["bright_magenta", 0.9], ["bright_yellow", 0.9],
+                       ["green", 0.45], ["bright_green", 0.4], ["red", 0.3], ["bright_red", 0.28]];
+        const pool = [];
+        let vivid = 0;
+        for (let i = 0; i < slots.length; i++) {
+            const c = lch(slots[i][0]);
+            if (!c)
+                continue;
+            if (c[1] >= 0.035 && slots[i][0].indexOf("red") < 0)
+                vivid++;
+            if (c[1] >= 0.02)
+                pool.push({ c: lift(c), w: slots[i][1] });
+        }
+        // A theme of greys, with at most a signal colour or two.
+        const mono = accent[1] < 0.035 && vivid <= 1;
+        const tintHue = accent[1] > 0.004 ? accent[2] : bg[1] > 0.004 ? bg[2] : 250;
+
+        let four;
+        if (mono) {
+            // Nothing to pick from, so cut the four from the theme's own grey:
+            // silver, a deeper slate, a pale mist, and the one warm tone it
+            // has, if it has one. Never plain grey, and never a rainbow.
+            const s = accent[1] > 0.004 || bg[1] > 0.004 ? 1 : 0.6;
+            let sand = null;
+            const warm = ["bright_yellow", "yellow", "orange", "light_foreground", "foreground"];
+            for (let i = 0; i < warm.length; i++) {
+                const c = lch(warm[i]);
+                if (c && c[1] >= 0.008 && turn(c[2], 80) <= 45 && (!sand || c[1] > sand[1]))
+                    sand = c;
+            }
+            four = light
+                ? [[0.44, 0.045 * s, tintHue], [0.32, 0.065 * s, tintHue + 10], [0.62, 0.030 * s, tintHue - 22],
+                   sand ? [0.52, 0.055, sand[2]] : [0.52, 0.020, 75]]
+                : [[0.80, 0.040 * s, tintHue], [0.63, 0.072 * s, tintHue + 10], [0.91, 0.022 * s, tintHue - 22],
+                   sand ? [0.85, clamp(sand[1] * 2.4, 0.04, 0.06), sand[2]] : [0.88, 0.018, 80]];
+        } else {
+            // The accent leads. Then, three times, whichever is furthest from
+            // all those already taken; a second warm colour has to be further
+            // still, so one amber does not crowd out a theme's violet.
+            const warmth = c => c[1] >= 0.04 && turn(c[2], 70) <= 50 ? c[1] * (1 - turn(c[2], 70) / 100) : 0;
+            const picks = [];
+            if (accent[1] >= 0.035) {
+                picks.push(lift(accent));
+            } else {
+                let lead = pool[0];
+                for (let i = 1; i < pool.length; i++)
+                    if (pool[i].w * pool[i].c[1] > lead.w * lead.c[1])
+                        lead = pool[i];
+                picks.push(lead.c);
+            }
+            while (picks.length < 4) {
+                let best = null, bestScore = 0;
+                for (let i = 0; i < pool.length; i++) {
+                    let d = 9;
+                    for (let j = 0; j < picks.length; j++)
+                        d = Math.min(d, apart(pool[i].c, picks[j]));
+                    let score = pool[i].w * d * (0.55 + 0.45 * Math.min(1, pool[i].c[1] / 0.12));
+                    if (warmth(pool[i].c) > 0)
+                        for (let j = 0; j < picks.length; j++)
+                            if (warmth(picks[j]) > 0) {
+                                score *= 0.7;
+                                break;
+                            }
+                    if (d >= 0.05 && score > bestScore) {
+                        best = pool[i].c;
+                        bestScore = score;
+                    }
+                }
+                if (!best)
+                    break;
+                picks.push(best);
+            }
+            // A theme of one or two hues: the rest are paler and deeper tones of them.
+            const own = picks.length;
+            const tones = [[0.14, 0.5, 0], [-0.13, 1.05, 22], [0.08, 0.75, -26], [-0.08, 0.6, 40]];
+            for (let k = 0; picks.length < 4 && k < tones.length * own; k++) {
+                const base = picks[k % own], tone = tones[Math.floor(k / own)];
+                const made = [clamp(base[0] + tone[0], lo, hi), base[1] * tone[1], base[2] + tone[2]];
+                let d = 9;
+                for (let j = 0; j < picks.length; j++)
+                    d = Math.min(d, apart(made, picks[j]));
+                if (d >= 0.04)
+                    picks.push(made);
+            }
+            while (picks.length < 4)
+                picks.push(picks[picks.length - 1]);
+            // The fourth is what the bead turns to when it asks or is running
+            // out of time: the warmest there is, or failing a warm one, the
+            // one least like the first. The middle two go whichever way round
+            // makes the four a smoother run of colour.
+            const rest = picks.slice(1);
+            let last = 0, most = 0;
+            for (let i = 0; i < 3; i++)
+                if (warmth(rest[i]) > most) {
+                    most = warmth(rest[i]);
+                    last = i;
+                }
+            if (most <= 0)
+                for (let i = 0; i < 3; i++)
+                    if (apart(rest[i], picks[0]) > most) {
+                        most = apart(rest[i], picks[0]);
+                        last = i;
+                    }
+            const c4 = rest.splice(last, 1)[0];
+            if (apart(picks[0], rest[0]) + apart(rest[1], c4) > apart(picks[0], rest[1]) + apart(rest[0], c4))
+                rest.reverse();
+            four = [picks[0], rest[0], rest[1], c4];
+        }
+
+        // The rain is the theme's terminal green, whatever colour that is; in a
+        // theme of greys, a pale phosphor leaning to its tint.
+        let green = null;
+        const greens = ["bright_green", "green"];
+        for (let i = 0; i < greens.length; i++) {
+            const c = lch(greens[i]);
+            if (c && c[1] >= 0.02 && (!green || c[1] > green[1]))
+                green = c;
+        }
+        const rain = green && !mono
+            ? [clamp(green[0], light ? 0.42 : 0.80, light ? 0.55 : 0.90),
+               clamp(green[1] * 1.25, 0.09, light ? 0.19 : 0.23), green[2]]
+            : [light ? 0.40 : 0.90, 0.055, tintHue + (200 - tintHue) * 0.5];
+
+        // An error is red. Take the theme's own if it is one; in a theme whose
+        // "red" is green or blue or grey, a clean crimson, or a coral for a warm theme.
+        let red = null, redScore = 0;
+        const reds = [["bright_red", 1], ["red", 1], ["orange", 0.6], ["magenta", 0.6], ["bright_magenta", 0.6],
+                      ["yellow", 0.6], ["bright_yellow", 0.6], ["accent", 0.5]];
+        for (let i = 0; i < reds.length; i++) {
+            const c = lch(reds[i][0]);
+            if (!c || c[1] < 0.05 || turn(c[2], 22) > 26)
+                continue;
+            const score = reds[i][1] * c[1] * (1 - turn(c[2], 22) / 60);
+            if (score > redScore) {
+                red = c;
+                redScore = score;
+            }
+        }
+        const warmTheme = accent[1] > 0.04 && turn(accent[2], 60) < 70;
+        const alarm = [light ? 0.56 : 0.67,
+                       red ? clamp(red[1] * 1.25, 0.17, 0.23) : mono ? 0.17 : 0.20,
+                       red ? red[2] : warmTheme ? 30 : 20];
+
+        // Dictation is fogg's light with the colour taken out. Where fogg has
+        // no colour to take, it is the other way about: the ice is the bluer.
+        const frost = light ? [0.60, mono ? 0.10 : 0.05, mono ? 235 : 248]
+                            : [mono ? 0.90 : 0.93, mono ? 0.105 : 0.04, mono ? 228 : 248];
+
+        // The glass: the theme's darkest ground, darker still, so the light in
+        // it carries. On a light desktop, a pearl the colour of its paper.
+        const under = lch("darker_background");
+        const ground = under && under[0] < bg[0] ? under : bg;
+        const body = light ? [clamp(bg[0], 0.94, 0.965), Math.min(bg[1], 0.02), bg[2]]
+                           : [clamp(ground[0] * 0.8, 0.04, 0.16), Math.min(ground[1], 0.03), ground[2]];
+
+        // The bubble: the theme's ground and its ink, the ink pushed to where
+        // it reads over anything.
+        const ink = rgb(light ? [Math.min(fg[0], 0.27), Math.min(fg[1], 0.045), fg[2]]
+                              : [Math.max(fg[0], 0.955), Math.min(fg[1], 0.025), fg[2]]);
+        const paper = light ? [clamp(bg[0], 0.955, 0.985), Math.min(bg[1], 0.02), bg[2]]
+                            : [clamp(bg[0] * 0.9, 0.11, 0.19), Math.min(bg[1], 0.035), bg[2]];
+        const face = rgb(paper);
+        const faceUp = rgb([paper[0] + (light ? -0.02 : 0.03), paper[1], paper[2]]);
+        const c1 = four[0];
+        const first = rgb(c1), rainC = rgb(rain), alarmC = rgb(alarm);
+        // Type in a colour: pale on dark, deep on light.
+        const type = (c, chroma) => rgb(light ? [0.40, Math.min(c[1], 0.16), c[2]]
+                                              : [0.93, Math.min(c[1] * 0.5, chroma), c[2]]);
+        const scanDot = rgb(light ? c1 : [Math.max(c1[0], 0.82), c1[1] * 0.9, c1[2]]);
+        const fill = light ? 0.94 : 0.88;
+
+        return {
+            light: light ? 1 : 0,
+            palette: [rgbHex(rgb(four[0])), rgbHex(rgb(four[1])), rgbHex(rgb(four[2])), rgbHex(rgb(four[3]))],
+            body: Q(rgb(body)), rain: Q(rainC), alarm: Q(alarmC), frost: Q(rgb(frost)),
+            ice: Q(rgb(frost)), core: Q(ink),
+            surface: Q(face, fill), surfaceHover: Q(faceUp, fill + 0.04),
+            cmdSurface: Q(mix(face, rainC, light ? 0.07 : 0.05), fill + 0.03),
+            cmdSurfaceHover: Q(mix(faceUp, rainC, light ? 0.09 : 0.07), fill + 0.05),
+            scanSurface: Q(mix(face, first, light ? 0.07 : 0.05), fill + 0.03),
+            scanSurfaceHover: Q(mix(faceUp, first, light ? 0.09 : 0.07), fill + 0.05),
+            line: Q(ink, light ? 0.18 : 0.13), lineHover: Q(ink, light ? 0.34 : 0.26),
+            cmdLine: Q(rainC, light ? 0.50 : 0.36), cmdLineHover: Q(rainC, light ? 0.70 : 0.52),
+            scanLine: Q(scanDot, light ? 0.50 : 0.36), scanLineHover: Q(scanDot, light ? 0.70 : 0.52),
+            copiedLine: Q(first, 0.80), cmdCopiedLine: Q(rainC, 0.85), scanCopiedLine: Q(scanDot, 0.85),
+            errorLine: Q(alarmC, light ? 0.60 : 0.48),
+            text: Q(ink), heardText: Q(ink, light ? 0.66 : 0.6), writingText: Q(ink),
+            caret: Q(mix(ink, face, 0.45)),
+            saidText: Q(ink, light ? 0.58 : 0.5), saidTextHover: Q(ink, light ? 0.85 : 0.78),
+            litOn: Q(ink), litOff: Q(mix(ink, face, light ? 0.55 : 0.5)),
+            errorText: Q(rgb(light ? [0.45, 0.17, alarm[2]] : [0.86, 0.09, alarm[2]])),
+            cmdText: Q(type(rain, 0.07)), scanText: Q(type(c1, 0.045)),
+            cmdDot: Q(rainC), scanDot: Q(scanDot),
+            cmdPrefix: Q(rainC, light ? 0.90 : 0.80), scanPrefix: Q(scanDot, light ? 0.90 : 0.80),
+            cmdElapsed: Q(mix(rainC, ink, 0.35), light ? 0.75 : 0.66), scanElapsed: Q(mix(scanDot, ink, 0.35), light ? 0.75 : 0.66),
+            selection: Q(first, light ? 0.30 : 0.36), selectedText: Q(ink),
+            badgeSurface: Q(face, light ? 0.92 : 0.84), badgeLine: Q(alarmC, light ? 0.55 : 0.42),
+            badgeIcon: Q(rgb(light ? [0.48, 0.17, alarm[2]] : [0.83, 0.10, alarm[2]])),
+            progressLabel: Q(ink, 0.80), progressDoneLabel: Q(type(rain, 0.10)), progressDone: Q(rainC),
+            track: Q(ink, light ? 0.16 : 0.14),
+            reportFill: Q(alarmC, light ? 0.20 : 0.34), reportFillHover: Q(alarmC, light ? 0.32 : 0.52),
+            reportFillPressed: Q(alarmC, light ? 0.46 : 0.68),
+            reportLine: Q(mix(alarmC, ink, light ? 0.10 : 0.40), 0.72), reportLineHover: Q(mix(alarmC, ink, light ? 0.25 : 0.70), 0.96),
+            reportIcon: Q(rgb(light ? [0.42, 0.16, alarm[2]] : [0.96, 0.02, alarm[2]])), reportIconHover: Q(ink),
+            gearSurface: Q(face), gearOnLit: Q(light ? face : rgb([0.16, paper[1], paper[2]])),
+            gearWarn: Q(rgb(light ? alarm : [0.80, 0.12, alarm[2]])), gearLabel: Q(ink, 0.84),
+            // The rain's letters: a bright head, the colour itself, and a tail
+            // going out; on a light desktop a dark head, and paper behind each.
+            rainHead: Q(light ? mix(rainC, [0, 0, 0], 0.45) : mix(rainC, [1, 1, 1], 0.8)),
+            rainBody: Q(rainC),
+            rainTrail: Q(rgb(light ? rain : [rain[0] * 0.96, rain[1], rain[2]])),
+            rainTail: Q(rgb(light ? [rain[0] + 0.14, rain[1] * 0.8, rain[2]] : [rain[0] * 0.62, rain[1] * 0.75, rain[2]])),
+            rainShade: Q(light ? face : rgb([0.12, 0.02, rain[2]]))
+        };
+    }
+
+    // ---- Reading the theme ----
+
+    function lookFor(which, theme, four) {
+        if (which === "omarchy" && theme) {
+            try {
+                return omarchyLook(theme);
+            } catch (e) {
+                console.warn("fogg SparkOverlay: could not take the theme's colours: " + e);
+            }
+        }
+        return classicLook(which === "custom" && four && four.length === 4 ? four : classicPalette);
+    }
+
+    // Read the theme again: Service.qml calls this when omarchy-shell is handed
+    // a new one, and the watch on theme.generation below does when run alone.
+    function reloadOmarchyTheme() {
+        themeTries = 0;
+        themeRetry.interval = 40;
+        themeRetry.restart();
+    }
+
+    function applyOmarchyColors(raw) {
+        const parsed = parseOmarchyColors(raw);
+        if (!parsed) {
+            themeMissing();
+            return;
+        }
+        themeTries = 0;
+        themeRetry.stop();
+        const key = JSON.stringify(parsed);
+        if (key === omarchyColorsKey)
+            return;
+        omarchyColorsKey = key;
+        omarchyColors = parsed;
+        themeRevision++;
+    }
+
+    // No colors.toml. While Omarchy swaps one theme for the next there is a
+    // moment with none, so look again a few times before going classic.
+    function themeMissing() {
+        if (themeTries < 4) {
+            themeTries++;
+            themeRetry.interval = 250;
+            themeRetry.restart();
+        } else if (omarchyColors) {
+            omarchyColorsKey = "";
+            omarchyColors = null;
+            themeRevision++;
         }
     }
 
@@ -1442,7 +1903,8 @@ Item {
             if (s.size > 0) orbSize = s.size;
             if (s.bottom >= 0) bottomGap = s.bottom;
             if (s.sensitivity > 0) sensitivity = s.sensitivity;
-            if (s.colors && s.colors.length === 4) palette = s.colors;
+            if (s.theme === "omarchy" || s.theme === "classic" || s.theme === "custom") orbTheme = s.theme;
+            if (s.colors && s.colors.length === 4) customPalette = s.colors;
             if (typeof s.software === "boolean" && s.software) softwareRender = true;
             if (typeof s.reduce_motion === "boolean") reduceMotion = s.reduce_motion;
             if (typeof s.voice_muted === "boolean") {
@@ -1606,6 +2068,162 @@ Item {
             copyFlash.opacity = 0;
         }
         return close;
+    }
+
+    // The theme's colours. Omarchy swaps the whole theme/ directory for the next
+    // one, so a watch on this file alone would be left holding the old one: it
+    // is read again when the stamp below changes, or Service.qml says so.
+    FileView {
+        id: themeColorsFile
+        path: (Quickshell.env("HOME") || "") + "/.local/state/omarchy/current/theme/colors.toml"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: root.applyOmarchyColors(text())
+        onLoadFailed: root.themeMissing()
+    }
+
+    // omarchy-theme-set writes this in place once the new theme is where the old one was.
+    FileView {
+        id: themeGenerationFile
+        path: (Quickshell.env("HOME") || "") + "/.local/state/omarchy/current/theme.generation"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: themeColorsFile.reload()
+    }
+
+    Timer {
+        id: themeRetry
+        interval: 250
+        onTriggered: themeColorsFile.reload()
+    }
+
+    // The look's colours as they stand on screen: each turns smoothly to its
+    // new value when the theme changes.
+    QtObject {
+        id: ui
+
+        property color ice: root.look.ice
+        Behavior on ice { ColorAnimation { duration: root.themeFade } }
+        property color core: root.look.core
+        Behavior on core { ColorAnimation { duration: root.themeFade } }
+        property color surface: root.look.surface
+        Behavior on surface { ColorAnimation { duration: root.themeFade } }
+        property color surfaceHover: root.look.surfaceHover
+        Behavior on surfaceHover { ColorAnimation { duration: root.themeFade } }
+        property color cmdSurface: root.look.cmdSurface
+        Behavior on cmdSurface { ColorAnimation { duration: root.themeFade } }
+        property color cmdSurfaceHover: root.look.cmdSurfaceHover
+        Behavior on cmdSurfaceHover { ColorAnimation { duration: root.themeFade } }
+        property color scanSurface: root.look.scanSurface
+        Behavior on scanSurface { ColorAnimation { duration: root.themeFade } }
+        property color scanSurfaceHover: root.look.scanSurfaceHover
+        Behavior on scanSurfaceHover { ColorAnimation { duration: root.themeFade } }
+        property color line: root.look.line
+        Behavior on line { ColorAnimation { duration: root.themeFade } }
+        property color lineHover: root.look.lineHover
+        Behavior on lineHover { ColorAnimation { duration: root.themeFade } }
+        property color cmdLine: root.look.cmdLine
+        Behavior on cmdLine { ColorAnimation { duration: root.themeFade } }
+        property color cmdLineHover: root.look.cmdLineHover
+        Behavior on cmdLineHover { ColorAnimation { duration: root.themeFade } }
+        property color scanLine: root.look.scanLine
+        Behavior on scanLine { ColorAnimation { duration: root.themeFade } }
+        property color scanLineHover: root.look.scanLineHover
+        Behavior on scanLineHover { ColorAnimation { duration: root.themeFade } }
+        property color copiedLine: root.look.copiedLine
+        Behavior on copiedLine { ColorAnimation { duration: root.themeFade } }
+        property color cmdCopiedLine: root.look.cmdCopiedLine
+        Behavior on cmdCopiedLine { ColorAnimation { duration: root.themeFade } }
+        property color scanCopiedLine: root.look.scanCopiedLine
+        Behavior on scanCopiedLine { ColorAnimation { duration: root.themeFade } }
+        property color errorLine: root.look.errorLine
+        Behavior on errorLine { ColorAnimation { duration: root.themeFade } }
+        property color text: root.look.text
+        Behavior on text { ColorAnimation { duration: root.themeFade } }
+        property color heardText: root.look.heardText
+        Behavior on heardText { ColorAnimation { duration: root.themeFade } }
+        property color writingText: root.look.writingText
+        Behavior on writingText { ColorAnimation { duration: root.themeFade } }
+        property color caret: root.look.caret
+        Behavior on caret { ColorAnimation { duration: root.themeFade } }
+        property color saidText: root.look.saidText
+        Behavior on saidText { ColorAnimation { duration: root.themeFade } }
+        property color saidTextHover: root.look.saidTextHover
+        Behavior on saidTextHover { ColorAnimation { duration: root.themeFade } }
+        property color litOn: root.look.litOn
+        Behavior on litOn { ColorAnimation { duration: root.themeFade } }
+        property color litOff: root.look.litOff
+        Behavior on litOff { ColorAnimation { duration: root.themeFade } }
+        property color errorText: root.look.errorText
+        Behavior on errorText { ColorAnimation { duration: root.themeFade } }
+        property color cmdText: root.look.cmdText
+        Behavior on cmdText { ColorAnimation { duration: root.themeFade } }
+        property color scanText: root.look.scanText
+        Behavior on scanText { ColorAnimation { duration: root.themeFade } }
+        property color cmdDot: root.look.cmdDot
+        Behavior on cmdDot { ColorAnimation { duration: root.themeFade } }
+        property color scanDot: root.look.scanDot
+        Behavior on scanDot { ColorAnimation { duration: root.themeFade } }
+        property color cmdPrefix: root.look.cmdPrefix
+        Behavior on cmdPrefix { ColorAnimation { duration: root.themeFade } }
+        property color scanPrefix: root.look.scanPrefix
+        Behavior on scanPrefix { ColorAnimation { duration: root.themeFade } }
+        property color cmdElapsed: root.look.cmdElapsed
+        Behavior on cmdElapsed { ColorAnimation { duration: root.themeFade } }
+        property color scanElapsed: root.look.scanElapsed
+        Behavior on scanElapsed { ColorAnimation { duration: root.themeFade } }
+        property color selection: root.look.selection
+        Behavior on selection { ColorAnimation { duration: root.themeFade } }
+        property color selectedText: root.look.selectedText
+        Behavior on selectedText { ColorAnimation { duration: root.themeFade } }
+        property color badgeSurface: root.look.badgeSurface
+        Behavior on badgeSurface { ColorAnimation { duration: root.themeFade } }
+        property color badgeLine: root.look.badgeLine
+        Behavior on badgeLine { ColorAnimation { duration: root.themeFade } }
+        property color badgeIcon: root.look.badgeIcon
+        Behavior on badgeIcon { ColorAnimation { duration: root.themeFade } }
+        property color progressLabel: root.look.progressLabel
+        Behavior on progressLabel { ColorAnimation { duration: root.themeFade } }
+        property color progressDoneLabel: root.look.progressDoneLabel
+        Behavior on progressDoneLabel { ColorAnimation { duration: root.themeFade } }
+        property color progressDone: root.look.progressDone
+        Behavior on progressDone { ColorAnimation { duration: root.themeFade } }
+        property color track: root.look.track
+        Behavior on track { ColorAnimation { duration: root.themeFade } }
+        property color reportFill: root.look.reportFill
+        Behavior on reportFill { ColorAnimation { duration: root.themeFade } }
+        property color reportFillHover: root.look.reportFillHover
+        Behavior on reportFillHover { ColorAnimation { duration: root.themeFade } }
+        property color reportFillPressed: root.look.reportFillPressed
+        Behavior on reportFillPressed { ColorAnimation { duration: root.themeFade } }
+        property color reportLine: root.look.reportLine
+        Behavior on reportLine { ColorAnimation { duration: root.themeFade } }
+        property color reportLineHover: root.look.reportLineHover
+        Behavior on reportLineHover { ColorAnimation { duration: root.themeFade } }
+        property color reportIcon: root.look.reportIcon
+        Behavior on reportIcon { ColorAnimation { duration: root.themeFade } }
+        property color reportIconHover: root.look.reportIconHover
+        Behavior on reportIconHover { ColorAnimation { duration: root.themeFade } }
+        property color gearSurface: root.look.gearSurface
+        Behavior on gearSurface { ColorAnimation { duration: root.themeFade } }
+        property color gearOnLit: root.look.gearOnLit
+        Behavior on gearOnLit { ColorAnimation { duration: root.themeFade } }
+        property color gearWarn: root.look.gearWarn
+        Behavior on gearWarn { ColorAnimation { duration: root.themeFade } }
+        property color gearLabel: root.look.gearLabel
+        Behavior on gearLabel { ColorAnimation { duration: root.themeFade } }
+        property color rainHead: root.look.rainHead
+        Behavior on rainHead { ColorAnimation { duration: root.themeFade } }
+        property color rainBody: root.look.rainBody
+        Behavior on rainBody { ColorAnimation { duration: root.themeFade } }
+        property color rainTrail: root.look.rainTrail
+        Behavior on rainTrail { ColorAnimation { duration: root.themeFade } }
+        property color rainTail: root.look.rainTail
+        Behavior on rainTail { ColorAnimation { duration: root.themeFade } }
+        property color rainShade: root.look.rainShade
+        Behavior on rainShade { ColorAnimation { duration: root.themeFade } }
     }
 
     Process {
@@ -1961,7 +2579,7 @@ Item {
             }
         }
 
-        // Matrix-style falling green code letters of the active command around the orb.
+        // Matrix-style falling code letters of the active command around the orb, in the theme's terminal green.
         Canvas {
             id: matrixRain
 
@@ -2009,6 +2627,12 @@ Item {
                 ctx.font = "bold 12px monospace";
                 ctx.textAlign = "center";
                 ctx.textBaseline = "middle";
+
+                // The rain's colours: behind each letter, its head, the one
+                // after it, and a tail going from one colour out to another.
+                const rgb = c => "rgba(" + Math.round(c.r * 255) + ", " + Math.round(c.g * 255) + ", " + Math.round(c.b * 255) + ", ";
+                const shade = rgb(ui.rainShade), head = rgb(ui.rainHead), next = rgb(ui.rainBody);
+                const near = ui.rainTrail, far = ui.rainTail;
 
                 for (let i = 0; i < numCols; i++) {
                     const cxPos = startX + i * colSpacing;
@@ -2059,17 +2683,17 @@ Item {
                             const ch = stream[idx];
                             const a = ch === "·" ? alpha * 0.42 : alpha;
 
-                            ctx.fillStyle = "rgba(0, 14, 6, " + (a * 0.55).toFixed(3) + ")";
+                            ctx.fillStyle = shade + (a * 0.55).toFixed(3) + ")";
                             ctx.fillText(ch, cxPos + 0.8, cyPos + 0.8);
 
                             if (k === 0) {
-                                ctx.fillStyle = "rgba(218, 255, 232, " + Math.min(1, a * 0.98).toFixed(3) + ")";
+                                ctx.fillStyle = head + Math.min(1, a * 0.98).toFixed(3) + ")";
                             } else if (k === 1) {
-                                ctx.fillStyle = "rgba(68, 255, 136, " + (a * 0.94).toFixed(3) + ")";
+                                ctx.fillStyle = next + (a * 0.94).toFixed(3) + ")";
                             } else {
-                                const cr = Math.round(10 + 36 * trailT);
-                                const cg = Math.round(145 + 100 * trailT);
-                                const cb = Math.round(42 + 64 * trailT);
+                                const cr = Math.round((far.r + (near.r - far.r) * trailT) * 255);
+                                const cg = Math.round((far.g + (near.g - far.g) * trailT) * 255);
+                                const cb = Math.round((far.b + (near.b - far.b) * trailT) * 255);
                                 ctx.fillStyle = "rgba(" + cr + ", " + cg + ", " + cb + ", " + (a * 0.88).toFixed(3) + ")";
                             }
                             ctx.fillText(ch, cxPos, cyPos);
@@ -2137,6 +2761,23 @@ Item {
             property color c2: root.palette[1]
             property color c3: root.palette[2]
             property color c4: root.palette[3]
+            // The glass, code's colour, an error's and dictation's; and whether
+            // the bead is dark glass (0) or, on a light desktop, a pearl (1).
+            property color bodyCol: root.look.body
+            property color rainCol: root.look.rain
+            property color alarmCol: root.look.alarm
+            property color iceCol: root.look.frost
+            property real lightMode: root.look.light
+
+            Behavior on c1 { ColorAnimation { duration: root.themeFade } }
+            Behavior on c2 { ColorAnimation { duration: root.themeFade } }
+            Behavior on c3 { ColorAnimation { duration: root.themeFade } }
+            Behavior on c4 { ColorAnimation { duration: root.themeFade } }
+            Behavior on bodyCol { ColorAnimation { duration: root.themeFade } }
+            Behavior on rainCol { ColorAnimation { duration: root.themeFade } }
+            Behavior on alarmCol { ColorAnimation { duration: root.themeFade } }
+            Behavior on iceCol { ColorAnimation { duration: root.themeFade } }
+            Behavior on lightMode { NumberAnimation { duration: root.themeFade } }
 
             Behavior on thinkPhase {
                 NumberAnimation { duration: 420; easing.type: Easing.InOutQuad }
@@ -2269,9 +2910,9 @@ Item {
             width: 26
             height: 26
             radius: 13
-            color: Qt.rgba(0.05, 0.045, 0.075, 0.84)
+            color: ui.badgeSurface
             border.width: 1
-            border.color: Qt.rgba(1, 0.55, 0.45, 0.40)
+            border.color: ui.badgeLine
             opacity: wanted ? (root.presence * root.fadeAlpha * spark.countdownAlpha) : 0
             visible: opacity > 0.004
             z: 6
@@ -2287,13 +2928,15 @@ Item {
                 width: 14
                 height: 14
                 antialiasing: true
+                property color ink: ui.badgeIcon
+                onInkChanged: requestPaint()
                 onVisibleChanged: if (visible) requestPaint()
                 Component.onCompleted: requestPaint()
                 onPaint: {
                     const ctx = getContext("2d");
                     ctx.clearRect(0, 0, width, height);
                     // Speaker silhouette
-                    ctx.fillStyle = "#ffb4a6";
+                    ctx.fillStyle = "" + ink;
                     ctx.beginPath();
                     ctx.moveTo(2.0, 5.1);
                     ctx.lineTo(4.6, 5.1);
@@ -2304,7 +2947,7 @@ Item {
                     ctx.closePath();
                     ctx.fill();
                     // Mute slash
-                    ctx.strokeStyle = "#ffb4a6";
+                    ctx.strokeStyle = "" + ink;
                     ctx.lineWidth = 1.65;
                     ctx.lineCap = "round";
                     ctx.beginPath();
@@ -2357,23 +3000,21 @@ Item {
             height: lines.height + 20
             radius: Math.min(height / 2, 20)
             color: root.scanCommand
-                   ? (bubble.holdOpen ? Qt.rgba(0.022, 0.048, 0.072, 0.94) : Qt.rgba(0.016, 0.035, 0.055, 0.90))
+                   ? (bubble.holdOpen ? ui.scanSurfaceHover : ui.scanSurface)
                    : root.runningCommand
-                   ? (bubble.holdOpen ? Qt.rgba(0.022, 0.056, 0.038, 0.94) : Qt.rgba(0.015, 0.042, 0.030, 0.90))
-                   : (bubble.canCopy && bubble.holdOpen
-                      ? Qt.rgba(0.052, 0.058, 0.095, 0.90)
-                      : Qt.rgba(0.035, 0.038, 0.065, 0.86))
+                   ? (bubble.holdOpen ? ui.cmdSurfaceHover : ui.cmdSurface)
+                   : (bubble.canCopy && bubble.holdOpen ? ui.surfaceHover : ui.surface)
             border.width: 1
-            border.color: root.copiedFeedback ? (root.scanCommand ? Qt.rgba(0.37, 0.86, 1.0, 0.85)
-                                                 : root.runningCommand ? Qt.rgba(0.32, 1.0, 0.58, 0.85) : Qt.rgba(0.18, 0.84, 1.0, 0.78))
-                        : root.phase === "error" ? Qt.rgba(1, 0.45, 0.4, 0.45)
+            border.color: root.copiedFeedback ? (root.scanCommand ? ui.scanCopiedLine
+                                                 : root.runningCommand ? ui.cmdCopiedLine : ui.copiedLine)
+                        : root.phase === "error" ? ui.errorLine
                         : root.confirm ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.55)
-                        : root.scanCommand ? (bubble.holdOpen ? Qt.rgba(0.28, 0.78, 1.0, 0.52) : Qt.rgba(0.28, 0.78, 1.0, 0.36))
-                        : root.runningCommand ? (bubble.holdOpen ? Qt.rgba(0.26, 0.92, 0.50, 0.50) : Qt.rgba(0.24, 0.90, 0.48, 0.34))
+                        : root.scanCommand ? (bubble.holdOpen ? ui.scanLineHover : ui.scanLine)
+                        : root.runningCommand ? (bubble.holdOpen ? ui.cmdLineHover : ui.cmdLine)
                         : root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
-                        : bubble.holdOpen ? Qt.rgba(1, 1, 1, 0.24)
+                        : bubble.holdOpen ? ui.lineHover
                         : root.followupEnding ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.30)
-                        : Qt.rgba(1, 1, 1, 0.12)
+                        : ui.line
             opacity: wanted ? 1 : (fadeShowing ? root.fadeAlpha : 0)
             visible: opacity > 0.004
             Behavior on opacity {
@@ -2451,12 +3092,12 @@ Item {
                                 orientation: Gradient.Horizontal
                                 GradientStop {
                                     position: 0
-                                    color: dot.tinted ? root.paletteAt(dot.x / dot.span) : "#ffffff"
+                                    color: dot.tinted ? root.paletteAt(dot.x / dot.span) : ui.text
                                     Behavior on color { ColorAnimation { duration: 180 } }
                                 }
                                 GradientStop {
                                     position: 1
-                                    color: dot.tinted ? root.paletteAt((dot.x + dot.width) / dot.span) : "#ffffff"
+                                    color: dot.tinted ? root.paletteAt((dot.x + dot.width) / dot.span) : ui.text
                                     Behavior on color { ColorAnimation { duration: 180 } }
                                 }
                             }
@@ -2475,7 +3116,7 @@ Item {
                     visible: root.said.length > 0 && !root.isCommand
                     width: Math.min(implicitWidth, win.textWidth)
                     text: root.said
-                    color: saidMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.78) : Qt.rgba(1, 1, 1, 0.5)
+                    color: saidMouse.containsMouse ? ui.saidTextHover : ui.saidText
                     font.family: "monospace"
                     font.pixelSize: 12
                     font.italic: true
@@ -2516,7 +3157,7 @@ Item {
                         height: 6
                         radius: 3
                         y: Math.max(0, Math.round((Math.round(label.font.pixelSize * label.lineHeight) - height) / 2))
-                        color: root.scanCommand ? "#5fdcff" : "#44ff88"
+                        color: root.scanCommand ? ui.scanDot : ui.cmdDot
 
                         SequentialAnimation on opacity {
                             running: commandPulseDot.visible && win.visible
@@ -2532,7 +3173,7 @@ Item {
 
                         visible: root.runningCommand
                         text: "›"
-                        color: root.scanCommand ? Qt.rgba(0.38, 0.84, 1.0, 0.80) : Qt.rgba(0.27, 0.91, 0.51, 0.78)
+                        color: root.scanCommand ? ui.scanPrefix : ui.cmdPrefix
                         font.family: "monospace"
                         font.pixelSize: 15
                         height: Math.round(label.font.pixelSize * label.lineHeight)
@@ -2563,13 +3204,13 @@ Item {
                             opacity: useEdit ? 0 : 1
                             textFormat: lighting || bubble.writing ? Text.StyledText : Text.PlainText
                             text: lighting ? root.lit(bubble.displayCaption, root.spoken)
-                                : bubble.writing ? root.plain(bubble.displayCaption) + '<font color="#8fa3bd">▏</font>'
+                                : bubble.writing ? root.plain(bubble.displayCaption) + '<font color="' + ui.caret + '">▏</font>'
                                 : bubble.displayCaption
-                            color: root.phase === "error" ? "#ffb4ab"
-                                 : root.scanCommand ? "#d4f1ff"
-                                 : root.runningCommand ? "#c8ffd8"
-                                 : bubble.writing ? "#f4f8ff"
-                                 : root.kind === "heard" ? Qt.rgba(1, 1, 1, 0.6) : "#ffffff"
+                            color: root.phase === "error" ? ui.errorText
+                                 : root.scanCommand ? ui.scanText
+                                 : root.runningCommand ? ui.cmdText
+                                 : bubble.writing ? ui.writingText
+                                 : root.kind === "heard" ? ui.heardText : ui.text
                             font.family: "monospace"
                             font.pixelSize: root.kind === "answer" ? 16 : bubble.writing ? 15 : 14
                             font.italic: root.kind === "heard" && !bubble.writing
@@ -2614,13 +3255,13 @@ Item {
                                 rightPadding: 0
                                 topPadding: 0
                                 bottomPadding: 0
-                                color: root.phase === "error" ? "#ffb4ab"
-                                     : root.scanCommand ? "#d4f1ff"
-                                     : root.runningCommand ? "#c8ffd8"
-                                     : bubble.writing ? "#f4f8ff"
-                                     : root.kind === "heard" ? Qt.rgba(1, 1, 1, 0.6) : "#ffffff"
-                                selectionColor: Qt.rgba(0.18, 0.84, 1.0, 0.36)
-                                selectedTextColor: "#ffffff"
+                                color: root.phase === "error" ? ui.errorText
+                                     : root.scanCommand ? ui.scanText
+                                     : root.runningCommand ? ui.cmdText
+                                     : bubble.writing ? ui.writingText
+                                     : root.kind === "heard" ? ui.heardText : ui.text
+                                selectionColor: ui.selection
+                                selectedTextColor: ui.selectedText
                                 font.family: "monospace"
                                 font.pixelSize: root.kind === "answer" ? 16 : bubble.writing ? 15 : 14
                                 font.italic: root.kind === "heard" && !bubble.writing
@@ -2681,7 +3322,7 @@ Item {
 
                         visible: root.runningCommand && root.phase === "thinking" && root.thinkingElapsedSec >= 1
                         text: root.formatElapsed(root.thinkingElapsedSec)
-                        color: root.scanCommand ? Qt.rgba(0.59, 0.84, 1.0, 0.66) : Qt.rgba(0.55, 1.0, 0.72, 0.65)
+                        color: root.scanCommand ? ui.scanElapsed : ui.cmdElapsed
                         font.family: "monospace"
                         font.pixelSize: 12
                         height: Math.round(label.font.pixelSize * label.lineHeight)
@@ -2697,12 +3338,11 @@ Item {
                         height: 28
                         radius: 8
                         scale: reportMouse.pressed ? 0.93 : (reportMouse.containsMouse ? 1.07 : 1.0)
-                        color: reportMouse.pressed ? Qt.rgba(1.0, 0.42, 0.26, 0.68)
-                             : reportMouse.containsMouse ? Qt.rgba(1.0, 0.48, 0.32, 0.52)
-                             : Qt.rgba(0.95, 0.42, 0.28, 0.34)
+                        color: reportMouse.pressed ? ui.reportFillPressed
+                             : reportMouse.containsMouse ? ui.reportFillHover
+                             : ui.reportFill
                         border.width: 1
-                        border.color: reportMouse.containsMouse ? Qt.rgba(1.0, 0.88, 0.78, 0.96)
-                                    : Qt.rgba(1.0, 0.72, 0.56, 0.72)
+                        border.color: reportMouse.containsMouse ? ui.reportLineHover : ui.reportLine
 
                         Behavior on scale {
                             NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
@@ -2733,7 +3373,7 @@ Item {
                             width: 15
                             height: 15
                             antialiasing: true
-                            property color iconColor: reportMouse.containsMouse ? "#ffffff" : "#fff2eb"
+                            property color iconColor: reportMouse.containsMouse ? ui.reportIconHover : ui.reportIcon
                             onIconColorChanged: requestPaint()
                             onVisibleChanged: if (visible) requestPaint()
                             Component.onCompleted: requestPaint()
@@ -2792,6 +3432,11 @@ Item {
                     c2: spark.c2
                     c3: spark.c3
                     c4: spark.c4
+                    ink: ui.text
+                    label: ui.gearLabel
+                    surface: ui.gearSurface
+                    onLit: ui.gearOnLit
+                    warn: ui.gearWarn
                     mic: root.gearMic
                     speaker: root.gearSpeaker
                     target: root.gearTarget
@@ -2821,7 +3466,7 @@ Item {
                             anchors.rightMargin: 10
                             anchors.verticalCenter: parent.verticalCenter
                             text: root.progressLabel.length > 0 ? root.progressLabel : "Installing local Kokoro voice…"
-                            color: root.progressDone ? "#9dffbd" : Qt.rgba(0.84, 0.94, 1.0, 0.80)
+                            color: root.progressDone ? ui.progressDoneLabel : ui.progressLabel
                             font.family: "monospace"
                             font.pixelSize: 11
                             elide: Text.ElideRight
@@ -2832,7 +3477,7 @@ Item {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             text: Math.round(root.progressValue * 100) + "%"
-                            color: root.progressDone ? "#44ff88" : root.core
+                            color: root.progressDone ? ui.progressDone : root.core
                             font.family: "monospace"
                             font.pixelSize: 11
                             font.bold: true
@@ -2843,14 +3488,14 @@ Item {
                         width: parent.width
                         height: 5
                         radius: 2.5
-                        color: Qt.rgba(1, 1, 1, 0.14)
+                        color: ui.track
                         clip: true
 
                         Rectangle {
                             height: parent.height
                             radius: parent.radius
                             width: root.progressValue > 0 ? Math.max(6, parent.width * root.progressValue) : 0
-                            color: root.progressDone ? "#44ff88" : root.core
+                            color: root.progressDone ? ui.progressDone : root.core
 
                             Behavior on width {
                                 NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
@@ -2869,7 +3514,7 @@ Item {
 
                 anchors.fill: parent
                 radius: bubble.radius
-                color: root.scanCommand ? "#5fdcff" : root.runningCommand ? "#44ff88" : root.palette[0]
+                color: root.scanCommand ? ui.scanDot : root.runningCommand ? ui.cmdDot : spark.c1
                 opacity: 0
                 z: 10
 

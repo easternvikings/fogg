@@ -18,6 +18,14 @@ Row {
     property color c2: "#7a5cff"
     property color c3: "#ff4d9d"
     property color c4: "#ffb347"
+    // The bubble's own colours, so the row sits in it on a dark desktop or a
+    // light one: its text, the label, a gear's backing, what is drawn on a lit
+    // gear, and a failed one.
+    property color ink: "#ffffff"
+    property color label: Qt.rgba(1, 1, 1, 0.84)
+    property color surface: Qt.rgba(0.045, 0.05, 0.085, 1)
+    property color onLit: "#0b0c14"
+    property color warn: "#ff9d8a"
 
     property string mic: "idle"       // idle | testing | ok | fail
     property string speaker: "idle"
@@ -54,8 +62,10 @@ Row {
         readonly property bool testing: status === "testing"
         readonly property bool lit: status === "ok"
         readonly property bool failed: status === "fail"
-        readonly property color warn: "#ff9d8a"
-        readonly property color dark: "#0b0c14"
+        property color warn: "#ff9d8a"
+        property color dark: "#0b0c14"
+        property color surface: Qt.rgba(0.045, 0.05, 0.085, 1)
+        property color ink: "#ffffff"
         property real shake: 0
 
         signal clicked()
@@ -128,7 +138,7 @@ Row {
             anchors.fill: parent
             anchors.margins: 1.5
             radius: width / 2
-            color: Qt.rgba(0.045, 0.05, 0.085, 1)
+            color: gear.surface
             opacity: gear.lit ? 0 : 1
 
             Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
@@ -140,7 +150,7 @@ Row {
             // The speaker's waves, going out while it plays.
             property real wave: 0
             // Whatever the picture is drawn from: any of it changing paints it again.
-            readonly property var drawnFrom: [gear.what, gear.status, gear.from, gear.to, wave]
+            readonly property var drawnFrom: [gear.what, gear.status, gear.from, gear.to, gear.dark, gear.warn, wave]
 
             anchors.centerIn: parent
             width: 20
@@ -248,12 +258,14 @@ Row {
                 width: 9
                 height: 9
                 antialiasing: true
+                property color ink: gear.ink
+                onInkChanged: requestPaint()
                 onVisibleChanged: if (visible) requestPaint()
                 Component.onCompleted: requestPaint()
                 onPaint: {
                     const ctx = getContext("2d");
                     ctx.clearRect(0, 0, width, height);
-                    ctx.strokeStyle = "#ffffff";
+                    ctx.strokeStyle = "" + ink;
                     ctx.lineWidth = 1.6;
                     ctx.lineCap = "round";
                     ctx.lineJoin = "round";
@@ -337,6 +349,10 @@ Row {
         to: check.tint(0.3)
         level: check.level
         live: check.live
+        warn: check.warn
+        dark: check.onLit
+        surface: check.surface
+        ink: check.ink
         onClicked: check.test("mic")
     }
 
@@ -351,7 +367,7 @@ Row {
     Text {
         anchors.verticalCenter: parent.verticalCenter
         text: "click 2 test"
-        color: Qt.rgba(1, 1, 1, 0.84)
+        color: check.label
         font.family: "monospace"
         font.pixelSize: 11
         font.bold: true
@@ -378,6 +394,10 @@ Row {
         to: check.tint(1)
         level: check.level
         live: check.live
+        warn: check.warn
+        dark: check.onLit
+        surface: check.surface
+        ink: check.ink
         onClicked: check.test("speaker")
     }
 }

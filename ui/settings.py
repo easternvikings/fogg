@@ -2504,6 +2504,23 @@ def run_app(argv: list[str]) -> int:
             talk_keys = self._system_hotkeys.get("talk") or []
 
             g_main = Adw.PreferencesGroup(title="Spark &amp; Captions")
+            orb_theme_opts = [
+                ("Omarchy Theme (Auto)", "omarchy"),
+                ("Classic Prism", "classic"),
+                ("Custom Colors", "custom"),
+            ]
+            cur_orb_theme = str(self._get("overlay", "theme", "omarchy") or "omarchy").strip().lower()
+            if cur_orb_theme not in ("omarchy", "classic", "custom"):
+                cur_orb_theme = "omarchy"
+            orb_theme_row = self._combo_row(
+                "Orb Theme",
+                "Adapts the spark orb and caption bubble live to the active Omarchy theme",
+                "overlay", "theme",
+                orb_theme_opts,
+                cur_orb_theme,
+                shortcut="Alt+O",
+            )
+            g_main.add(orb_theme_row)
             self._add_rows(g_main, [
                 ("combo", "Top-Bar Icon", "Monochrome adapts to the active Omarchy theme", "overlay", "tray_icon", [
                     ("Monochrome (Theme-adaptive)", "monochrome"),
@@ -2588,6 +2605,13 @@ def run_app(argv: list[str]) -> int:
                 erow._entry.connect("changed", lambda _e, i=idx: self._on_color_changed(i))
                 exp_colors.add_row(erow)
             exp_colors.add_suffix(preview_box)
+            exp_colors.set_visible(cur_orb_theme == "custom")
+
+            def _sync_orb_colors_vis(dd, _p=None):
+                idx = dd.get_selected()
+                exp_colors.set_visible(0 <= idx < len(orb_theme_opts) and orb_theme_opts[idx][1] == "custom")
+
+            orb_theme_row._dropdown.connect("notify::selected", _sync_orb_colors_vis)
             self._bound_syncers[("overlay", "colors")] = self._sync_colors
             g_more.add(exp_colors)
 
