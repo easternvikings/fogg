@@ -19,7 +19,6 @@ optdepends=(
   'ggml-vulkan: universal GPU acceleration for whisper-cpp (NVIDIA, AMD, Intel, Apple, Qualcomm)'
   'ggml-cuda: CUDA GPU acceleration for whisper-cpp on NVIDIA GPUs'
   'uv: zero-sudo Python 3.12 runtime manager for Kokoro TTS and faster-whisper'
-  'voxtype-bin: legacy fallback speech recognition daemon'
   'quickshell: standalone spark overlay'
   'grim: Hyprland screen capture for vision route'
   'pipewire: echo-cancelled microphone and media control'

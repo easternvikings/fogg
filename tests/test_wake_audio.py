@@ -233,7 +233,6 @@ class TestWhisperAndWakeCLI(unittest.TestCase):
             RUN=run_dir,
             STATE_DIR=state_dir,
             SOCK=sock_path,
-            VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state"),
         ), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "start_whisper") as m_start_whisper, \
@@ -722,7 +721,6 @@ class TestWhisperAndWakeCLI(unittest.TestCase):
             RUN=run_dir,
             STATE_DIR=state_dir,
             SOCK=sock_path,
-            VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state"),
         ), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=fake_whisper), \
@@ -846,7 +844,6 @@ class TestWhisperAndWakeCLI(unittest.TestCase):
             RUN=run_dir,
             STATE_DIR=state_dir,
             SOCK=sock_path,
-            VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state"),
         ), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
@@ -880,7 +877,6 @@ class TestAudioPause(unittest.TestCase):
             STATE_DIR=self.state_dir,
             SOCK=self.sock_path,
             LOG=os.path.join(self.state_dir, "log.jsonl"),
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
         )
         self.patcher.start()
 
@@ -998,15 +994,14 @@ Sink Input #14
                     raise RuntimeError("boom")
         m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.mpv"])
 
-        # 3. Timed-out fogg-key (voxtype idle > 10s) is pruned and resumed by audio_recover().
+        # 3. Timed-out fogg-key (no active recording > 3s) is pruned and resumed by audio_recover().
         fogg._audio_save({
             "holders": {"fogg-key": {"pid": 0, "at": time.time() - 30.0}},
             "mpris": ["org.mpris.MediaPlayer2.chromium"],
             "paused_at": time.time() - 30.0,
             "audible": True,
         })
-        with mock.patch.object(fogg, "_mpris_resume") as m_resume, \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"):
+        with mock.patch.object(fogg, "_mpris_resume") as m_resume:
             self.assertTrue(fogg.audio_recover(cfg))
         m_resume.assert_called_once_with(["org.mpris.MediaPlayer2.chromium"])
 
@@ -1032,15 +1027,15 @@ Sink Input #14
             fogg.audio_hold(cfg, "fogg-key")
             self.assertEqual(m_pause.call_count, 1)
 
-            # 2. voxtype pre_recording fires immediately -> reuses hold without re-scanning.
-            fogg.audio_hold(cfg, "dictation")
+            # 2. A second concurrent holder reuses the hold without re-scanning MPRIS.
+            fogg.audio_hold(cfg, "fogg-wake")
             self.assertEqual(m_pause.call_count, 1)
-            self.assertEqual(m_spawn.call_count, 1)  # spawned _watch_dictation
+            m_spawn.assert_not_called()
 
-            # 3. finish() takes over with fogg-turn; fogg-key & dictation release -> STILL held!
+            # 3. finish() takes over with fogg-turn; fogg-key & fogg-wake release -> STILL held!
             fogg.audio_hold(cfg, "fogg-turn", pid=os.getpid())
             self.assertFalse(fogg.audio_release(cfg, "fogg-key"))
-            self.assertFalse(fogg.audio_release(cfg, "dictation"))
+            self.assertFalse(fogg.audio_release(cfg, "fogg-wake"))
             m_resume.assert_not_called()
 
             # 4. Fogg finishes speaking and releases fogg-turn -> resumes!

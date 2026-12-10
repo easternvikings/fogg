@@ -137,7 +137,6 @@ class TestPerWorktreeDevSandbox(unittest.TestCase):
                  mock.patch.object(fogg, "sync_config_defaults", return_value=[]), \
                  mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
                  mock.patch.object(fogg, "subtitles_endpoint", return_value="unix:///tmp/fake"), \
-                 mock.patch.object(fogg, "voxtype_state", return_value=""), \
                  mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
                  mock.patch.object(fogg, "voice_enabled", return_value=False), \
                  mock.patch.object(fogg, "voice_health", return_value=None), \
@@ -176,7 +175,6 @@ class TestPerWorktreeDevSandbox(unittest.TestCase):
              mock.patch.object(fogg, "model_client", return_value=fake_client), \
              mock.patch.object(fogg, "overlay_send", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="unix:///tmp/fake"), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \
              mock.patch.object(fogg, "resolve_primary_keys", return_value={"talk_bound": False, "dictate_bound": False}), \
              mock.patch.object(fogg, "voice_enabled", return_value=False), \

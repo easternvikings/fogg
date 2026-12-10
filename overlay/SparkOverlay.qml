@@ -26,7 +26,7 @@
 //   {"state": "done", "text": "Searching · weather", "hold": 1300}
 //   {"state": "done", "text": "42 kilometres.", "kind": "answer", "hold": 4000}
 //       with "quiet": true, without the burst of light: nothing was done
-//   {"state": "error", "text": "voxtype is not running", "hold": 2600}
+//   {"state": "error", "text": "Could not open microphone", "hold": 2600}
 //   {"state": "speaking", "text": "what is being said", "hold": 9000}
 //       a voice is playing, or a program has a line to show (`fogg speak`,
 //       `fogg show`): the spark is lit and moves with the levels sent with it.
@@ -61,8 +61,7 @@
 // The spark is then fogg's own with the colour taken out of it, so the two keys
 // are told apart at a glance. A message without the mode is fogg's.
 //
-// With the talk key the voice level comes straight from voxtype's recorder
-// (voxtype-audio-bridge); after the wake word, and in dictation, fogg sends it.
+// Voice levels are streamed straight from fogg's native recorder over the socket.
 //
 // Running tasks are lobes of the one spark: the task in focus is the bead in
 // the middle, the next two sit smaller to its left and right, and the three
@@ -181,7 +180,6 @@ Item {
     readonly property real gatherProgress: gatherTotalMs > 0
                                            ? Math.max(0, Math.min(1, 1 - gatherRemainingMs / gatherTotalMs))
                                            : 0
-    property bool nativeLevels: false // true when fogg streams mic RMS directly (no voxtype bridge needed)
     property real followupTotalMs: 0
     property real followupRemainingMs: 0
     property double followupEndAt: 0
@@ -210,8 +208,6 @@ Item {
     property bool reduceMotion: false
     property bool softwareRender: Quickshell.env("LIBGL_ALWAYS_SOFTWARE") === "1"
                                   || Quickshell.env("FOGG_SOFTWARE_RENDER") === "1"
-    property bool voxtypeBridgeChecked: false
-    property bool voxtypeBridgeAvailable: false
 
     property real presence: (phase === "idle" && !fadingOut) ? 0 : 1
     Behavior on presence {
@@ -1046,7 +1042,6 @@ Item {
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
         gatherEndAt = 0;
-        nativeLevels = false;
         quietNotice = false;
         bugId = "";
         progressVisible = false;
@@ -1731,7 +1726,6 @@ Item {
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
         gatherEndAt = 0;
-        nativeLevels = false;
         thinkingStartedAt = 0;
         thinkingElapsedSec = 0;
         turnTaskId = "";
@@ -1933,7 +1927,6 @@ Item {
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
         gatherEndAt = 0;
-        nativeLevels = false;
         quietNotice = Boolean(m.quiet);
         bugId = (m.state !== "idle" && typeof m.bug_id === "string") ? m.bug_id : "";
         followupPaused = false;
@@ -1976,7 +1969,6 @@ Item {
             caption = m.text || "";
             kind = m.text ? (m.kind || "answer") : "";
             latched = Boolean(m.latched);
-            nativeLevels = Boolean(m.native_levels || m.followup);
             if (m.followup && m.followup_ms > 0) {
                 followup = true;
                 followupPaused = false;
@@ -2371,31 +2363,6 @@ Item {
             root.escapeSyncApplied = root.escapeSyncTarget;
             if (retryForce || root.escapeSyncApplied !== root.escapeArmed)
                 Qt.callLater(() => root.syncEscapeBind(retryForce));
-        }
-    }
-
-    // Only probe once (lazily, if a legacy voxtype turn actually asks for audio levels)
-    // so we never spam failed `voxtype-audio-bridge` spawns on modern native-STT installs.
-    Process {
-        id: voxtypeBridgeProbe
-        command: ["sh", "-c", "command -v voxtype-audio-bridge >/dev/null 2>&1"]
-        running: root.phase === "listening" && !root.isDictate && !root.nativeLevels && !root.voxtypeBridgeChecked
-        onExited: function(exitCode) {
-            root.voxtypeBridgeChecked = true;
-            root.voxtypeBridgeAvailable = (exitCode === 0);
-        }
-    }
-
-    Process {
-        command: ["voxtype-audio-bridge"]
-        // Native streaming / dictation records with fogg's own recorder, which sends its level here.
-        running: root.phase === "listening" && !root.isDictate && !root.nativeLevels && root.voxtypeBridgeAvailable
-        stdout: SplitParser {
-            onRead: line => {
-                try {
-                    root.feed(JSON.parse(line).rms);
-                } catch (e) {}
-            }
         }
     }
 

@@ -47,7 +47,6 @@ class TestTurnTaking(unittest.TestCase):
             STATE_DIR=self.state_dir,
             SOCK=self.sock_path,
             LOG=self.log_path,
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )
@@ -153,10 +152,9 @@ class TestTurnTaking(unittest.TestCase):
     def test_finish_joins_what_was_said_before_the_second_press(self):
         fogg.write("recording", "200")
         fogg.write("carry", json.dumps({"text": "open the", "for": "200"}))
-        with mock.patch.object(fogg, "heard_text", return_value="browser please"), \
-             mock.patch.object(fogg, "focused_window", return_value={"class": "", "title": "", "address": ""}), \
+        with mock.patch.object(fogg, "focused_window", return_value={"class": "", "title": "", "address": ""}), \
              mock.patch.object(fogg, "handle") as m_handle:
-            fogg.finish({}, session="200")
+            fogg.finish({}, session="200", preheard="browser please")
         self.assertEqual(m_handle.call_args[0][1], "open the browser please")
         self.assertTrue(m_handle.call_args[1]["facts"]["joined"])
         self.assertEqual(fogg.read("carry"), "")
@@ -165,20 +163,18 @@ class TestTurnTaking(unittest.TestCase):
         # Words waiting for another recording are not this one's.
         fogg.write("recording", "300")
         fogg.write("carry", json.dumps({"text": "stale words", "for": "250"}))
-        with mock.patch.object(fogg, "heard_text", return_value="mute"), \
-             mock.patch.object(fogg, "focused_window", return_value={}), \
+        with mock.patch.object(fogg, "focused_window", return_value={}), \
              mock.patch.object(fogg, "handle") as m_handle:
-            fogg.finish({}, session="300")
+            fogg.finish({}, session="300", preheard="mute")
         self.assertEqual(m_handle.call_args[0][1], "mute")
 
     def test_finish_says_cancelled_or_heard_nothing(self):
         # Pressed again while fogg was deciding, and said nothing: taken back.
         fogg.write("recording", "200")
         fogg.write("carry", json.dumps({"text": "delete everything", "for": "200"}))
-        with mock.patch.object(fogg, "heard_text", return_value=""), \
-             mock.patch.object(fogg, "focused_window", return_value={}), \
+        with mock.patch.object(fogg, "focused_window", return_value={}), \
              mock.patch.object(fogg, "handle") as m_handle:
-            fogg.finish({}, session="200")
+            fogg.finish({}, session="200", preheard="")
         m_handle.assert_not_called()
         last = self.server.messages[-1]
         self.assertEqual((last["state"], last["text"], last["quiet"]), ("done", "Cancelled", True))
@@ -188,9 +184,8 @@ class TestTurnTaking(unittest.TestCase):
         for held_ms, want in ((1500, "done"), (200, "idle")):
             session = str(fogg.now_ms() - held_ms)
             fogg.write("recording", session)
-            with mock.patch.object(fogg, "heard_text", return_value=""), \
-                 mock.patch.object(fogg, "focused_window", return_value={}):
-                fogg.finish({}, session=session)
+            with mock.patch.object(fogg, "focused_window", return_value={}):
+                fogg.finish({}, session=session, preheard="")
             self.assertEqual(self.server.messages[-1]["state"], want)
         self.assertEqual([m.get("text") for m in self.server.messages if m["state"] == "done"],
                          ["Cancelled", "Heard nothing"])
@@ -198,10 +193,9 @@ class TestTurnTaking(unittest.TestCase):
     def test_finish_keeps_the_words_when_the_key_goes_down_again(self):
         fogg.write("recording", "200")
         fogg.write("again", "200 260")
-        with mock.patch.object(fogg, "heard_text", return_value="open the"), \
-             mock.patch.object(fogg, "focused_window", return_value={}), \
+        with mock.patch.object(fogg, "focused_window", return_value={}), \
              mock.patch.object(fogg, "handle", side_effect=fogg.TalkedOn()):
-            fogg.finish({}, session="200")
+            fogg.finish({}, session="200", preheard="open the")
         self.assertEqual(json.loads(fogg.read("carry")), {"text": "open the", "for": "260"})
         self.assertEqual(fogg.read("again"), "")
         self.assertEqual(fogg.carried("260"), "open the")
@@ -221,7 +215,6 @@ class TestTurnTaking(unittest.TestCase):
         int_cfg = {"keys": {"active_press": "interrupt"}}
         with mock.patch.object(fogg, "start_recording", side_effect=started.append), \
              mock.patch.object(fogg, "after_start") as m_after, \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              fogg.locked("busy"):
             # The model has not answered: the user was not finished.
             fogg.write("stage", "deciding 111")
@@ -363,7 +356,6 @@ class TestTurnTaking(unittest.TestCase):
             try:
                 fogg.write("recording", "1000")
                 with mock.patch.object(fogg, "write", side_effect=watch_write), \
-                     mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
                      mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
                      mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "slow task"})], {"model_ms": 5})):
                     fogg.finish(cfg, session="1000", preheard="do a slow task")
@@ -384,8 +376,7 @@ class TestTurnTaking(unittest.TestCase):
             fogg.write("recording", sess)
 
         with mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
-             mock.patch.object(fogg, "after_start") as m_after, \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"):
+             mock.patch.object(fogg, "after_start") as m_after:
             self.assertEqual(fogg.cmd_down({**cfg, "keys": {"active_press": "interrupt"}}), 0)
         self.assertEqual(fogg.read("again"), "")
         self.assertFalse(m_after.call_args[0][2])  # carrying is False
@@ -396,8 +387,7 @@ class TestTurnTaking(unittest.TestCase):
 
         # Turn 2 now finishes cleanly and answers instead of getting stuck.
         s2 = started_sessions[0]
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
+        with mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
              mock.patch.object(fogg, "decide", return_value=([("answer", {"text": "Yes, I'm here."})], {"model_ms": 5})):
             fogg.finish(cfg, session=s2, preheard="Did you get stuck?")
         last = self.server.messages[-1]
@@ -406,7 +396,7 @@ class TestTurnTaking(unittest.TestCase):
         self.assertTrue(any(e.get("interrupted") and e.get("heard") == "do a slow task" for e in logs))
         self.assertEqual(logs[-1]["heard"], "Did you get stuck?")
 
-    def test_finish_busy_timeout_cancels_voxtype_and_shows_error_not_frozen_transcript(self):
+    def test_finish_busy_timeout_clears_recording_and_shows_error_not_frozen_transcript(self):
         orig_locked = fogg.locked
 
         def fast_locked(name, wait=True):
@@ -415,12 +405,9 @@ class TestTurnTaking(unittest.TestCase):
         fogg.write("recording", "2000")
         with orig_locked("busy"), \
              mock.patch.object(fogg, "locked", side_effect=fast_locked), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "audio_release") as m_rel:
             fogg.finish({}, session="2000", preheard="Did you get stuck?")
 
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         self.assertEqual(fogg.read("recording"), "")
         m_rel.assert_called_with({}, "fogg-key")
         last = self.server.messages[-1]
@@ -440,8 +427,7 @@ class TestTurnTaking(unittest.TestCase):
         # cmd_cancel interrupts an acting turn and stops speech cleanly.
         fogg.write("stage", "acting 3000")
         fogg.write("speaking", "12345 answer\nhello")
-        with fogg.locked("busy"), \
-             mock.patch.object(fogg, "voxtype"):
+        with fogg.locked("busy"):
             self.assertEqual(fogg.cmd_cancel({}), 0)
         self.assertTrue(fogg._is_interrupted("3000"))
         self.assertFalse(fogg._is_interrupted("3001"))
@@ -455,18 +441,18 @@ class TestTurnTaking(unittest.TestCase):
         self.assertFalse(fogg._is_interrupted("5000"))
         self.assertFalse(fogg._is_interrupted("5001"))
 
-    def test_cmd_worker_finally_cancels_orphaned_voxtype_recording(self):
+    def test_cmd_worker_finally_stops_live_capture_and_clears_orphaned_recording(self):
         fogg.write("recording", "4000")
         cfg = {"voice": {"enabled": False}}
+        fake_live = mock.MagicMock()
+        fake_live.start.return_value = True
         with mock.patch.object(fogg, "subtitles_enabled", return_value=False), \
-             mock.patch.object(fogg, "speech_settings", return_value={"stream": False}), \
+             mock.patch.object(fogg, "LiveSubtitles", return_value=fake_live), \
              mock.patch.object(fogg, "routes_of", side_effect=RuntimeError("boom")), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "audio_release") as m_rel:
             rc = fogg.cmd_worker(cfg, "4000")
         self.assertEqual(rc, 0)
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
+        fake_live.stop.assert_called_once()
         self.assertEqual(fogg.read("recording"), "")
         m_rel.assert_called_with(cfg, "fogg-key")
         self.assertTrue(any(m.get("state") in ("error", "done") for m in self.server.messages))
@@ -541,7 +527,7 @@ class TestTurnTaking(unittest.TestCase):
         self.assertEqual(deltas, ["hi"])
         self.assertTrue(stalled.closed.is_set())
 
-    def test_harness_openai_shell_tool_and_heard_text_abort_promptly_on_stop(self):
+    def test_harness_openai_shell_tool_aborts_promptly_on_stop(self):
         # OpenAI/non-Claude harness shell tool kills sleeping subprocess promptly on stop.
         t0 = time.monotonic()
         with self.assertRaises(fogg.TalkedOn):
@@ -552,25 +538,6 @@ class TestTurnTaking(unittest.TestCase):
             )
         self.assertLess(time.monotonic() - t0, 2.0)
 
-        # heard_text() aborts a stalled voxtype stop promptly and cancels recording.
-        release_vox = threading.Event()
-        vox_calls = []
-
-        def fake_vox(*args, timeout=None):
-            vox_calls.append(args)
-            if args[:2] == ("record", "stop"):
-                release_vox.wait(timeout=10)
-            return mock.MagicMock(returncode=0)
-
-        t1 = time.monotonic()
-        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype", side_effect=fake_vox):
-            with self.assertRaises(fogg.TalkedOn):
-                fogg.heard_text({"speech": {"timeout_s": 30}}, stop=lambda: time.monotonic() - t1 > 0.12)
-        release_vox.set()
-        self.assertLess(time.monotonic() - t1, 1.5)
-        self.assertIn(("record", "cancel"), vox_calls)
-
     def test_cmd_listen_self_heals_stale_recording_and_interrupts_acting_turn_by_wake_word(self):
         def tone_frames(n_frames, amp):
             total = n_frames * fogg.FRAME
@@ -579,7 +546,7 @@ class TestTurnTaking(unittest.TestCase):
                 (int(amp * math.sin(2 * math.pi * 800 * i / fogg.RATE)) for i in range(total)),
             ).tobytes()
 
-        # Seed a stale recording file (>5s old, no live worker) while voxtype is idle.
+        # Seed a stale recording file (>5s old, no live worker).
         fogg.write("recording", str(fogg.now_ms() - 10_000))
 
         acting_started = threading.Event()
@@ -671,7 +638,6 @@ class TestTurnTaking(unittest.TestCase):
              mock.patch.object(fogg, "whisper_text", side_effect=fake_whisper), \
              mock.patch.object(fogg, "handle", side_effect=fake_handle), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "audio_hold"), \
              mock.patch.object(fogg, "audio_release"), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False), \
@@ -704,7 +670,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             CONFIG_DIR=self.config_dir,
             SOCK=self.sock_path,
             LOG=self.log_path,
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )
@@ -736,26 +701,20 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         #     (submits if spoken, or silently cancels inside finish() if nothing was said).
         fogg.write("recording", "1000")
         fogg.write("latched", "1000")
-        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
-             mock.patch.object(fogg, "release") as m_rel, \
+        with mock.patch.object(fogg, "release") as m_rel, \
              mock.patch.object(fogg, "start_recording") as m_start:
             self.assertEqual(fogg.cmd_down(cfg), 0)
         m_rel.assert_called_once_with(cfg, latched=True)
-        m_vox.assert_not_called()
         m_start.assert_not_called()
         self.assertEqual(fogg.read("mode"), "ignore")
 
         # 1b. Already-releasing/claimed recording (quick 2-tap cancel while finalizing) -> deactivates immediately.
         fogg.write("recording", "1000")
         fogg.write("claimed", "1000")
-        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
-             mock.patch.object(fogg, "release") as m_rel, \
+        with mock.patch.object(fogg, "release") as m_rel, \
              mock.patch.object(fogg, "start_recording") as m_start, \
              mock.patch.object(fogg, "audio_release") as m_audio_rel:
             self.assertEqual(fogg.cmd_down(cfg), 0)
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         m_rel.assert_not_called()
         m_start.assert_not_called()
         self.assertEqual(fogg.read("recording"), "")
@@ -775,17 +734,14 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.write("speaking", f"{os.getpid()} answer\nHello world")
         clock = [40_000]
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)) as m_start, \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype") as m_vox:
+             mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
             self.assertEqual(fogg.read("hush"), "stop")
             self.assertEqual(fogg.read("mode"), "barge_hold")
             clock[0] += 80  # quick tap (< tap_ms)
             self.assertEqual(fogg.cmd_up(cfg), 0)
         m_start.assert_called_once()
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         self.assertEqual(fogg.read("recording"), "")
         self.assertEqual(self.server.messages[-1]["state"], "idle")
         self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
@@ -798,7 +754,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("last_tap")
         fogg.write("stage", "acting 2000")
         with fogg.locked("busy"), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording") as m_start:
             self.assertEqual(fogg.cmd_down(cfg), 0)
         m_start.assert_not_called()
@@ -812,8 +767,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("mode")
         fogg.remove("last_tap")
         fogg.write("awake", "1")
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "start_recording") as m_start:
+        with mock.patch.object(fogg, "start_recording") as m_start:
             self.assertEqual(fogg.cmd_down(cfg), 0)
         m_start.assert_not_called()
         self.assertEqual(fogg.read("awake"), "")
@@ -826,16 +780,13 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             fogg.write(marker, "1")
             clock[0] += 1000
             with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-                 mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
                  mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
-                 mock.patch.object(fogg, "after_start"), \
-                 mock.patch.object(fogg, "voxtype") as m_vox:
+                 mock.patch.object(fogg, "after_start"):
                 self.assertEqual(fogg.cmd_down(cfg), 0)
                 self.assertEqual(fogg.read(marker), "")
                 self.assertEqual(fogg.read("mode"), "barge_hold")
                 clock[0] += 70
                 self.assertEqual(fogg.cmd_up(cfg), 0)
-            m_vox.assert_called_once_with("record", "cancel", timeout=5)
             self.assertEqual(fogg.read("recording"), "")
             self.assertEqual(self.server.messages[-1]["state"], "idle")
 
@@ -853,8 +804,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.write("stage", "deciding ")
         fogg.write("stage_heard", "stale text")
         started = []
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "start_recording", side_effect=lambda s: (started.append(s), fogg.write("recording", s))), \
+        with mock.patch.object(fogg, "start_recording", side_effect=lambda s: (started.append(s), fogg.write("recording", s))), \
              mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
         self.assertEqual(len(started), 1)
@@ -872,7 +822,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             fogg.write("recording", sess)
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
              mock.patch.object(fogg, "release") as m_rel:
@@ -893,10 +842,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         # First double-tap: mutes spoken voice.
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype") as m_vox:
+             mock.patch.object(fogg, "after_start"):
             # Tap 1 down & up (< tap_ms)
             self.assertEqual(fogg.cmd_down(cfg), 0)
             clock[0] += 80
@@ -908,7 +855,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             clock[0] += 80
             self.assertEqual(fogg.cmd_up(cfg), 0)
 
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         self.assertFalse(fogg.voice_enabled(cfg))
         self.assertFalse(cfg["voice"]["enabled"])
         self.assertEqual(fogg.read("recording"), "")
@@ -922,10 +868,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         # Second double-tap: unmutes spoken voice.
         clock[0] += 1000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype"):
+             mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
             clock[0] += 80
             self.assertEqual(fogg.cmd_up(cfg), 0)
@@ -968,10 +912,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             fogg.write("recording", sess)
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "audio_hold") as m_hold:
             # Tap 1 stops speaking immediately; quick release (< tap_ms) cancels silent buffer and sets last_tap.
             self.assertEqual(fogg.cmd_down(cfg), 0)
@@ -989,7 +931,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             self.assertEqual(fogg.cmd_up(cfg), 0)
 
         self.assertEqual(len(started), 1)  # only Tap 1's cancelled silent buffer, never Tap 2
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         m_hold.assert_not_called()
         self.assertFalse(fogg.voice_enabled(cfg))
         last = self.server.messages[-1]
@@ -1016,7 +957,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         # Media was already paused by the speaking turn -> barge-hold carries fogg-key seamlessly.
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "spawn"), \
              mock.patch.object(fogg, "audio_has_saved_state", return_value=True), \
@@ -1070,7 +1010,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         clock = [110_000]
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
              mock.patch.object(fogg, "after_start"), \
              mock.patch.object(fogg, "release") as m_rel:
@@ -1096,7 +1035,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         )
         fogg.write("followup", "10.0")
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
              mock.patch.object(fogg, "spawn"), \
              mock.patch.object(fogg, "release") as m_rel:
@@ -1115,14 +1053,11 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("recording")
         clock[0] += 1000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype") as m_vox:
+             mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
             clock[0] += 80
             self.assertEqual(fogg.cmd_up(cfg), 0)
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         self.assertIsNone(fogg.load_pending_confirmation(cfg))
         self.assertEqual(self.server.messages[-1]["state"], "idle")
 
@@ -1233,10 +1168,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.set_voice_persisted(True, cfg_cmd)
         clock = [120_000]
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
              mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype"), \
              mock.patch.object(fogg, "spawn") as m_spawn:
             self.assertEqual(fogg.cmd_down(cfg_cmd), 0)
             clock[0] += 60
@@ -1250,10 +1183,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         cfg_off = self._cfg(double_tap_action="off")
         clock[0] += 2000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype"):
+             mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg_off), 0)
             clock[0] += 60
             self.assertEqual(fogg.cmd_up(cfg_off), 0)
@@ -1271,10 +1202,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             fogg.write("recording", sess)
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype") as m_vox:
+             mock.patch.object(fogg, "after_start"):
             # 1st press when idle -> activates
             self.assertEqual(fogg.cmd_toggle(cfg), 0)
             self.assertTrue(bool(fogg.read("recording")))
@@ -1288,7 +1217,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             self.assertEqual(fogg.cmd_toggle(cfg), 0)
         self.assertFalse(fogg.voice_enabled(cfg))
         self.assertEqual(self.server.messages[-1]["text"], "Voice muted")
-        self.assertGreaterEqual(m_vox.call_count, 1)
 
     def test_double_tap_mute_does_not_pause_other_audio_but_hold_and_latch_do(self):
         import threading
@@ -1302,10 +1230,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         # 1. Double-tap via cmd_down/cmd_up to mute AND unmute must never call audio_hold.
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype"), \
              mock.patch.object(fogg, "audio_hold") as m_hold:
             # Double-tap 1: mute
             self.assertEqual(fogg.cmd_down(cfg), 0)
@@ -1342,10 +1268,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         # 2. Double-tap via cmd_toggle also never calls audio_hold.
         clock[0] += 2000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype"), \
              mock.patch.object(fogg, "audio_hold") as m_hold:
             self.assertEqual(fogg.cmd_toggle(cfg), 0)
             clock[0] += 160
@@ -1356,7 +1280,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         # 3. Push-to-talk hold (>= tap_ms) acquires audio_hold once tap_ms elapses.
         clock[0] += 2000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
              mock.patch.object(fogg, "audio_hold") as m_hold:
@@ -1376,7 +1299,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         # 4. Single tap-to-latch acquires audio_hold once double_ms elapses without a second tap.
         clock[0] += 2000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
              mock.patch.object(fogg, "audio_hold") as m_hold:
@@ -1399,7 +1321,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         cfg_off = self._cfg(double_tap_action="off")
         clock[0] += 2000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"), \
              mock.patch.object(fogg, "audio_hold") as m_hold:
@@ -1487,7 +1408,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         # 1. Quick tap (< tap_ms) latches recording and sets `latched`; 2nd tap after double_ms calls release(latched=True).
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
@@ -1500,7 +1420,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         clock[0] += 1500
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
              mock.patch.object(fogg, "release") as m_rel:
             self.assertEqual(fogg.cmd_down(cfg), 0)
             clock[0] += 70
@@ -1512,33 +1431,25 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("cancel_at")
         fogg.write("recording", "500001")
         fogg.write("latched", "500001")
-        with mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
-             mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
+        with mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "handle", return_value={"heard": "check disk space", "did": [{"route": "answer", "args": {"text": "634 GB free."}}]}) as m_handle:
             fogg.finish(cfg, session="500001", preheard="check disk space", from_latch=True)
         m_handle.assert_called_once()
         self.assertEqual(m_handle.call_args[0][1], "check disk space")
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         self.assertEqual(fogg.read("latched"), "")
         self.assertEqual(fogg.read_ms("last_tap"), 0)
 
         # 3. finish(from_latch=True) with stream-confirmed silence cancels immediately without
-        #    flashing 'thinking', calling heard_text(), or showing 'Heard nothing'.
+        #    flashing 'thinking' or showing 'Heard nothing'.
         self.server.messages.clear()
         fogg.remove("last_tap")
         fogg.remove("cancel_at")
         fogg.write("recording", "500002")
         fogg.write("latched", "500002")
         with mock.patch.object(fogg, "now_ms", return_value=505_000), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
-             mock.patch.object(fogg, "heard_text") as m_heard, \
              mock.patch.object(fogg, "handle") as m_handle:
             fogg.finish(cfg, session="500002", preheard="", from_latch=True, stream_confirmed_empty=True)
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
-        m_heard.assert_not_called()
         m_handle.assert_not_called()
         self.assertEqual(fogg.read("latched"), "")
         self.assertEqual(fogg.read_ms("cancel_at"), 505_000)
@@ -1546,7 +1457,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual([m["state"] for m in self.server.messages], ["idle"])
         self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
 
-        # 4. finish(from_latch=True) with batch STT fallback returning empty cancels silently (no 'Heard nothing').
+        # 4. finish(from_latch=True) with empty transcript cancels silently (no 'Heard nothing').
         self.server.messages.clear()
         fogg.remove("last_tap")
         fogg.remove("cancel_at")
@@ -1554,7 +1465,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.write("latched", "500003")
         with mock.patch.object(fogg, "now_ms", return_value=508_000), \
              mock.patch.object(fogg, "focused_window", return_value={}), \
-             mock.patch.object(fogg, "heard_text", return_value=""), \
              mock.patch.object(fogg, "handle") as m_handle:
             fogg.finish(cfg, session="500003", preheard="", from_latch=True, stream_confirmed_empty=False)
         m_handle.assert_not_called()
@@ -1564,14 +1474,13 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
         self.assertFalse(any(m.get("text") == "Heard nothing" for m in self.server.messages))
 
-        # 5. finish(from_latch=True) with batch STT fallback returning speech submits normally.
+        # 5. finish(from_latch=True) with speech submits normally.
         fogg.write("recording", "500004")
         fogg.write("latched", "500004")
         with mock.patch.object(fogg, "focused_window", return_value={}), \
-             mock.patch.object(fogg, "heard_text", return_value="open browser"), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "handle", return_value={"heard": "open browser", "did": []}) as m_handle:
-            fogg.finish(cfg, session="500004", preheard="", from_latch=True, stream_confirmed_empty=False)
+            fogg.finish(cfg, session="500004", preheard="open browser", from_latch=True, stream_confirmed_empty=False)
         m_handle.assert_called_once()
         self.assertEqual(m_handle.call_args[0][1], "open browser")
 
@@ -1581,7 +1490,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("latched")
         fogg.remove("last_tap")
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_toggle(cfg), 0)
@@ -1589,7 +1497,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         self.assertEqual(fogg.read("latched"), t_sess)
         clock[0] += 1000
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
              mock.patch.object(fogg, "release") as m_rel:
             self.assertEqual(fogg.cmd_toggle(cfg), 0)
         m_rel.assert_called_once_with(cfg, latched=True)
@@ -1600,18 +1507,14 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         fogg.remove("latched")
         fogg.remove("last_tap")
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
              mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
             hold_sess = fogg.read("recording")
         clock[0] += 25
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "release") as m_rel:
             self.assertEqual(fogg.cmd_down(cfg), 0)
-        m_vox.assert_not_called()
         m_rel.assert_not_called()
         self.assertEqual(fogg.read("recording"), hold_sess)
         self.assertEqual(fogg.read("mode"), "started")
@@ -1689,7 +1592,6 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
             fogg.remove("recording")
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
              mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
              mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
@@ -1734,7 +1636,6 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
             STATE_DIR=self.state_dir,
             SOCK=self.sock_path,
             LOG=os.path.join(self.state_dir, "log.jsonl"),
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )
@@ -1902,7 +1803,6 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
             fogg.remove("recording")
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
              mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
              mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
@@ -1988,7 +1888,6 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
             fogg.remove("recording")
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
              mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
              mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
@@ -2040,10 +1939,8 @@ class TestMultiTaskFocusAndNonInterruptingDictation(unittest.TestCase):
             mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
             mock.patch.object(fogg, "STATE_DIR", self.state_dir),
             mock.patch.object(fogg, "RUN", self.run_dir),
-            mock.patch.object(fogg, "HEARD", os.path.join(self.run_dir, "heard.txt")),
             mock.patch.object(fogg, "SOCK", os.path.join(self.run_dir, "overlay.sock")),
             mock.patch.object(fogg, "LOG", os.path.join(self.state_dir, "log.jsonl")),
-            mock.patch.object(fogg, "VOXTYPE_STATE", os.path.join(self.run_dir, "voxtype_state")),
             mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: (self.overlay_calls.append((st, kw)) or True)),
             mock.patch.object(fogg, "overlay_send", side_effect=lambda msg: (self.overlay_msgs.append(dict(msg)) or True)),
             mock.patch.object(fogg, "overlay_start", return_value=True),
@@ -2156,7 +2053,7 @@ class TestMultiTaskFocusAndNonInterruptingDictation(unittest.TestCase):
         sess = fogg.read("recording")
         self.overlay_calls.clear()
         with mock.patch.object(fogg, "type_text"):
-            fogg._finish_dictation(cfg, session=sess, text="hello world", backend="native")
+            fogg._finish_dictation(cfg, session=sess, text="hello world")
         self.assertEqual(self.overlay_calls[-1][0], "done")
         self.assertEqual(self.overlay_calls[-1][1].get("mode"), "dictate")
         self.assertEqual(self.overlay_calls[-1][1].get("hold"), 450)

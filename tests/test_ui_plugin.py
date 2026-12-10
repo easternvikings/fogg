@@ -394,7 +394,7 @@ class TestPluginReadinessUX(unittest.TestCase):
         m_inf2.assert_called_once()
         self.assertEqual(out2, "submit to Omarchy")
 
-        # 3) finish() with preheard skips batch voxtype heard_text() and cancels recording.
+        # 3) finish() with preheard routes streaming transcript directly.
         fogg.write("recording", "999")
         cfg_fin = {
             "voice": {"enabled": False},
@@ -402,15 +402,11 @@ class TestPluginReadinessUX(unittest.TestCase):
             "vocabulary": {"enabled": True, "include_apps": False, "replacements": {"omarchi": "Omarchy"}},
             "route": [{"name": "answer", "action": "answer", "args": {"text": "reply"}}],
         }
-        with mock.patch.object(fogg, "heard_text", side_effect=AssertionError("should not block on batch voxtype")), \
-             mock.patch.object(fogg, "voxtype_state", return_value="recording"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
-             mock.patch.object(fogg, "audio_hold"), \
+        with mock.patch.object(fogg, "audio_hold"), \
              mock.patch.object(fogg, "audio_release"), \
              mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
              mock.patch.object(fogg, "handle", return_value={"did": []}) as m_handle:
             fogg.finish(cfg_fin, session="999", preheard="check omarchi")
-        m_vox.assert_called_once_with("record", "cancel", timeout=5)
         self.assertEqual(m_handle.call_args.args[1], "check Omarchy")
         self.assertTrue(m_handle.call_args.kwargs["facts"].get("stream_stt"))
 
@@ -762,7 +758,6 @@ class TestPluginReadinessUX(unittest.TestCase):
         self.assertEqual(updates[("model", "provider")], "claude")
         self.assertEqual(updates[("model.claude", "model")], "opus")
         rows = ui_onb.summarize_readiness({
-            "voxtype": "",
             "overlay": True,
             "stt_ready": False,
             "whisper_server": False,
@@ -800,8 +795,8 @@ class TestPluginReadinessUX(unittest.TestCase):
         self.assertEqual(by_id2["voice"]["action_label"], "Start")
         self.assertEqual(by_id2["voice"]["argv"][-2:], ["voice", "start"])
 
-        rows_vox_fallback = ui_onb.summarize_readiness({"voxtype": "idle", "overlay": True, "stt_ready": False, "voice_ready": True, "wtype": True})
-        self.assertTrue(next(r for r in rows_vox_fallback if r["id"] == "stt")["ok"])
+        rows_stt_ready = ui_onb.summarize_readiness({"overlay": True, "stt_ready": True, "voice_ready": True, "wtype": True})
+        self.assertTrue(next(r for r in rows_stt_ready if r["id"] == "stt")["ok"])
         self.assertIn("fogg down", ui_onb.hyprland_binding_snippet())
 
         # Tray menu keeps Setup Wizard in Settings menu rather than cluttering the quick menu.

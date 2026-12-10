@@ -1804,7 +1804,6 @@ def system_readiness(cfg):
     return {
         "config_path": user_config_path(create=False),
         "onboarding_completed": onboarding_completed(),
-        "voxtype": voxtype_state() or "",
         "wtype": bool(shutil.which("wtype")),
         "grim": bool(shutil.which("grim")),
         "whisper_server": bool(shutil.which("whisper-server")),
@@ -2925,14 +2924,11 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         output_fn(_format_init_row("•", "Spark overlay", "starts automatically on first press", kind="muted", color=color))
 
     # 2. Local speech recognition (whisper-cpp + hardware-matched model + fogg-stt.service).
-    # Even when voxtype is present, start/install native fogg-stt so live subtitles and
-    # low-latency Left Alt dictation work out of the box (falling back to voxtype on error).
     stt_ep = subtitles_endpoint(cfg)
-    vox = voxtype_state()
     if stt_ep:
         ss = subtitles_settings(cfg)
         output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
-    elif subtitles_enabled(cfg) or not vox:
+    else:
         ss_pre = subtitles_settings(cfg)
         already_cached = bool(shutil.which("whisper-server")) and os.path.exists(ss_pre["model"])
         output_fn(_format_init_row(
@@ -2940,17 +2936,9 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
             "starting local whisper-server (fogg-stt)…" if already_cached else "installing whisper-cpp + model…",
             kind="live", color=color,
         ))
-        try:
-            install_stt(cfg, start=True)
-            ss = subtitles_settings(cfg)
-            output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
-        except Problem as e:
-            if vox:
-                output_fn(_format_init_row("✓", "Speech recognition", f"voxtype: {vox} (live subtitles skipped: {e})", kind="ok", color=color))
-            else:
-                raise
-    else:
-        output_fn(_format_init_row("✓", "Speech recognition", f"voxtype: {vox}", kind="ok", color=color))
+        install_stt(cfg, start=True)
+        ss = subtitles_settings(cfg)
+        output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
 
     # 3. Hyprland talk & dictation keys (default: Right Alt = Fogg, Left Alt = dictation).
     keys_info = resolve_primary_keys()
@@ -4347,7 +4335,7 @@ def status_snapshot(cfg, *, light=False):
 
     with _svc_active_batch_scope((STT_UNIT, WAKE_UNIT, VOICE_UNIT, VOICE_INSTALL_UNIT)):
         stt_active = bool(_svc_active(STT_UNIT) or stt_userspace_running())
-        stt_ready = bool(stt_active or subtitles_endpoint(cfg) or voxtype_state())
+        stt_ready = bool(stt_active or subtitles_endpoint(cfg))
         stt_prog = read_stt_install_progress()
         voice_prog = read_voice_install_progress()
         wake_active = _svc_active(WAKE_UNIT)

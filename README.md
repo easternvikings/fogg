@@ -2,7 +2,7 @@
 
 **Local Whisper dictation + a screen-aware Omarchy voice agent** (`easternvikings.fogg`).
 
-- **Zero-sudo one-command install:** auto-provisions local Whisper in user space (or reuses `voxtype` / `whisper-server`), runs on **any GPU or CPU** (NVIDIA, AMD, Intel, or CPU-only), and **automatically unloads VRAM when idle** so your GPU drops back to low power.
+- **Zero-sudo one-command install:** auto-provisions local Whisper in user space (or uses native `whisper-server` and reuses existing GGML models on disk), runs on **any GPU or CPU** (NVIDIA, AMD, Intel, or CPU-only), and **automatically unloads VRAM when idle** so your GPU drops back to low power.
 - **No API key required — with automatic quota fallback:** uses your signed-in **Claude Code**, **Codex (`codex`)**, **OpenCode (`opencode`)**, or **Antigravity (`agy`)** CLI subscription — plus **Google Gemini**, Anthropic, OpenAI, OpenRouter, or 100% local Ollama. When a provider hits quota or rate limits, Fogg **automatically fails over** to your next ready provider.
 - **Two modes, safe by default:** click **Dictate** (or hold/tap `Left Alt`) to type anywhere with 100% local Whisper (zero LLM calls). Click **Speak** (or hold/tap `Right Alt`) for a multi-task agent that sees your active Hyprland window, screen, and clipboard — and asks via a **per-action approval card** before running risky commands.
 
@@ -22,7 +22,7 @@ omarchy plugin add https://github.com/easternvikings/fogg --enable
 
 That's it for standard installation:
 - Mounts the reactive, self-molding multi-task orb directly inside `omarchy-shell` (no second Quickshell process) and adds the **Fogg** widget to your bar.
-- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if neither `whisper-server` nor `voxtype` is already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`, pinned English decoding) on a private owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt.sock`).
+- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, if `whisper-server` is not already running, Fogg automatically provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` using stock Omarchy's `uv` and starts the local Whisper server (`voice/stt_server.py`, `base.en`, pinned English decoding) on a private owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt.sock`).
 - **GPU & laptop friendly:** Works across NVIDIA (CUDA/Vulkan), AMD/Intel (`ggml-vulkan`), and CPU-only hardware, and automatically unloads Whisper & Kokoro VRAM after 5 minutes idle (`fogg gpu-idle`).
 - **Both modes work straight from the Fogg bar widget** once local Whisper finishes warming up: click **Dictate** (`D`) or **Speak** (`S`) — or right-click the Fogg bar icon to speak.
 
@@ -147,7 +147,7 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
 ## Core Architecture & Safety
 
 - **Native Omarchy shell integration**: theme-aware `BarWidget.qml` (horizontal & vertical bars, live provider/fallback switcher, task controls) + `Service.qml` hosting the reactive, self-molding multi-task orb with live subtitles, word-by-word captions, and click-to-copy bubbles.
-- **Zero-sudo local STT + portable hardware**: auto-provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` via `uv` (`voice/stt_server.py`, pinned English decoding) on first load when neither `whisper-server` nor `voxtype` is running; supports NVIDIA (CUDA/Vulkan), AMD/Intel (`ggml-vulkan`), and automatic CPU fallback, plus lightweight **Kokoro-ONNX** TTS on CPU or PyTorch on GPU.
+- **Zero-sudo local STT + portable hardware**: auto-provisions pinned `faster-whisper==1.2.1` + `numpy==2.2.6` into `~/.local/share/fogg/stt-venv` via `uv` (`voice/stt_server.py`, pinned English decoding) on first load when `whisper-server` is not running; supports NVIDIA (CUDA/Vulkan), AMD/Intel (`ggml-vulkan`), and automatic CPU fallback, plus lightweight **Kokoro-ONNX** TTS on CPU or PyTorch on GPU.
 - **Zero idle GPU drain**: both Whisper and Kokoro automatically unload VRAM after 5 minutes of inactivity (`idle_unload_s = 300`, configurable via `fogg gpu-idle`) so desktop GPUs drop to P8 idle power and laptops stay cool, reloading automatically on your next press.
 - **Subscription CLIs, automatic fallback & local fast-path**: uses your signed-in `claude` CLI by default (no API key required), plus first-class `codex`, `opencode`, and `agy` (Antigravity) CLI subscriptions, native Google Gemini (JSON routing, vision, Google Search grounding), Anthropic, OpenAI, OpenRouter, or a 100% local server — with automatic quota/error failover (`model.fallback = "auto"`) and a `<20ms` zero-token local fast-path.
 - **Multi-task agent, 3-tier memory & live T3 Code threads**: run concurrent background agent tasks you can queue follow-ups onto, steer mid-flight, or switch focus between; retain context automatically across active working task slots, permanent learned rules, and a searchable SQLite FTS5 archive (`fogg memory`); optionally connect [T3 Code](https://t3.codes) (`fogg t3 connect`) so voice tasks run as live threads you can watch and steer (`fogg task open`), falling back locally when T3 Code is offline.
@@ -206,7 +206,7 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 
 | Dependency | Feature |
 | :--- | :--- |
-| **`whisper-server`** (`whisper.cpp`) or **`voxtype`** | Optional native C++ STT backend (`fogg-stt.service`, with `ggml-vulkan` / `ggml-cuda` GPU acceleration or automatic CPU fallback) used automatically when present instead of the user-space `faster-whisper` runtime |
+| **`whisper-server`** (`whisper.cpp`) | Optional native C++ STT backend (`fogg-stt.service`, with `ggml-vulkan` / `ggml-cuda` GPU acceleration or automatic CPU fallback) used automatically when present instead of the user-space `faster-whisper` runtime (reuses existing GGML models in `~/.local/share/voxtype/models` if already downloaded) |
 | **Kokoro-82M TTS** (`voice/server.py`) | Local neural spoken replies (`fogg-voice.service`, auto-selecting lightweight `kokoro-onnx` on CPU or PyTorch on GPU, with idle VRAM unload); falls back to live captions when unavailable |
 | **`grim`** | On-demand Hyprland screen/window capture for `vision` (included in stock Omarchy) |
 | **GTK4 + Libadwaita + `python-gobject`** | Graphical `fogg settings`, approval cards, and `fogg tutorial` (`fogg config` and `fogg setup --cli` work without GTK) |
@@ -406,7 +406,7 @@ If you added keybindings in `~/.config/hypr/bindings.lua` or copied `pipewire/99
 
 ## Privacy
 
-Speech recognition (`voice/stt_server.py`, `whisper-server`, or `voxtype`) and TTS (`voice/server.py`) run locally. With a cloud or CLI subscription provider (`claude`, `codex`, `opencode`, `antigravity`, `gemini`, `anthropic`, `openai`, `openrouter`), only the transcribed text, focused window title, recent memory, and explicitly requested screen/clipboard/log context are sent to your chosen provider. With `provider = "local"` (Ollama, llama.cpp, vLLM, LM Studio), nothing leaves the machine.
+Speech recognition (`voice/stt_server.py` or `whisper-server`) and TTS (`voice/server.py`) run locally. With a cloud or CLI subscription provider (`claude`, `codex`, `opencode`, `antigravity`, `gemini`, `anthropic`, `openai`, `openrouter`), only the transcribed text, focused window title, recent memory, and explicitly requested screen/clipboard/log context are sent to your chosen provider. With `provider = "local"` (Ollama, llama.cpp, vLLM, LM Studio), nothing leaves the machine.
 
 ## License
 

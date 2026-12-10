@@ -201,8 +201,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(unfinished_s=1.6)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -274,8 +273,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg()
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -347,8 +345,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg()
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -427,8 +424,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg()
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -510,8 +506,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(over_s=0.35)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=fake_whisper), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -544,8 +539,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
         ev_ans = {"heard": "Are you here?", "spoken": True,
                   "did": [{"route": "answer", "args": {"text": "I'm here."}}]}
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
              mock.patch.object(fogg, "handle", return_value=ev_ans), \
              mock.patch.object(fogg, "audio_hold"), \
@@ -573,16 +567,14 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
         # When listener is not alive, no follow-up handoff is written.
         os.unlink(os.path.join(run_dir, "followup_handoff.json"))
         os.unlink(os.path.join(run_dir, "followup"))
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False):
             self.assertFalse(fogg._handoff_followup_from_key(cfg, ev_ans))
         self.assertFalse(os.path.exists(os.path.join(run_dir, "followup_handoff.json")))
 
         # Conversational `answer` statements keep follow-up open even while background audio plays...
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=True), \
              mock.patch.object(fogg, "other_audio_playing", return_value=True):
             self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_ans))
@@ -597,8 +589,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                   "did": [{"route": "harness", "args": {"task": "Play music"}, "answer": "Playing."}]}
         ev_act = {"heard": "Volume up", "spoken": False,
                   "did": [{"route": "volume", "args": {"change": "up"}}]}
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=True), \
              mock.patch.object(fogg, "other_audio_playing", return_value=True):
             self.assertFalse(fogg._handoff_followup_from_key(cfg, ev_cmd))
@@ -608,8 +599,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
         # ...and a harness question still stays open over playing audio!
         ev_q = {"heard": "Switch it", "spoken": True,
                 "did": [{"route": "harness", "args": {"task": "Switch"}, "answer": "Switch what to what?"}]}
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=True), \
              mock.patch.object(fogg, "other_audio_playing", return_value=True):
             self.assertTrue(fogg._handoff_followup_from_key(cfg, ev_q))
@@ -619,8 +609,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
         os.unlink(os.path.join(run_dir, "followup_handoff.json"))
         os.unlink(os.path.join(run_dir, "followup"))
         cfg_off = self._base_listen_cfg(converse_s=0, ask_s=0)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=True), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False):
             self.assertFalse(fogg._handoff_followup_from_key(cfg_off, ev_ans))
@@ -685,8 +674,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(converse_s=20, ask_s=20)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", return_value="Switch to extra high effort"), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -776,8 +764,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(converse_s=6, ask_s=6)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -858,8 +845,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(converse_s=6, ask_s=6)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", return_value="Okay, cool"), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -934,8 +920,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg(converse_s=6, ask_s=6)
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -1070,8 +1055,7 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
         cfg = self._base_listen_cfg(converse_s=0.9, ask_s=0.9)
         cfg["audio"] = {"pause_other": True, "resume": True, "followup_pause": True}
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "wake_whisper_url", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "whisper_text", side_effect=lambda w, pcm, timeout=30: next(transcripts, "")), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -1111,8 +1095,7 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
         holds = []
         releases = []
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
              mock.patch.object(fogg, "handle", return_value=ev_ans), \
              mock.patch.object(fogg, "audio_hold", side_effect=lambda c, h, **kw: holds.append(h)), \

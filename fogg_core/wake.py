@@ -1364,7 +1364,7 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
             return True
         if not is_seeded and not read("followup"):
             return True
-        if read("recording") or voxtype_state() not in ("", "idle"):
+        if read("recording"):
             return True
         if speaking_now() or listener_alive() or read("stage"):
             return True
@@ -3276,13 +3276,12 @@ def cmd_listen(cfg, argv):
             if n % 5 == 0:
                 # The talk key, for dictation or for fogg, has the floor.
                 rec_sess = read("recording")
-                vt_state = voxtype_state()
-                if rec_sess and vt_state in ("", "idle"):
+                if rec_sess:
                     rec_ms = _session_ms(rec_sess)
-                    if rec_ms and (now_ms() - rec_ms) > 5000 and not worker_alive(rec_sess):
+                    if rec_ms and (now_ms() - rec_ms) > 5000 and not worker_alive(rec_sess) and not _dictation_worker_alive(rec_sess):
                         # Self-heal a stale `recording` marker left by a hard-killed worker.
                         remove("recording")
-                        remove("rec_backend")
+                        remove("rec_kind")
                         if read("release") == rec_sess:
                             remove("release")
                         if read("claimed") == rec_sess:
@@ -3293,7 +3292,7 @@ def cmd_listen(cfg, argv):
                             if probe.held:
                                 spark.send({"state": "idle"})
                         rec_sess = ""
-                key_has_it = vt_state not in ("", "idle") or bool(rec_sess)
+                key_has_it = bool(rec_sess)
                 if turn is None and not key_has_it and not voice and not read("stage"):
                     if phase == "idle" and not dry and n % 100 == 0 and audio_has_saved_state():
                         if not staying():
@@ -4056,15 +4055,12 @@ def cmd_check(cfg):
         print("routes.d: " + ", ".join(os.path.basename(p) for p in cfg["_routes_d"]))
     routes = routes_of(cfg)
     line(bool(routes), f"{len(routes)} routes")
-    vox_st = voxtype_state()
     stt_ep = subtitles_endpoint(cfg)
     ss_chk = subtitles_settings(cfg)
     stt_ready_to_start = bool(shutil.which("whisper-server")) and os.path.exists(ss_chk["model"])
     stt_fix_hint = "fogg subtitles start" if stt_ready_to_start else "fogg subtitles install"
     if stt_ep:
         line(True, f"native STT active ({stt_ep})")
-    elif vox_st:
-        line(True, f"voxtype daemon ({vox_st})")
     else:
         line(False, "speech backend (fogg-stt is not running)", stt_fix_hint)
     line(bool(shutil.which("wtype")), "wtype (types text)", "omarchy pkg add wtype")

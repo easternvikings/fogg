@@ -476,7 +476,6 @@ class VoiceStream:
         theirs = lambda: (
             read_ms("down_at") >= self._began
             or read_ms("dictate_down_at") >= self._began
-            or voxtype_state() not in ("", "idle")
         )
 
         def kill_player():
@@ -1573,7 +1572,7 @@ def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, to
     lit = lit or (0, len(text))
     told = told if told is not None else {}
     told["said"] = lit[0]
-    theirs = lambda: read_ms("down_at") >= began or voxtype_state() not in ("", "idle")
+    theirs = lambda: read_ms("down_at") >= began or read_ms("dictate_down_at") >= began
     if theirs():
         return 2
 

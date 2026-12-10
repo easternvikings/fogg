@@ -444,7 +444,6 @@ def install_hyprland_binding(
 
 def summarize_readiness(info: dict, *, overlay_unit: str = "fogg-overlay.service") -> list[dict[str, Any]]:
     """Turn fogg.system_readiness() output into structured readiness rows with install/start actions."""
-    vox = str(info.get("voxtype") or "").strip()
     stt_ready = bool(info.get("stt_ready"))
     has_whisper = bool(info.get("whisper_server"))
     has_model = bool(info.get("whisper_model_exists"))
@@ -454,9 +453,6 @@ def summarize_readiness(info: dict, *, overlay_unit: str = "fogg-overlay.service
 
     if stt_ready:
         stt_detail = f"Ready · {model_name}" if model_name else "Ready"
-        stt_ok, stt_action, stt_argv = True, "", []
-    elif vox:
-        stt_detail = f"Running via voxtype ({vox})"
         stt_ok, stt_action, stt_argv = True, "", []
     elif not has_whisper:
         stt_detail = f"Not installed · whisper-cpp + {rec_model} (~{rec_mb} MB)"

@@ -292,7 +292,6 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
             with mock.patch.object(fogg, "RUN", run_dir), \
                  mock.patch.object(fogg, "STATE_DIR", state_dir), \
                  mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
-                 mock.patch.object(fogg, "voxtype_state", return_value=""), \
                  mock.patch.object(fogg, "_systemctl"), \
                  mock.patch("subprocess.Popen", return_value=fake_proc) as m_popen:
                 # Explicit `fogg subtitles stop` records stopped state.
@@ -313,7 +312,6 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
         with mock.patch.object(fogg, "_svc_active", return_value=False), \
              mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
              mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
              mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \

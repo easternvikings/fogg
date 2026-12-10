@@ -43,10 +43,8 @@ class TestProviderAgnosticModelLayer(unittest.TestCase):
             mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
             mock.patch.object(fogg, "STATE_DIR", self.state_dir),
             mock.patch.object(fogg, "RUN", self.run_dir),
-            mock.patch.object(fogg, "HEARD", os.path.join(self.run_dir, "heard.txt")),
             mock.patch.object(fogg, "SOCK", os.path.join(self.run_dir, "overlay.sock")),
             mock.patch.object(fogg, "LOG", os.path.join(self.state_dir, "log.jsonl")),
-            mock.patch.object(fogg, "VOXTYPE_STATE", os.path.join(self.run_dir, "voxtype_state")),
             mock.patch.object(fogg, "overlay", lambda *a, **kw: False),
             mock.patch.object(fogg, "cue", lambda *a, **kw: None),
         ]
@@ -1051,7 +1049,6 @@ time.sleep(10)
                  mock.patch.object(fogg, "whisper_text", side_effect=fake_whisper), \
                  mock.patch.object(fogg, "handle", side_effect=fake_handle), \
                  mock.patch.object(fogg, "ready_brain", return_value=None), \
-                 mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
                  mock.patch.object(fogg, "audio_hold"), \
                  mock.patch.object(fogg, "audio_release"), \
                  mock.patch.object(fogg, "other_audio_playing", return_value=False), \
@@ -1217,7 +1214,6 @@ time.sleep(10)
              mock.patch.object(fogg, "whisper_text", return_value="All right."), \
              mock.patch.object(fogg, "handle", side_effect=lambda *a, **k: handled_short.append(a[1])), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "audio_hold"), \
              mock.patch.object(fogg, "audio_release"), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False), \

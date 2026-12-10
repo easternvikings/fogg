@@ -118,8 +118,6 @@ def _is_fogg_busy(fogg_mod) -> bool:
         return True
     if fogg_mod.speaking_now() and fogg_mod.speaking_kind() != "tour":
         return True
-    if fogg_mod.voxtype_state() not in ("", "idle"):
-        return True
     return False
 
 
@@ -650,7 +648,6 @@ def run_orb_tour(fogg_mod=None, *, max_idle_s: float = IDLE_TIMEOUT_S) -> int:
                 "listening",
                 text=SOUNDCHECK_LISTENING_PROMPT,
                 kind="answer",
-                native_levels=True,
                 style=fogg.style_of(cfg),
                 hold=int((MIC_TEST_S + 5) * 1000),
                 tour=meta,

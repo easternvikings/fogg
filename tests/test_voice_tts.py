@@ -44,7 +44,6 @@ class TestVoiceSupport(unittest.TestCase):
             STATE_DIR=self.state_dir,
             SOCK=self.sock_path,
             LOG=os.path.join(self.state_dir, "log.jsonl"),
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
         )
         self.patcher.start()
 

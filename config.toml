@@ -112,7 +112,7 @@ double_tap = []
 
 [speech]
 timeout_s = 60
-stream = true               # stream STT via warm local whisper-server (fallback: voxtype)
+stream = true               # stream STT via warm local Whisper server
 stream_replies = true       # stream replies live above the spark
 stream_clauses = true       # flush long opening clauses to TTS early
 fast_path = true            # handle unambiguous local commands (<20ms, 0 LLM tokens)

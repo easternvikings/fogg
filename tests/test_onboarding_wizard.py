@@ -518,7 +518,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
              mock.patch.object(fogg, "load_config", return_value={"model": {"provider": "claude"}, "subtitles": {"model": "auto", "gpu": False}, "voice": {"url": "http://127.0.0.1:8177/stream"}}), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "install_stt", return_value=0) as m_stt, \
              mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
              mock.patch.object(ui_onb, "check_hyprland_binding", return_value=False), \
@@ -571,7 +570,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         with mock.patch.object(fogg, "_svc_active", return_value=False), \
              mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
              mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
              mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
@@ -623,8 +621,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
         }
 
-        # 1. `fogg init` starts/installs native fogg-stt even when voxtype is installed,
-        # and does not re-prompt when Kokoro is already installing in the background.
+        # 1. `fogg init` starts/installs native fogg-stt and does not re-prompt
+        # when Kokoro is already installing in the background.
         out1 = []
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
@@ -633,7 +631,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
              mock.patch.object(fogg, "load_config", return_value=base_cfg), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "install_stt", return_value=0) as m_stt, \
              mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
              mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
@@ -649,8 +646,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         m_bgv.assert_not_called()
         self.assertTrue(any("installing in the background" in ln for ln in out1))
 
-        # 2. If install_stt fails while voxtype is available, `fogg init` degrades gracefully.
-        out2 = []
+        # 2. If install_stt fails, `fogg init` surfaces the Problem clearly.
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
@@ -658,16 +654,14 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
              mock.patch.object(fogg, "load_config", return_value=base_cfg), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "install_stt", side_effect=fogg.Problem("offline")), \
              mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
              mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "voice_health", return_value={"ready": True}), \
              mock.patch.object(fogg, "_notify_desktop", return_value=True):
-            rc2 = fogg.cmd_init(base_cfg, ["--no-tutorial"], input_fn=lambda _p: "n", output_fn=out2.append)
-        self.assertEqual(rc2, 0)
-        self.assertTrue(any("voxtype: idle" in ln for ln in out2))
+            with self.assertRaises(fogg.Problem):
+                fogg.cmd_init(base_cfg, ["--no-tutorial"], input_fn=lambda _p: "n", output_fn=lambda _s: None)
 
         # 3. `fogg init --ensure-services` starts already-installed STT & voice runtimes non-interactively.
         with mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
@@ -698,7 +692,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         with mock.patch("sys.stdout", buf), \
              mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch("shutil.which", return_value="/usr/bin/wtype"), \
              mock.patch.object(fogg, "model_client", return_value=fake_client), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
@@ -848,8 +841,8 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "speaking_kind", return_value="tour"), \
              mock.patch.object(fogg, "read", return_value=""), \
              mock.patch.object(fogg, "load_pending_confirmation", return_value=None):
-            self.assertFalse(fogg._barge_hold_eligible_locked("idle", False, True, cfg={}))
-            self.assertFalse(fogg._fogg_is_active_locked("idle", False, True, cfg={}))
+            self.assertFalse(fogg._barge_hold_eligible_locked(False, True, cfg={}))
+            self.assertFalse(fogg._fogg_is_active_locked(False, True, cfg={}))
 
         # 5. Live orb tour end-to-end with mocked overlay, live Kokoro progress bar, skip & close IPC.
         tour_run = os.path.join(self.tmp.name, "run-tour")
@@ -894,7 +887,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "read_voice_install_progress", return_value={
                  "active": True, "percent": 45, "stage": "torch", "label": "Installing PyTorch…", "detail": "",
              }), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
             rc = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
@@ -1053,7 +1045,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "read_voice_install_progress", side_effect=lambda: dict(prog_state["val"])), \
              mock.patch.object(ui_tour, "_voice_ready_fast", side_effect=lambda _f, _c: prog_state["ready"]), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(ui_tour, "POLL_S", 0.015), \
              mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
@@ -1460,7 +1451,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "read_voice_install_progress", side_effect=lambda: dict(installing if voice_state["installing"] else ready)), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(fogg, "speak_wav", side_effect=fake_speak_wav), \
              mock.patch.object(fogg, "_default_sink_state", side_effect=lambda: (0.6, sink["muted"], "wpctl")), \
@@ -1495,7 +1485,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         mic_listen = [m for m in sent_msgs if m.get("state") == "listening"]
         self.assertEqual(len(mic_listen), 1)
         self.assertEqual(mic_listen[0]["text"], "Say something…")
-        self.assertTrue(mic_listen[0]["native_levels"])
         self.assertEqual(mic_listen[0]["tour"]["soundcheck"]["mic"], "testing")
         # The speaker test plays the speaker recording ("You are good."), on an output that is neither muted nor at zero.
         self.assertEqual(clip_calls[1]["file"], ui_tour.SOUNDCHECK_SPEAKER_CLIP)
@@ -1557,7 +1546,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "status_snapshot", return_value={"setup_needed": False, "voice_installing": True}), \
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "read_voice_install_progress", side_effect=lambda: dict(installing if err_voice["installing"] else err_prog)), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(fogg, "speak_wav", side_effect=fake_speak_wav), \
              mock.patch.object(fogg, "_default_sink_state", return_value=(0.6, False, "wpctl")), \
@@ -1895,7 +1883,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": False, "percent": 100, "stage": "ready"}), \
              mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
             rc_vf = ui_tour.run_orb_tour(fogg_mod=fogg, max_idle_s=5.0)
@@ -2074,8 +2061,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         busy_run = os.path.join(self.tmp.name, "run-busy-reply")
         os.makedirs(busy_run)
         with mock.patch.object(fogg, "RUN", busy_run), \
-             mock.patch.object(fogg, "speaking_now", return_value=False), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""):
+             mock.patch.object(fogg, "speaking_now", return_value=False):
             self.assertFalse(ui_tour._is_fogg_busy(fogg))
             fogg.write("reply_listen", "rep-1")
             self.assertTrue(ui_tour._is_fogg_busy(fogg))
@@ -2127,7 +2113,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": False, "percent": 100, "stage": "ready"}), \
              mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(ui_tour, "POLL_S", 0.015), \
              mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))):
@@ -2207,7 +2192,6 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
              mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
              mock.patch.object(fogg, "read_voice_install_progress", return_value={"active": False, "percent": 100, "stage": "ready"}), \
              mock.patch.object(ui_tour, "_voice_ready_fast", return_value=True), \
-             mock.patch.object(fogg, "voxtype_state", return_value=""), \
              mock.patch.object(fogg, "speaking_now", return_value=False), \
              mock.patch.object(ui_tour, "POLL_S", 0.015), \
              mock.patch.object(ui_tour, "_detect_tour_keys", return_value=(("Right Alt",), ("Left Alt",))), \

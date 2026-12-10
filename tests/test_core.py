@@ -41,7 +41,7 @@ class TestConfigAndRoutes(unittest.TestCase):
 
     def test_module_paths_are_sandboxed_from_live_desktop(self):
         sandbox_root = os.path.realpath(_TEST_SANDBOX.name)
-        for attr in ("RUNTIME", "RUN", "CONFIG_DIR", "HEARD", "SOCK", "LOG", "VOXTYPE_STATE"):
+        for attr in ("RUNTIME", "RUN", "CONFIG_DIR", "SOCK", "LOG"):
             val = os.path.realpath(getattr(fogg, attr))
             self.assertTrue(
                 val.startswith(sandbox_root + os.sep),

@@ -40,7 +40,6 @@ class TestOverlaySocketAndPrograms(unittest.TestCase):
             fogg,
             RUN=self.run_dir,
             SOCK=self.sock_path,
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
         )
         self.patcher.start()
 
@@ -1085,8 +1084,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         }
 
         spawned = []
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "can_reply_listen", return_value=True), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False), \
@@ -1185,8 +1183,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 "did": [{"route": "stay", "args": {"state": "off"}}],
             }
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
@@ -1253,8 +1250,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 return 0
 
         releases = []
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "audio_hold", return_value=True), \
@@ -1327,8 +1323,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 self._rc = 0
                 return 0
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "audio_release", return_value=True), \
@@ -1380,8 +1375,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
                 self._rc = 0
                 return 0
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch.object(fogg, "handle", side_effect=AssertionError("steady fan noise must not trigger handle()")), \
@@ -1426,8 +1420,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
             order.append(("release", holder))
             return True
 
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "can_reply_listen", return_value=True), \
              mock.patch.object(fogg, "focused_window", return_value={}), \
@@ -1454,8 +1447,7 @@ class TestAnswerReplyWindow(unittest.TestCase):
         os.unlink(os.path.join(run_dir, "reply_handoff.json"))
         cfg_off = self._cfg(talkback=False, reply_window_s=6)
         cfg_off["voice"] = {"enabled": False}
-        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path,
-                                 VOXTYPE_STATE=os.path.join(run_dir, "voxtype_state")), \
+        with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir, SOCK=sock_path), \
              mock.patch.object(fogg, "listener_alive", return_value=False), \
              mock.patch.object(fogg, "can_reply_listen", return_value=True), \
              mock.patch.object(fogg, "other_audio_playing", return_value=False), \

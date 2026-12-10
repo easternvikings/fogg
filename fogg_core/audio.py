@@ -614,7 +614,7 @@ def _is_active_audio_sink_input(item, ignore=()):
         props.get("application.name", "").lower(),
         props.get("application.process.binary", "").lower(),
     )
-    if ids[0] == "fogg" or ids[1] == "fogg" or ids[2] == "voxtype" or any(_audio_ignored(v, ignore) for v in ids):
+    if ids[0] == "fogg" or ids[1] == "fogg" or any(_audio_ignored(v, ignore) for v in ids):
         return False
     return True
 
@@ -738,11 +738,8 @@ def _audio_prune(state):
             dead.append(name)
         elif name == "fogg-key":
             rec = read("recording")
-            uses_vt = recording_uses_voxtype()
-            if (not rec and age > 3.0) or (uses_vt and voxtype_state() in ("", "idle") and age > 10.0) or (not uses_vt and rec and not worker_alive(rec) and age > 10.0) or age > 600.0:
-                dead.append(name)
-        elif name == "dictation":
-            if (voxtype_state() in ("", "idle") and age > 3.0) or age > 600.0:
+            rec_alive = bool(rec and (worker_alive(rec) or _dictation_worker_alive(rec)))
+            if (not rec and age > 3.0) or (rec and not rec_alive and age > 10.0) or age > 600.0:
                 dead.append(name)
         elif name == "fogg-wake":
             if (pid <= 0 and age > 120.0) or (not os.path.exists(path("stay")) and age > 600.0):
@@ -779,8 +776,6 @@ def audio_hold(cfg, holder, pid=0):
                 state["audible"] = True
             state["paused_at"] = time.time()
         _audio_save(state)
-    if holder == "dictation" and pid == 0:
-        spawn([os.path.join(HERE, "fogg"), "audio", "_watch_dictation"])
     return True
 
 
@@ -1182,7 +1177,7 @@ def _player_matches_sink_input(player, item):
     app_name = (props.get("application.name") or "").strip().lower()
     app_bin = (props.get("application.process.binary") or "").strip().lower()
     node_name = (props.get("node.name") or "").strip().lower()
-    if app_id == "fogg" or app_name == "fogg" or app_bin == "voxtype":
+    if app_id == "fogg" or app_name == "fogg":
         return False
     pid = int(player.get("pid") or 0)
     if pid > 0 and str(props.get("application.process.id") or "").strip() == str(pid):
@@ -1578,19 +1573,6 @@ def cmd_audio(cfg, argv):
         else:
             mp_label = music_player_label(s["music_player"])
             print(f"Audio: normal (no active holds; {pause_txt}, music player: {mp_label}, mic: {aec_txt})")
-    elif what == "_watch_dictation":
-        with locked("audio_watch", wait=False) as watch:
-            if not watch.held:
-                return 0
-            # Wait briefly for voxtype to enter recording (in case pause ran right
-            # before `voxtype record start`), then stay until recording stops.
-            deadline = time.monotonic() + 2.0
-            while voxtype_state() != "recording" and time.monotonic() < deadline:
-                time.sleep(0.04)
-            end = time.monotonic() + 600.0
-            while voxtype_state() == "recording" and time.monotonic() < end:
-                time.sleep(0.05)
-            audio_release(cfg, "dictation")
     else:
         print("Usage: fogg audio music|aec|pause|resume|restore|status|verify [ARGS...]", file=sys.stderr)
         return 1
@@ -3582,8 +3564,6 @@ def ensure_stt_ready(cfg):
     if ep:
         _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
         return ep
-    if voxtype_state():
-        return None
     with locked("stt_ensure", wait=False) as lk:
         if not lk.held:
             return subtitles_endpoint(cfg)
@@ -3640,7 +3620,7 @@ def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
         set_stt_explicitly_stopped(False)
     elif stt_explicitly_stopped():
         return False
-    if subtitles_endpoint(cfg) or voxtype_state():
+    if subtitles_endpoint(cfg):
         return False
     prog = read_stt_install_progress()
     if prog.get("active"):

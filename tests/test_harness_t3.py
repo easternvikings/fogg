@@ -48,7 +48,6 @@ class TestSelfImproveAndAnnounce(unittest.TestCase):
             CONFIG_DIR=self.cfg_dir,
             SOCK=self.sock_path,
             LOG=self.log_path,
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )
@@ -1053,7 +1052,6 @@ class TestLogInspectionAndVoiceHarness(unittest.TestCase):
             CONFIG_DIR=self.cfg_dir,
             SOCK=self.sock_path,
             LOG=self.log_path,
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )
@@ -1564,8 +1562,6 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
             mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
             mock.patch.object(fogg, "SOCK", self.sock_path),
             mock.patch.object(fogg, "LOG", os.path.join(self.state_dir, "log.jsonl")),
-            mock.patch.object(fogg, "HEARD", os.path.join(self.run_dir, "heard.txt")),
-            mock.patch.object(fogg, "VOXTYPE_STATE", os.path.join(self.run_dir, "voxtype_state")),
         ]
         for p in self.patches:
             p.start()
@@ -1618,8 +1614,7 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
         def run_turn1():
             try:
                 fogg.write("recording", "1000")
-                with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-                     mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
+                with mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
                      mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "run pytest"})], {"model_ms": 5})):
                     fogg.finish(cfg, session="1000", preheard="run pytest")
             except BaseException as e:
@@ -1644,8 +1639,7 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
             fogg.write("recording", sess)
 
         with mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
-             mock.patch.object(fogg, "after_start"), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"):
+             mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
 
         self.assertEqual(len(started_sessions), 1, "expected immediate recording in 1 press")
@@ -1664,8 +1658,7 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
 
         # Turn 2 answers immediately without disturbing the background task.
         s2 = started_sessions[0]
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
+        with mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
              mock.patch.object(fogg, "decide", return_value=([("answer", {"text": "Sunny and 20 degrees."})], {"model_ms": 5})):
             fogg.finish(cfg, session=s2, preheard="what's the weather?")
 
@@ -1704,8 +1697,7 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
         def run_turn():
             try:
                 fogg.write("recording", "2000")
-                with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-                     mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
+                with mock.patch.object(fogg, "focused_window", return_value={"class": "foot", "title": "~"}), \
                      mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "hang"})], {"model_ms": 5})):
                     fogg.finish(cfg, session="2000", preheard="hang")
             finally:
@@ -1717,8 +1709,7 @@ class TestBackgroundHarnessTasks(unittest.TestCase):
             time.sleep(0.03)
         self.assertTrue(fogg._has_foreground_task())
 
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"):
-            self.assertEqual(fogg.cmd_cancel(cfg), 0)
+        self.assertEqual(fogg.cmd_cancel(cfg), 0)
         self.assertTrue(t_done.wait(timeout=4), "cmd_cancel did not abort foreground task promptly")
         self.assertEqual(fogg.tasks_list(), [])
         self.assertFalse(os.path.exists(marker))
@@ -2249,7 +2240,6 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
             CONFIG_DIR=self.cfg_dir,
             SOCK=self.sock_path,
             LOG=self.log_path,
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )

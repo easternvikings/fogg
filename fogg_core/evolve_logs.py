@@ -1892,7 +1892,7 @@ def _announce_message(cfg, text, *, quiet=False, no_log=False, heard="(Fogg upgr
                       source="announce", extra_event=None, allow_followup=False):
     """Speak or show an asynchronous update once Fogg and the microphone are idle."""
     deadline = time.monotonic() + 30.0
-    while (voxtype_state() not in ("", "idle") or read("recording")) and time.monotonic() < deadline:
+    while read("recording") and time.monotonic() < deadline:
         time.sleep(0.1)
     event = None
     will_resume_mpris = False

@@ -101,10 +101,8 @@ STATE_DIR = _RUNTIME_PATHS["state_dir"]
 DATA_DIR = _RUNTIME_PATHS["data_dir"]
 DEFAULT_VOICE_PORT = _RUNTIME_PATHS["voice_port"]
 DEFAULT_STT_PORT = _RUNTIME_PATHS["stt_port"]
-HEARD = os.path.join(RUN, "heard.txt")
 SOCK = os.path.join(RUN, "overlay.sock")
 LOG = os.path.join(STATE_DIR, "log.jsonl")
-VOXTYPE_STATE = os.path.join(RUNTIME, "voxtype", "state")
 UNIT = f"{_UNIT_PREFIX}overlay.service"
 TRAY_UNIT = f"{_UNIT_PREFIX}tray.service"
 WAKE_UNIT = f"{_UNIT_PREFIX}listen.service"
@@ -897,24 +895,6 @@ def expand(argv):
     return [os.path.expanduser(a) for a in argv]
 
 
-def voxtype(*args, timeout=None):
-    import subprocess
-    try:
-        return subprocess.run(["voxtype", *args], capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError as e:
-        raise Problem("voxtype is not installed") from e
-    except subprocess.TimeoutExpired as e:
-        raise Problem("The recognizer took too long") from e
-
-
-def voxtype_state():
-    try:
-        with open(VOXTYPE_STATE) as f:
-            return f.read().strip()
-    except OSError:
-        return ""
-
-
 def listener_alive():
     """Is `fogg listen` running?"""
     try:
@@ -1509,7 +1489,6 @@ def style_of(cfg):
 # -------------------------------------------------------------- recording --
 
 _RECORDING_CFG = _fogg_contextvars.ContextVar("fogg_recording_cfg", default=None)
-_VOXTYPE_OSD_SETTLE_S = 0.025
 
 
 class _with_recording_cfg:
@@ -1527,99 +1506,35 @@ class _with_recording_cfg:
         return False
 
 
-def _voxtype_osd_suppressed_path():
-    return os.path.join(os.path.dirname(VOXTYPE_STATE), "osd_suppressed")
-
-
-def _pre_suppress_voxtype_osd():
-    """Pre-create VoxType's `osd_suppressed` marker before `voxtype record start --no-osd`.
-
-    VoxType's Quickshell OSD watches `state` and `osd_suppressed` via separate async
-    FileViews. Creating `osd_suppressed` first ensures `osdSuppressed` is already true
-    before `state` transitions from `idle` to `recording`, preventing a brief OSD flash.
-    Returns True if this call created the marker file.
-    """
-    marker = _voxtype_osd_suppressed_path()
-    parent = os.path.dirname(marker)
-    if not parent or not os.path.isdir(parent) or os.path.exists(marker):
-        return False
-    try:
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, b"1")
-        finally:
-            os.close(fd)
-    except OSError:
-        return False
-    if _VOXTYPE_OSD_SETTLE_S > 0:
-        time.sleep(_VOXTYPE_OSD_SETTLE_S)
-    return True
-
-
-def _clear_pre_suppressed_voxtype_osd(created):
-    if not created:
-        return
-    try:
-        os.unlink(_voxtype_osd_suppressed_path())
-    except OSError:
-        pass
-
-
 def _stream_record_endpoint(cfg):
     import shutil
-    if not (isinstance(cfg, dict) and speech_settings(cfg)["stream"] and shutil.which("parec")):
+    if not (isinstance(cfg, dict) and shutil.which("parec")):
         return None
     return subtitles_endpoint(cfg)
 
 
 def can_stream_record(cfg):
-    """True when Fogg can record and transcribe natively via warm local STT without invoking voxtype."""
+    """True when Fogg can record and transcribe natively via warm local STT."""
     return _stream_record_endpoint(cfg) is not None
-
-
-def recording_uses_voxtype():
-    """True unless the active recording session is using Fogg's native streaming capture."""
-    return read("rec_backend") != "native"
-
-
-def _start_voxtype_recording(err_fallback=None):
-    created_marker = _pre_suppress_voxtype_osd()
-    try:
-        r = voxtype("record", "start", f"--file={HEARD}", "--no-osd", timeout=5)
-    except BaseException:
-        _clear_pre_suppressed_voxtype_osd(created_marker)
-        raise
-    if r.returncode != 0:
-        _clear_pre_suppressed_voxtype_osd(created_marker)
-        if not voxtype_state() and err_fallback:
-            raise Problem(err_fallback)
-        raise Problem("voxtype is not running" if not voxtype_state()
-                      else (r.stderr.strip().splitlines() or ["Could not start recording"])[-1])
-    write("rec_backend", "voxtype")
 
 
 def start_recording(session, cfg=None):
     import shutil
-    remove("heard.txt")
     remove("release")
     remove("claimed")
     remove("latched")
     remove("rec_kind")
-    remove("rec_backend")
     eff_cfg = cfg if cfg is not None else _RECORDING_CFG.get()
     if eff_cfg is None:
         try:
             eff_cfg = load_config()
         except Problem:
             eff_cfg = {}
-    ep = _stream_record_endpoint(eff_cfg)
+    if not shutil.which("parec"):
+        raise Problem("PipeWire recorder (parec) is not installed")
+    ep = subtitles_endpoint(eff_cfg)
     if ep:
-        write("rec_backend", "native")
         prewarm_endpoint_now(ep)
-    elif voxtype_state():
-        _start_voxtype_recording()
-    elif shutil.which("voxtype"):
-        _start_voxtype_recording(err_fallback="Speech backend not running — run: fogg subtitles start")
     else:
         ensure_stt_ready_background(eff_cfg, force=True)
         prog = read_stt_install_progress()
@@ -1662,8 +1577,6 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
         if carrying and cfg.get("overlay", {}).get("show_heard", True):
             kept = read("stage_heard") or None
         fields = {"style": style}
-        if not recording_uses_voxtype():
-            fields["native_levels"] = True
         if kept:
             fields["heard"] = kept
         elif reply_ctx:
@@ -1702,65 +1615,6 @@ def speech_settings(cfg):
         "reply_window_s": max(1, min(60, int(round(float(s.get("reply_window_s", 6)))))),
         "idle_unload_s": idle_s,
     }
-
-
-def heard_text(cfg, stop=None):
-    """Stop the recording and return what was said ('' for nothing)."""
-    import threading
-    timeout = speech_settings(cfg)["timeout_s"]
-    if stop and stop():
-        if voxtype_state() == "recording":
-            try:
-                voxtype("record", "cancel", timeout=5)
-            except Exception:
-                pass
-        raise TalkedOn()
-    if voxtype_state() == "recording":
-        if stop is None:
-            r = voxtype("record", "stop", "--wait", "--json", "--timeout", str(timeout),
-                        timeout=timeout + 10)
-            code = r.returncode
-        else:
-            done = threading.Event()
-            box = {}
-
-            def _stop_vox():
-                try:
-                    box["r"] = voxtype("record", "stop", "--wait", "--json", "--timeout", str(timeout),
-                                       timeout=timeout + 10)
-                except BaseException as exc:
-                    box["err"] = exc
-                finally:
-                    done.set()
-
-            threading.Thread(target=_stop_vox, daemon=True).start()
-            while not done.wait(timeout=0.05):
-                if stop():
-                    try:
-                        voxtype("record", "cancel", timeout=5)
-                    except Exception:
-                        pass
-                    raise TalkedOn()
-            if "err" in box:
-                raise box["err"]
-            code = box["r"].returncode
-    else:
-        # The recorder stopped by itself (its time limit); wait for the text.
-        code, deadline = 0, time.monotonic() + timeout
-        while voxtype_state() not in ("idle", "") and time.monotonic() < deadline:
-            if stop and stop():
-                raise TalkedOn()
-            time.sleep(0.05)
-    try:
-        with open(HEARD) as f:
-            text = f.read().strip()
-    except OSError:
-        text = ""
-    if text:
-        return text
-    if code in (0, 3):
-        return ""
-    raise Problem("The recognizer took too long" if code == 4 else "Speech recognition failed")
 
 
 def key_released():
@@ -4494,10 +4348,9 @@ def pressed_again(session):
 
 
 def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
-    """The recording is over: get the text, route it, act.
+    """The recording is over: route the transcript and act.
 
-    When `preheard` is provided (from live streaming local STT), fogg skips the
-    slower batch voxtype pass, cancels voxtype cleanly, and proceeds immediately.
+    `preheard` is the finalized transcript from Fogg's local streaming STT.
     When `from_latch` is True in `active_press == 'deactivate'` mode and no speech
     was captured, silently cancels/dismisses instead of showing 'Heard nothing'.
     """
@@ -4506,17 +4359,10 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
     # Whatever the utterance before this one set going is let finish first.
     with locked("busy", wait=5) as busy:
         if not busy.held:
-            # Clean up our recording so voxtype never stays orphaned and the
-            # overlay never freezes showing only the user's live transcription.
+            # Clean up our recording so the overlay never freezes showing only live transcription.
             if not session or read("recording") == session:
-                if recording_uses_voxtype() and voxtype_state() == "recording":
-                    try:
-                        voxtype("record", "cancel", timeout=5)
-                    except Exception:
-                        pass
                 if session and read("recording") == session:
                     remove("recording")
-                    remove("rec_backend")
                 if not session or read("latched") == session:
                     remove("latched")
                 audio_release(cfg, "fogg-key")
@@ -4526,10 +4372,8 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             return
         if session and read("recording") != session:
             return   # the other of worker and key got here first, or it was cancelled
-        backend = read("rec_backend")
         remove("recording")
         remove("rec_kind")
-        remove("rec_backend")
         if not session or read("latched") == session:
             remove("latched")
         stage_tag = session or f"pid-{os.getpid()}"
@@ -4542,12 +4386,7 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             audio_release(cfg, "fogg-key")
             before = carried(session)
             silent_latch_cancel = bool(from_latch and keys_settings(cfg)["active_press"] == "deactivate")
-            if silent_latch_cancel and not preheard and (stream_confirmed_empty or backend == "native") and not before:
-                if backend != "native" and voxtype_state() == "recording":
-                    try:
-                        voxtype("record", "cancel", timeout=5)
-                    except Exception:
-                        pass
+            if silent_latch_cancel and not preheard and not before:
                 now = now_ms()
                 write("cancel_at", now)
                 write("last_tap", now)
@@ -4558,31 +4397,12 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 overlay("thinking", text=show_draft or None)
             window = focused_window()
             t0 = time.monotonic()
-            used_stream_stt = False
-            if preheard:
-                heard = preheard.strip()
-                used_stream_stt = True
-                if backend != "native" and voxtype_state() == "recording":
-                    try:
-                        voxtype("record", "cancel", timeout=5)
-                    except Exception:
-                        pass
-            elif backend == "native":
-                heard = ""
-                used_stream_stt = True
-            else:
-                try:
-                    heard = heard_text(cfg, stop=(lambda: _is_interrupted(session)) if session else None)
-                except TalkedOn:
-                    log_event(heard=(draft or "").strip(), window=window, did=[], interrupted=True)
-                    return
+            heard = (preheard or "").strip()
             if heard:
                 heard = apply_vocabulary(cfg, heard)
-            took = {"heard_ms": int((time.monotonic() - t0) * 1000), "via": "key"}
+            took = {"heard_ms": int((time.monotonic() - t0) * 1000), "via": "key", "stream_stt": True}
             if from_latch:
                 took["latched"] = True
-            if used_stream_stt:
-                took["stream_stt"] = True
             if before and not heard:
                 # Pressed again while fogg was deciding, and said nothing more:
                 # what was said is taken back.
@@ -4680,7 +4500,7 @@ def release(cfg, latched=False):
     has the model ready, so it finishes the job; without one, do it here."""
     session = read("recording")
     is_latched = bool(latched or (session and read("latched") == session))
-    if session and not worker_alive(session) and not recording_uses_voxtype():
+    if session and not worker_alive(session):
         sess_ms = _session_ms(session)
         if sess_ms and 0 <= (now_ms() - sess_ms) < 1500:
             deadline = time.monotonic() + 0.30
@@ -5488,15 +5308,15 @@ def activation_key_run(cfg, op="", value="", dry=False):
     raise Problem(f"Unknown activation key operation: {op}")
 
 
-def _barge_hold_eligible_locked(state, ours, free, cfg=None):
+def _barge_hold_eligible_locked(ours, free, cfg=None):
     """True when a key-down in `active_press == 'deactivate'` mode should
     disambiguate a quick tap (dismiss) from a hold >= tap_ms (instant reply).
 
     Applies while Fogg is speaking aloud or waiting for a follow-up / spoken
-    confirmation — never while a latched recording, wake-word utterance, plain
-    dictation, or non-speaking thinking/acting turn owns the floor.
+    confirmation — never while a latched recording, wake-word utterance, or
+    non-speaking thinking/acting turn owns the floor.
     """
-    if ours or state in ("recording", "transcribing", "streaming"):
+    if ours:
         return False
     if speaking_now() and speaking_kind() != "tour":
         return True
@@ -5570,8 +5390,6 @@ def _promote_barge_hold_ui(cfg, session, reply_ctx="", confirm=False):
     if read("recording") != session:
         return
     fields = {"style": style_of(cfg)}
-    if not recording_uses_voxtype():
-        fields["native_levels"] = True
     if reply_ctx:
         fields["text"] = reply_ctx
         fields["kind"] = "answer"
@@ -5599,7 +5417,7 @@ def _maybe_promote_barge_hold(cfg, session, ks, reply_ctx="", confirm=False):
     return "promoted"
 
 
-def _fogg_is_active_locked(state, ours, free, cfg=None):
+def _fogg_is_active_locked(ours, free, cfg=None):
     """True when fogg is currently listening, thinking, acting, speaking, or awaiting follow-up.
 
     When a harness task is running in the foreground with `harness.on_interrupt == 'background'`
@@ -5628,11 +5446,9 @@ def _fogg_is_active_locked(state, ours, free, cfg=None):
     return False
 
 
-def _is_latched_recording_locked(state, cur_rec):
+def _is_latched_recording_locked(cur_rec):
     """True when `cur_rec` is an active latched Fogg recording ready to finish on a 2nd press."""
     if not cur_rec or read("rec_kind") == "dictate":
-        return False
-    if state != "recording" and read("rec_backend") != "native":
         return False
     if read("claimed") == cur_rec or _release_matches(read("release"), cur_rec):
         return False
@@ -5644,17 +5460,13 @@ def _is_latched_recording_locked(state, cur_rec):
 def _deactivate_locked(now, ours, free, abort=False):
     """Cancel all active fogg work while holding `lock`."""
     cur_rec = read("recording") if ours else ""
-    backend = read("rec_backend")
     if ours:
         remove("recording")
         remove("rec_kind")
-        remove("rec_backend")
         remove("dictate_target")
         remove("latched")
         if cur_rec and (read("claimed") == cur_rec or _release_matches(read("release"), cur_rec)):
             _request_interrupt(cur_rec, cutoff_ms=now + 1, abort=abort)
-        if backend != "native":
-            voxtype("record", "cancel", timeout=5)
     else:
         remove("latched")
     stage_raw = read("stage")
@@ -5775,13 +5587,11 @@ def cmd_down(cfg):
         write("down_at", now)
         last_tap = read_ms("last_tap")
         remove("last_tap")
-        state = voxtype_state()
         cur_rec = read("recording")
         if cur_rec and read("rec_kind") == "dictate":
             _cancel_dictation_locked(now)
             remove("dictate_mode")
             cur_rec = ""
-            state = voxtype_state()
         ours = bool(cur_rec)
         with locked("busy", wait=False) as busy:
             free = busy.held
@@ -5795,11 +5605,11 @@ def cmd_down(cfg):
               and read("latched") != cur_rec and 0 <= (now - read_ms("pressed")) < 120):
             # Duplicate down from a multi-key chord bound to two hotkeys: keep the hold intact.
             return 0
-        elif _is_latched_recording_locked(state, cur_rec):
+        elif _is_latched_recording_locked(cur_rec):
             # Latched by an earlier tap: submit if spoken (or silently cancel if nothing was said).
             write("mode", "ignore")
             todo = "finish_latched"
-        elif ks["active_press"] == "deactivate" and _barge_hold_eligible_locked(state, ours, free, cfg=cfg):
+        elif ks["active_press"] == "deactivate" and _barge_hold_eligible_locked(ours, free, cfg=cfg):
             # While speaking or awaiting a follow-up/confirmation, stop voice right away
             # and open the mic at t=0ms: releasing before `tap_ms` dismisses cleanly,
             # while holding >= `tap_ms` replies immediately without clipping words.
@@ -5843,14 +5653,12 @@ def cmd_down(cfg):
                 write("mode", "barge_hold")
                 _write_barge_reply(session, reply_ctx, has_confirm)
                 todo = "barge_hold"
-        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free, cfg=cfg):
+        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(ours, free, cfg=cfg):
             # Pressing the activation button while fogg is active deactivates fogg (toggle off).
             _deactivate_locked(now, ours, free)
             write("pressed", now)
             write("mode", "deactivated")
             todo = "deactivate"
-        elif state in ("recording", "transcribing", "streaming"):
-            write("mode", "ignore")  # plain dictation is using the recognizer
         else:
             was_speaking = speaking_now()
             was_tour = was_speaking and speaking_kind() == "tour"
@@ -5986,12 +5794,11 @@ def cmd_toggle(cfg):
         write("down_at", now)
         last_tap = read_ms("last_tap")
         remove("last_tap")
-        state, cur_rec = voxtype_state(), read("recording")
+        cur_rec = read("recording")
         if cur_rec and read("rec_kind") == "dictate":
             _cancel_dictation_locked(now)
             remove("dictate_mode")
             cur_rec = ""
-            state = voxtype_state()
         ours = bool(cur_rec)
         with locked("busy", wait=False) as busy:
             free = busy.held
@@ -5999,14 +5806,12 @@ def cmd_toggle(cfg):
         if is_double:
             _deactivate_locked(now, ours, free)
             todo = "double"
-        elif _is_latched_recording_locked(state, cur_rec):
+        elif _is_latched_recording_locked(cur_rec):
             todo = "finish_latched"
-        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(state, ours, free, cfg=cfg):
+        elif ks["active_press"] == "deactivate" and _fogg_is_active_locked(ours, free, cfg=cfg):
             _deactivate_locked(now, ours, free)
             write("last_tap", now)
             todo = "deactivate"
-        elif state in ("recording", "transcribing", "streaming"):
-            return 0
         else:
             if ((speaking_now() and speaking_kind() != "tour") or read("followup") or read("stay")
                     or read("followup_handoff.json") or load_pending_confirmation(cfg) is not None):
@@ -6105,26 +5910,24 @@ def cmd_worker(cfg, session):
             return 0
         prewarm_voice_models(cfg, stt=True, tts=voice_enabled(cfg))
         ks = keys_settings(cfg)
-        is_native = read("rec_backend") == "native"
         barge_pending = read("mode") == "barge_hold"
         barge_reply, barge_confirm = _read_barge_reply(session) if barge_pending else ("", False)
         audio_defer_thread = _start_deferred_key_audio_hold(cfg, session, stop_audio_defer)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
-        want_stream_stt = speech_settings(cfg)["stream"] or is_native
-        if want_partials or want_stream_stt:
-            live = LiveSubtitles(cfg, session, emit_partials=want_partials, defer_emit=barge_pending,
-                                 emit_levels=is_native)
-            if not live.start():
-                live = None
-        if is_native and live is None:
-            _start_voxtype_recording()
-            is_native = False
+        live = LiveSubtitles(cfg, session, emit_partials=want_partials, defer_emit=barge_pending,
+                             emit_levels=True)
+        if not live.start():
+            live = None
+            mh = mic_health()
+            err_txt = mh["detail"] if mh["state"] in ("muted", "missing") else "Could not open microphone"
+            overlay("error", text=err_txt, hold=2600)
+            return 1
         routes = routes_of(cfg)
         try:
             brain = ready_brain(cfg, routes)
         except Exception:
             brain = None
-        seen_recording, started = False, time.monotonic()
+        started = time.monotonic()
         latched_ui_sent = False
         gather_sent = False
         grace_s = ks["latch_grace_s"]
@@ -6165,14 +5968,8 @@ def cmd_worker(cfg, session):
                 elif gather_sent:
                     overlay_send({"state": "latched", "latched": True, "gather_ms": 0})
                     gather_sent = False
-            if is_native:
-                alive_fn = getattr(live, "alive", None)
-                stopped_itself = (live is not None and callable(alive_fn) and not alive_fn()) or (time.monotonic() - started) >= 300
-            else:
-                state = voxtype_state()
-                if state == "recording":
-                    seen_recording = True
-                stopped_itself = state != "recording" and (seen_recording or time.monotonic() - started > 3)
+            alive_fn = getattr(live, "alive", None)
+            stopped_itself = (live is not None and callable(alive_fn) and not alive_fn()) or (time.monotonic() - started) >= 300
             rel_val = read("release")
             rel_matched = _release_matches(rel_val, session)
             if rel_matched or stopped_itself or auto_send_pause:
@@ -6186,18 +5983,15 @@ def cmd_worker(cfg, session):
                 preheard = ""
                 stream_confirmed_empty = False
                 if live is not None:
-                    if want_stream_stt:
-                        draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
-                        if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
-                            think_kw = {"text": draft_preview or None}
-                            if tap_send:
-                                think_kw["tap_send"] = True
-                            overlay("thinking", **think_kw)
-                        preheard = live.finalize()
-                        draft = preheard
-                        stream_confirmed_empty = bool(not preheard and getattr(live, "final_ok", False))
-                    else:
-                        draft = live.stop()
+                    draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
+                    if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
+                        think_kw = {"text": draft_preview or None}
+                        if tap_send:
+                            think_kw["tap_send"] = True
+                        overlay("thinking", **think_kw)
+                    preheard = live.finalize()
+                    draft = preheard
+                    stream_confirmed_empty = bool(not preheard and getattr(live, "final_ok", False))
                     live = None
                 else:
                     draft = ""
@@ -6231,13 +6025,7 @@ def cmd_worker(cfg, session):
         if read("latched") == session:
             remove("latched")
         if read("recording") == session:
-            if recording_uses_voxtype() and voxtype_state() == "recording":
-                try:
-                    voxtype("record", "cancel", timeout=5)
-                except Exception:
-                    pass
             remove("recording")
-            remove("rec_backend")
             audio_release(cfg, "fogg-key")
         elif not read("recording"):
             audio_release(cfg, "fogg-key")

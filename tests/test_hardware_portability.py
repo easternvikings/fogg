@@ -517,6 +517,7 @@ class TestSTTAndTTSAccelerationFallbacks(unittest.TestCase):
     def test_python_314_clear_error_without_uv(self):
         with tempfile.TemporaryDirectory() as home:
             with mock.patch.dict(os.environ, {"HOME": home}), \
+                 mock.patch.object(fogg, "DATA_DIR", os.path.join(home, "data")), \
                  mock.patch.object(fogg, "_find_uv_bin", return_value=None), \
                  mock.patch.object(fogg, "_find_compatible_python", return_value=(None, (3, 14))):
                 with self.assertRaises(fogg.Problem) as ctx_stt:
@@ -679,8 +680,7 @@ class TestAltGrXWaylandAudioAndOverlayContracts(unittest.TestCase):
         self.assertIn("property bool softwareRender:", ov)
         self.assertIn("Math.min(availW,", ov)
         self.assertIn("Math.min(availH,", ov)
-        self.assertIn("command -v voxtype-audio-bridge", ov)
-        self.assertIn("root.voxtypeBridgeAvailable", ov)
+        self.assertNotIn("voxtype-audio-bridge", ov)
 
         with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
             svc = fh.read()

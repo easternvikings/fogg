@@ -44,7 +44,6 @@ class TestLiveSubtitles(unittest.TestCase):
             STATE_DIR=self.state_dir,
             SOCK=self.sock_path,
             LOG=os.path.join(self.state_dir, "log.jsonl"),
-            VOXTYPE_STATE=os.path.join(self.run_dir, "voxtype_state"),
             _mpris_pause_playing=mock.MagicMock(return_value=[]),
             _mpris_resume=mock.MagicMock(),
         )
@@ -194,13 +193,12 @@ class TestLiveSubtitles(unittest.TestCase):
 
     def test_finish_keeps_live_draft_while_thinking(self):
         fogg.write("recording", "700")
-        with mock.patch.object(fogg, "heard_text", return_value="final text"), \
-             mock.patch.object(fogg, "focused_window", return_value={}), \
+        with mock.patch.object(fogg, "focused_window", return_value={}), \
              mock.patch.object(fogg, "handle"):
-            fogg.finish({}, session="700", draft="live draft")
+            fogg.finish({}, session="700", draft="live draft", preheard="final text")
         thinking = [m for m in self.server.messages if m.get("state") == "thinking"]
         self.assertTrue(thinking)
-        self.assertEqual(thinking[0].get("text"), "live draft")
+        self.assertEqual(thinking[0].get("text"), "final text")
 
 
 class TestDictationMode(unittest.TestCase):
@@ -223,7 +221,6 @@ class TestDictationMode(unittest.TestCase):
             fogg,
             RUN=self.run_dir,
             SOCK=self.sock_path,
-            HEARD=os.path.join(self.run_dir, "heard.txt"),
             STATE_DIR=self.state_dir,
             CONFIG_DIR=self.cfg_dir,
             LOG=self.log_path,
@@ -322,7 +319,6 @@ class TestDictationMode(unittest.TestCase):
             sess = fogg.read("recording")
             self.assertTrue(sess)
             self.assertEqual(fogg.read("rec_kind"), "dictate")
-            self.assertEqual(fogg.read("rec_backend"), "native")
             m_spawn.assert_called_once()
             self.assertIn("_dictate_worker", m_spawn.call_args[0][0])
 
@@ -409,7 +405,6 @@ class TestDictationMode(unittest.TestCase):
 
         started = []
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0] + 500), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
              mock.patch.object(fogg, "start_recording", side_effect=lambda s: (started.append(s), fogg.write("recording", s))), \
              mock.patch.object(fogg, "after_start"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
@@ -535,7 +530,7 @@ class TestDictationMode(unittest.TestCase):
         self.assertIn("readonly property bool isDictate:", ov_qml)
         self.assertNotIn('id: dictatePill', ov_qml)
         self.assertNotIn('id: latchBar', ov_qml)
-        self.assertIn('running: root.phase === "listening" && !root.isDictate', ov_qml)
+        self.assertNotIn("voxtype-audio-bridge", ov_qml)
         self.assertIn("data.dictation_keys", svc_qml)
         for text in (ov_qml, svc_qml, bar_qml):
             self.assertNotIn("Lietuvi", text)
@@ -714,25 +709,20 @@ class TestDictationMode(unittest.TestCase):
             self.assertIn("invalid config", res["reload_error"])
 
 
-class VoxTypeSuppressionTests(unittest.TestCase):
+class NativeRecordingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.run_dir = os.path.join(self.tmp.name, "run")
         self.state_dir = os.path.join(self.tmp.name, "state")
-        self.vt_dir = os.path.join(self.tmp.name, "voxtype")
         os.makedirs(self.run_dir, exist_ok=True)
         os.makedirs(self.state_dir, exist_ok=True)
-        os.makedirs(self.vt_dir, exist_ok=True)
         self.sock_path = os.path.join(self.run_dir, "overlay.sock")
         self.server = FakeOverlayServer(self.sock_path)
         self.patches = [
             mock.patch.object(fogg, "RUN", self.run_dir),
             mock.patch.object(fogg, "STATE_DIR", self.state_dir),
             mock.patch.object(fogg, "SOCK", self.sock_path),
-            mock.patch.object(fogg, "HEARD", os.path.join(self.run_dir, "heard.txt")),
             mock.patch.object(fogg, "LOG", os.path.join(self.state_dir, "log.jsonl")),
-            mock.patch.object(fogg, "VOXTYPE_STATE", os.path.join(self.vt_dir, "state")),
-            mock.patch.object(fogg, "_VOXTYPE_OSD_SETTLE_S", 0.0),
         ]
         for p in self.patches:
             p.start()
@@ -752,25 +742,20 @@ class VoxTypeSuppressionTests(unittest.TestCase):
             "overlay": {"show_heard": True},
         }
 
-    def test_native_stream_recording_prefers_native_even_when_voxtype_is_running(self):
+    def test_native_stream_recording_and_silent_latch_cancel(self):
         cfg = self._cfg(stream=True)
         clock = [700_000]
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch("shutil.which", return_value="/usr/bin/parec"), \
              mock.patch.object(fogg, "spawn") as m_spawn:
             self.assertEqual(fogg.cmd_down(cfg), 0)
             sess = fogg.read("recording")
             self.assertTrue(sess)
-            self.assertEqual(fogg.read("rec_backend"), "native")
-            self.assertFalse(fogg.recording_uses_voxtype())
-            m_vox.assert_not_called()
             m_spawn.assert_called_once()
             listening = [m for m in self.server.messages if m.get("state") == "listening"]
-            self.assertTrue(listening and listening[-1].get("native_levels") is True)
+            self.assertTrue(listening)
 
             clock[0] += 80
             self.assertEqual(fogg.cmd_up(cfg), 0)
@@ -780,95 +765,69 @@ class VoxTypeSuppressionTests(unittest.TestCase):
             with mock.patch.object(fogg, "release") as m_rel:
                 self.assertEqual(fogg.cmd_down(cfg), 0)
             m_rel.assert_called_once_with(cfg, latched=True)
-            m_vox.assert_not_called()
 
             self.server.messages.clear()
-            with mock.patch.object(fogg, "heard_text") as m_heard, \
-                 mock.patch.object(fogg, "handle") as m_handle:
+            with mock.patch.object(fogg, "handle") as m_handle:
                 fogg.finish(cfg, session=sess, preheard="", from_latch=True, stream_confirmed_empty=False)
-            m_vox.assert_not_called()
-            m_heard.assert_not_called()
             m_handle.assert_not_called()
             self.assertEqual(fogg.read("recording"), "")
-            self.assertEqual(fogg.read("rec_backend"), "")
             self.assertEqual(self.server.messages[-1]["state"], "idle")
             self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
 
-    def test_barge_hold_quick_tap_dismiss_and_cancel_never_touch_voxtype(self):
+    def test_barge_hold_quick_tap_dismiss_and_cancel_clear_recording(self):
         cfg = self._cfg(stream=True, active_press="deactivate")
         clock = [800_000]
         fogg.write("followup", "1")
 
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "voxtype") as m_vox, \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch("shutil.which", return_value="/usr/bin/parec"), \
              mock.patch.object(fogg, "spawn"):
             self.assertEqual(fogg.cmd_down(cfg), 0)
             self.assertEqual(fogg.read("mode"), "barge_hold")
-            self.assertEqual(fogg.read("rec_backend"), "native")
             clock[0] += 70
             self.assertEqual(fogg.cmd_up(cfg), 0)
 
-        m_vox.assert_not_called()
         self.assertEqual(fogg.read("recording"), "")
-        self.assertEqual(fogg.read("rec_backend"), "")
         self.assertEqual(self.server.messages[-1]["state"], "idle")
         self.assertEqual(self.server.messages[-1].get("reason"), "cancel")
 
         fogg.write("recording", "800500")
-        fogg.write("rec_backend", "native")
-        with mock.patch.object(fogg, "voxtype") as m_vox:
-            self.assertEqual(fogg.cmd_cancel(cfg), 0)
-        m_vox.assert_not_called()
+        self.assertEqual(fogg.cmd_cancel(cfg), 0)
         self.assertEqual(fogg.read("recording"), "")
-        self.assertEqual(fogg.read("rec_backend"), "")
 
-    def test_voxtype_fallback_pre_suppresses_osd_before_record_start_and_cleans_up_on_error(self):
-        cfg = self._cfg(stream=False)
-        marker = os.path.join(self.vt_dir, "osd_suppressed")
-        saw_marker_before_start = []
-
-        def fake_vox(*args, **kwargs):
-            saw_marker_before_start.append(os.path.exists(marker))
-            return mock.Mock(returncode=0, stderr="")
-
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "voxtype", side_effect=fake_vox):
-            fogg.start_recording("820001", cfg=cfg)
-
-        self.assertEqual(saw_marker_before_start, [True])
-        self.assertEqual(fogg.read("rec_backend"), "voxtype")
-        self.assertTrue(os.path.exists(marker))
-
-        os.unlink(marker)
-        with mock.patch.object(fogg, "voxtype", return_value=mock.Mock(returncode=1, stderr="daemon busy")), \
-             mock.patch.object(fogg, "voxtype_state", return_value="idle"):
-            with self.assertRaises(fogg.Problem):
-                fogg.start_recording("820002", cfg=cfg)
-        self.assertFalse(os.path.exists(marker))
+    def test_missing_stt_triggers_background_whisper_and_reuses_voxtype_models_dir(self):
+        cfg = self._cfg(stream=True)
+        with mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
+             mock.patch.object(fogg, "ensure_stt_ready_background") as m_ensure, \
+             mock.patch.object(fogg, "read_stt_install_progress", return_value={"active": False}):
+            with self.assertRaises(fogg.Problem) as ctx:
+                fogg.start_recording("820001", cfg=cfg)
+        m_ensure.assert_called_once_with(cfg, force=True)
+        self.assertIn("Starting local Whisper", str(ctx.exception))
+        # The one cheap win: pre-downloaded GGML models in ~/.local/share/voxtype/models are still reused.
+        model_dirs = fogg._stt_model_dirs()
+        self.assertIn(os.path.expanduser("~/.local/share/voxtype/models"), model_dirs)
 
     def test_audio_prune_keeps_native_key_hold_while_worker_alive(self):
         fogg.write("recording", "840001")
-        fogg.write("rec_backend", "native")
         state = {"holders": {"fogg-key": {"pid": 0, "at": time.time() - 25.0}}}
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "worker_alive", return_value=True):
+        with mock.patch.object(fogg, "worker_alive", return_value=True), \
+             mock.patch.object(fogg, "_dictation_worker_alive", return_value=False):
             fogg._audio_prune(state)
         self.assertIn("fogg-key", state["holders"])
 
-        with mock.patch.object(fogg, "voxtype_state", return_value="idle"), \
-             mock.patch.object(fogg, "worker_alive", return_value=False):
+        with mock.patch.object(fogg, "worker_alive", return_value=False), \
+             mock.patch.object(fogg, "_dictation_worker_alive", return_value=False):
             fogg._audio_prune(state)
         self.assertNotIn("fogg-key", state["holders"])
 
-    def test_spark_overlay_skips_voxtype_audio_bridge_for_native_levels(self):
+    def test_spark_overlay_has_no_voxtype_audio_bridge(self):
         with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             qml = fh.read()
-        self.assertIn("property bool nativeLevels: false", qml)
-        self.assertIn("nativeLevels = Boolean(m.native_levels || m.followup);", qml)
-        self.assertIn('running: root.phase === "listening" && !root.isDictate && !root.nativeLevels', qml)
+        self.assertNotIn("voxtype-audio-bridge", qml)
+        self.assertNotIn("voxtypeBridge", qml)
 
 
 class TestEfficiencyOptimizations(unittest.TestCase):

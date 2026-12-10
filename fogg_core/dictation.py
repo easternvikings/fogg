@@ -86,18 +86,10 @@ def _dictation_worker_alive(session):
 
 def _cancel_dictation_locked(now):
     """Cancel an active dictation recording while holding `lock`."""
-    cur_rec = read("recording")
-    backend = read("rec_backend")
     remove("recording")
     remove("rec_kind")
-    remove("rec_backend")
     remove("latched")
     remove("dictate_target")
-    if cur_rec and backend == "voxtype" and voxtype_state() == "recording":
-        try:
-            voxtype("record", "cancel", timeout=5)
-        except Exception:
-            pass
     write("cancel_at", now)
 
 
@@ -161,17 +153,10 @@ def _preempt_for_dictation_locked(now, cur_rec, free):
     has_fg_task = callable(globals().get("_has_foreground_task")) and _has_foreground_task()
     if not free and (has_fg_task or stage_raw.startswith("acting ")):
         if cur_rec:
-            backend = read("rec_backend")
             remove("recording")
             remove("rec_kind")
-            remove("rec_backend")
             remove("dictate_target")
             remove("latched")
-            if backend != "native":
-                try:
-                    voxtype("record", "cancel", timeout=5)
-                except Exception:
-                    pass
         else:
             remove("latched")
         if read("speaking") or speaking_now():
@@ -184,7 +169,7 @@ def _preempt_for_dictation_locked(now, cur_rec, free):
 
 
 def _finish_dictation(cfg, session="", text="", *, from_latch=False,
-                      started_ms=0, stream_confirmed_empty=False, backend="native"):
+                      started_ms=0, stream_confirmed_empty=False):
     """Finalize dictation: emit text at cursor (or clipboard) without touching the LLM."""
     import json
     import subprocess
@@ -205,7 +190,6 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
         return
     remove("recording")
     remove("rec_kind")
-    remove("rec_backend")
     remove("dictate_target")
     if not session or read("latched") == session:
         remove("latched")
@@ -213,13 +197,6 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
 
     t0 = time.monotonic()
     heard = (text or "").strip()
-    if not heard and backend == "voxtype" and not stream_confirmed_empty:
-        try:
-            heard = heard_text(cfg)
-        except (Problem, TalkedOn) as e:
-            if isinstance(e, Problem):
-                overlay("error", mode="dictate", text=str(e), hold=2400)
-            return
     if heard:
         heard = apply_vocabulary(cfg, heard).strip()
     heard_ms = int((time.monotonic() - t0) * 1000)
@@ -294,20 +271,17 @@ def _release_dictation(cfg, latched=False):
             time.sleep(0.01)
             if read("recording") != session or read("claimed") == session:
                 return
-    backend = read("rec_backend") or "native"
-    _finish_dictation(cfg, session=session, text="", from_latch=is_latched, backend=backend)
+    _finish_dictation(cfg, session=session, text="", from_latch=is_latched)
 
 
 def _start_dictation_session_locked(cfg, session, now):
-    """Initialize dictation recording state under `lock`. Returns backend name ('native'|'voxtype')."""
+    """Initialize native dictation recording state under `lock`."""
     import shutil
+    if not shutil.which("parec"):
+        raise Problem("PipeWire recorder (parec) is not installed")
     ep = subtitles_endpoint(cfg)
-    if ep and shutil.which("parec"):
-        backend = "native"
+    if ep:
         prewarm_endpoint_now(ep)
-    elif voxtype_state() == "idle":
-        _start_voxtype_recording()
-        backend = "voxtype"
     else:
         ensure_stt_ready_background(cfg, force=True)
         prog = read_stt_install_progress()
@@ -317,16 +291,14 @@ def _start_dictation_session_locked(cfg, session, now):
             raise Problem(f"{label} ({pct}%)" if pct > 0 else label)
         raise Problem("Starting local Whisper — try again in a moment")
 
-    remove("heard.txt")
     remove("release")
     remove("claimed")
     remove("latched")
     write("recording", session)
     write("rec_kind", "dictate")
-    write("rec_backend", backend)
     write("dictate_pressed", now)
     write("dictate_mode", "started")
-    return backend
+    return "native"
 
 
 def _after_dictate_start(cfg, session, target):
@@ -488,7 +460,6 @@ def cmd_dictate_worker(cfg, session):
     import threading
 
     ds = dictation_settings(cfg)
-    backend = read("rec_backend") or "native"
     live = None
     stop_audio_defer = threading.Event()
     audio_defer_thread = None
@@ -499,38 +470,30 @@ def cmd_dictate_worker(cfg, session):
         prewarm_voice_models(cfg, stt=True, tts=False)
         audio_defer_thread = _start_deferred_dictate_audio_hold(cfg, session, stop_audio_defer)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
-        if backend == "native":
-            live = LiveSubtitles(
-                cfg, session,
-                emit_partials=want_partials,
-                emit_levels=True,
-                mode="dictate",
-                hint_override=_dictation_hint(cfg),
-                max_seconds=ds["max_seconds"],
-            )
-            if not live.start():
-                live = None
-                mh = mic_health()
-                err_txt = mh["detail"] if mh["state"] in ("muted", "missing") else "Could not open microphone for dictation"
-                overlay("error", mode="dictate", text=err_txt, hold=2600)
-                return 1
+        live = LiveSubtitles(
+            cfg, session,
+            emit_partials=want_partials,
+            emit_levels=True,
+            mode="dictate",
+            hint_override=_dictation_hint(cfg),
+            max_seconds=ds["max_seconds"],
+        )
+        if not live.start():
+            live = None
+            mh = mic_health()
+            err_txt = mh["detail"] if mh["state"] in ("muted", "missing") else "Could not open microphone for dictation"
+            overlay("error", mode="dictate", text=err_txt, hold=2600)
+            return 1
         started_ms = read_ms("dictate_pressed") or now_ms()
         started = time.monotonic()
         max_s = ds["max_seconds"]
         latched_ui_sent = False
-        seen_vox_rec = False
         while read("recording") == session and read("rec_kind") == "dictate":
             elapsed = time.monotonic() - started
             if not latched_ui_sent and read("latched") == session:
                 latched_ui_sent = True
                 overlay_send({"state": "latched", "mode": "dictate", "latched": True})
             stopped_itself = elapsed >= max_s
-            if backend == "voxtype":
-                st = voxtype_state()
-                if st == "recording":
-                    seen_vox_rec = True
-                elif seen_vox_rec or elapsed > 3:
-                    stopped_itself = True
             rel_val = read("release")
             if _release_matches(rel_val, session) or stopped_itself:
                 from_latch = (rel_val == f"{session} latch") or (read("latched") == session)
@@ -550,7 +513,6 @@ def cmd_dictate_worker(cfg, session):
                     from_latch=from_latch,
                     started_ms=started_ms,
                     stream_confirmed_empty=stream_confirmed_empty,
-                    backend=backend,
                 )
                 break
             time.sleep(0.01)
@@ -574,14 +536,8 @@ def cmd_dictate_worker(cfg, session):
         if read("latched") == session:
             remove("latched")
         if read("recording") == session:
-            if backend == "voxtype" and voxtype_state() == "recording":
-                try:
-                    voxtype("record", "cancel", timeout=5)
-                except Exception:
-                    pass
             remove("recording")
             remove("rec_kind")
-            remove("rec_backend")
             remove("dictate_target")
             audio_release(cfg, "fogg-key")
         elif not read("recording"):
