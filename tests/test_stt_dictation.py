@@ -1383,9 +1383,9 @@ with tempfile.TemporaryDirectory() as td:
         import sys
 
         # 1. _fogg_is_hot_keypress classifies hot keypress subcommands cleanly.
-        for argv in (["down"], ["up"], ["toggle"], ["cancel"], ["dictate", "down"], ["dictate", "up"], ["dictate", "toggle"]):
+        for argv in (["down"], ["up"], ["toggle"], ["cancel"], ["dictate", "down"], ["dictate", "up"], ["dictate", "toggle"], ["_dictate_worker", "1"], ["_worker", "1"]):
             self.assertTrue(fogg._fogg_is_hot_keypress(argv), argv)
-        for argv in ([], ["status"], ["status", "--json"], ["settings"], ["_worker", "1"], ["dictate", "status"]):
+        for argv in ([], ["status"], ["status", "--json"], ["settings"], ["dictate", "status"]):
             self.assertFalse(fogg._fogg_is_hot_keypress(argv), argv)
 
         # 2. load_config(include_routes=False) omits routes while keeping all settings intact.

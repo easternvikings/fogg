@@ -12,8 +12,8 @@
     "bar-widget"
   ],
   "entryPoints": {
-    "service": "ui-cde1bc16/Service.qml",
-    "barWidget": "ui-cde1bc16/BarWidget.qml"
+    "service": "ui-a8e80181/Service.qml",
+    "barWidget": "ui-a8e80181/BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Fogg",

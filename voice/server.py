@@ -27,6 +27,7 @@ import os
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -862,24 +863,56 @@ _OPT_SPECS: tuple[tuple[str, str, Any], ...] = (
 )
 
 
+def _enable_tcp_nodelay(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _NoDelayHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_tcp_nodelay(self.sock)
+
+
 def make_handler(engine: Any):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            super().setup()
+            _enable_tcp_nodelay(self.connection)
+
         def log_message(self, fmt: str, *args: Any) -> None:
             log.debug("%s - " + fmt, self.address_string(), *args)
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        def _want_keep_alive(self) -> bool:
+            conn_hdr = (self.headers.get("Connection") or "").strip().lower()
+            if conn_hdr == "close":
+                return False
+            if self.request_version == "HTTP/1.0":
+                return conn_hdr == "keep-alive"
+            return True
+
+        def _send_json(self, code: int, payload: dict[str, Any], *, keep_alive: bool | None = None) -> None:
+            if keep_alive is None:
+                keep_alive = self._want_keep_alive()
             body = json.dumps(payload).encode("utf-8")
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
+                self.send_header("Connection", "keep-alive" if keep_alive else "close")
                 self.end_headers()
                 self.wfile.write(body)
+                if not keep_alive:
+                    self.close_connection = True
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
 
         def _parse_request(self) -> tuple[str, dict[str, Any]]:
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -917,19 +950,25 @@ def make_handler(engine: Any):
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/cancel":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if 0 < length <= 65536:
+                    self.rfile.read(length)
                 engine.cancel_active()
-                self._send_json(200, {"cancelled": True})
+                self._send_json(200, {"cancelled": True}, keep_alive=(0 <= length <= 65536 and self._want_keep_alive()))
                 return
             if path not in ("/stream", "/speak"):
-                self._send_json(404, {"error": "not found"})
+                self._send_json(404, {"error": "not found"}, keep_alive=False)
                 return
             if not engine.ready.is_set():
-                self._send_json(503, engine.health())
+                self._send_json(503, engine.health(), keep_alive=False)
                 return
             try:
                 text, opts = self._parse_request()
             except Exception as e:
-                self._send_json(400, {"error": f"bad request: {e}"})
+                self._send_json(400, {"error": f"bad request: {e}"}, keep_alive=False)
                 return
             if not text:
                 self._send_json(400, {"error": "empty text"})
@@ -938,6 +977,7 @@ def make_handler(engine: Any):
 
         def _handle_stream(self, text: str, opts: dict[str, Any]) -> None:
             headers_sent = False
+            keep_alive = self._want_keep_alive()
             try:
                 for pcm, sr in engine.stream_pcm(text, **self._stream_kw(opts)):
                     if not headers_sent:
@@ -947,8 +987,10 @@ def make_handler(engine: Any):
                         self.send_header("X-Channels", "1")
                         self.send_header("X-Sample-Width", "2")
                         self.send_header("Transfer-Encoding", "chunked")
-                        self.send_header("Connection", "close")
+                        self.send_header("Connection", "keep-alive" if keep_alive else "close")
                         self.end_headers()
+                        if not keep_alive:
+                            self.close_connection = True
                         headers_sent = True
                     self.wfile.write(f"{len(pcm):x}\r\n".encode("ascii") + pcm + b"\r\n")
                     self.wfile.flush()
@@ -956,25 +998,29 @@ def make_handler(engine: Any):
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
                 else:
-                    self._send_json(500, {"error": "no audio generated"})
+                    self._send_json(500, {"error": "no audio generated"}, keep_alive=keep_alive)
             except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
                 log.info("Client disconnected mid-stream (barge-in); stopping generation")
             except Exception as e:
                 log.exception("Stream synthesis error")
                 if not headers_sent:
-                    self._send_json(500, {"error": str(e)})
+                    self._send_json(500, {"error": str(e)}, keep_alive=keep_alive)
+                else:
+                    self.close_connection = True
 
         def _handle_speak(self, text: str, opts: dict[str, Any]) -> None:
+            keep_alive = self._want_keep_alive()
             chunks, sr = [], engine.sample_rate
             try:
                 for pcm, sr in engine.stream_pcm(text, **self._stream_kw(opts)):
                     chunks.append(pcm)
             except Exception as e:
                 log.exception("WAV synthesis error")
-                self._send_json(500, {"error": str(e)})
+                self._send_json(500, {"error": str(e)}, keep_alive=keep_alive)
                 return
             if not chunks:
-                self._send_json(500, {"error": "no audio generated"})
+                self._send_json(500, {"error": "no audio generated"}, keep_alive=keep_alive)
                 return
             buf = io.BytesIO()
             with wave.open(buf, "wb") as w:
@@ -986,12 +1032,14 @@ def make_handler(engine: Any):
             self.send_response(200)
             self.send_header("Content-Type", "audio/wav")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
+            self.send_header("Connection", "keep-alive" if keep_alive else "close")
             self.end_headers()
+            if not keep_alive:
+                self.close_connection = True
             try:
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
 
     return Handler
 
@@ -1073,7 +1121,7 @@ def _start_parent_watchdog(parent_pid: int, on_parent_gone: Any) -> None:
 
 
 def _http_get_json(port: int, path: str, timeout: float = 1.0) -> tuple[int, dict[str, Any] | None]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    conn = _NoDelayHTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request("GET", path, headers={"Connection": "close"})
         resp = conn.getresponse()
@@ -1097,6 +1145,7 @@ class VoiceWorkerSupervisor:
         *,
         idle_unload_s: float = DEFAULT_IDLE_UNLOAD_S,
         explicit_idle_override: bool = False,
+        keep_resident: bool | None = None,
         config_path: str = "",
         log_file: str = "",
         load_timeout_s: float = 120.0,
@@ -1106,6 +1155,9 @@ class VoiceWorkerSupervisor:
     ) -> None:
         self.args = args
         self._cond = threading.Condition()
+        self._pool_lock = threading.Lock()
+        self._worker_conns: list[tuple[int, int, http.client.HTTPConnection]] = []
+        self._max_pool_size: int = 4
         self._state: str = "standby"
         self._ever_ready: bool = bool(getattr(args, "lazy", False))
         self._has_loaded_once: bool = False
@@ -1131,6 +1183,14 @@ class VoiceWorkerSupervisor:
         self._reaper_thread: threading.Thread | None = None
         resolved_bk = resolve_voice_backend(getattr(args, "backend", DEFAULT_VOICE_BACKEND_PREF))
         self._resolved_backend: str = resolved_bk
+        # Keep CPU kokoro-onnx resident by default (~380 MiB RSS, 0 MiB VRAM) so users
+        # avoid 0.5-1.5s cold reloads after idle periods, while honoring explicit
+        # --idle-unload-s overrides and manual /unload calls.
+        self._keep_resident: bool = (
+            ((self._resolved_backend == "onnx") and not self._explicit_idle_override)
+            if keep_resident is None
+            else bool(keep_resident)
+        )
         self._cached_health: dict[str, Any] = {
             "backend": "kokoro-onnx" if resolved_bk == "onnx" else DEFAULT_BACKEND,
             "native_speed": True,
@@ -1177,6 +1237,75 @@ class VoiceWorkerSupervisor:
         if eager:
             self.trigger_warmup(reason="startup")
 
+    def _clear_worker_pool(self) -> None:
+        with self._pool_lock:
+            stale, self._worker_conns = self._worker_conns, []
+        for _, _, conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def borrow_worker_conn(self, port: int, gen: int, timeout: float = 120.0) -> tuple[http.client.HTTPConnection, bool]:
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            remaining: list[tuple[int, int, http.client.HTTPConnection]] = []
+            for p, g, c in self._worker_conns:
+                if p == port and g == gen:
+                    remaining.append((p, g, c))
+                else:
+                    stale.append(c)
+            while remaining and chosen is None:
+                _, _, cand = remaining.pop()
+                sock = getattr(cand, "sock", None)
+                if sock is None:
+                    stale.append(cand)
+                    continue
+                try:
+                    # An idle HTTP/1.1 connection must not have pending unread bytes or EOF.
+                    rlist, _, _ = select.select([sock], [], [], 0.0)
+                    if rlist:
+                        stale.append(cand)
+                        continue
+                except (OSError, ValueError):
+                    stale.append(cand)
+                    continue
+                chosen = cand
+            self._worker_conns = remaining
+        for c in stale:
+            try:
+                c.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            chosen.timeout = timeout
+            try:
+                if chosen.sock is not None:
+                    chosen.sock.settimeout(timeout)
+            except OSError:
+                pass
+            return chosen, True
+        return _NoDelayHTTPConnection("127.0.0.1", port, timeout=timeout), False
+
+    def return_worker_conn(self, port: int, gen: int, conn: http.client.HTTPConnection) -> None:
+        with self._cond:
+            ok = (not self._stop_requested) and self._state == "ready" and self._worker_port == port and self._generation == gen
+        if not ok or getattr(conn, "sock", None) is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._pool_lock:
+            if len(self._worker_conns) < self._max_pool_size:
+                self._worker_conns.append((port, gen, conn))
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     def stop(self) -> None:
         proc = None
         with self._cond:
@@ -1185,6 +1314,7 @@ class VoiceWorkerSupervisor:
             proc, self._proc = self._proc, None
             self._worker_port = 0
             self._cond.notify_all()
+        self._clear_worker_pool()
         if proc is not None:
             pid = getattr(proc, "pid", None)
             _terminate_proc(proc)
@@ -1398,6 +1528,7 @@ class VoiceWorkerSupervisor:
             _append_model_log(self._log_file, "voice", f"Kokoro TTS worker failed to load: {err_msg}")
 
     def _finish_unload(self, proc: Any, reason: str, idle_s: float | None = None) -> None:
+        self._clear_worker_pool()
         pid = getattr(proc, "pid", None)
         extra = f" after {idle_s:.0f}s idle" if idle_s is not None else f" (reason={reason})"
         uses_cuda = self._cached_health.get("backend") != "kokoro-onnx" and str(self.args.device or "cuda").startswith("cuda")
@@ -1422,6 +1553,7 @@ class VoiceWorkerSupervisor:
         while True:
             self._sync_config_if_changed()
             proc_to_stop = None
+            worker_exited = False
             idle_elapsed = 0.0
             with self._cond:
                 if self._stop_requested:
@@ -1433,21 +1565,30 @@ class VoiceWorkerSupervisor:
                     self._state = "standby"
                     _append_model_log(self._log_file, "voice", f"Kokoro TTS worker exited unexpectedly (pid={pid}); returning to standby")
                     self._cond.notify_all()
-                    continue
-                wait_s = self._poll_interval_s
-                if self._state == "ready" and self._idle_unload_s > 0 and self._active_requests == 0:
-                    idle_elapsed = time.monotonic() - self._last_activity
-                    remaining = self._idle_unload_s - idle_elapsed
-                    if remaining <= 0:
-                        proc_to_stop, self._proc = self._proc, None
-                        self._worker_port = 0
-                        self._state = "unloading"
-                        self._cond.notify_all()
-                    else:
-                        wait_s = min(self._poll_interval_s, max(0.02, remaining))
-                if proc_to_stop is None:
-                    self._cond.wait(timeout=wait_s)
-                    continue
+                    worker_exited = True
+                else:
+                    wait_s = self._poll_interval_s
+                    if (
+                        self._state == "ready"
+                        and not self._keep_resident
+                        and self._idle_unload_s > 0
+                        and self._active_requests == 0
+                    ):
+                        idle_elapsed = time.monotonic() - self._last_activity
+                        remaining = self._idle_unload_s - idle_elapsed
+                        if remaining <= 0:
+                            proc_to_stop, self._proc = self._proc, None
+                            self._worker_port = 0
+                            self._state = "unloading"
+                            self._cond.notify_all()
+                        else:
+                            wait_s = min(self._poll_interval_s, max(0.02, remaining))
+                    if proc_to_stop is None:
+                        self._cond.wait(timeout=wait_s)
+                        continue
+            if worker_exited:
+                self._clear_worker_pool()
+                continue
             self._finish_unload(proc_to_stop, reason="idle", idle_s=idle_elapsed)
 
     def trigger_warmup(self, reason: str = "warmup") -> dict[str, Any]:
@@ -1523,6 +1664,7 @@ class VoiceWorkerSupervisor:
                 self._worker_port = 0
                 self._state = "standby"
                 self._cond.notify_all()
+        self._clear_worker_pool()
         if proc is not None:
             _terminate_proc(proc)
 
@@ -1532,7 +1674,7 @@ class VoiceWorkerSupervisor:
         if port <= 0:
             return
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+            conn = _NoDelayHTTPConnection("127.0.0.1", port, timeout=1.0)
             try:
                 conn.request("POST", "/cancel", body=b"", headers={"Content-Length": "0", "Connection": "close"})
                 conn.getresponse().read()
@@ -1556,6 +1698,7 @@ class VoiceWorkerSupervisor:
             "status": self._state,
             "error": self._error,
             "idle_unload_s": self._idle_unload_s,
+            "keep_resident": self._keep_resident,
             "active_requests": self._active_requests,
         }
 
@@ -1568,20 +1711,36 @@ def make_proxy_handler(supervisor: VoiceWorkerSupervisor):
     class ProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            super().setup()
+            _enable_tcp_nodelay(self.connection)
+
         def log_message(self, fmt: str, *args: Any) -> None:
             log.debug("%s - " + fmt, self.address_string(), *args)
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        def _want_keep_alive(self) -> bool:
+            conn_hdr = (self.headers.get("Connection") or "").strip().lower()
+            if conn_hdr == "close":
+                return False
+            if self.request_version == "HTTP/1.0":
+                return conn_hdr == "keep-alive"
+            return True
+
+        def _send_json(self, code: int, payload: dict[str, Any], *, keep_alive: bool | None = None) -> None:
+            if keep_alive is None:
+                keep_alive = self._want_keep_alive()
             body = json.dumps(payload).encode("utf-8")
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
+                self.send_header("Connection", "keep-alive" if keep_alive else "close")
                 self.end_headers()
                 self.wfile.write(body)
+                if not keep_alive:
+                    self.close_connection = True
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
 
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
@@ -1593,15 +1752,22 @@ def make_proxy_handler(supervisor: VoiceWorkerSupervisor):
 
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
-            if path == "/cancel":
-                supervisor.cancel_active()
-                self._send_json(200, {"cancelled": True})
-                return
-            if path == "/warmup":
-                self._send_json(200, supervisor.trigger_warmup(reason="warmup"))
-                return
-            if path == "/unload":
-                self._send_json(200, supervisor.unload_now(reason="manual"))
+            keep_alive = self._want_keep_alive()
+            if path in ("/cancel", "/warmup", "/unload"):
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if 0 < length <= 65536:
+                    self.rfile.read(length)
+                can_ka = keep_alive and (0 <= length <= 65536)
+                if path == "/cancel":
+                    supervisor.cancel_active()
+                    self._send_json(200, {"cancelled": True}, keep_alive=can_ka)
+                elif path == "/warmup":
+                    self._send_json(200, supervisor.trigger_warmup(reason="warmup"), keep_alive=can_ka)
+                else:
+                    self._send_json(200, supervisor.unload_now(reason="manual"), keep_alive=can_ka)
                 return
             if path == "/config":
                 try:
@@ -1609,57 +1775,80 @@ def make_proxy_handler(supervisor: VoiceWorkerSupervisor):
                     raw = self.rfile.read(length) if length > 0 else b"{}"
                     data = json.loads(raw.decode("utf-8") or "{}")
                     if not isinstance(data, dict) or "idle_unload_s" not in data:
-                        self._send_json(400, {"error": "missing idle_unload_s"})
+                        self._send_json(400, {"error": "missing idle_unload_s"}, keep_alive=keep_alive)
                         return
                     val = supervisor.set_idle_unload_s(float(data["idle_unload_s"]), source="api")
                 except Exception as e:
-                    self._send_json(400, {"error": f"bad config: {e}"})
+                    self._send_json(400, {"error": f"bad config: {e}"}, keep_alive=False)
                     return
-                self._send_json(200, {"idle_unload_s": val})
+                self._send_json(200, {"idle_unload_s": val}, keep_alive=keep_alive)
                 return
             if path not in ("/stream", "/speak"):
-                self._send_json(404, {"error": "not found"})
+                self._send_json(404, {"error": "not found"}, keep_alive=False)
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = 0
             if length < 0 or length > 8 * 1024 * 1024:
-                self._send_json(400, {"error": "invalid content length"})
+                self._send_json(400, {"error": "invalid content length"}, keep_alive=False)
                 return
             body = self.rfile.read(length) if length > 0 else b""
             fwd_headers = {
                 "Content-Type": self.headers.get("Content-Type") or "text/plain; charset=utf-8",
                 "Content-Length": str(len(body)),
-                "Connection": "close",
+                "Connection": "keep-alive",
             }
             for _, hdr, _ in _OPT_SPECS:
                 val = self.headers.get(hdr)
                 if val is not None:
                     fwd_headers[hdr] = val
-            self._proxy_synthesis(path, body, fwd_headers)
+            self._proxy_synthesis(path, body, fwd_headers, keep_alive=keep_alive)
 
-        def _proxy_synthesis(self, route: str, body: bytes, fwd_headers: dict[str, str]) -> None:
+        def _proxy_synthesis(
+            self,
+            route: str,
+            body: bytes,
+            fwd_headers: dict[str, str],
+            *,
+            keep_alive: bool = False,
+        ) -> None:
             for attempt in range(2):
                 try:
                     worker_port, gen = supervisor.acquire_worker(reason="request")
                 except Exception as e:
-                    self._send_json(503, {"error": str(e), **supervisor.health()})
+                    self._send_json(503, {"error": str(e), **supervisor.health()}, keep_alive=keep_alive)
                     return
                 headers_sent = False
+                reusable = False
                 conn: http.client.HTTPConnection | None = None
                 try:
-                    conn = http.client.HTTPConnection("127.0.0.1", worker_port, timeout=120)
-                    conn.request("POST", self.path, body=body, headers=fwd_headers)
-                    resp = conn.getresponse()
+                    conn, reused = supervisor.borrow_worker_conn(worker_port, gen, timeout=120)
+                    try:
+                        conn.request("POST", self.path, body=body, headers=fwd_headers)
+                        resp = conn.getresponse()
+                    except (OSError, http.client.HTTPException):
+                        if not reused:
+                            raise
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = _NoDelayHTTPConnection("127.0.0.1", worker_port, timeout=120)
+                        conn.request("POST", self.path, body=body, headers=fwd_headers)
+                        resp = conn.getresponse()
                     if resp.status != 200:
                         err_body = resp.read()
+                        reusable = (not resp.will_close) and resp.isclosed()
                         ctype = resp.getheader("Content-Type") or "application/json"
                         self.send_response(resp.status)
                         self.send_header("Content-Type", ctype)
                         self.send_header("Content-Length", str(len(err_body)))
-                        self.send_header("Connection", "close")
+                        self.send_header("Connection", "keep-alive" if keep_alive else "close")
                         self.end_headers()
+                        if not keep_alive:
+                            self.close_connection = True
+                        headers_sent = True
                         self.wfile.write(err_body)
                         return
                     if route == "/stream":
@@ -1669,8 +1858,10 @@ def make_proxy_handler(supervisor: VoiceWorkerSupervisor):
                             if hv is not None:
                                 self.send_header(h, hv)
                         self.send_header("Transfer-Encoding", "chunked")
-                        self.send_header("Connection", "close")
+                        self.send_header("Connection", "keep-alive" if keep_alive else "close")
                         self.end_headers()
+                        if not keep_alive:
+                            self.close_connection = True
                         headers_sent = True
                         while True:
                             chunk = resp.read1(16384)
@@ -1678,26 +1869,31 @@ def make_proxy_handler(supervisor: VoiceWorkerSupervisor):
                                 break
                             self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                             self.wfile.flush()
+                        reusable = (not resp.will_close) and resp.isclosed()
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     else:
                         data = resp.read()
+                        reusable = (not resp.will_close) and resp.isclosed()
                         self.send_response(200)
                         self.send_header("Content-Type", resp.getheader("Content-Type") or "audio/wav")
                         self.send_header("Content-Length", str(len(data)))
-                        self.send_header("Connection", "close")
+                        self.send_header("Connection", "keep-alive" if keep_alive else "close")
                         self.end_headers()
+                        if not keep_alive:
+                            self.close_connection = True
                         headers_sent = True
                         self.wfile.write(data)
                     return
                 except (BrokenPipeError, ConnectionResetError) as e:
                     if headers_sent:
+                        self.close_connection = True
                         log.info("Client disconnected mid-stream (barge-in); closing worker stream")
                         return
                     if attempt == 0:
                         supervisor.mark_worker_crashed(gen)
                         continue
-                    self._send_json(502, {"error": f"Voice worker disconnected: {e}"})
+                    self._send_json(502, {"error": f"Voice worker disconnected: {e}"}, keep_alive=False)
                     return
                 except (OSError, http.client.HTTPException) as e:
                     if not headers_sent and attempt == 0:
@@ -1705,14 +1901,19 @@ def make_proxy_handler(supervisor: VoiceWorkerSupervisor):
                         continue
                     log.exception("Voice worker proxy error")
                     if not headers_sent:
-                        self._send_json(502, {"error": f"Voice worker failed: {e}"})
+                        self._send_json(502, {"error": f"Voice worker failed: {e}"}, keep_alive=False)
+                    else:
+                        self.close_connection = True
                     return
                 finally:
                     if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                        if reusable:
+                            supervisor.return_worker_conn(worker_port, gen, conn)
+                        else:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
                     supervisor.release_worker()
 
     return ProxyHandler
@@ -1836,7 +2037,7 @@ def main(argv: list[str] | None = None) -> int:
         log_file=args.log_file,
     )
     server = ReusableThreadingHTTPServer((args.host, args.port), make_proxy_handler(supervisor))
-    desc = f"{int(round(idle_s))}s" if idle_s > 0 else "never"
+    desc = "resident" if supervisor._keep_resident else (f"{int(round(idle_s))}s" if idle_s > 0 else "never")
     log.info("Listening on http://%s:%d (Kokoro supervisor, idle_unload=%s)", args.host, args.port, desc)
     supervisor.start(eager=not args.lazy)
     shutdown = lambda *_: (log.info("Shutting down voice server..."), threading.Thread(target=server.shutdown, daemon=True).start())

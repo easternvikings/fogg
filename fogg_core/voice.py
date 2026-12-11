@@ -309,6 +309,7 @@ class VoiceStream:
         self._barged = threading.Event()
         self._finished, self._count, self._total_chars, self._said = False, 0, 0, 0
         self._display_text, self._shown_text, self._first_error, self._active_conn = "", "", None, None
+        self._keepalive_conn, self._keepalive_target = None, None
         self._facts = {"spoken": True}
         self._fetcher = threading.Thread(target=self._fetch_loop, daemon=True)
         self._player_thread = threading.Thread(target=self._play_loop, daemon=True)
@@ -374,11 +375,32 @@ class VoiceStream:
     def _close_active_conn(self):
         with self._conn_lock:
             conn, self._active_conn = self._active_conn, None
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            kconn, self._keepalive_conn = self._keepalive_conn, None
+            self._keepalive_target = None
+        for c in (conn, kconn):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _make_tts_conn(parsed, timeout):
+        import http.client
+        import socket
+
+        base = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+
+        class _NoDelayTTSConnection(base):
+            def connect(self_c):
+                super().connect()
+                try:
+                    if self_c.sock is not None and self_c.sock.family in (socket.AF_INET, socket.AF_INET6):
+                        self_c.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+        return _NoDelayTTSConnection(parsed.hostname, parsed.port, timeout=timeout)
 
     def _fetch_one(self, item):
         import http.client
@@ -391,18 +413,44 @@ class VoiceStream:
             item.done.set()
             return
         parsed = urllib.parse.urlsplit(vs["url"])
-        conn = (http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection)(
-            parsed.hostname, parsed.port, timeout=vs["timeout_s"]
-        )
+        target = (parsed.scheme, parsed.hostname, parsed.port)
+        stale_conn = None
         with self._conn_lock:
+            if self._keepalive_conn is not None and self._keepalive_target == target:
+                conn, reused = self._keepalive_conn, True
+                self._keepalive_conn = None
+                self._keepalive_target = None
+            else:
+                stale_conn, self._keepalive_conn = self._keepalive_conn, None
+                self._keepalive_target = None
+                conn, reused = self._make_tts_conn(parsed, vs["timeout_s"]), False
             self._active_conn = conn
+        if stale_conn is not None:
+            try:
+                stale_conn.close()
+            except Exception:
+                pass
+        keep_conn = False
         try:
             body = item.text.strip().encode("utf-8")
             headers = {**voice_headers(self.cfg, preempt=(item.index == 0)),
-                       "Content-Length": str(len(body)), "Connection": "close"}
+                       "Content-Length": str(len(body)), "Connection": "keep-alive"}
             path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-            conn.request("POST", path_q, body=body, headers=headers)
-            resp = conn.getresponse()
+            try:
+                conn.request("POST", path_q, body=body, headers=headers)
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException):
+                if not reused or self._aborted.is_set():
+                    raise
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = self._make_tts_conn(parsed, vs["timeout_s"])
+                with self._conn_lock:
+                    self._active_conn = conn
+                conn.request("POST", path_q, body=body, headers=headers)
+                resp = conn.getresponse()
             if resp.status != 200:
                 detail = resp.read(200).decode("utf-8", errors="replace").strip()
                 item.error = Problem(f"Voice server HTTP {resp.status}: {detail}" if detail else f"Voice server HTTP {resp.status}")
@@ -425,6 +473,8 @@ class VoiceStream:
                         item.append(chunk)
                 if item.length() == 0 and not self._aborted.is_set():
                     item.error = Problem("Voice server returned empty audio")
+                elif not self._aborted.is_set() and not resp.will_close and resp.isclosed():
+                    keep_conn = True
             else:
                 data = resp.read()
                 if not data:
@@ -438,30 +488,43 @@ class VoiceStream:
                     pcm = w.readframes(w.getnframes())
                 if pcm:
                     item.append(pcm)
+                    if not self._aborted.is_set() and not resp.will_close and resp.isclosed():
+                        keep_conn = True
                 else:
                     item.error = Problem("Voice server returned empty audio")
         except Exception as e:
             if not self._aborted.is_set():
                 item.error = Problem(f"Voice server failed: {e}")
         finally:
+            to_close = None
             with self._conn_lock:
                 self._active_conn = None
-            try:
-                conn.close()
-            except Exception:
-                pass
+                if keep_conn and not self._aborted.is_set() and getattr(conn, "sock", None) is not None:
+                    self._keepalive_conn = conn
+                    self._keepalive_target = target
+                else:
+                    to_close = conn
+            if to_close is not None:
+                try:
+                    to_close.close()
+                except Exception:
+                    pass
             item.done.set()
 
     def _fetch_loop(self):
-        while (item := self._fetch_q.get()) is not None:
-            if self._aborted.is_set():
-                item.done.set()
-            else:
-                self._fetch_one(item)
+        try:
+            while (item := self._fetch_q.get()) is not None:
+                if self._aborted.is_set():
+                    item.done.set()
+                else:
+                    self._fetch_one(item)
+        finally:
+            self._close_active_conn()
 
     def _play_loop(self):
         import queue
         import subprocess
+        import threading
         player_bin = _find_audio_player()
         if not player_bin and not self.dry:
             self._first_error = Problem("Neither pw-play nor paplay is installed")
@@ -470,6 +533,10 @@ class VoiceStream:
             return
 
         spark, proc, proc_fmt, barge_monitor = Spark(), None, None, None
+        barge_lock = threading.Lock()
+        barge_cancel = threading.Event()
+        barge_thread = None
+        barge_started = False
         started_ui = barged = held_audio = False
         last_disp = ""
         cps = 15.0 * max(1.0, voice_settings(self.cfg)["speed"])
@@ -477,6 +544,36 @@ class VoiceStream:
             read_ms("down_at") >= self._began
             or read_ms("dictate_down_at") >= self._began
         )
+
+        def start_barge_in_async():
+            nonlocal barge_thread
+            if barge_cancel.is_set() or self._aborted.is_set():
+                return
+
+            def _barge_worker():
+                nonlocal barge_monitor
+                if barge_cancel.is_set() or self._aborted.is_set():
+                    return
+                try:
+                    mon = start_playback_barge_in(self.cfg)
+                except Exception:
+                    return
+                if mon is None:
+                    return
+                stop_now = False
+                with barge_lock:
+                    if barge_cancel.is_set() or self._aborted.is_set():
+                        stop_now = True
+                    else:
+                        barge_monitor = mon
+                if stop_now:
+                    try:
+                        mon.stop(force=True)
+                    except Exception:
+                        pass
+
+            barge_thread = threading.Thread(target=_barge_worker, name="fogg-barge-init", daemon=True)
+            barge_thread.start()
 
         def kill_player():
             nonlocal proc, proc_fmt
@@ -492,6 +589,10 @@ class VoiceStream:
                         proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            pass
             proc = proc_fmt = None
 
         def ensure_player(rate, channels):
@@ -508,19 +609,39 @@ class VoiceStream:
         try:
             first_item = self._play_q.get()
             if first_item is not None and not self._aborted.is_set():
+                streamed_disp = ""
                 while not first_item.first_byte.is_set() and not first_item.done.is_set():
                     if self._aborted.is_set() or theirs() or (not self.dry and read_hush(self._began) == "stop"):
                         barged = True
                         self._barged.set()
                         break
+                    # Surface reply text immediately as "streaming" (never "speaking"
+                    # and never writing RUN/speaking until byte 1 succeeds) and
+                    # pre-spawn pw-play (24kHz mono s16) in parallel with TTS synthesis.
+                    if self.show_overlay:
+                        disp_now = self._display()
+                        if disp_now and disp_now != streamed_disp:
+                            smsg = {"state": "streaming", "text": disp_now, "style": style_of(self.cfg)}
+                            if self.heard:
+                                smsg["heard"] = self.heard
+                            if self.bug_id:
+                                smsg["bug_id"] = self.bug_id
+                            if spark.send(smsg):
+                                streamed_disp = disp_now
+                                with self._lock:
+                                    self._shown_text = disp_now
+                    if not self.dry and proc is None:
+                        ensure_player(first_item.rate, first_item.channels)
                     first_item.first_byte.wait(timeout=FRAME_S)
                 if barged:
                     self._aborted.set()
                     self._close_active_conn()
+                    kill_player()
                 elif first_item.error is not None or first_item.length() == 0:
                     self._first_error = first_item.error or Problem("Voice server returned empty audio")
                     self._aborted.set()
                     self._close_active_conn()
+                    kill_player()
                 else:
                     started_ui = True
                     self._facts["voice_ms"] = int((time.monotonic() - self._t0) * 1000)
@@ -543,8 +664,6 @@ class VoiceStream:
                             held_audio = True
                         remove("hush")
                         write("speaking", f"{os.getpid()} {self.kind}\n{disp}")
-                        if self.allow_barge_in:
-                            barge_monitor = start_playback_barge_in(self.cfg)
 
                     rate, channels = first_item.rate, first_item.channels
                     frame_bytes = channels * 2
@@ -635,6 +754,9 @@ class VoiceStream:
                                         break
                                 wseg["written"] = take_end
                                 stream_written_s += len(chunk) / bytes_per_s
+                                if not barge_started and not self.dry and self.allow_barge_in:
+                                    barge_started = True
+                                    start_barge_in_async()
                             if witem.done.is_set() and wseg["written"] >= avail:
                                 wseg["end_s"] = stream_written_s
                                 write_idx += 1
@@ -766,8 +888,13 @@ class VoiceStream:
                         spark.send(end_msg)
         finally:
             kill_player()
-            if barge_monitor is not None:
-                barge_monitor.stop(force=bool(theirs() or read("recording")))
+            barge_cancel.set()
+            if barge_thread is not None and barge_thread.is_alive():
+                barge_thread.join(timeout=1.0)
+            with barge_lock:
+                mon, barge_monitor = barge_monitor, None
+            if mon is not None:
+                mon.stop(force=bool(theirs() or read("recording")))
             if self.on_level is not None:
                 try:
                     self.on_level(0.0)

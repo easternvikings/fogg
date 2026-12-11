@@ -1997,6 +1997,8 @@ def _is_live_orb_tour_nav(done):
 
 def _match_live_wizard_fast_path(cfg, heard, window=None):
     """If the orb tour or Setup window is alive, fast-match explicit tour/setup commands."""
+    if not os.path.exists(os.path.join(RUN, "setup_wizard.json")):
+        return None
     try:
         ipc = setup_wizard_ipc()
         if not ipc.is_alive():

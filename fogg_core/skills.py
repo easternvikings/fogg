@@ -604,16 +604,51 @@ def record_last_reply(text, heard="", source=""):
         pass
 
 
+def _tail_lines(path, max_lines, chunk_size=65536):
+    """Read up to the last `max_lines` lines from `path` via reverse-seek from EOF."""
+    n = int(max_lines or 0)
+    if n <= 0:
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos <= 0:
+                return []
+            blocks = []
+            nl_count = 0
+            while pos > 0 and nl_count <= n:
+                step = min(chunk_size, pos)
+                pos -= step
+                f.seek(pos)
+                chunk = f.read(step)
+                if not chunk:
+                    break
+                blocks.append(chunk)
+                nl_count += chunk.count(b"\n")
+    except OSError:
+        return []
+    buf = b"".join(reversed(blocks))
+    if pos > 0:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            buf = buf[nl + 1:]
+    if not buf:
+        return []
+    if buf.endswith(b"\n"):
+        buf = buf[:-1]
+    lines = buf.split(b"\n")
+    if len(lines) > n:
+        lines = lines[-n:]
+    return [line.decode("utf-8", "replace") for line in lines]
+
+
 def _recent_log_entries(limit, from_event, from_last_reply):
     """Tail recent JSONL log entries newest-first, deduplicated, with last_reply.json fallback."""
     import json
     n = max(1, int(limit or 1))
     entries = []
-    try:
-        with open(LOG, encoding="utf-8") as f:
-            raw_lines = f.readlines()[-400:]
-    except OSError:
-        raw_lines = []
+    raw_lines = _tail_lines(LOG, 400)
     for raw in reversed(raw_lines):
         try:
             ev = json.loads(raw)
@@ -676,11 +711,7 @@ def conversation_history(limit=100):
     """Return recent spoken turns oldest-first as [{'time', 'heard', 'reply'}].
     `reply` is what fogg said, or a short note of the action it took."""
     import json
-    try:
-        with open(LOG, encoding="utf-8") as f:
-            raw_lines = f.readlines()[-2000:]
-    except OSError:
-        raw_lines = []
+    raw_lines = _tail_lines(LOG, 2000)
     turns = []
     for raw in raw_lines:
         try:
@@ -1437,8 +1468,13 @@ def _hypr_dispatch(cmd, fallback=None):
     for expr in (cmd, fallback):
         if not expr:
             continue
+        parts = [str(p) for p in expr] if isinstance(expr, (list, tuple)) else ["dispatch", str(expr)]
+        out = _hypr_ipc(" ".join(parts), timeout=2.0)
+        if out is not None:
+            if out.strip().lower().startswith("ok"):
+                return True
+            continue
         try:
-            parts = expr if isinstance(expr, list) else ["dispatch", expr]
             r = subprocess.run(["hyprctl", *parts], capture_output=True, text=True, timeout=2)
             if r.returncode == 0 and "invalid" not in (r.stdout or "").lower():
                 return True

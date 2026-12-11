@@ -443,7 +443,8 @@ Item {
         // `fogg status --json` / `fogg history --json` on every dictation turn.
         if (sparkOverlay.isDictate && phase !== "error")
           return
-        delayedRefresh.restart()
+        if (phase === "error" || sparkOverlay.lastTurnStateChanged !== false || root.needsFastPoll)
+          delayedRefresh.restart()
         if (root.historyLoaded) root.refreshHistory()
       }
     }

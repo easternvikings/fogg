@@ -902,6 +902,7 @@ def fallback_candidates(
     config_dir: str = "",
     *,
     probe_local: bool = True,
+    omarchy_map: dict[str, dict] | None = None,
 ) -> list[str]:
     """Return ordered list of ready fallback provider IDs for `primary`."""
     prim = normalize_provider(primary) if primary else provider_of(cfg)
@@ -909,7 +910,7 @@ def fallback_candidates(
     if setting == "off":
         return []
     if setting == "auto":
-        omap = omarchy_agents_summary()
+        omap = omarchy_agents_summary() if omarchy_map is None else omarchy_map
         ready = [
             pid for pid in FALLBACK_PROVIDER_ORDER
             if pid != prim and _provider_ready_for_fallback(
@@ -1114,7 +1115,7 @@ def effective_model_status(
     cds = active_provider_cooldowns(run_dir) if run_dir else {}
     omap = omarchy_agents_summary()
     paused = _provider_paused_state(configured_prov, cds, omap)
-    cands = fallback_candidates(cfg, configured_prov, config_dir, probe_local=probe_local)
+    cands = fallback_candidates(cfg, configured_prov, config_dir, probe_local=probe_local, omarchy_map=omap)
     healthy_cands = [pid for pid in cands if _provider_paused_state(pid, cds, omap) is None]
 
     if paused is not None and healthy_cands:
@@ -3723,18 +3724,25 @@ class ModelClient:
     def _ordered_attempt_providers(self) -> tuple[list[str], dict | None]:
         if not self.allow_fallback:
             return [self.provider], None
-        cands = fallback_candidates(self.cfg, self.provider, self.config_dir)
+        setting = fallback_setting_of(self.cfg)
+        if setting == "off":
+            return [self.provider], None
+        cds = {} if self.bypass_cooldown else (active_provider_cooldowns(self.run_dir) if self.run_dir else {})
+        omap = {} if (self.bypass_cooldown and setting != "auto") else omarchy_agents_summary()
+        primary_cd = None if self.bypass_cooldown else _provider_paused_state(self.provider, cds, omap)
+        probe_local = (self.provider == "local") or (primary_cd is not None)
+        cands = fallback_candidates(
+            self.cfg, self.provider, self.config_dir,
+            probe_local=probe_local, omarchy_map=omap,
+        )
         if self.claude_brain_factory is None:
             cands = [p for p in cands if p != "claude"]
         if not cands:
-            return [self.provider], None
+            return [self.provider], primary_cd
         all_provs = [self.provider] + cands
         if self.bypass_cooldown:
             return all_provs, None
-        cds = active_provider_cooldowns(self.run_dir) if self.run_dir else {}
-        omap = omarchy_agents_summary()
 
-        primary_cd = _provider_paused_state(self.provider, cds, omap)
         healthy = [p for p in all_provs if _provider_paused_state(p, cds, omap) is None]
         paused = [p for p in all_provs if _provider_paused_state(p, cds, omap) is not None]
         if healthy:
@@ -3743,6 +3751,13 @@ class ModelClient:
 
     def _run_with_fallback(self, call_fn, *, on_delta=None, brain=None) -> tuple[str, dict]:
         order, primary_cd = self._ordered_attempt_providers()
+        deferred_local = (
+            self.allow_fallback
+            and self.provider != "local"
+            and fallback_setting_of(self.cfg) == "auto"
+            and "local" not in order
+            and primary_cd is None
+        )
         primary_err: Exception | None = None
         first_err: Exception | None = None
         fallback_errors: list[tuple[str, str]] = []
@@ -3758,7 +3773,9 @@ class ModelClient:
                     pass
                 live_brain = None
 
-        for idx, prov in enumerate(order):
+        idx = 0
+        while idx < len(order):
+            prov = order[idx]
             emitted = [0]
             if on_delta is not None:
                 def _delta(chunk, _em=emitted):
@@ -3807,8 +3824,30 @@ class ModelClient:
                     fallback_errors.append((prov, _redact(str(exc))[:180]))
                 if self.run_dir and not self.bypass_cooldown:
                     record_provider_cooldown(prov, str(exc), self.run_dir)
-                if emitted[0] > 0 or len(order) == 1:
+                if emitted[0] > 0:
                     raise
+                if deferred_local:
+                    need_local_now = (idx + 1 >= len(order))
+                    cds_now = None
+                    if not need_local_now and not self.bypass_cooldown:
+                        cds_now = active_provider_cooldowns(self.run_dir) if self.run_dir else {}
+                        omap_now = omarchy_agents_summary()
+                        need_local_now = _provider_paused_state(order[idx + 1], cds_now, omap_now) is not None
+                    if need_local_now:
+                        deferred_local = False
+                        if _provider_ready_for_fallback(self.cfg, "local", self.config_dir, explicit=False, probe_local=True):
+                            if self.bypass_cooldown:
+                                order.append("local")
+                            else:
+                                if cds_now is None:
+                                    cds_now = active_provider_cooldowns(self.run_dir) if self.run_dir else {}
+                                if _provider_paused_state("local", cds_now, {}) is None:
+                                    order.insert(idx + 1, "local")
+                                else:
+                                    order.append("local")
+                if len(order) == 1:
+                    raise
+            idx += 1
 
         _close_brain()
         final_err = primary_err if primary_err is not None else first_err

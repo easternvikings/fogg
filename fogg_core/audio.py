@@ -877,10 +877,20 @@ def audio_hold(cfg, holder, pid=0):
     with locked("audio_pause"):
         state = _audio_load()
         _audio_prune(state)
-        was_held = bool(state["holders"])
-        recent = (time.time() - float(state.get("paused_at") or 0)) < 1.0
-        state["holders"][holder] = {"pid": int(pid), "at": time.time()}
-        if not (was_held and recent):
+        now = time.time()
+        prev_holders = set(state["holders"].keys())
+        was_held = bool(prev_holders)
+        paused_at = float(state.get("paused_at") or 0)
+        paused_age = now - paused_at
+        recent = paused_at > 0 and paused_age < 1.0
+        turn_handoff = (
+            holder == "fogg-turn"
+            and paused_at > 0
+            and paused_age < 30.0
+            and bool(prev_holders & {"fogg-key", "fogg-wake"})
+        )
+        state["holders"][holder] = {"pid": int(pid), "at": now}
+        if not ((was_held and recent) or turn_handoff):
             had_audible = other_audio_playing(cfg)
             mpris = _mpris_pause_playing(settings["ignore"])
             for bus in mpris:
@@ -1466,6 +1476,53 @@ def _ensure_player_streams_audible(player, ignore=()):
     return True, fixes, ""
 
 
+_MEDIA_VERIFY_POLL_S = 0.04
+
+
+def _poll_mpris_players(ignore, settle_s=0.25, poll_s=_MEDIA_VERIFY_POLL_S):
+    """Poll `_mpris_list_players(ignore)` every ~40 ms up to `settle_s` until a real media player is Playing."""
+    players = _mpris_list_players(ignore)
+    if settle_s <= 0:
+        return players
+    if any(p.get("status") == "Playing" and not _is_non_media_player(p) for p in players):
+        return players
+    limit = float(settle_s)
+    deadline = time.monotonic() + limit
+    slept = 0.0
+    while slept < limit - 1e-6 and time.monotonic() < deadline:
+        rem = min(deadline - time.monotonic(), limit - slept)
+        if rem <= 0:
+            break
+        step = min(poll_s, rem)
+        time.sleep(step)
+        slept += step
+        players = _mpris_list_players(ignore)
+        if any(p.get("status") == "Playing" and not _is_non_media_player(p) for p in players):
+            break
+    return players
+
+
+def _poll_player_playing(target, default="", settle_s=0.25, poll_s=_MEDIA_VERIFY_POLL_S):
+    """Poll `_mpris_player_status(target)` every ~40 ms up to `settle_s`, exiting as soon as Playing."""
+    if settle_s <= 0:
+        return _mpris_player_status(target) or default
+    limit = float(settle_s)
+    deadline = time.monotonic() + limit
+    slept = 0.0
+    status = default
+    while True:
+        rem = min(deadline - time.monotonic(), limit - slept)
+        if rem > 0:
+            step = min(poll_s, rem)
+            time.sleep(step)
+            slept += step
+        status = _mpris_player_status(target) or default
+        if status == "Playing":
+            return status
+        if slept >= limit - 1e-6 or time.monotonic() >= deadline:
+            return status
+
+
 def verify_media_playback(cfg, window=None, settle_s=0.25):
     """Verify audible playback after media play/play_pause and auto-fix common issues.
 
@@ -1475,9 +1532,7 @@ def verify_media_playback(cfg, window=None, settle_s=0.25):
     Returns {ok, fixes, issue, player, status}.
     """
     ignore = audio_settings(cfg)["ignore"] if cfg is not None else []
-    if settle_s > 0:
-        time.sleep(settle_s)
-    players = _mpris_list_players(ignore)
+    players = _poll_mpris_players(ignore, settle_s=settle_s)
     if not players:
         return {"ok": False, "fixes": [], "issue": "No media player is running.", "player": "", "status": ""}
 
@@ -1493,9 +1548,7 @@ def verify_media_playback(cfg, window=None, settle_s=0.25):
         label = _player_label(target)
         _mpris_player_play(target)
         fixes.append(f"targeted {label}")
-        if settle_s > 0:
-            time.sleep(settle_s)
-        status = _mpris_player_status(target) or target.get("status") or ""
+        status = _poll_player_playing(target, default=target.get("status") or "", settle_s=settle_s)
 
     label = _player_label(target)
     sink_ok, sink_fixes, sink_issue = _ensure_default_sink_audible()
@@ -1508,9 +1561,7 @@ def verify_media_playback(cfg, window=None, settle_s=0.25):
     if status != "Playing":
         _mpris_player_play(target)
         fixes.append(f"resumed {label}")
-        if settle_s > 0:
-            time.sleep(settle_s)
-        status = _mpris_player_status(target) or status
+        status = _poll_player_playing(target, default=status, settle_s=settle_s)
         # Re-check streams in case playback spawned a newly-muted PipeWire stream.
         stream_ok2, stream_fixes2, stream_issue2 = _ensure_player_streams_audible(target, ignore=ignore)
         fixes.extend(stream_fixes2)

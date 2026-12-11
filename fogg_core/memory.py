@@ -228,44 +228,47 @@ def _memory_db_connect():
     db_path = _memory_prepare_private_db(memory_db_path())
     conn = sqlite3.connect(db_path, timeout=5.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=3000")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at REAL NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'task',
-            task_id TEXT NOT NULL DEFAULT '',
-            goal TEXT NOT NULL DEFAULT '',
-            cwd TEXT NOT NULL DEFAULT '',
-            summary TEXT NOT NULL DEFAULT '',
-            files TEXT NOT NULL DEFAULT '',
-            tags TEXT NOT NULL DEFAULT ''
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-            goal, summary, files, tags,
-            content='entries',
-            content_rowid='id',
-            tokenize='porter unicode61'
-        );
-        CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
-            INSERT INTO entries_fts(rowid, goal, summary, files, tags)
-            VALUES (new.id, new.goal, new.summary, new.files, new.tags);
-        END;
-        CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
-            INSERT INTO entries_fts(entries_fts, rowid, goal, summary, files, tags)
-            VALUES ('delete', old.id, old.goal, old.summary, old.files, old.tags);
-        END;
-        CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
-            INSERT INTO entries_fts(entries_fts, rowid, goal, summary, files, tags)
-            VALUES ('delete', old.id, old.goal, old.summary, old.files, old.tags);
-            INSERT INTO entries_fts(rowid, goal, summary, files, tags)
-            VALUES (new.id, new.goal, new.summary, new.files, new.tags);
-        END;
-        """
-    )
+    ver_row = conn.execute("PRAGMA user_version").fetchone()
+    if (int(ver_row[0]) if ver_row else 0) < 1:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at REAL NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'task',
+                task_id TEXT NOT NULL DEFAULT '',
+                goal TEXT NOT NULL DEFAULT '',
+                cwd TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                files TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT ''
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+                goal, summary, files, tags,
+                content='entries',
+                content_rowid='id',
+                tokenize='porter unicode61'
+            );
+            CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+                INSERT INTO entries_fts(rowid, goal, summary, files, tags)
+                VALUES (new.id, new.goal, new.summary, new.files, new.tags);
+            END;
+            CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+                INSERT INTO entries_fts(entries_fts, rowid, goal, summary, files, tags)
+                VALUES ('delete', old.id, old.goal, old.summary, old.files, old.tags);
+            END;
+            CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+                INSERT INTO entries_fts(entries_fts, rowid, goal, summary, files, tags)
+                VALUES ('delete', old.id, old.goal, old.summary, old.files, old.tags);
+                INSERT INTO entries_fts(rowid, goal, summary, files, tags)
+                VALUES (new.id, new.goal, new.summary, new.files, new.tags);
+            END;
+            PRAGMA user_version = 1;
+            """
+        )
     _memory_tighten_db_files(db_path)
     return conn
 
@@ -476,14 +479,11 @@ def memory_clear_archive():
 
 # --------------------------------------- Tier 1: Active Working State --
 
-def _memory_load_raw():
+def _memory_load_raw_readonly():
+    """Read working_tasks.json strictly read-only (no lock, no chmod, no writes)."""
     wpath = memory_working_path()
-    if os.path.lexists(wpath):
-        try:
-            _memory_ensure_private_dir(os.path.dirname(os.path.abspath(wpath)))
-            _memory_chmod_private_file(wpath)
-        except OSError:
-            pass
+    if not os.path.exists(wpath):
+        return {"slots": [], "last_slot_id": "", "focused_slot_id": ""}
     data = _read_json(wpath, default={})
     if not isinstance(data, dict):
         return {"slots": [], "last_slot_id": "", "focused_slot_id": ""}
@@ -494,6 +494,17 @@ def _memory_load_raw():
     last_id = str(data.get("last_slot_id") or "")
     focused_id = str(data.get("focused_slot_id") or last_id)
     return {"slots": clean, "last_slot_id": last_id, "focused_slot_id": focused_id}
+
+
+def _memory_load_raw():
+    wpath = memory_working_path()
+    if os.path.lexists(wpath):
+        try:
+            _memory_ensure_private_dir(os.path.dirname(os.path.abspath(wpath)))
+            _memory_chmod_private_file(wpath)
+        except OSError:
+            pass
+    return _memory_load_raw_readonly()
 
 
 def _memory_save_raw(data):
@@ -536,39 +547,45 @@ def _memory_running_task_ids():
     return set()
 
 
-def _memory_prune_data_locked(cfg, data, *, now=None):
-    """Archive and evict done/expired/overflow Tier 1 slots. Returns (changed, archived_list)."""
+def _memory_filter_active_slots(cfg, raw_slots, *, now=None, running_ids=None):
+    """Partition working slots into (kept_newest_first, archived_list) in-memory without disk I/O."""
     ms = memory_settings(cfg)
     now_t = time.time() if now is None else float(now)
     ttl = ms["working_ttl_s"]
     max_slots = ms["working_slots"]
-    running_ids = _memory_running_task_ids()
+    run_ids = _memory_running_task_ids() if running_ids is None else running_ids
 
     kept = []
     archived = []
-    changed = False
-    for s in data.get("slots") or []:
+    for s in raw_slots or ():
+        if not isinstance(s, dict):
+            continue
         sid = str(s.get("id") or "")
         st = str(s.get("status") or "in_progress")
         try:
             upd = float(s.get("updated_at") or 0)
         except (TypeError, ValueError):
             upd = 0.0
-        expired = ttl > 0 and upd > 0 and (now_t - upd) > ttl and sid not in running_ids
+        expired = ttl > 0 and upd > 0 and (now_t - upd) > ttl and sid not in run_ids
         if st == "done" or expired:
             archived.append(s)
-            changed = True
         else:
             kept.append(s)
 
     if len(kept) > max_slots:
         kept.sort(key=lambda x: float(x.get("updated_at") or 0))
         while len(kept) > max_slots:
-            idx = next((i for i, x in enumerate(kept) if str(x.get("id") or "") not in running_ids), 0)
+            idx = next((i for i, x in enumerate(kept) if str(x.get("id") or "") not in run_ids), 0)
             archived.append(kept.pop(idx))
-            changed = True
 
     kept.sort(key=lambda x: float(x.get("updated_at") or 0), reverse=True)
+    return kept, archived
+
+
+def _memory_prune_data_locked(cfg, data, *, now=None):
+    """Archive and evict done/expired/overflow Tier 1 slots. Returns (changed, archived_list)."""
+    kept, archived = _memory_filter_active_slots(cfg, data.get("slots") or [], now=now)
+    changed = bool(archived)
     last_id = str(data.get("last_slot_id") or "")
     valid_ids = {str(x.get("id") or "") for x in kept}
     if last_id not in valid_ids:
@@ -873,14 +890,21 @@ def memory_drop_slot(cfg=None, target="latest", *, archive=True):
 # ----------------------------------------- Prompt Context Renderers --
 
 def memory_router_context(cfg=None):
-    """Compact 1-line-per-slot working-task summary injected into the router prompt (<=450 chars)."""
+    """Compact 1-line-per-slot working-task summary injected into the router prompt (<=450 chars).
+
+    Strictly read-only during routing: filters expired/done slots in-memory without
+    acquiring write locks, mutating working_tasks.json, or opening SQLite WAL/DDL.
+    """
     if not memory_enabled(cfg):
         return ""
-    slots = memory_working_slots(cfg)
-    if not slots:
+    raw_slots = _memory_load_raw_readonly().get("slots") or []
+    if not raw_slots:
         return ""
     running_ids = _memory_running_task_ids()
     now_t = time.time()
+    slots, _ = _memory_filter_active_slots(cfg, raw_slots, now=now_t, running_ids=running_ids)
+    if not slots:
+        return ""
     lines = []
     for s in slots[:3]:
         sid = str(s.get("id") or "")

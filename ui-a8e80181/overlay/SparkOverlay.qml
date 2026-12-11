@@ -136,6 +136,7 @@ Item {
     property double thinkingStartedAt: 0
     property int thinkingElapsedSec: 0
     property bool quietNotice: false // true for quiet status notices (e.g. Cancelled, Heard nothing)
+    property bool lastTurnStateChanged: true // false when a completed turn signaled state_changed: false
     property string said: ""        // what the user said, kept above the caption
     // Whose turn it is: "fogg", or "dictate" for words typed straight at the cursor.
     // It outlives the turn until the spark is off the screen, so a dictation never
@@ -1140,6 +1141,7 @@ Item {
         spark.swapping = false;
         thinkingStartedAt = Date.now() - t.elapsed_s * 1000;
         thinkingElapsedSec = t.elapsed_s;
+        lastTurnStateChanged = true;
         phase = "thinking";
         polish = false;
         fadingOut = false;
@@ -2043,8 +2045,10 @@ Item {
                 caption = m.text;
                 fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
                 kind = "answer";
-                if (phase === "idle" || phase === "listening" || phase === "done")
+                if (phase === "idle" || phase === "listening" || phase === "done") {
+                    lastTurnStateChanged = true;
                     phase = "thinking";
+                }
                 stuckTimer.interval = 3 * 60 * 1000;
                 stuckTimer.restart();
             }
@@ -2175,6 +2179,7 @@ Item {
                 followupRemainingMs = m.followup_ms;
                 followupEndAt = Date.now() + m.followup_ms;
             }
+            lastTurnStateChanged = true;
             phase = "listening";
             if (isDictate) {
                 if (m.warming === true) {
@@ -2205,6 +2210,7 @@ Item {
             caption = m.text || "";
             kind = m.text ? (m.kind || "answer") : "";
             heard = 0;
+            lastTurnStateChanged = true;
             phase = "speaking";
             stuckTimer.interval = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 60 * 1000);
             stuckTimer.restart();
@@ -2229,6 +2235,7 @@ Item {
             }
             if (m.tap_send && wasPhase === "listening")
                 tapFlashAnim.restart();
+            lastTurnStateChanged = true;
             phase = "thinking";
             stuckTimer.interval = 10 * 60 * 1000;
             stuckTimer.restart();
@@ -2256,6 +2263,9 @@ Item {
             }
             if (isDictateQuiet)
                 quietNotice = true;
+            lastTurnStateChanged = (m.state === "done" && m.state_changed !== undefined)
+                ? Boolean(m.state_changed)
+                : true;
             phase = m.state;
             if (m.state === "done" && !quietNotice) {
                 if (isLock) {
@@ -2298,6 +2308,9 @@ Item {
             } else if (!fadingOut) {
                 fadeOut = 0;
             }
+            lastTurnStateChanged = (m.state === "idle" && m.state_changed !== undefined)
+                ? Boolean(m.state_changed)
+                : true;
             phase = "idle";
         }
         if (phase !== "thinking") {

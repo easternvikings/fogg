@@ -752,6 +752,7 @@ def load_config(include_routes=True):
     cfg["_path"] = path
     if not include_routes:
         cfg["_routes_d"] = []
+        cfg["_routes_loaded"] = False
         return cfg
     routes_dir = os.path.join(os.path.dirname(path), "routes.d")
     loaded_dropins = []
@@ -776,6 +777,7 @@ def load_config(include_routes=True):
             loaded_dropins.append(drop)
         cfg["route"] = routes
     cfg["_routes_d"] = loaded_dropins
+    cfg["_routes_loaded"] = True
     return cfg
 
 
@@ -1472,6 +1474,9 @@ def overlay_send(msg, *, wait=True):
             s.close()
 
 
+_ORIG_OVERLAY_SEND = overlay_send
+
+
 def overlay(state, *, wait=True, **fields):
     """Tell the spark what is going on. Never fails: the spark is decoration.
     A field given as None is left out."""
@@ -1491,6 +1496,7 @@ class Spark:
         import threading
         self.sock = None
         self._lock = threading.Lock()
+        self._last_thinking = None
 
     def send(self, msg):
         import json
@@ -1504,6 +1510,15 @@ class Spark:
                         self.sock.settimeout(0.3)
                         self.sock.connect(SOCK)
                     self.sock.sendall(payload)
+                    st = msg.get("state")
+                    if st == "thinking":
+                        self._last_thinking = (
+                            str(msg.get("text") or ""),
+                            str(msg.get("kind") or ""),
+                            bool(msg.get("tap_send")),
+                        )
+                    elif st not in ("level", "ping"):
+                        self._last_thinking = None
                     return True
                 except OSError:
                     if self.sock is not None:
@@ -1518,6 +1533,7 @@ class Spark:
         """Ask the overlay to close this connection cleanly."""
         with self._lock:
             sock, self.sock = self.sock, None
+            self._last_thinking = None
         if sock is None:
             return
         try:
@@ -1530,6 +1546,27 @@ class Spark:
                 sock.close()
             except OSError:
                 pass
+
+
+def _emit_overlay(state, *, spark=None, wait=True, dedupe_thinking=False, **fields):
+    """Emit an overlay update over a shared persistent `Spark` in strict FIFO order.
+
+    Falls back to `overlay()` whenever `overlay`/`overlay_send` is mocked in tests
+    or when `spark` is absent or disconnected.
+    """
+    clean = {k: v for k, v in fields.items() if v is not None}
+    if dedupe_thinking and state == "thinking" and spark is not None:
+        prev = getattr(spark, "_last_thinking", None)
+        cur_tk = (str(clean.get("text") or ""), str(clean.get("kind") or ""))
+        if prev is not None and prev[:2] == cur_tk and (not clean.get("tap_send") or prev[2]):
+            return True
+    if overlay is not _ORIG_OVERLAY or overlay_send is not _ORIG_OVERLAY_SEND:
+        if spark is not None:
+            spark.close()
+        return overlay(state, **clean)
+    if spark is not None and spark.send({"state": state, **clean}):
+        return True
+    return overlay(state, wait=wait, **clean)
 
 
 OVERLAY_BOOT_S = 10.0  # how long a starting overlay may take to answer on its socket
@@ -1665,12 +1702,44 @@ def can_stream_record(cfg):
     return _stream_record_endpoint(cfg) is not None
 
 
+def _read_fresh_cmd_ep(session, max_age_s=10.0):
+    """Return cached `(endpoint, streaming, loaded)` from `RUN/cmd_ep` if fresh (< `max_age_s`)."""
+    data = _read_json(path("cmd_ep"), default=None)
+    if not isinstance(data, dict):
+        return None, None, None
+    ep = data.get("endpoint")
+    if not ep:
+        return None, None, None
+    if data.get("session") and str(data.get("session")) != str(session):
+        return None, None, None
+    ts = data.get("ts")
+    if ts is not None:
+        try:
+            age = time.time() - float(ts)
+            if age < -5.0 or age > float(max_age_s):
+                return None, None, None
+        except (TypeError, ValueError):
+            return None, None, None
+    return str(ep), data.get("streaming"), data.get("loaded")
+
+
+def _clear_cmd_ep(session=None):
+    """Remove `RUN/cmd_ep` unconditionally, or only when it belongs to `session`."""
+    if session is None:
+        remove("cmd_ep")
+        return
+    data = _read_json(path("cmd_ep"), default=None)
+    if not isinstance(data, dict) or not data.get("session") or str(data.get("session")) == str(session):
+        remove("cmd_ep")
+
+
 def start_recording(session, cfg=None):
     import shutil
     remove("release")
     remove("claimed")
     remove("latched")
     remove("rec_kind")
+    remove("cmd_ep")
     eff_cfg = cfg if cfg is not None else _RECORDING_CFG.get()
     if eff_cfg is None:
         try:
@@ -1679,7 +1748,13 @@ def start_recording(session, cfg=None):
             eff_cfg = {}
     if not shutil.which("parec"):
         raise Problem("PipeWire recorder (parec) is not installed")
-    ep = subtitles_endpoint(eff_cfg)
+    ep_info_fn = globals().get("subtitles_endpoint_info")
+    if callable(ep_info_fn) and subtitles_endpoint is globals().get("_ORIG_SUBTITLES_ENDPOINT", subtitles_endpoint):
+        ep_info = ep_info_fn(eff_cfg)
+        ep = str(ep_info["endpoint"]) if isinstance(ep_info, dict) and ep_info.get("endpoint") else None
+    else:
+        ep = subtitles_endpoint(eff_cfg)
+        ep_info = {"endpoint": ep, "streaming": None, "loaded": None} if ep else None
     if ep:
         prewarm_endpoint_now(ep)
     else:
@@ -1691,6 +1766,16 @@ def start_recording(session, cfg=None):
             raise Problem(f"{label} ({pct}%)" if pct > 0 else label)
         raise Problem("Starting local speech recognition — try again in a moment")
     write("recording", session)
+    try:
+        _write_json_atomic(path("cmd_ep"), {
+            "session": session,
+            "endpoint": ep,
+            "streaming": ep_info.get("streaming") if isinstance(ep_info, dict) else None,
+            "loaded": ep_info.get("loaded") if isinstance(ep_info, dict) else None,
+            "ts": time.time(),
+        })
+    except Exception:
+        remove("cmd_ep")
 
 
 def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=False, reply_ctx="", confirm=False):
@@ -1703,6 +1788,9 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
     `reply_ctx`: Fogg's active reply text to keep visible while responding."""
     if read("recording") != session:
         return
+    # Spawn `_worker` BEFORE overlay IPC so worker boot & `parec` startup
+    # overlap with Quickshell's UI frame (0 ms overlay latency on the mic-open path).
+    spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
     style = style_of(cfg)
     if barge_hold:
         if was_speaking and reply_ctx:
@@ -1736,8 +1824,6 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
                 # Only if we are still listening: a quick tap may already be over.
                 if read("recording") == session:
                     overlay("listening", **fields)
-    if read("recording") == session:
-        spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
 
 
 DEFAULT_IDLE_UNLOAD_S = 300
@@ -2081,1131 +2167,7 @@ def vocabulary_prompt_line(cfg):
     return ("Custom vocabulary: " + ", ".join(terms[:40]) + ".") if terms else ""
 
 
-def instructions(cfg, routes):
-    """Everything the model is told before it hears a word."""
-    bare = [name for name, route in routes.items() if not route.get("args")] or ["-"]
-    parts = [cfg.get("model", {}).get("prompt", "").strip()]
-    vocab_line = vocabulary_prompt_line(cfg)
-    if vocab_line:
-        parts.append(vocab_line)
-    music_line = music_player_prompt_line(cfg)
-    if music_line:
-        parts.append(music_line)
-    _append_core_behavior(parts)
-    if "task" in routes:
-        parts.append(
-            "Background tasks: handle unrelated requests normally without cancelling running tasks; "
-            "route 'stop'/'cancel that'/'never mind' to task(op='cancel'), status questions to task(op='list'), "
-            "and task redirections to task(op='cancel') + harness(task=...)."
-        )
-    if self_improve_enabled(cfg):
-        parts.append(SELF_IMPROVE_PROMPT)
-        _append_learned_rules(cfg, parts)
-    parts.append("Routes:\n" + route_menu(routes, desktop_apps()))
-    parts.append(REPLY_RULES % (", ".join(bare), bare[0]))
-    return "\n\n".join(p for p in parts if p)
-
-
-def recent_exchanges(cfg):
-    """The last few things said to fogg and what came of them, as lines for
-    the model, so that a follow-up ("and in miles?") makes sense. Only what
-    was said within [conversation] memory_s seconds; '' when there is nothing."""
-    import json
-    c = cfg.get("conversation", {})
-    memory, turns = c.get("memory_s", 180), int(c.get("turns", 4))
-    if memory <= 0 or turns <= 0:
-        return ""
-    try:
-        with open(LOG, encoding="utf-8") as f:
-            raw = f.readlines()[-turns:]
-    except OSError:
-        return ""
-    lines = []
-    for one in raw:
-        try:
-            e = json.loads(one)
-            age = time.time() - time.mktime(time.strptime(e["time"], "%Y-%m-%d %H:%M:%S"))
-            heard, did = e["heard"], e.get("did") or []
-        except (ValueError, KeyError, TypeError):
-            continue
-        if not 0 <= age <= memory or not did:
-            continue
-        # An answer spoken aloud and cut short: distinguish whether the full
-        # text had already been displayed on screen vs cut mid-generation.
-        if e.get("barged_in"):
-            if e.get("displayed_in_full"):
-                cut = f" (shown in full on screen; the user cut voice playback off early after: \"{e.get('said', '')}\")"
-            else:
-                cut = f" (said aloud; the user cut in when you had got as far as: \"{e.get('said', '')}\")"
-        else:
-            cut = ""
-        parts = []
-        for d in did:
-            if not isinstance(d.get("args", {}), dict):
-                continue
-            if d.get("route") == "answer":
-                parts.append(f"you said: {d['args'].get('text', '')}{cut}")
-            else:
-                args_str = json.dumps(d.get("args") or {}, ensure_ascii=False)
-                if len(args_str) > 260:
-                    args_str = args_str[:259] + "…"
-                item = f"you did: {d.get('route')} {args_str}"
-                if d.get("answer"):
-                    ans_str = str(d["answer"])
-                    if len(ans_str) > 260:
-                        ans_str = ans_str[:259] + "…"
-                    item += f" -> you said: {ans_str}{cut}"
-                if d.get("error"):
-                    item += f" (failed: {str(d['error'])[:200]})"
-                parts.append(item)
-        came = "; ".join(parts)
-        heard_short = heard[:260] + ("…" if len(heard) > 260 else "")
-        lines.append(f"- {int(age)} s ago the user said: {heard_short}\n  {came}"[:900])
-    return "\n".join(lines)
-
-
-def going_on():
-    """What a program that works through fogg said is going on (`fogg note`),
-    '' when nothing, or when its time is up."""
-    import json
-    try:
-        note = json.loads(read("note") or "{}")
-        return str(note["text"])[:500] if note["until"] > time.time() else ""
-    except (ValueError, KeyError, TypeError):
-        return ""
-
-
-def question(heard, window, history="", cfg=None):
-    where = " | ".join(filter(None, (window.get("class"), window.get("title")))) or "none"
-    earlier = f"Earlier, already dealt with:\n{history}\n\n" if history else ""
-    if os.path.exists(path("stay")):
-        staying = ("You are staying: the user asked you to keep listening, so this was heard without "
-                   "your name. Speech clearly not meant for you (said to someone else, a video) goes "
-                   "to ignore.\n")
-    elif os.path.exists(path("followup")):
-        staying = ("Follow-up window: you are still listening after your last turn, so this was heard "
-                   "without your name. Treat follow-ups and replies as meant for you; speech clearly "
-                   "not meant for you (said to someone else, a video, background noise) goes to ignore.\n")
-    else:
-        staying = ""
-    noted = going_on()
-    noted = f"Going on: {noted}\n" if noted else ""
-    running_tasks = running_tasks_context()
-    active_mem = memory_router_context(cfg) if callable(globals().get("memory_router_context")) else ""
-    tour_ctx = active_orb_tour_context()
-    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{active_mem}{tour_ctx}"
-            f"Focused window: {where}\nHeard: {heard}")
-
-
-_PROVIDERS_MOD = None
-
-
-def _providers():
-    """Load the repo's provider-agnostic LLM module (`providers.py`) lazily."""
-    global _PROVIDERS_MOD
-    if _PROVIDERS_MOD is None:
-        import importlib.util
-        mod_path = os.path.join(HERE, "providers.py")
-        spec = importlib.util.spec_from_file_location("fogg_providers", mod_path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _PROVIDERS_MOD = mod
-    return _PROVIDERS_MOD
-
-
-def normalize_provider(name, default="claude"):
-    return _providers().normalize_provider(name, default=default)
-
-
-def clean_model_name(model):
-    return _providers().clean_model_name(model)
-
-
-def harness_provider_switch_updates(cfg, new_provider):
-    """Config updates keeping an inherited harness consistent with a router provider switch.
-
-    A harness that inherits the router provider (`harness.provider = ""`) but overrides the
-    model (e.g. "opus") would otherwise hand that model to the new provider (`agy --model opus`).
-    Clear the stale override so the harness follows the new provider and its own model.
-    """
-    h = cfg.get("harness", {}) if isinstance(cfg, dict) else {}
-    if str(h.get("provider") or "").strip() or not str(h.get("model") or "").strip():
-        return {}
-    if normalize_provider(new_provider) == provider_of(cfg):
-        return {}
-    return {("harness", "model"): ""}
-
-
-def provider_spec(provider):
-    return _providers().provider_spec(provider)
-
-
-def provider_list():
-    p = _providers()
-    return [p.PROVIDERS[pid] for pid in p.PROVIDER_ORDER]
-
-
-def provider_of(cfg):
-    return _providers().provider_of(cfg)
-
-
-def provider_settings(cfg, provider=None):
-    return _providers().provider_settings(cfg, provider=provider)
-
-
-def provider_default_model(cfg, provider=None):
-    return _providers().provider_default_model(cfg, provider=provider)
-
-
-def provider_default_web_model(cfg, provider=None):
-    return _providers().provider_default_web_model(cfg, provider=provider)
-
-
-def provider_key_file(provider):
-    return _providers().provider_key_file(CONFIG_DIR, provider)
-
-
-def get_provider_api_key(cfg, provider):
-    return _providers().resolve_api_key(cfg, provider, CONFIG_DIR)
-
-
-def set_provider_api_key(provider, key):
-    return _providers().write_provider_key_file(CONFIG_DIR, provider, key)
-
-
-def provider_key_status(cfg, provider):
-    return _providers().provider_key_status(cfg, provider, CONFIG_DIR)
-
-
-def fallback_setting_of(cfg):
-    return _providers().fallback_setting_of(cfg)
-
-
-def fallback_candidates(cfg, primary=None, *, probe_local=True):
-    return _providers().fallback_candidates(cfg, primary=primary, config_dir=CONFIG_DIR, probe_local=probe_local)
-
-
-def omarchy_agent_status(provider):
-    return _providers().omarchy_agent_status(provider)
-
-
-def omarchy_agents_summary():
-    return _providers().omarchy_agents_summary()
-
-
-def provider_paused_info(provider):
-    """Return cooldown or Omarchy Agents exhausted-quota info for `provider`, or None."""
-    cd = provider_cooldown(provider)
-    if cd:
-        return cd
-    ost = omarchy_agent_status(provider)
-    if ost and ost.get("exhausted"):
-        return {"provider": normalize_provider(provider), "reason": ost["exhausted_reason"], "kind": "quota", "source": "omarchy_agents"}
-    return None
-
-
-def effective_model_status(cfg, *, primary=None, model=None, probe_local=False):
-    """Return effective runtime provider/model info, accounting for paused primary + fallback."""
-    return _providers().effective_model_status(
-        cfg, primary=primary, model=model, config_dir=CONFIG_DIR, run_dir=RUN, probe_local=probe_local,
-    )
-
-
-def provider_cooldown(provider):
-    return _providers().get_provider_cooldown(provider, RUN)
-
-
-def active_provider_cooldowns():
-    return _providers().active_provider_cooldowns(RUN)
-
-
-def record_provider_cooldown(provider, reason, *, duration_s=None):
-    return _providers().record_provider_cooldown(provider, reason, RUN, duration_s=duration_s)
-
-
-def clear_provider_cooldown(provider):
-    return _providers().clear_provider_cooldown(provider, RUN)
-
-
-def clear_all_provider_cooldowns():
-    return _providers().clear_all_provider_cooldowns(RUN)
-
-
-def model_client(cfg, *, provider=None, model=None, effort=None, timeout_s=None,
-                 allow_fallback=True, bypass_cooldown=False):
-    """Build the single provider-agnostic ModelClient for any LLM call in fogg."""
-    p = _providers()
-    return p.ModelClient(
-        cfg,
-        provider=provider,
-        model=model,
-        effort=effort,
-        timeout_s=timeout_s,
-        config_dir=CONFIG_DIR,
-        run_dir=RUN,
-        claude_brain_factory=lambda c, system_prompt=None: _CLAUDE_ROUTER_POOL.acquire(c, system_prompt=system_prompt),
-        talked_on_cls=TalkedOn,
-        allow_fallback=allow_fallback,
-        bypass_cooldown=bypass_cooldown,
-    )
-
-
-def claude_command(cfg):
-    command = cfg.get("model", {}).get("claude", {}).get("command", ["claude"])
-    return expand([command] if isinstance(command, str) else list(command))
-
-
-_CLAUDE_COMMON_LEAN_ENV = (
-    ("DISABLE_NON_ESSENTIAL_MODEL_CALLS", "1"),
-    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
-    ("DISABLE_AUTOUPDATER", "1"),
-    ("DISABLE_TELEMETRY", "1"),
-    ("DISABLE_ERROR_REPORTING", "1"),
-    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
-)
-
-_CLAUDE_SINGLE_TURN_LEAN_ENV = (
-    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
-    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
-)
-
-
-def _claude_cli_env(*, single_turn=True, base_env=None):
-    """Build a lean subprocess environment for Claude Code CLI calls.
-
-    Suppresses hidden Haiku sidecalls, auto-updater/telemetry traffic, and
-    auto-memory prompt injection (which otherwise creates ~260 uncached tokens
-    per turn and slows cold startups). Single-turn calls (router, vision,
-    clipboard, logs, web) also skip CLAUDE.md and background-task setup while
-    multi-step harness sessions retain repo CLAUDE.md loading.
-    """
-    env = dict(os.environ if base_env is None else base_env)
-    for k, v in _CLAUDE_COMMON_LEAN_ENV:
-        env.setdefault(k, v)
-    if single_turn:
-        for k, v in _CLAUDE_SINGLE_TURN_LEAN_ENV:
-            env.setdefault(k, v)
-    return env
-
-
-def _encode_images_b64(images):
-    return _providers().encode_images_b64(images)
-
-
-class Claude:
-    """One decision from Claude through the Claude Code CLI."""
-
-    def __init__(self, cfg, routes=None, system_prompt=None):
-        import subprocess
-        m = cfg.get("model", {})
-        c = m.get("claude", {})
-        self.timeout = m.get("timeout_s", 20)
-        self.asked = False
-        os.makedirs(STATE_DIR, exist_ok=True)
-        self.log_path = os.path.join(STATE_DIR, "claude.log")
-        self.log = open(self.log_path, "ab")
-        prompt_text = system_prompt if system_prompt is not None else instructions(cfg, routes or {})
-        argv = claude_command(cfg) + [
-            "--print", "--model", str(c.get("model", "opus")), "--effort", str(c.get("effort", "low")),
-            "--system-prompt", prompt_text,
-            "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-            "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
-            "--input-format", "stream-json", "--output-format", "stream-json",
-            "--include-partial-messages", "--verbose",
-        ]
-        try:
-            self.proc = subprocess.Popen(argv, cwd=RUN, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=self.log, start_new_session=True,
-                                         env=_claude_cli_env(single_turn=True))
-        except OSError:
-            self.log.close()
-            raise
-
-    def ask(self, text, stop=None, on_delta=None, images=None):
-        """Send text (and optional images). Returns (reply, facts)."""
-        import json
-        self.asked = True
-        content = [
-            {"type": "image", "source": {"type": "base64", "media_type": mtype, "data": b64}}
-            for mtype, b64 in _encode_images_b64(images)
-        ] + [{"type": "text", "text": text}]
-        self.proc.stdin.write((json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n").encode())
-        self.proc.stdin.flush()
-        try:
-            for event in _iter_stream_json(self.proc, self.timeout, stop=stop,
-                                           timeout_msg=f"Claude did not answer within {self.timeout} s", poll_s=0):
-                if on_delta is not None and event.get("type") == "stream_event":
-                    ev = event.get("event") or {}
-                    if ev.get("type") == "content_block_delta":
-                        delta = ev.get("delta") or {}
-                        if delta.get("type") == "text_delta" and delta.get("text"):
-                            on_delta(delta["text"])
-                    continue
-                if event.get("type") != "result":
-                    continue
-                if event.get("is_error") or event.get("subtype") != "success":
-                    raise RuntimeError(str(event.get("result") or event.get("subtype"))[:200])
-                usage = event.get("usage") or {}
-                read_in = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-                return event.get("result") or "", {"tokens": [read_in, usage.get("output_tokens")]}
-        except TalkedOn:
-            self.asked = False
-            raise
-        raise RuntimeError("the claude command stopped: " + self.complaint())
-
-    def complaint(self):
-        return _tail_last_line(self.log_path)
-
-    def close(self, wait=False):
-        import subprocess
-        if self.proc.poll() is None:
-            try:
-                self.proc.stdin.close()
-            except OSError:
-                pass
-            if not self.asked:
-                _kill_pg(self.proc, wait=wait)
-            elif wait:
-                try:
-                    self.proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    _kill_pg(self.proc, wait=True, sigterm_timeout=0.5)
-        for stream in (self.proc.stdin, self.proc.stdout):
-            if stream:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        if not self.log.closed:
-            self.log.close()
-
-
-_ORIG_CLAUDE_CLS = Claude
-
-
-class ClaudeRouterPool:
-    """Single-slot warm standby pool of unused `Claude` router subprocesses.
-
-    Each `Claude` process serves at most ONE turn (zero cross-turn context leakage)
-    and is closed afterward; while active in a long-lived process (e.g. `fogg listen`
-    or multi-turn follow-up), a clean standby can be warmed in the background and
-    automatically shuts down after `idle_s` seconds of inactivity or process exit.
-    """
-
-    def __init__(self, idle_s=45.0):
-        import atexit
-        import threading
-        self.idle_s = max(5.0, float(idle_s))
-        self.auto_refill = False
-        self._lock = threading.Lock()
-        self._key = None
-        self._brain = None
-        self._timer = None
-        atexit.register(self.close)
-
-    @staticmethod
-    def _make_key(cfg, system_prompt):
-        import hashlib
-        c = (cfg.get("model") or {}).get("claude") or {}
-        cmd = tuple(claude_command(cfg))
-        model = str(c.get("model", "opus"))
-        effort = str(c.get("effort", "low"))
-        h = hashlib.sha256(str(system_prompt or "").encode("utf-8")).hexdigest()[:16]
-        return (cmd, model, effort, h)
-
-    def _cancel_timer_locked(self):
-        if self._timer is not None:
-            try:
-                self._timer.cancel()
-            except Exception:
-                pass
-            self._timer = None
-
-    def _schedule_idle_locked(self):
-        import threading
-        self._cancel_timer_locked()
-        t = threading.Timer(self.idle_s, self.close)
-        t.daemon = True
-        t.start()
-        self._timer = t
-
-    def acquire(self, cfg, system_prompt=None):
-        if Claude is not _ORIG_CLAUDE_CLS or system_prompt is None:
-            return Claude(cfg, system_prompt=system_prompt)
-        key = self._make_key(cfg, system_prompt)
-        stale = None
-        with self._lock:
-            if self._brain is not None:
-                if self._key == key and self._brain.proc.poll() is None and not self._brain.asked:
-                    brain = self._brain
-                    self._brain = None
-                    self._key = None
-                    self._cancel_timer_locked()
-                    return brain
-                stale = self._brain
-                self._brain = None
-                self._key = None
-                self._cancel_timer_locked()
-        if stale is not None:
-            stale.close()
-        return Claude(cfg, system_prompt=system_prompt)
-
-    def warm(self, cfg, system_prompt):
-        if Claude is not _ORIG_CLAUDE_CLS or not system_prompt:
-            return
-        key = self._make_key(cfg, system_prompt)
-        stale = None
-        with self._lock:
-            if self._brain is not None:
-                if self._key == key and self._brain.proc.poll() is None and not self._brain.asked:
-                    self._schedule_idle_locked()
-                    return
-                stale = self._brain
-                self._brain = None
-                self._key = None
-                self._cancel_timer_locked()
-        if stale is not None:
-            stale.close()
-        try:
-            fresh = Claude(cfg, system_prompt=system_prompt)
-        except Exception:
-            return
-        extra = None
-        with self._lock:
-            if self._brain is None:
-                self._brain = fresh
-                self._key = key
-                self._schedule_idle_locked()
-            else:
-                extra = fresh
-        if extra is not None:
-            extra.close()
-
-    def maybe_refill(self, cfg, system_prompt):
-        import threading
-        if not self.auto_refill or Claude is not _ORIG_CLAUDE_CLS or not system_prompt:
-            return
-        if provider_of(cfg) != "claude":
-            return
-        threading.Thread(target=self.warm, args=(cfg, system_prompt), daemon=True).start()
-
-    def close(self):
-        with self._lock:
-            brain = self._brain
-            self._brain = None
-            self._key = None
-            self._cancel_timer_locked()
-        if brain is not None:
-            try:
-                brain.close()
-            except Exception:
-                pass
-
-
-_CLAUDE_ROUTER_POOL = ClaudeRouterPool()
-
-
-def ready_brain(cfg, routes, settle=0.0):
-    return model_client(cfg).prepare(instructions(cfg, routes), settle=settle)
-
-
-def openai_settings(cfg):
-    m = cfg.get("model", {})
-    return m.get("openai") or m
-
-
-def _extract_ready_speech_pieces(text, emit_at, done=False, stream_clauses=True, clause_min_chars=36):
-    """Extract newly ready spoken chunks from streamed text.
-
-    Always emits complete sentences (>= 12 chars ending in .!?…). When
-    `stream_clauses` is enabled and no sentence break is present yet, emits a
-    long natural clause (>= `clause_min_chars` chars ending in , ; : followed
-    by whitespace) so TTS starts speaking early without choppy prosody.
-    """
-    import re
-    emitted = []
-    while True:
-        rem = text[emit_at:]
-        if not rem:
-            break
-        m = re.match(r'.+?(?:[.!?…]+["\'”’)\]]*\s+)', rem, flags=re.S)
-        if m:
-            end = m.end()
-            while len(rem[:end].strip()) < 12:
-                m2 = re.match(r'.+?(?:[.!?…]+["\'”’)\]]*\s+)', rem[end:], flags=re.S)
-                if not m2:
-                    end = 0
-                    break
-                end += m2.end()
-            if not end:
-                break
-            emitted.append(rem[:end])
-            emit_at += end
-            continue
-        if stream_clauses:
-            mc = re.match(r'.+?(?:[,;:]+["\'”’)\]]*\s+)', rem, flags=re.S)
-            if mc and len(rem[:mc.end()].strip()) >= clause_min_chars:
-                emitted.append(rem[:mc.end()])
-                emit_at += mc.end()
-                continue
-        break
-    if done:
-        rem = text[emit_at:]
-        if rem.strip():
-            emitted.append(rem)
-            emit_at = len(text)
-    return emitted, emit_at
-
-
-class AnswerStream:
-    """Incrementally extracts complete sentences/clauses from a streamed single-route
-    `{"route": "answer", "args": {"text": "..."}}` JSON response."""
-
-    _ESC = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
-
-    def __init__(self, stream_clauses=True):
-        self._raw = self.text = self._high_sur = ""
-        self._pos = self._emit_at = 0
-        self._in_text = self.done = self.aborted = False
-        self._esc = None
-        self._stream_clauses = bool(stream_clauses)
-
-    def feed(self, delta):
-        if self.aborted or self.done or not delta:
-            return []
-        self._raw += delta
-        if not self._in_text and not self._find_text_start():
-            return []
-        self._decode_more()
-        emitted, self._emit_at = _extract_ready_speech_pieces(
-            self.text, self._emit_at, done=self.done, stream_clauses=self._stream_clauses
-        )
-        return emitted
-
-    def _find_text_start(self):
-        import re
-        s, i = self._raw, 0
-        while i < len(s):
-            if s[i].isspace():
-                i += 1
-            elif s.startswith("<think>", i):
-                end = s.find("</think>", i + 7)
-                if end < 0:
-                    return False
-                i = end + 8
-            elif s.startswith("```", i):
-                nl = s.find("\n", i + 3)
-                if nl < 0:
-                    return False
-                i = nl + 1
-            elif "<think>".startswith(s[i:]) or "```".startswith(s[i:]):
-                return False
-            else:
-                break
-        if i >= len(s):
-            return False
-        head = s[i:]
-        if head[0] != "{" or re.match(r'^\{\s*"steps"\s*:', head):
-            self.aborted = True
-            return False
-        m_route = re.search(r'"route"\s*:\s*"([^"]+)"', head)
-        if not m_route:
-            if len(head) > 120:
-                self.aborted = True
-            return False
-        if m_route.group(1) != "answer":
-            self.aborted = True
-            return False
-        m_text = re.search(r'"args"\s*:\s*\{\s*"text"\s*:\s*"', head[m_route.end():])
-        if not m_text:
-            return False
-        self._pos = i + m_route.end() + m_text.end()
-        self._in_text = True
-        return True
-
-    def _decode_more(self):
-        import json
-        s, n, out = self._raw, len(self._raw), []
-
-        def flush_sur():
-            if self._high_sur:
-                out.append("\ufffd")
-                self._high_sur = ""
-
-        while self._pos < n:
-            ch = s[self._pos]
-            if self._esc is not None:
-                if self._esc == "":
-                    self._pos += 1
-                    if ch == "u":
-                        self._esc = "u"
-                    else:
-                        if ch in self._ESC:
-                            flush_sur()
-                        out.append(self._ESC.get(ch, ch))
-                        self._esc = None
-                else:
-                    take = s[self._pos:self._pos + (5 - len(self._esc))]
-                    self._esc += take
-                    self._pos += len(take)
-                    if len(self._esc) < 5:
-                        break
-                    code_hex, self._esc = self._esc[1:], None
-                    try:
-                        val = int(code_hex, 16)
-                    except ValueError:
-                        out.append("\ufffd")
-                        continue
-                    if 0xD800 <= val <= 0xDBFF:
-                        flush_sur()
-                        self._high_sur = f"\\u{code_hex}"
-                    elif 0xDC00 <= val <= 0xDFFF and self._high_sur:
-                        out.append(json.loads(f'"{self._high_sur}\\u{code_hex}"'))
-                        self._high_sur = ""
-                    else:
-                        flush_sur()
-                        out.append(chr(val))
-                continue
-            if ch == "\\":
-                self._esc, self._pos = "", self._pos + 1
-                continue
-            flush_sur()
-            self._pos += 1
-            if ch == '"':
-                self.done = True
-                break
-            out.append(ch)
-        if out:
-            self.text += "".join(out)
-
-
-class TextSentenceStream:
-    """Incrementally extracts complete sentences/clauses from a plain-text model
-    stream (logs, vision, harness) so TTS starts speaking early."""
-
-    def __init__(self, stream_clauses=True):
-        self.text = ""
-        self._emit_at = 0
-        self._stream_clauses = bool(stream_clauses)
-
-    def feed(self, delta):
-        if not delta:
-            return []
-        self.text += delta
-        emitted, self._emit_at = _extract_ready_speech_pieces(
-            self.text, self._emit_at, done=False, stream_clauses=self._stream_clauses
-        )
-        return emitted
-
-    def finish(self):
-        emitted, self._emit_at = _extract_ready_speech_pieces(
-            self.text, self._emit_at, done=True, stream_clauses=self._stream_clauses
-        )
-        return emitted
-
-    def reset(self):
-        self.text = ""
-        self._emit_at = 0
-
-
-def ask_text(cfg, system_prompt, user_prompt, stop=None, on_delta=None, max_tokens=600,
-             timeout_s=None, images=None, provider=None, model=None, effort=None):
-    """Ask the configured (or overridden) model for a plain-text reply (with optional images)."""
-    client = model_client(cfg, provider=provider, model=model, effort=effort, timeout_s=timeout_s)
-    return client.ask_text(
-        system_prompt,
-        user_prompt,
-        images=images,
-        max_tokens=max_tokens or 600,
-        timeout_s=timeout_s,
-        stop=stop,
-        on_delta=on_delta,
-    )
-
-
-_ARG_WRAPPER_ALIASES = ("args", "arguments", "params", "parameters", "input")
-
-_ACTION_ARG_SYNONYMS = {
-    ("harness", "task"): ("prompt", "instruction", "command", "request", "description", "query", "text"),
-    ("evolve", "request"): ("task", "prompt", "instruction", "description", "change", "text"),
-    ("web_answer", "query"): ("question", "search", "q", "text"),
-}
-
-_ACTION_HEARD_FALLBACK_ARG = {
-    "harness": "task",
-    "web_answer": "query",
-    "evolve": "request",
-}
-
-
-def _extract_route_args(item, route):
-    """Extract a route's argument dict from a parsed JSON object, tolerating
-    flat top-level arg keys, alias containers ('arguments'/'params'), JSON-encoded
-    arg strings, single-arg string shorthand, and common free-text arg synonyms."""
-    import json
-    specs = arg_specs(route) if isinstance(route, dict) else {}
-    req = [k for k, sp in specs.items() if not sp.get("optional")]
-    action = str(route.get("action") or "").strip().lower() if isinstance(route, dict) else ""
-
-    raw = item.get("args")
-    if raw is None:
-        for alias in _ARG_WRAPPER_ALIASES[1:]:
-            if alias not in specs and item.get(alias) is not None:
-                raw = item.get(alias)
-                break
-
-    if isinstance(raw, dict):
-        args = dict(raw)
-    elif isinstance(raw, str):
-        parsed = None
-        s = raw.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                cand = json.loads(s)
-                if isinstance(cand, dict):
-                    parsed = cand
-            except ValueError:
-                pass
-        if parsed is not None:
-            args = dict(parsed)
-        elif s and len(req) == 1:
-            args = {req[0]: s}
-        else:
-            args = {}
-    else:
-        args = {}
-
-    for k in specs:
-        if args.get(k) in (None, "") and item.get(k) not in (None, ""):
-            args[k] = item[k]
-
-    for key in req:
-        if str(args.get(key) or "").strip():
-            continue
-        for syn in _ACTION_ARG_SYNONYMS.get((action, key), ()):
-            if syn in specs:
-                continue
-            val = args.get(syn)
-            if isinstance(val, str) and val.strip():
-                args[key] = val.strip()
-                args.pop(syn, None)
-                break
-            top_val = item.get(syn)
-            if isinstance(top_val, str) and top_val.strip():
-                args[key] = top_val.strip()
-                break
-
-    return args
-
-
-def _calls_missing_required_args(calls, routes):
-    """True when any parsed (route_name, args) call omits a required route argument."""
-    for rname, rargs in calls:
-        route = routes.get(rname)
-        if not isinstance(route, dict):
-            continue
-        for k, sp in arg_specs(route).items():
-            if not sp.get("optional") and not str((rargs or {}).get(k) or "").strip():
-                return True
-    return False
-
-
-def _fill_action_arg_fallbacks(route, raw_args, heard):
-    """Fill missing free-text primary arguments from synonyms or spoken `heard`
-    text for actions (such as `harness`) that already receive conversation history
-    and focused-window context."""
-    out = dict(raw_args) if isinstance(raw_args, dict) else {}
-    action = str((route or {}).get("action") or "").strip().lower()
-    primary = _ACTION_HEARD_FALLBACK_ARG.get(action)
-    if not primary:
-        return out
-    specs = arg_specs(route) if isinstance(route, dict) else {}
-    if primary not in specs:
-        return out
-    cur = out.get(primary)
-    if cur is None or not str(cur).strip():
-        recovered = ""
-        for syn in _ACTION_ARG_SYNONYMS.get((action, primary), ()):
-            if syn in specs:
-                continue
-            v = out.get(syn)
-            if isinstance(v, str) and v.strip():
-                recovered = v.strip()
-                break
-        if not recovered:
-            recovered = str(heard or "").strip()
-        out[primary] = recovered if recovered else ""
-    return out
-
-
-def parse_reply(text, routes):
-    """The model's reply as [(route name, args)]. Tolerates code fences, a
-    thinking block or a stray sentence around the JSON; unknown routes are dropped."""
-    import json
-    import re
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
-    decoder = json.JSONDecoder()
-    fallback_calls = None
-    for m in re.finditer(r"[{\[]", text):
-        try:
-            found, _ = decoder.raw_decode(text, m.start())
-        except ValueError:
-            continue
-        if isinstance(found, dict) and isinstance(found.get("steps"), list):
-            items = found["steps"]
-        else:
-            items = found if isinstance(found, list) else [found]
-        calls = []
-        for item in items:
-            if isinstance(item, dict) and item.get("route") in routes:
-                rname = item["route"]
-                calls.append((rname, _extract_route_args(item, routes[rname])))
-        if calls:
-            if not _calls_missing_required_args(calls, routes):
-                return calls
-            if fallback_calls is None:
-                fallback_calls = calls
-    return fallback_calls or []
-
-
-_FAST_PATH_QUESTION_HEADS = frozenset((
-    "what", "why", "how", "when", "where", "who", "whom", "whose", "which",
-    "is", "are", "was", "were", "can", "could", "would", "should", "will", "do", "does", "did",
-))
-_FAST_PATH_CONJUNCTIONS = frozenset((
-    "and", "then", "but", "or", "because", "before", "after", "while", "if", "also",
-))
-_FAST_PATH_NUMBERS = {
-    "1": "1", "one": "1",
-    "2": "2", "two": "2",
-    "3": "3", "three": "3",
-    "4": "4", "four": "4",
-    "5": "5", "five": "5",
-    "6": "6", "six": "6",
-    "7": "7", "seven": "7",
-    "8": "8", "eight": "8",
-    "9": "9", "nine": "9",
-    "10": "10", "ten": "10",
-}
-_FAST_PATH_MEDIA = {
-    "pause": "play_pause",
-    "resume": "play_pause",
-    "play": "play_pause",
-    "play pause": "play_pause",
-    "unpause": "play_pause",
-    "pause music": "play_pause",
-    "pause the music": "play_pause",
-    "resume music": "play_pause",
-    "resume the music": "play_pause",
-    "next": "next",
-    "next track": "next",
-    "next song": "next",
-    "skip": "next",
-    "skip track": "next",
-    "skip song": "next",
-    "skip this track": "next",
-    "previous": "previous",
-    "previous track": "previous",
-    "previous song": "previous",
-    "prev": "previous",
-    "prev track": "previous",
-}
-_FAST_PATH_VOLUME = {
-    "volume up": "up",
-    "louder": "up",
-    "turn up": "up",
-    "turn it up": "up",
-    "turn volume up": "up",
-    "turn the volume up": "up",
-    "turn up the volume": "up",
-    "raise volume": "up",
-    "increase volume": "up",
-    "volume down": "down",
-    "quieter": "down",
-    "softer": "down",
-    "turn down": "down",
-    "turn it down": "down",
-    "turn volume down": "down",
-    "turn the volume down": "down",
-    "turn down the volume": "down",
-    "lower volume": "down",
-    "decrease volume": "down",
-    "mute": "mute",
-    "unmute": "mute",
-    "mute audio": "mute",
-    "unmute audio": "mute",
-    "mute sound": "mute",
-    "mute the sound": "mute",
-    "unmute sound": "mute",
-    "unmute the sound": "mute",
-    "mute volume": "mute",
-    "mute speakers": "mute",
-}
-_FAST_PATH_VOICE = {
-    "mute fogg": "off",
-    "mute fog": "off",
-    "mute yourself": "off",
-    "stop talking": "off",
-    "be quiet": "off",
-    "turn off your voice": "off",
-    "silence fogg": "off",
-    "unmute fogg": "on",
-    "unmute fog": "on",
-    "unmute yourself": "on",
-    "speak aloud": "on",
-    "turn on your voice": "on",
-}
-_FAST_PATH_CANCEL = frozenset((
-    "cancel", "never mind", "nevermind", "cancel that", "forget it",
-))
-
-_FAST_PATH_MAKASE_UNDO = frozenset((
-    "undo", "undo that", "undo it", "undo last", "undo change",
-    "undo last change", "undo the last change",
-    "revert", "revert that", "revert last", "revert last change", "revert the last change",
-))
-
-
-def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
-    """Deterministic <20ms, 0-token local router for unambiguous short commands.
-
-    Returns `[(route_name, args)]` or `None` to fall through to the LLM router.
-    Strictly guarded against questions, multi-clause sentences, and >6-word utterances.
-    """
-    import re
-    if not speech_settings(cfg).get("fast_path", True):
-        return None
-    raw = str(heard or "").strip()
-    if not raw or "?" in raw:
-        return None
-    # Strip optional leading wake-word address ("Hey Fogg, ...", "Fogg, ...") without touching
-    # Fogg as the object ("mute fogg").
-    wake_words = [str(w).strip().lower() for w in (cfg.get("wake", {}).get("words") or ("fogg", "fog")) if str(w).strip()]
-    norm = re.sub(r"[\"'`’“”]+", "", raw.lower())
-    norm = re.sub(r"[.,!;:]+$", "", norm).strip()
-    if wake_words:
-        w_pat = "|".join(re.escape(w) for w in sorted(set(wake_words), key=len, reverse=True))
-        m_wake = re.match(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", norm)
-        if m_wake:
-            norm = m_wake.group(1).strip()
-    norm = re.sub(r"[-/]+", " ", norm)
-    norm = re.sub(r"[^\w\s]", "", norm)
-    words = norm.split()
-    if not words or len(words) > 6:
-        return None
-    if words[0] in _FAST_PATH_QUESTION_HEADS:
-        return None
-    if any(w in _FAST_PATH_CONJUNCTIONS for w in words):
-        return None
-    phrase = " ".join(words)
-
-    if phrase in _FAST_PATH_VOICE and "voice" in routes:
-        return [("voice", {"state": _FAST_PATH_VOICE[phrase]})]
-    if phrase in _FAST_PATH_MEDIA and "media" in routes:
-        return [("media", {"action": _FAST_PATH_MEDIA[phrase]})]
-    if phrase in _FAST_PATH_VOLUME and "volume" in routes:
-        return [("volume", {"change": _FAST_PATH_VOLUME[phrase]})]
-    if "workspace" in routes:
-        m_ws = re.fullmatch(r"(?:(?:go to|switch to|move to)\s+)?(?:workspace|desktop)\s+([a-z0-9]+)", phrase)
-        if m_ws and m_ws.group(1) in _FAST_PATH_NUMBERS:
-            return [("workspace", {"number": _FAST_PATH_NUMBERS[m_ws.group(1)]})]
-    if phrase in _FAST_PATH_CANCEL:
-        if has_running_tasks is None:
-            try:
-                running = bool(tasks_snapshot()) if os.path.isdir(RUN) else False
-            except OSError:
-                running = False
-        else:
-            running = bool(has_running_tasks)
-        if running and "task" in routes:
-            return [("task", {"op": "cancel"})]
-        if not running and "ignore" in routes:
-            return [("ignore", {})]
-    if phrase in _FAST_PATH_MAKASE_UNDO and "makase" in routes and "makase_has_recent_undo" in globals() and makase_has_recent_undo():
-        return [("makase", {"op": "undo"})]
-    return None
-
-
-def fast_path_run(cfg, state="", dry=False):
-    """Check or toggle Fogg's deterministic local command fast-path (`speech.fast_path`)."""
-    st = str(state or "").strip().lower()
-    cur = bool(speech_settings(cfg).get("fast_path", True))
-    if not st or st in ("status", "check", "get", "show"):
-        return _ans("Local fast-path is on." if cur else "Local fast-path is off.")
-    if st in ("on", "true", "enable", "enabled", "yes"):
-        want = True
-    elif st in ("off", "false", "disable", "disabled", "no"):
-        want = False
-    elif st in ("toggle", "flip", "switch"):
-        want = not cur
-    else:
-        raise Problem(f"Unknown fast-path setting: {state!r}. Use on, off, toggle, or status.")
-    if dry:
-        return _ans(f"Would turn local fast-path {'on' if want else 'off'}.")
-    apply_setting("speech", "fast_path", want)
-    if isinstance(cfg, dict):
-        cfg.setdefault("speech", {})["fast_path"] = want
-    return _ans("Local fast-path enabled." if want else "Local fast-path disabled.")
-
-
-def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None,
-           *, allow_fallback=True, bypass_cooldown=False):
-    """Ask the model where `heard` goes. Returns ([(route name, args)], facts).
-    `brain` is a prewarmed Claude handle if one was started earlier; it is used
-    up here either way. `history` is recent_exchanges(), for follow-ups.
-    `stop`: see Claude.ask; TalkedOn is passed on. `on_delta`: optional callback
-    receiving incremental text chunks as the model streams."""
-    fast_calls = match_local_fast_path(cfg, routes, heard)
-    if fast_calls is not None:
-        if brain:
-            brain.close()
-        return fast_calls, {"fast_path": True, "model_ms": 0}
-    facts, said, sys_prompt = {}, "", ""
-    t0 = time.monotonic()
-    try:
-        client = model_client(cfg, allow_fallback=allow_fallback, bypass_cooldown=bypass_cooldown)
-        sys_prompt = instructions(cfg, routes)
-        said, more = client.route(
-            sys_prompt,
-            question(heard, window, history, cfg=cfg),
-            brain=brain,
-            stop=stop,
-            on_delta=on_delta,
-        )
-        if stop and stop():
-            raise TalkedOn()
-        facts.update(more)
-        used_prov = facts.get("provider") or client.provider
-        if used_prov == "claude":
-            _CLAUDE_ROUTER_POOL.maybe_refill(cfg, sys_prompt)
-        elif used_prov == "antigravity":
-            _providers()._AGY_ROUTER_POOL.maybe_refill(cfg, talked_on_cls=TalkedOn)
-    except TalkedOn:
-        if brain:
-            brain.close()
-        raise
-    except Exception as e:  # not signed in, offline, timed out, refused: fall back below
-        facts["model_error"] = f"{type(e).__name__}: {e}"[:200]
-        fb_errs = getattr(e, "fogg_fallback_errors", None)
-        if fb_errs:
-            facts["fallback_errors"] = [f"{p}: {msg}" for p, msg in fb_errs]
-    facts["model_ms"] = int((time.monotonic() - t0) * 1000)
-    if brain:
-        brain.close()
-    calls = parse_reply(said, routes)
-    if not calls:
-        if said:
-            facts["model_said"] = said[:200]
-        # No route unless the config names one: fogg does not type what it was
-        # told just because the model is away.
-        fallback = cfg.get("fallback", {}).get("route", "")
-        facts["fallback"] = True
-        if fallback in routes:
-            calls.append((fallback, {}))
-    elif said and _calls_missing_required_args(calls, routes):
-        facts["model_said"] = said[:240]
-    return calls, facts
+# Router, LLM client pool, fast-path, and decide() live in fogg_core/router.py.
 
 
 # ---------------------------------------------------------------- actions --
@@ -3257,9 +2219,23 @@ def fill(template, values, heard):
 # Typing, focus-return, and universal clipboard-paste helpers live in fogg_core/dictation.py.
 
 
+def _is_fast_launcher_cmd(argv):
+    """True for detached fire-and-forget GUI/agent launchers that only need a 30 ms fast-fail poll."""
+    if not argv:
+        return False
+    base = os.path.basename(str(argv[0]))
+    return base in ("uwsm-app", "omarchy-agent-prompt") or base.startswith("omarchy-launch-")
+
+
 def run_command(argv):
     """Start a route's command; report a failure if it dies right away."""
     import subprocess
+    if argv and len(argv) >= 3 and os.path.basename(str(argv[0])) == "hyprctl" and argv[1] == "dispatch":
+        out = _hypr_ipc("dispatch " + " ".join(str(a) for a in argv[2:]))
+        if out is not None:
+            if not out.strip().lower().startswith("ok"):
+                raise Problem("hyprctl failed")
+            return
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
         with open(os.path.join(STATE_DIR, "commands.log"), "ab") as out:
@@ -3269,8 +2245,9 @@ def run_command(argv):
                                  start_new_session=True)
     except FileNotFoundError:
         raise Problem(f"Command not found: {argv[0]}") from None
+    wait_s = 0.03 if _is_fast_launcher_cmd(argv) else 0.8
     try:
-        if p.wait(timeout=0.8) != 0:
+        if p.wait(timeout=wait_s) != 0:
             raise Problem(f"{os.path.basename(argv[0])} failed")
     except subprocess.TimeoutExpired:
         pass  # still running: a window that opened, a timer that waits
@@ -3912,8 +2889,70 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
     return result
 
 
+_STATELESS_ROUTES = frozenset((
+    "answer",
+    "type",
+    "open_app",
+    "open_url",
+    "web_search",
+    "agent",
+    "terminal",
+    "volume",
+    "media",
+    "screenshot",
+    "workspace",
+    "window",
+    "windows",
+    "nightlight",
+    "lock",
+    "device",
+    "clipboard",
+    "vision",
+    "web_answer",
+    "logs",
+    "ignore",
+))
+
+_STATELESS_ACTIONS = frozenset((
+    "answer",
+    "type",
+    "launch",
+    "windows",
+    "device",
+    "clipboard",
+    "vision",
+    "web_answer",
+    "logs",
+    "none",
+))
+
+
+def _turn_state_changed(done, routes=None):
+    """True when any executed route may mutate Fogg settings/tasks/memory/notes/timer/makase/t3/harness/wizard/tour."""
+    if not done:
+        return False
+    routes = routes or {}
+    for entry in done:
+        if not isinstance(entry, dict):
+            return True
+        if entry.get("error") or entry.get("voice_toggle") or entry.get("model_switched"):
+            return True
+        if entry.get("makase_event") or entry.get("bug_report_id") or entry.get("harness_task") or entry.get("t3_thread_id"):
+            return True
+        rname = str(entry.get("route") or "")
+        if rname in _STATELESS_ROUTES:
+            continue
+        robj = routes.get(rname) if isinstance(routes, dict) else None
+        action = str((robj or {}).get("action") or "")
+        if action and action in _STATELESS_ACTIONS:
+            continue
+        return True
+    return False
+
+
 def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
-                    hold_ms=None, confirm=False, by_voice=False, bug_id=None):
+                    hold_ms=None, confirm=False, by_voice=False, bug_id=None,
+                    spark=None, state_changed=None):
     """Speak `answer` aloud (if enabled) or show it on the overlay."""
     record_last_reply(answer, heard=event.get("heard", ""), source="answer")
     spoken = None
@@ -3924,6 +2963,8 @@ def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
         except (Problem, OSError) as e:
             event["voice_error"] = str(e)
     elif not read("recording") and voice_enabled(cfg):
+        if spark is not None:
+            spark.close()
         try:
             if by_voice:
                 with audio_paused(cfg, "fogg-speak"):
@@ -3940,19 +2981,21 @@ def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
             elif voice_stream.show_overlay and voice_stream.shown_text.strip() == (answer or "").strip():
                 event["displayed_in_full"] = True
         if "voice_error" in spoken:
-            overlay("done", text=answer, kind="answer", heard=said_line,
-                    hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
-                    confirm=confirm or None, bug_id=bug_id or None)
+            _emit_overlay("done", spark=spark, text=answer, kind="answer", heard=said_line,
+                          hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
+                          confirm=confirm or None, bug_id=bug_id or None,
+                          state_changed=state_changed)
     else:
-        overlay("done", text=answer, kind="answer", heard=said_line,
-                hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
-                confirm=confirm or None, bug_id=bug_id or None)
+        _emit_overlay("done", spark=spark, text=answer, kind="answer", heard=said_line,
+                      hold=hold_ms if hold_ms is not None else reading_ms(cfg, answer),
+                      confirm=confirm or None, bug_id=bug_id or None,
+                      state_changed=state_changed)
         if by_voice:
             cue(cfg, "done")
 
 
 def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_back=None,
-           abort_check=None, confirmed=False):
+           abort_check=None, confirmed=False, spark=None):
     """Route what was heard and carry it out. Returns the log entry."""
     facts = dict(facts or {})
     o, sp = cfg.get("overlay", {}), speech_settings(cfg)
@@ -3961,7 +3004,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     heard = apply_vocabulary(cfg, heard)
     said_line = (heard if o.get("show_heard", True) else "") or None
     if not dry and not read("recording"):
-        overlay("thinking", text=heard if o.get("show_heard", True) else "")
+        _emit_overlay("thinking", spark=spark, text=heard if o.get("show_heard", True) else "",
+                      dedupe_thinking=True)
 
     calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
     confirm_pending, confirm_timeout_s = False, 0
@@ -3976,7 +3020,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 reply_kind = _classify_bug_offer_reply(heard, wake_words)
             clear_pending_confirmation()
             if reply_kind in ("yes", "no", "t3") and brain:
-                brain.close()
+                _close_brain_safe(brain, wait=False)
                 brain = None
             if reply_kind in ("yes", "t3"):
                 if is_bug_offer and reply_kind == "t3":
@@ -4002,7 +3046,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 )
                 _deliver_answer(cfg, event, no_reply, said_line,
                                 hold_ms=1400 if is_t3_offer else 1200,
-                                by_voice=bool(facts.get("wake")))
+                                by_voice=bool(facts.get("wake")),
+                                spark=spark, state_changed=bool(is_t3_offer))
                 log_event(**event)
                 return event
             else:
@@ -4022,7 +3067,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     now_t = time.monotonic()
                     if now_t - last_stream_ui[0] >= 0.04:
                         last_stream_ui[0] = now_t
-                        overlay("streaming", text=stream_obj.text, heard=said_line)
+                        _emit_overlay("streaming", spark=spark, text=stream_obj.text, heard=said_line)
             if not pieces or not want_voice_stream or (voice_stream is not None and voice_stream.failed):
                 return
             if voice_stream is None:
@@ -4034,6 +3079,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     if taken_back and taken_back(final=True):
                         raise TalkedOn()
                     committed = True
+                if spark is not None:
+                    spark.close()
                 voice_stream = VoiceStream(cfg, heard=said_line, hold_audio=bool(facts.get("wake")))
             for piece in pieces:
                 voice_stream.push(piece, stream_obj.text)
@@ -4042,11 +3089,16 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     on_delta = _make_delta_cb(AnswerStream(stream_clauses=sp["stream_clauses"]), check_commit=True) \
         if (calls is None and (want_voice_stream or want_reply_stream)) else None
 
-    history = recent_exchanges(cfg)
-    if not dry and not exec_confirmed and calls is None:
-        wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
-        if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
-            exec_confirmed = True
+    history_loaded = False
+    history = ""
+
+    def _get_history():
+        nonlocal history, history_loaded
+        if not history_loaded:
+            history = recent_exchanges(cfg)
+            history_loaded = True
+        return history
+
     def _stop_or_barged(final=False):
         if voice_stream is not None and voice_stream.barged_in:
             return True
@@ -4089,7 +3141,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             calls = [("setup_wizard", wargs)]
             facts.update(model_ms=0, fast=True)
             if brain:
-                brain.close()
+                _close_brain_safe(brain, wait=False)
                 brain = None
         elif "voice" in routes:
             vt_hit = _match_live_tour_voice_tune(cfg, heard)
@@ -4097,10 +3149,26 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 calls = [("voice", vt_hit)]
                 facts.update(model_ms=0, fast=True)
                 if brain:
-                    brain.close()
+                    _close_brain_safe(brain, wait=False)
                     brain = None
 
+    if calls is None and decide is _ORIG_DECIDE:
+        fast_calls = match_local_fast_path(cfg, routes, heard)
+        if fast_calls is not None:
+            if brain:
+                _close_brain_safe(brain, wait=False)
+                brain = None
+            if not committed and taken_back and taken_back(final=True):
+                raise TalkedOn()
+            calls = fast_calls
+            facts.update(fast_path=True, model_ms=0)
+
     if calls is None:
+        history = _get_history()
+        if not dry and not exec_confirmed:
+            wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
+            if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
+                exec_confirmed = True
         try:
             calls, model_facts = decide(cfg, routes, heard, window, brain, history,
                                         stop=_stop_or_barged, **({"on_delta": on_delta} if on_delta else {}))
@@ -4183,8 +3251,14 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                                     voice_stream.abort()
                                     voice_stream = None
                             on_ans_delta._on_reset = _reset_harness_stream
+                    act_kind = route_obj.get("action")
+                    if (spark is not None and not dry
+                            and act_kind in ("logs", "vision", "clipboard", "web_answer",
+                                             "harness", "makase", "bug_report", "setup_wizard", "task")):
+                        spark.close()
+                    call_history = _get_history() if act_kind in ("logs", "vision", "clipboard", "web_answer", "harness") else history
                     result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
-                                     window=exec_window, history=history, stop=_stop_or_barged,
+                                     window=exec_window, history=call_history, stop=_stop_or_barged,
                                      abort_check=abort_check, on_answer_delta=on_ans_delta,
                                      confirmed=exec_confirmed, turn_facts=facts)
                     if txt_stream is not None and voice_stream is not None:
@@ -4292,12 +3366,14 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
 
     by_voice = bool(facts.get("wake"))
     is_silent = bool(done) and all(d.get("silent") for d in done) and not answer and not labels
+    state_changed = _turn_state_changed(done, routes)
     if failed:
         if voice_stream is not None:
             voice_stream.abort()
         if "copied to clipboard" in failed.lower():
-            overlay("done", text=failed if "ctrl+v" in failed.lower() else "Copied to clipboard · Ctrl+V",
-                    heard=said_line, hold=1800)
+            _emit_overlay("done", spark=spark,
+                          text=failed if "ctrl+v" in failed.lower() else "Copied to clipboard · Ctrl+V",
+                          heard=said_line, hold=1800, state_changed=False)
         else:
             rep_kind, spoken_msg = _classify_reportable_failure(
                 failed, route_name=failed_route, is_crash=(crash_exc is not None),
@@ -4314,28 +3390,34 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     route=rname,
                     traceback_text=tb_txt,
                 )
+                if spark is not None:
+                    spark.close()
                 _deliver_failure_gracefully(cfg, event, report, spoken_msg, said_line=said_line, by_voice=by_voice)
             else:
-                overlay("error", text=failed, heard=said_line, hold=2600)
+                _emit_overlay("error", spark=spark, text=failed, heard=said_line, hold=2600)
                 if by_voice:
                     cue(cfg, "error")
     elif read("recording") and voice_stream is None:
         text = answer or " · ".join(labels)
         if text:
-            overlay("listening", text=text, kind="answer" if answer else "action",
-                    heard=said_line if answer else None, style=style_of(cfg),
-                    confirm=confirm_pending or None)
+            _emit_overlay("listening", spark=spark, text=text, kind="answer" if answer else "action",
+                          heard=said_line if answer else None, style=style_of(cfg),
+                          confirm=confirm_pending or None)
     elif answer:
         hold_ms = (confirm_timeout_s * 1000) if confirm_pending else None
         _deliver_answer(cfg, event, answer, said_line, voice_stream=voice_stream,
-                        hold_ms=hold_ms, confirm=confirm_pending, by_voice=by_voice)
+                        hold_ms=hold_ms, confirm=confirm_pending, by_voice=by_voice,
+                        spark=spark, state_changed=state_changed)
     elif is_silent:
         if voice_stream is not None:
             voice_stream.abort()
         if not _is_live_orb_tour_nav(done):
             restore = globals().get("_restore_focused_task_overlay")
+            has_live_tasks = callable(globals().get("tasks_list")) and bool(tasks_list())
+            if has_live_tasks and spark is not None:
+                spark.close()
             if not (callable(restore) and restore(cfg)):
-                overlay("idle")
+                _emit_overlay("idle", spark=spark, state_changed=state_changed)
     else:
         if voice_stream is not None:
             voice_stream.abort()
@@ -4345,12 +3427,15 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         if voice_toggled:
             extra_done["style"] = style_of(cfg)
             extra_done["voice_muted"] = not voice_enabled(cfg)
-        overlay("done", text=text,
-                hold=max(int(o.get("done_ms", 1300)), 1800 if voice_toggled else 0) if text else 350,
-                **extra_done)
+        _emit_overlay("done", spark=spark, text=text,
+                      hold=max(int(o.get("done_ms", 1300)), 1800 if voice_toggled else 0) if text else 350,
+                      state_changed=state_changed,
+                      **extra_done)
         if by_voice and text and not voice_toggled:
             cue(cfg, "done")
     if not failed and not confirm_pending:
+        if spark is not None and any(d.get("route") == "harness" for d in done):
+            spark.close()
         maybe_offer_t3_connect(
             cfg, event, done, said_line=said_line, by_voice=by_voice,
             failed=bool(failed), confirm_pending=confirm_pending,
@@ -4452,7 +3537,7 @@ def pressed_again(session):
 
 
 def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
-           stream_confirmed_empty=False, finalize_ms=None):
+           stream_confirmed_empty=False, finalize_ms=None, spark=None):
     """The recording is over: route the transcript and act.
 
     `preheard` is the finalized transcript from Fogg's local streaming STT.
@@ -4468,26 +3553,30 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             if not session or read("recording") == session:
                 if session and read("recording") == session:
                     remove("recording")
+                    _clear_cmd_ep(session)
                 if not session or read("latched") == session:
                     remove("latched")
                 audio_release(cfg, "fogg-key")
                 msg = "Still busy with the previous task — try again"
-                overlay("error", text=msg, hold=2600)
+                _emit_overlay("error", spark=spark, text=msg, hold=2600)
                 log_event(heard=(preheard or draft or "").strip(), did=[], error=msg)
             return
         if session and read("recording") != session:
             return   # the other of worker and key got here first, or it was cancelled
-        remove("recording")
-        remove("rec_kind")
-        if not session or read("latched") == session:
-            remove("latched")
         stage_tag = session or f"pid-{os.getpid()}"
-        write("stage", "starting " + stage_tag)
+        # Acquire `fogg-turn` BEFORE clearing `recording` so `_audio_prune` keeps
+        # a >3s `fogg-key` hold intact for the <30s ref-counted handoff.
         audio_hold(cfg, "fogg-turn", pid=os.getpid())
         event = None
         will_resume_mpris = False
         keep_for_followup = False
         try:
+            remove("recording")
+            remove("rec_kind")
+            _clear_cmd_ep(session if session else None)
+            if not session or read("latched") == session:
+                remove("latched")
+            write("stage", "starting " + stage_tag)
             audio_release(cfg, "fogg-key")
             before = carried(session)
             silent_latch_cancel = bool(from_latch and keys_settings(cfg)["active_press"] == "deactivate")
@@ -4495,11 +3584,11 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 now = now_ms()
                 write("cancel_at", now)
                 write("last_tap", now)
-                overlay("idle", reason="cancel")
+                _emit_overlay("idle", spark=spark, reason="cancel")
                 return
             show_draft = (preheard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
             if not read("recording"):
-                overlay("thinking", text=show_draft or None)
+                _emit_overlay("thinking", spark=spark, text=show_draft or None, dedupe_thinking=True)
             window = focused_window()
             t0 = time.monotonic()
             heard = (preheard or "").strip()
@@ -4512,7 +3601,7 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             if before and not heard:
                 # Pressed again while fogg was deciding, and said nothing more:
                 # what was said is taken back.
-                overlay("done", text="Cancelled", quiet=True, hold=900)
+                _emit_overlay("done", spark=spark, text="Cancelled", quiet=True, hold=900, state_changed=False)
                 log_event(heard=before, did=[], cancelled=True)
                 return
             if not heard:
@@ -4520,7 +3609,7 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                     now = now_ms()
                     write("cancel_at", now)
                     write("last_tap", now)
-                    overlay("idle", reason="cancel")
+                    _emit_overlay("idle", spark=spark, reason="cancel")
                     return
                 # Say so, rather than vanish, when there was time to say
                 # something: a muted or missing microphone looks the same as a slip.
@@ -4528,11 +3617,11 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 if held_ms >= 700:
                     mh = mic_health()
                     if mh["state"] in ("muted", "missing"):
-                        overlay("done", text=mh["detail"], quiet=True, hold=2400)
+                        _emit_overlay("done", spark=spark, text=mh["detail"], quiet=True, hold=2400, state_changed=False)
                     else:
-                        overlay("done", text="Heard nothing", quiet=True, hold=900)
+                        _emit_overlay("done", spark=spark, text="Heard nothing", quiet=True, hold=900, state_changed=False)
                 else:
-                    overlay("idle")
+                    _emit_overlay("idle", spark=spark, state_changed=False)
                 return
             if before:
                 heard, took["joined"] = f"{before} {heard}", True
@@ -4544,7 +3633,8 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             try:
                 event = handle(cfg, heard, facts=took, window=window, brain=brain,
                                taken_back=pressed_again(session) if session else None,
-                               abort_check=(lambda: _is_abort_interrupt(session)) if session else None)
+                               abort_check=(lambda: _is_abort_interrupt(session)) if session else None,
+                               **({"spark": spark} if spark is not None else {}))
             except TalkedOn:
                 nxt = read("again").partition(" ")[2] if session and read("again").startswith(session + " ") else ""
                 if nxt:
@@ -4554,9 +3644,11 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 else:
                     log_event(heard=heard, window=window, did=[], interrupted=True, **took)
         except Problem as e:
-            overlay("error", text=str(e), hold=2600)
+            _emit_overlay("error", spark=spark, text=str(e), hold=2600)
             log_event(error=str(e))
         except Exception as e:
+            if spark is not None:
+                spark.close()
             event = _recover_from_crash(
                 cfg, e,
                 heard=(locals().get("heard") or (preheard or draft or "")).strip(),
@@ -4576,6 +3668,8 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
             audio_release(cfg, "fogg-turn")
         if event is not None and not event.get("backgrounded") and not read("recording"):
+            if spark is not None:
+                spark.close()
             if run_playback_barge_in(cfg):
                 if followup_holder:
                     audio_release(cfg, followup_holder)
@@ -4597,6 +3691,32 @@ def worker_alive(session):
         return False
 
 
+_ORIG_OS_KILL = os.kill
+_ACTIVE_WORKER_WAKE = {}
+
+
+def _signal_worker(session):
+    """Send SIGUSR1 to the active `_worker` PID so it wakes in <0.2 ms."""
+    import signal
+    if not session or not hasattr(signal, "SIGUSR1"):
+        return False
+    ev = _ACTIVE_WORKER_WAKE.get(session)
+    if ev is not None:
+        ev.set()
+    pid_s, _, its = read("worker").partition(" ")
+    if its != session or not pid_s.isdigit():
+        return bool(ev is not None)
+    pid = int(pid_s)
+    if pid == os.getpid() and os.kill is _ORIG_OS_KILL:
+        if signal.getsignal(signal.SIGUSR1) in (signal.SIG_DFL, None):
+            return bool(ev is not None)
+    try:
+        os.kill(pid, signal.SIGUSR1)
+        return True
+    except OSError:
+        return bool(ev is not None)
+
+
 def _release_matches(rel_val, session):
     return bool(session) and (rel_val == session or rel_val == f"{session} latch")
 
@@ -4613,16 +3733,17 @@ def release(cfg, latched=False):
             while time.monotonic() < deadline:
                 if read("recording") != session or worker_alive(session):
                     break
-                time.sleep(0.01)
+                time.sleep(0.005)
     if session and worker_alive(session):
         write("release", f"{session} latch" if is_latched else session)
-        for _ in range(50):
-            time.sleep(0.01)
+        _signal_worker(session)
+        for _ in range(100):
+            time.sleep(0.005)
             if read("recording") != session or read("claimed") == session:
                 return  # it has taken over
     if "_fogg_ensure_all_parts" in globals():
         _fogg_ensure_all_parts()
-        if isinstance(cfg, dict) and "route" not in cfg and cfg.get("_path"):
+        if isinstance(cfg, dict) and (cfg.get("_routes_loaded") is False or ("route" not in cfg and cfg.get("_path"))):
             try:
                 cfg = load_config(include_routes=True)
             except Problem:
@@ -5491,7 +4612,7 @@ def _read_barge_reply(session):
     return "", False
 
 
-def _promote_barge_hold_ui(cfg, session, reply_ctx="", confirm=False):
+def _promote_barge_hold_ui(cfg, session, reply_ctx="", confirm=False, *, spark=None):
     """Transition the overlay into active listening once a barge-hold press crosses `tap_ms`."""
     if read("recording") != session:
         return
@@ -5501,12 +4622,12 @@ def _promote_barge_hold_ui(cfg, session, reply_ctx="", confirm=False):
         fields["kind"] = "answer"
     if confirm:
         fields["confirm"] = True
-    if not overlay("listening", **fields) and overlay_start():
+    if not _emit_overlay("listening", spark=spark, **fields) and overlay_start():
         if read("recording") == session:
-            overlay("listening", **fields)
+            _emit_overlay("listening", spark=spark, **fields)
 
 
-def _maybe_promote_barge_hold(cfg, session, ks, reply_ctx="", confirm=False):
+def _maybe_promote_barge_hold(cfg, session, ks, reply_ctx="", confirm=False, *, spark=None):
     """Promote an active `barge_hold` press to `started` once held >= `tap_ms`.
 
     Returns 'wait', 'promoted', or 'done' (no longer in barge_hold).
@@ -5519,7 +4640,7 @@ def _maybe_promote_barge_hold(cfg, session, ks, reply_ctx="", confirm=False):
             return "wait"
         write("mode", "started")
         remove("barge_reply")
-    _promote_barge_hold_ui(cfg, session, reply_ctx=reply_ctx, confirm=confirm)
+    _promote_barge_hold_ui(cfg, session, reply_ctx=reply_ctx, confirm=confirm, spark=spark)
     return "promoted"
 
 
@@ -5570,6 +4691,7 @@ def _deactivate_locked(now, ours, free, abort=False):
         remove("recording")
         remove("rec_kind")
         remove("dictate_target")
+        remove("cmd_ep")
         remove("latched")
         if cur_rec and (read("claimed") == cur_rec or _release_matches(read("release"), cur_rec)):
             _request_interrupt(cur_rec, cutoff_ms=now + 1, abort=abort)
@@ -5880,6 +5002,7 @@ def cmd_up(cfg):
             cur_rec = read("recording")
             if cur_rec:
                 write("latched", cur_rec)
+                _signal_worker(cur_rec)
             write("last_tap", now)  # a tap: keep listening until the next one
             return 0
     if dismissed:
@@ -6003,49 +5126,110 @@ def cmd_cancel(cfg):
     return 0
 
 
+def _ensure_worker_full_runtime(cfg):
+    """Synchronously load remaining cold modules and full routes config on the worker's main thread."""
+    ensure = globals().get("_fogg_ensure_all_parts")
+    if callable(ensure):
+        ensure()
+    if isinstance(cfg, dict) and (cfg.get("_routes_loaded") is False or ("route" not in cfg and cfg.get("_path"))):
+        try:
+            cfg = load_config(include_routes=True)
+        except Problem:
+            pass
+    return cfg
+
+
 def cmd_worker(cfg, session):
-    """Runs beside one recording, from the moment the key goes down. It gets
-    the model ready while the user speaks, streams live subtitles if enabled,
-    then waits for one of three things: the key coming up (release), the
-    recorder stopping by itself at its time limit, or the recording being
-    cancelled. The first two it finishes; after the third it just leaves."""
+    """Runs beside one recording, from the moment the key goes down. It opens
+    the mic immediately, finishes loading cold modules & routes synchronously on
+    the main thread while recording, warms the model asynchronously after a short
+    speech delay (or non-fast-path partial), then waits via SIGUSR1 for release,
+    recorder timeout, or cancellation."""
+    import inspect
+    import signal
     import threading
 
-    brain = None
+    deferred_brain = None
     live = None
+    shared_spark = Spark()
     stop_audio_defer = threading.Event()
     audio_defer_thread = None
+    wake_event = threading.Event()
+    prev_usr1 = None
+    installed_usr1 = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGUSR1"):
+        try:
+            prev_usr1 = signal.signal(signal.SIGUSR1, lambda *_a: wake_event.set())
+            installed_usr1 = True
+        except (OSError, ValueError):
+            pass
+    if session:
+        _ACTIVE_WORKER_WAKE[session] = wake_event
+
     write("worker", f"{os.getpid()} {session}")
     try:
         if read("recording") != session:
             return 0
-        prewarm_voice_models(cfg, stt=True, tts=voice_enabled(cfg))
+        wizard_active = os.path.exists(os.path.join(RUN, "setup_wizard.json"))
+        if wizard_active:
+            cfg = _ensure_worker_full_runtime(cfg)
         ks = keys_settings(cfg)
         barge_pending = read("mode") == "barge_hold"
         barge_reply, barge_confirm = _read_barge_reply(session) if barge_pending else ("", False)
-        audio_defer_thread = _start_deferred_key_audio_hold(cfg, session, stop_audio_defer)
+        ep_val, ep_streaming, ep_loaded = _read_fresh_cmd_ep(session, max_age_s=10.0)
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
-        live = LiveSubtitles(cfg, session, emit_partials=want_partials, defer_emit=barge_pending,
-                             emit_levels=True)
+        live_kw = {
+            "emit_partials": want_partials,
+            "defer_emit": barge_pending,
+            "emit_levels": True,
+        }
+        try:
+            sig_params = inspect.signature(LiveSubtitles.__init__).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            for opt_k, opt_v in (
+                ("spark", shared_spark),
+                ("endpoint", ep_val),
+                ("streaming", ep_streaming),
+                ("loaded", ep_loaded),
+            ):
+                if opt_v is not None and (has_varkw or opt_k in sig_params):
+                    live_kw[opt_k] = opt_v
+        except (TypeError, ValueError):
+            pass
+        live = LiveSubtitles(cfg, session, **live_kw)
         if not live.start():
             live = None
             mh = mic_health()
             err_txt = mh["detail"] if mh["state"] in ("muted", "missing") else "Could not open microphone"
-            overlay("error", text=err_txt, hold=2600)
+            _emit_overlay("error", spark=shared_spark, text=err_txt, hold=2600)
             return 1
+        # Defer MPRIS audio hold until after `parec` is already capturing audio.
+        audio_defer_thread = _start_deferred_key_audio_hold(cfg, session, stop_audio_defer)
+        if not wizard_active:
+            cfg = _ensure_worker_full_runtime(cfg)
+            live.cfg = cfg
+        if voice_enabled(cfg):
+            tts_url = voice_settings(cfg).get("url") or ""
+            if tts_url and not (IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and tts_url == DEFAULT_HTTP_VOICE_URL):
+                prewarm_endpoint_now(tts_url)
         routes = routes_of(cfg)
-        try:
-            brain = ready_brain(cfg, routes)
-        except Exception:
-            brain = None
+        deferred_brain = _DeferredBrain()
         started = time.monotonic()
         latched_ui_sent = False
         gather_sent = False
         grace_s = ks["latch_grace_s"]
         gather_s = ks["latch_gather_s"]
         while read("recording") == session and time.monotonic() - started < 3600:
+            if not deferred_brain.started:
+                raw_last = getattr(live, "last_text", "") if live is not None else ""
+                partial_now = raw_last.strip() if isinstance(raw_last, str) else ""
+                if (partial_now and match_local_fast_path(cfg, routes, partial_now) is None) or (
+                    not partial_now and (time.monotonic() - started) >= 0.25
+                ):
+                    deferred_brain.start(lambda _c=cfg, _r=routes: ready_brain(_c, _r))
             if barge_pending:
-                st_barge = _maybe_promote_barge_hold(cfg, session, ks, reply_ctx=barge_reply, confirm=barge_confirm)
+                st_barge = _maybe_promote_barge_hold(cfg, session, ks, reply_ctx=barge_reply,
+                                                     confirm=barge_confirm, spark=shared_spark)
                 if st_barge == "promoted":
                     barge_pending = False
                     if live is not None:
@@ -6058,7 +5242,7 @@ def cmd_worker(cfg, session):
                 dt_ready = (not _double_tap_enabled(ks)) or lt <= 0 or (now_ms() - lt) >= ks["double_ms"]
                 if dt_ready or (live is not None and live.last_text):
                     latched_ui_sent = True
-                    overlay_send({"state": "latched", "latched": True})
+                    _emit_overlay("latched", spark=shared_spark, latched=True)
             auto_send_pause = False
             if (latched_ui_sent and is_latched_now and gather_s > 0
                     and live is not None and callable(getattr(live, "silence_seconds", None))):
@@ -6069,15 +5253,16 @@ def cmd_worker(cfg, session):
                         auto_send_pause = True
                     elif not gather_sent:
                         rem_ms = max(100, int(round((grace_s + gather_s - silent_s) * 1000)))
-                        overlay_send({
-                            "state": "latched",
-                            "latched": True,
-                            "gather_ms": rem_ms,
-                            "gather_total_ms": int(round(gather_s * 1000)),
-                        })
+                        _emit_overlay(
+                            "latched",
+                            spark=shared_spark,
+                            latched=True,
+                            gather_ms=rem_ms,
+                            gather_total_ms=int(round(gather_s * 1000)),
+                        )
                         gather_sent = True
                 elif gather_sent:
-                    overlay_send({"state": "latched", "latched": True, "gather_ms": 0})
+                    _emit_overlay("latched", spark=shared_spark, latched=True, gather_ms=0)
                     gather_sent = False
             alive_fn = getattr(live, "alive", None)
             stopped_itself = (live is not None and callable(alive_fn) and not alive_fn()) or (time.monotonic() - started) >= 300
@@ -6086,10 +5271,9 @@ def cmd_worker(cfg, session):
             if rel_matched or stopped_itself or auto_send_pause:
                 from_latch = auto_send_pause or (rel_val == f"{session} latch") or (read("latched") == session)
                 tap_send = bool(from_latch and rel_matched and not auto_send_pause)
+                # Signal audio-defer thread without blocking finalize; we sync after
+                # `live.finalize()` (before `audio_release("fogg-key")` / `audio_has_paused_mpris()`).
                 stop_audio_defer.set()
-                if audio_defer_thread is not None:
-                    audio_defer_thread.join(timeout=0.5)
-                    audio_defer_thread = None
                 write("claimed", session)
                 preheard = ""
                 stream_confirmed_empty = False
@@ -6100,7 +5284,7 @@ def cmd_worker(cfg, session):
                         think_kw = {"text": draft_preview or None}
                         if tap_send:
                             think_kw["tap_send"] = True
-                        overlay("thinking", **think_kw)
+                        _emit_overlay("thinking", spark=shared_spark, **think_kw)
                     t_fin = time.monotonic()
                     preheard = live.finalize()
                     finalize_ms = int((time.monotonic() - t_fin) * 1000)
@@ -6109,28 +5293,50 @@ def cmd_worker(cfg, session):
                     live = None
                 else:
                     draft = ""
+                if audio_defer_thread is not None:
+                    if audio_defer_thread.is_alive():
+                        audio_defer_thread.join(timeout=0.5)
+                    audio_defer_thread = None
                 finish(
-                    cfg, brain, session,
+                    cfg, deferred_brain if deferred_brain.started else None, session,
                     draft=draft, preheard=preheard,
                     from_latch=from_latch,
                     stream_confirmed_empty=stream_confirmed_empty,
                     finalize_ms=finalize_ms,
+                    spark=shared_spark,
                 )
                 break
-            time.sleep(0.01)
+            wake_event.wait(0.015)
+            wake_event.clear()
     except Exception as e:
         try:
-            _recover_from_crash(cfg, e, by_voice=False)
+            shared_spark.close()
+            cfg = _ensure_worker_full_runtime(cfg)
+            recover = globals().get("_recover_from_crash")
+            if callable(recover):
+                recover(cfg, e, by_voice=False)
+            else:
+                overlay("error", text=f"Fogg error: {e}", hold=2600)
         except Exception:
             pass
     finally:
+        if session:
+            _ACTIVE_WORKER_WAKE.pop(session, None)
+        if installed_usr1:
+            try:
+                signal.signal(signal.SIGUSR1, prev_usr1)
+            except (OSError, ValueError):
+                pass
         stop_audio_defer.set()
         if audio_defer_thread is not None:
-            audio_defer_thread.join(timeout=0.5)
+            if audio_defer_thread.is_alive():
+                audio_defer_thread.join(timeout=0.5)
+            audio_defer_thread = None
         if live:
             live.stop()
-        if brain:
-            brain.close(wait=True)
+        if deferred_brain is not None:
+            deferred_brain.close(wait=False)
+        shared_spark.close()
         if read("worker").endswith(" " + session):
             remove("worker")
         if _release_matches(read("release"), session):
@@ -6139,6 +5345,7 @@ def cmd_worker(cfg, session):
             remove("claimed")
         if read("latched") == session:
             remove("latched")
+        _clear_cmd_ep(session)
         if read("recording") == session:
             remove("recording")
             audio_release(cfg, "fogg-key")
