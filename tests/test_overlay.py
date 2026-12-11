@@ -1930,13 +1930,15 @@ class TestAnswerReplyWindow(unittest.TestCase):
             qml = fh.read()
 
         # Snappy dictation entrance (110ms presence, 0.84->1.0 scale, 45ms delayed opening tick)
-        # and clean spin-into-fade completion (260ms tick, 260ms dictation fadeOut, no twinkle flash).
+        # and Whip spin-out completion (torque burst + 300ms min spin + 420ms coast-out fade, no twinkle).
         self.assertIn("root.isDictate ? 110 : 180", qml)
         self.assertIn("0.84 + 0.16 * root.presence", qml)
         self.assertIn("id: openTickTimer", qml)
         self.assertIn("interval: 45", qml)
         self.assertIn("vdt / 0.26", qml)
-        self.assertIn("root.isDictate ? 0.26 : 0.70", qml)
+        self.assertIn("property real spinOutT: -1", qml)
+        self.assertIn("root.spinOutT >= 0 ? 0.42 : (root.isDictate ? 0.26 : 0.70)", qml)
+        self.assertIn("root.spinOutT < 0 || root.spinOutT >= 0.30", qml)
         self.assertNotIn("lockFlashAnim", qml)
         self.assertIn("if (isLock && caption.length === 0)", qml)
 

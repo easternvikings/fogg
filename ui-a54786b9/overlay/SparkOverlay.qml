@@ -195,6 +195,7 @@ Item {
     // text being set: nothing to read, the bead gathers.
     property bool polish: false
     readonly property bool polishing: polish && isDictate && phase === "thinking"
+    property real spinOutT: -1      // seconds since dictation release spin-out began (-1 when inactive)
     property bool gatherActive: false
     property real gatherTotalMs: 0
     property real gatherRemainingMs: 0
@@ -2173,9 +2174,12 @@ Item {
                 }
             }
             if (isLock && caption.length === 0) {
-                // Live cursor typing: keep the polish spin going and fade out smoothly (no twinkle flash).
-                if (!restoreFocusedTask())
+                // Live cursor typing: Whip spin-out directly into smooth fade (no twinkle flash).
+                if (!restoreFocusedTask()) {
+                    if (!reduceMotion)
+                        root.spinOutT = Math.max(0, root.spinOutT);
                     beginFadeOut();
+                }
             } else {
                 hideTimer.interval = holdMs;
                 hideTimer.restart();
@@ -2186,6 +2190,7 @@ Item {
             if (m.reason === "cancel") {
                 fadingOut = false;
                 fadeOut = 0;
+                spinOutT = -1;
                 matrixRain.mix = 0;
             } else if (!wasIdle && wasFollowup && spark.countdownFade >= 0.995
                        && !bubble.hasSpeech && !matrixRain.visible) {
@@ -2211,6 +2216,7 @@ Item {
                 spark.dusk = 0;
                 spark.countdownFade = 0;
                 spark.gather = 0;
+                spinOutT = -1;
                 matrixRain.mix = 0;
             }
             // Coming onto the screen, the lobes are already where they belong.
@@ -2659,6 +2665,12 @@ Item {
                 const dt = Math.min(frameTime, 0.05);
                 const reduced = root.reduceMotion;
                 const sw = root.softwareRender;
+                const whipSs = x => {
+                    const c = Math.max(0, Math.min(1, x));
+                    return c * c * (3 - 2 * c);
+                };
+                const spinOut = root.isDictate && !reduced && (root.polishing || (root.fadingOut && (spark.gather > 0 || root.spinOutT >= 0)));
+                root.spinOutT = spinOut ? Math.max(0, root.spinOutT) + dt : -1;
                 const minVisualStep = reduced ? 0.10 : (sw ? 0.05 : 0.0);
                 visualAccum += dt;
                 const doVisual = minVisualStep <= 0 || visualAccum >= minVisualStep;
@@ -2672,7 +2684,10 @@ Item {
                     root.level += (goal - root.level) * Math.min(1, vdt * (goal > root.level ? 18 : 5));
                     if (!reduced) {
                         spark.time += vdt * (0.9 + 2.3 * root.level * (1.0 - 0.6 * spark.poise) + 0.7 * spark.think + 0.5 * spark.gather);
-                        const gSpin = 1.0 * spark.gather + 4.2 * spark.gather * spark.gather;
+                        // Dictation Whip spin-out: torque burst (22 rad/s) on key-up, coasting to 4.5 rad/s.
+                        const gSpin = root.spinOutT >= 0
+                                      ? whipSs(root.spinOutT / 0.05) * (4.5 + 17.5 * Math.exp(-Math.max(0, root.spinOutT - 0.05) / 0.15))
+                                      : (1.0 * spark.gather + 4.2 * spark.gather * spark.gather);
                         spark.spin += vdt * (0.22 * spark.poise * (1.0 - spark.gather) + gSpin);
                     }
                     if (spark.tick > 0)
@@ -2720,14 +2735,18 @@ Item {
                         rainAccum = 0;
                     }
                 }
-                // Quiet fade-out after a response display timeout (or end of dictation spin).
+                // Quiet fade-out after a response display timeout (or Whip dictation spin-out).
                 if (root.fadingOut) {
-                    if (root.isDictate && spark.gather > 0)
-                        spark.gather = Math.min(1, spark.gather + dt / 0.14);
-                    root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.20 : (root.isDictate ? 0.26 : 0.70)));
+                    if (root.spinOutT >= 0)
+                        spark.gather = Math.min(1, root.spinOutT / 0.07) * (1 - 0.5 * whipSs(root.fadeOut));
+                    if (root.spinOutT < 0 || root.spinOutT >= 0.30) {
+                        const fadeDur = reduced ? 0.20 : (root.spinOutT >= 0 ? 0.42 : (root.isDictate ? 0.26 : 0.70));
+                        root.fadeOut = Math.min(1, root.fadeOut + dt / fadeDur);
+                    }
                     if (root.fadeOut >= 1) {
                         root.fadingOut = false;
                         spark.gather = 0;
+                        root.spinOutT = -1;
                     }
                     return;
                 }
@@ -2763,9 +2782,10 @@ Item {
                     const gRate = Math.max(Math.abs(gGap) * (gGap < 0 ? 16 : 6), 1.2);
                     spark.gather += Math.sign(gGap) * Math.min(Math.abs(gGap), gRate * dt);
                 } else if (root.polishing) {
-                    // Dictation's last pass: the light winds in tight at once, and
-                    // holds there, turning, until the words are set.
-                    spark.gather = Math.min(1, spark.gather + dt / 0.14);
+                    // Dictation Whip spin-out: rapid 70 ms wind-in, relaxing halfway as it fades.
+                    spark.gather = root.spinOutT >= 0
+                                   ? Math.min(1, root.spinOutT / 0.07) * (1 - 0.5 * whipSs(root.fadeOut))
+                                   : Math.min(1, spark.gather + dt / 0.07);
                 } else if (root.dictateWarming) {
                     // Cold STT warmup: subtle gentle inward shimmer until streaming is ready.
                     const wGoal = reduced ? 0.25 : (0.24 + 0.10 * (0.5 + 0.5 * Math.sin(spark.time * 2.2)));
