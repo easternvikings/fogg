@@ -18,6 +18,12 @@
 // winds those petals inward into a tightening pinwheel before gliding onto the
 // thinking ring.
 //
+// Dictation speaks the same language with the colour taken out. Latched, its
+// ice opens into the same bloom. Each time words land at the cursor (`tick`) a
+// ring of light runs out from the heart to the rim and the bead gives a small
+// start: the mirror of a follow-up sinking in. On release the light winds in
+// tight while the last pass runs, and lets go in a burst when the words are set.
+//
 // The bead molds. It is one body of glass and light and nothing is ever added
 // to it: what it is doing shows in its outline, in how tight its surface is
 // held, and in how the light inside it moves. The body is the smooth union of
@@ -26,8 +32,8 @@
 // middle; B and C are the others, smaller, to its left and right. Each takes
 // the shape and the inner motion of its own work:
 //
-//   code   taut. The outline squares off, the ribbons pull straight into a
-//          lattice that steps on a beat, the light is terminal green.
+//   code   running commands/code. Keeps the round bead and spinning thinking
+//          ring; falling Matrix rain around the orb signals command execution.
 //   scan   searching. The outline undulates, two currents sweep round inside.
 //   ask    waiting on the user. Warm, a heartbeat, leaning.
 //   lens   plain dictation. The same round bead with the colour taken out into
@@ -66,6 +72,7 @@ layout(std140, binding = 0) uniform buf {
     float gather;  // lobe A: 0..1 pause about to auto-send: light winds inward into a pinwheel
     float spin;    // radians the ordered petals/pinwheel have turned so far
     float lightMode; // 0 dark glass lit from within .. 1 a pearl with pigment in it
+    float tick;    // lobe A: 1 -> 0 dictated words landing at the cursor: a ring runs out
     vec4 frame;    // xy: the item's size, in bead diameters
     vec4 bond;     // x: how far A and B reach for each other (smooth-union radius),
                    // y: light in the meniscus between them; z, w: the same for A and C
@@ -100,22 +107,24 @@ layout(std140, binding = 0) uniform buf {
 const float PI = 3.14159265;
 const float SOFT = 0.07;    // half-width of the shadow's edge, in latitude
 const float NIGHT = 0.88;   // how solid the glass stays where no light is left
-const vec3 GREEN = vec3(0.267, 1.0, 0.533);  // #44ff88, the rain's own green
 const vec3 CYAN = vec3(47.0, 213.0, 255.0) / 255.0;   // #2fd5ff, the first ribbon's own cyan
 const vec3 LUMA = vec3(0.30, 0.59, 0.11);
 const float INK = 1.50;     // how much light a ribbon of pigment takes from a pearl
 const float TWIST = 3.0;    // radians of winding per bead radius at full gather
 const float DRAW = 0.28;    // how far the gathered light is drawn in
+const float TICK_SWELL = 0.030; // words landing: how far the bead starts,
+const float TICK_RING = 0.60;   // how bright the ring is inside the glass
+const float TICK_HALO = 0.55;   // and once it has left it,
+const float TICK_AURA = 0.12;   // how much the glow lifts,
+const float TICK_GLINT = 0.45;  // and the glint
 
 // The same for every lobe, worked out once.
-vec2 beat;      // code keeps time: see tick()
 float solo;     // 1 while the body is a single bead, 0 once it has divided
 float edge;     // where the shadow's edge stands, in latitude
 float deep;     // the slow breath of a latched bloom
 vec3 ICE;       // dictation's one colour
-vec3 RAIN;      // the command rain's
-// The four ribbons, the rain and the ice as they work inside the glass: see inGlass().
-vec3 hue1, hue2, hue3, hue4, hueRain, hueIce;
+// The four ribbons and the ice as they work inside the glass: see inGlass().
+vec3 hue1, hue2, hue3, hue4, hueIce;
 
 float sq(float x) { return x * x; }
 
@@ -137,17 +146,6 @@ float lobe(vec2 p, float ang, float off, float sa, float sb) {
     return exp(-(q.x * q.x) / (2.0 * sa * sa) - (q.y * q.y) / (2.0 * sb * sb));
 }
 
-// The same ribbon pulled taut: a straight filament along x at height `o`.
-float fil(vec2 q, float o, float sa, float sb) {
-    return exp(-sq(q.y - o) / (2.0 * sb * sb) - sq(q.x) / (2.0 * sa * sa));
-}
-
-float run(float x) {
-    float s = 0.5 + 0.5 * sin(x);
-    s *= s;
-    return s * s;
-}
-
 // The four colours blended around a circle.
 vec3 wheel(float a) {
     float w1 = sq(0.5 + 0.5 * cos(a));
@@ -161,18 +159,17 @@ float hash(vec2 p) {
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
 }
 
+// Words landing at the cursor: a fine ring that starts inside the bead, crosses
+// its surface and is gone a little way out. `rho` is the distance from the
+// lobe's centre in its own radii, `tk` runs 1 -> 0.
+float tickAt(float rho, float tk) {
+    return smoothstep(0.0, 0.5, tk) * exp(-sq(rho - (0.55 + 1.0 * (1.0 - tk))) / 0.012);
+}
+
 // A heartbeat: two beats and a rest.
 float heart(float t) {
     float x = fract(t * 0.70);
     return exp(-sq((x - 0.10) / 0.06)) + 0.6 * exp(-sq((x - 0.30) / 0.07));
-}
-
-// Code keeps time. x: a phase that advances one sure step per beat;
-// y: 1 on the beat, gone before the next.
-vec2 tick(float t) {
-    float bt = t * 1.25;
-    float k = floor(bt), f = bt - k;
-    return vec2(k + smoothstep(0.0, 0.24, f), exp(-f * 5.0));
 }
 
 float grey(vec3 c) {
@@ -185,12 +182,8 @@ vec3 inGlass(vec3 c) {
     return mix(c, (1.0 - c) * INK, lightMode);
 }
 
-// The bead's whites have always had a little of the rain's green in them, or
-// of the first ribbon's cyan. With other colours they have as much of those.
-vec3 rainWhite(vec3 w) {
-    return clamp(w + (RAIN - GREEN) * 0.25, 0.0, 1.0);
-}
-
+// The bead's whites have always had a little of the first ribbon's cyan.
+// With other colours they have as much of that.
 vec3 tideWhite(vec3 w) {
     return clamp(w + (c1.rgb - CYAN) * 0.18, 0.0, 1.0);
 }
@@ -204,23 +197,24 @@ vec3 frost(vec3 c) {
 // One lobe's outline. Negative inside, zero on the surface. `u` is the lobe's
 // own unit disc, whatever shape it has taken; `rr` its radius toward here.
 // `tk` is how far it is thinking, `fl` the burst of an action landing, `hold`
-// the latched bloom: x held open, y gathering, z how ordered its petals are.
-float mold(vec2 p, vec4 L, vec4 V, vec4 F, vec4 P, float tk, float fl, vec3 hold, out vec2 u, out float rr) {
+// the latched bloom: x held open, y gathering, z how ordered its petals are;
+// and in w, words landing.
+float mold(vec2 p, vec4 L, vec4 V, vec4 F, vec4 P, float tk, float fl, vec4 hold, out vec2 u, out float rr) {
     u = vec2(0.0);
     rr = 0.001;
     if (L.z < 0.002)
         return 1000.0;
 
-    float code = V.x, scan = V.y, askv = V.z;
+    float scan = V.y, askv = V.z;
     float lens = clamp(V.w, 0.0, 1.0);
     float sleek = 1.0 - lens;
-    float task = clamp(code + scan, 0.0, 1.0);
+    float task = clamp(scan, 0.0, 1.0);
     float breathe = 0.5 + 0.5 * sin(time * 1.3);
     // A bead by itself draws in while it thinks. Lobes of one body hold their
     // size, so that they never let go of each other.
     float r = L.z * (1.0 + 0.09 * level - 0.13 * tk * (1.0 - task) * solo + 0.02 * breathe + 0.20 * fl
-                     + hold.x * (0.02 + 0.085 * deep) - 0.085 * hold.y
-                     + 0.20 * F.z + 0.030 * askv * heart(time) - 0.018 * code * sleek * beat.y);
+                     + hold.x * (0.02 + 0.085 * deep) - 0.085 * hold.y + TICK_SWELL * sq(hold.w)
+                     + 0.20 * F.z + 0.030 * askv * heart(time));
     vec2 q = p - L.xy;
 
     // Steered: wrung across one diagonal as the current stops, across the
@@ -246,18 +240,9 @@ float mold(vec2 p, vec4 L, vec4 V, vec4 F, vec4 P, float tk, float fl, vec3 hold
         m += rl * b * b * b;
     }
 
-    // Code squares the outline off; plain dictation stays round.
-    float n = clamp(2.0 + 0.80 * code * sleek, 1.2, 3.5);
-    float ln;
-    if (abs(n - 2.0) < 0.0005) {
-        ln = length(q);
-    } else {
-        vec2 a = abs(q) + 0.0001;
-        ln = pow(max(pow(a.x, n) + pow(a.y, n), 1e-8), 1.0 / n);
-    }
-    rr = max(r * (1.0 - 0.030 * code * sleek) * (1.0 + m), 0.001);
+    rr = max(r * (1.0 + m), 0.001);
     u = q / rr;
-    return ln - rr;
+    return length(q) - rr;
 }
 
 // Nightfall on one lobe. `eta` is latitude on the lobe as seen from the
@@ -288,21 +273,21 @@ float nightOf(vec2 u, out vec2 q, out float limb) {
 // plain thinking task is alive under the lens; `warm` how far it waits on a yes.
 // In a pearl what comes back is how much light the pigment takes, and `shine`
 // is the white of it: the heart, a burst, a node, where the glass stays clear.
-vec3 glowOf(vec2 u, vec2 q, vec4 L, vec4 V, vec4 F, float tk, float und, float fl, float warm, vec3 hold, out float shine) {
-    float code = V.x, scan = V.y, askv = V.z, lens = clamp(V.w, 0.0, 1.0), rich = L.w;
+vec3 glowOf(vec2 u, vec2 q, vec4 L, vec4 V, vec4 F, float tk, float und, float fl, float warm, vec4 hold, out float shine) {
+    float scan = V.y, askv = V.z, lens = clamp(V.w, 0.0, 1.0), rich = L.w;
     float lv = level;
     float wind = F.y;
     float tq = clamp(1.0 - wind * wind, -1.0, 1.0);
     float ru = length(u);
 
     // Steered, the inside winds up, tightest at the centre. Otherwise gently
-    // stirred; code holds almost still.
+    // stirred.
     if (abs(tq) > 0.0005)
         q = rot(q, 1.9 * tq * (1.0 - smoothstep(0.0, 1.1, ru)));
-    q += 0.11 * (0.6 + lv) * (1.0 - 0.8 * code * (1.0 - lens))
+    q += 0.11 * (0.6 + lv)
        * vec2(sin(q.y * 2.6 + time * 0.9), cos(q.x * 2.3 - time * 0.7));
 
-    float task = clamp(code + scan, 0.0, 1.0);
+    float task = clamp(scan, 0.0, 1.0);
     float busy = clamp(task + und, 0.0, 1.0);
     float ta = time * 2.6;
 
@@ -361,41 +346,6 @@ vec3 glowOf(vec2 u, vec2 q, vec4 L, vec4 V, vec4 F, float tk, float und, float f
     }
 
     vec3 work = vec3(0.0);
-    if (code > 0.003) {
-        // The ribbons pulled straight: two across, two down, changing places
-        // on the beat. Light runs along each a step at a time.
-        float st = beat.x;
-        float alt = cos(st * PI);
-        float g1 = 0.25 + 0.085 * alt;
-        float g2 = 0.25 - 0.085 * alt;
-        float sbf = 0.042 + 0.030 * lv;
-        float saf = 0.62;
-        float h1 = fil(q, -g1, saf, sbf) * (0.45 + 0.95 * run(q.x * 4.2 - st * 2.2));
-        float h2 = fil(q, g1, saf, sbf) * (0.45 + 0.95 * run(q.x * 4.2 + st * 2.2 + 1.7));
-        float v1 = fil(q.yx, -g2, saf, sbf) * (0.45 + 0.95 * run(q.y * 4.2 + st * 2.2 + 0.6));
-        float v2 = fil(q.yx, g2, saf, sbf) * (0.45 + 0.95 * run(q.y * 4.2 - st * 2.2 + 2.9));
-        vec3 cl = (hueRain * (h1 + h2) + mix(hueRain, hue1, 0.40) * (v1 + v2)) * 1.35;
-        // The glass between them holds a little of the green.
-        cl += hueRain * 0.20 * exp(-dot(q, q) / 0.55);
-        // Where they cross, the lattice has nodes.
-        cl += inGlass(rainWhite(vec3(0.80, 1.0, 0.88))) * (h1 + h2) * (v1 + v2) * 1.5;
-        float cw = (h1 + h2) * (v1 + v2) * 1.5;
-        if (rich > 0.003) {
-            // A follow-up taken in: a second, finer lattice set inside the first.
-            vec2 qi = rot(q, PI * 0.25);
-            float gi = 0.105 + 0.03 * alt;
-            float i1 = fil(qi, -gi, 0.32, 0.024) + fil(qi, gi, 0.32, 0.024);
-            float i2 = fil(qi.yx, -gi, 0.32, 0.024) + fil(qi.yx, gi, 0.32, 0.024);
-            cl += rich * 0.95 * (mix(hueRain, hue4, 0.40) * i1 + mix(hueRain, hue2, 0.50) * i2);
-            cl += rich * inGlass(rainWhite(vec3(0.90, 1.0, 0.92))) * i1 * i2 * 1.2;
-            cw += rich * i1 * i2 * 1.2;
-        }
-        float corec = exp(-dot(q, q) / 0.040);
-        cl += inGlass(rainWhite(vec3(0.82, 1.0, 0.90))) * corec * (0.34 + 0.30 * rich + 0.9 * lv + 0.25 * beat.y);
-        cw += corec * (0.34 + 0.30 * rich + 0.9 * lv + 0.25 * beat.y);
-        work += code * cl * (1.0 + 0.18 * rich);
-        whiteWork += code * cw * (1.0 + 0.18 * rich);
-    }
     if (scan > 0.003) {
         // Two currents sweeping round from the centre, bent by the glass.
         float ph = F.x;
@@ -438,9 +388,15 @@ vec3 glowOf(vec2 u, vec2 q, vec4 L, vec4 V, vec4 F, float tk, float und, float f
     ev += inGlass(mix(c4.rgb, vec3(1.0), 0.12)) * max(tq, 0.0) * exp(-dot(q, q) * 2.2) * 1.05;
     float gp = clamp(F.w, 0.0, 1.0);
     if (gp > 0.001 && gp < 0.999) {
-        vec3 gt = mix(mix(vec3(0.90, 1.0, 0.95), RAIN, 0.75 * code), c1.rgb, 0.65 * scan);
+        vec3 gt = mix(vec3(0.90, 1.0, 0.95), c1.rgb, 0.65 * scan);
         ev += inGlass(gt) * sin(PI * gp) * exp(-sq(ru - (1.0 - gp)) / 0.045) * 0.40;
-        white += (1.0 - clamp(0.75 * code + 0.65 * scan, 0.0, 1.0)) * sin(PI * gp) * exp(-sq(ru - (1.0 - gp)) / 0.045) * 0.40;
+        white += (1.0 - clamp(0.65 * scan, 0.0, 1.0)) * sin(PI * gp) * exp(-sq(ru - (1.0 - gp)) / 0.045) * 0.40;
+    }
+    if (hold.w > 0.001) {
+        // Words landing: the ring on its way out through the glass.
+        float ring = tickAt(ru, hold.w) * TICK_RING;
+        ev += inGlass(mix(vec3(1.0), ICE, lens)) * ring;
+        white += ring;
     }
 
     // The same light in less room burns brighter: the last sliver is the
@@ -464,29 +420,26 @@ vec3 glowOf(vec2 u, vec2 q, vec4 L, vec4 V, vec4 F, float tk, float und, float f
 // wheel of four it starts from; `least` the least warmth it may have.
 vec3 tintOf(float wa, float th, vec4 V, vec4 F, float warm, float least) {
     vec3 w = wheel(wa);
-    vec3 t = mix(w, mix(RAIN, w, 0.16), V.x);
-    t = mix(t, mix(c1.rgb, c2.rgb, 0.5 + 0.5 * sin(th - F.x + 0.8)), V.y);
+    vec3 t = mix(w, mix(c1.rgb, c2.rgb, 0.5 + 0.5 * sin(th - F.x + 0.8)), V.y);
     return mix(t, c4.rgb, max(0.6 * warm + 0.10 * V.z, least));
 }
 
 // How strongly it glows.
-float auraOf(float th, vec4 L, vec4 V, vec4 F, float tk, float fl, float warm, vec3 hold) {
-    float lens = clamp(V.w, 0.0, 1.0);
-    float task = clamp(V.x + V.y, 0.0, 1.0);
+float auraOf(float th, vec4 L, vec4 V, vec4 F, float tk, float fl, float warm, vec4 hold) {
+    float task = clamp(V.y, 0.0, 1.0);
     float pulse = 0.5 + 0.5 * sin(time * 3.0);
     float waiting = 0.5 + 0.5 * sin(time * 2.4);
     return 0.26 + 0.80 * level * clamp(L.z / 0.5, 0.0, 1.0) + 0.22 * tk * (1.0 - task) * pulse
          + 0.9 * (fl + F.z) + 0.12 * dusk + 0.24 * warm * waiting
-         + hold.x * (0.09 + 0.13 * deep) + 0.10 * hold.y
+         + hold.x * (0.09 + 0.13 * deep) + 0.10 * hold.y + TICK_AURA * hold.w
          + 0.22 * V.z * heart(time)
-         + 0.18 * V.x * (1.0 - lens) * beat.y
          + V.y * (0.04 + 0.24 * sq(0.5 + 0.5 * cos(th - F.x)))
          + 0.30 * max(1.0 - F.y * F.y, 0.0);
 }
 
 // Everything one lobe gives to the pixel, by its share `w` of it.
 void look(vec2 p, vec2 u, float dn, float w, vec4 L, vec4 V, vec4 F,
-          float tk, float und, float fl, float warm, vec3 hold,
+          float tk, float und, float fl, float warm, vec4 hold,
           inout vec3 light, inout vec3 rimCol, inout vec3 sheen, inout vec3 haloCol,
           inout float aura, inout float gloss, inout float lit, inout float limb, inout float lee,
           inout float shine) {
@@ -515,24 +468,23 @@ void look(vec2 p, vec2 u, float dn, float w, vec4 L, vec4 V, vec4 F,
 
 // The glint: a four-point star through the lobe's centre, with a fainter one
 // on the diagonals. It sinks with the light and goes out with it.
-float glintOf(vec2 p, vec4 L, vec4 V, vec4 F, float tk, float fl, vec3 hold, float rr) {
+float glintOf(vec2 p, vec4 L, vec4 V, vec4 F, float tk, float fl, vec4 hold, float rr) {
     if (L.z < 0.002)
         return 0.0;
     float sc = L.z / 0.5;
     float lens = clamp(V.w, 0.0, 1.0);
-    float task = clamp(V.x + V.y, 0.0, 1.0);
+    float task = clamp(V.y, 0.0, 1.0);
     vec2 g0 = (p - L.xy) / sc;
-    vec2 g = rot(g0 - vec2(0.0, 0.95 * wane * rr / sc), 0.12 * sin(time * 0.35) * (1.0 - V.x * (1.0 - lens)));
+    vec2 g = rot(g0 - vec2(0.0, 0.95 * wane * rr / sc), 0.12 * sin(time * 0.35));
     vec2 gd = rot(g, PI * 0.25);
     float beam = exp(-abs(g.y) * 64.0) * exp(-abs(g.x) * 3.0)
                + exp(-abs(g.x) * 64.0) * exp(-abs(g.y) * 3.0);
     float beam2 = exp(-abs(gd.y) * 95.0) * exp(-abs(gd.x) * 6.5)
                 + exp(-abs(gd.x) * 95.0) * exp(-abs(gd.y) * 6.5);
     float twinkle = 0.78 + 0.22 * sin(time * 5.3);
-    float amp = (0.12 + 1.00 * level + 1.5 * (fl + F.z) + 0.08 * hold.x + 0.42 * hold.y
+    float amp = (0.12 + 1.00 * level + 1.5 * (fl + F.z) + 0.08 * hold.x + 0.42 * hold.y + TICK_GLINT * hold.w
                  + 0.8 * max(1.0 - F.y * F.y, 0.0))
-              * (1.0 - 0.65 * tk * (1.0 - task)) * (1.0 - 0.50 * task * (1.0 - lens))
-              + 0.10 * V.x * (1.0 - lens) * beat.y;
+              * (1.0 - 0.65 * tk * (1.0 - task)) * (1.0 - 0.50 * task * (1.0 - lens));
     float glint = (beam + 0.45 * beam2) * mix(twinkle, 1.0, hold.y) * amp;
     glint *= (1.0 - wane) * (1.0 + 1.5 * dusk);
     return glint * smoothstep(1.0, 0.75, length(g0)) * sc * smoothstep(0.0, 0.10, L.z);
@@ -550,15 +502,12 @@ void main() {
     // its companions either side of it, the rest is glow.
     vec2 p = (qt_TexCoord0 - 0.5) * frame.xy;
 
-    beat = tick(time);
     deep = 0.5 + 0.5 * sin(time * 2.0);
     ICE = iceCol.rgb;
-    RAIN = rainCol.rgb;
     hue1 = inGlass(c1.rgb);
     hue2 = inGlass(c2.rgb);
     hue3 = inGlass(c3.rgb);
     hue4 = inGlass(c4.rgb);
-    hueRain = inGlass(RAIN);
     hueIce = inGlass(ICE);
     float big = max(lobeA.z, max(lobeB.z, lobeC.z));
     float small = min(lobeA.z, min(lobeB.z, lobeC.z));
@@ -569,8 +518,8 @@ void main() {
     }
     float warmA = max(ask, vibeA.z);
     // The latched bloom is the turn's, so it is lobe A's alone.
-    vec3 holdA = vec3(poise * (1.0 - gather), gather, max(poise, smoothstep(0.0, 0.3, gather)));
-    vec3 none = vec3(0.0);
+    vec4 holdA = vec4(poise * (1.0 - gather), gather, max(poise, smoothstep(0.0, 0.3, gather)), tick);
+    vec4 none = vec4(0.0);
 
     // The body: three lobes, one surface. The `h`s blend the outlines, the
     // `w`s the light, a little wider, so nothing inside ever shows a join.
@@ -620,9 +569,6 @@ void main() {
 
     float lensW = clamp(wA * vibeA.w + wB * vibeB.w + wC * vibeC.w, 0.0, 1.0);
     float warmW = wA * warmA + wB * vibeB.z + wC * vibeC.z;
-    float codeW = wA * vibeA.x * (1.0 - clamp(vibeA.w, 0.0, 1.0))
-                + wB * vibeB.x * (1.0 - clamp(vibeB.w, 0.0, 1.0))
-                + wC * vibeC.x * (1.0 - clamp(vibeC.w, 0.0, 1.0));
     float openW = wA * holdA.x;
     float gatherW = wA * holdA.y;
     // The meniscus: where one lobe's light becomes the other's.
@@ -689,13 +635,16 @@ void main() {
 
     // Glow around it, gone before the edge of the item.
     float dd = max(d / haloSlope, 0.0);
-    float halo = exp(-dd * (mix(mix(8.5, 10.5, codeW), 5.6, voice) - 1.9 * openW + 3.5 * gatherW)) * aura;
+    float halo = exp(-dd * (mix(8.5, 5.6, voice) - 1.9 * openW + 3.5 * gatherW)) * aura;
     halo *= lee;
     // fogg speaking: the glow breaks into rings that travel outward, stronger
     // the louder it is. Silent between its sentences, they nearly fade.
     float wave = sin(dd * 34.0 - time * 5.5);
     halo *= 1.0 + voice * (0.10 + 0.85 * level) * 0.8 * wave;
     halo *= 1.0 + 1.5 * men;
+    // Dictated words landing: the ring that ran out through lobe A leaves it.
+    if (tick > 0.001)
+        halo += TICK_HALO * wA * tickAt(1.0 + dd / max(rA, 0.001), tick);
     halo *= 1.0 - (1.0 - reachOf(p, lobeA)) * (1.0 - reachOf(p, lobeB)) * (1.0 - reachOf(p, lobeC));
 
     // Around a dark bead the glow is light. Around a pearl it is a veil of the

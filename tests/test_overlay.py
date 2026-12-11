@@ -1920,6 +1920,10 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertIn("sparkOverlay.reloadOmarchyTheme()", svc)
         for uniform_decl in ("float lightMode;", "vec4 bodyCol;", "vec4 rainCol;", "vec4 alarmCol;", "vec4 iceCol;"):
             self.assertIn(uniform_decl, frag)
+        # Running commands/code keeps the orb round with spinning ribbons + Matrix rain (no squircle/lattice).
+        self.assertIn("return length(q) - rr;", frag)
+        self.assertNotIn("0.80 * code", frag)
+        self.assertIn('v !== "scan" ? 1 : 0', qml)
 
 if __name__ == "__main__":
     unittest.main()
