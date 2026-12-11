@@ -1275,12 +1275,15 @@ def _install_arch_package(pkg, *, title=""):
         raise Problem(f"Installing {pkg} was cancelled or failed (exit {rc})")
 
 
-def _download_file(url, dest, *, label="", timeout=30):
-    """Stream-download `url` to `dest` atomically, printing flushed progress lines."""
+def _download_file(url, dest, *, label="", timeout=30, sha256=""):
+    """Stream-download `url` to `dest` atomically, verifying optional SHA-256 before replace."""
+    import hashlib
     import urllib.request
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     part = dest + ".part"
     name = label or os.path.basename(dest)
+    expected_sha = str(sha256 or "").strip().lower()
+    hasher = hashlib.sha256() if expected_sha else None
     req = urllib.request.Request(url, headers={"User-Agent": "fogg-setup/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
@@ -1294,6 +1297,8 @@ def _download_file(url, dest, *, label="", timeout=30):
                 if not chunk:
                     break
                 out.write(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
                 done += len(chunk)
                 now = time.monotonic()
                 if total > 0:
@@ -1307,6 +1312,10 @@ def _download_file(url, dest, *, label="", timeout=30):
                     print(f"Downloading {name}… {done // (1024 * 1024)} MB", flush=True)
         if not os.path.exists(part) or os.path.getsize(part) == 0:
             raise Problem(f"Downloaded empty file for {name}")
+        if hasher is not None:
+            got_sha = hasher.hexdigest().lower()
+            if got_sha != expected_sha:
+                raise Problem(f"Checksum mismatch for {name}: expected {expected_sha}, got {got_sha}")
         os.replace(part, dest)
     except Problem:
         try:

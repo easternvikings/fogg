@@ -4718,11 +4718,7 @@ def cmd_check(cfg):
     stt_ep = subtitles_endpoint(cfg)
     ss_chk = subtitles_settings(cfg)
     stt_info = stt_health(cfg, timeout=0.6) if stt_ep else None
-    stt_ready_to_start = (
-        (stt_transducer_installed() and _is_valid_transducer_dir(ss_chk["transducer_model"]))
-        if ss_chk["backend"] == "transducer"
-        else (bool(shutil.which("whisper-server")) and os.path.exists(ss_chk["model"]))
-    )
+    stt_ready_to_start = _stt_ready_to_start(ss_chk)
     stt_fix_hint = "fogg subtitles start" if stt_ready_to_start else "fogg subtitles install"
     if stt_ep:
         if stt_info and stt_info.get("streaming"):

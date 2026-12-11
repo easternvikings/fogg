@@ -319,21 +319,29 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
 
     def test_status_snapshot_does_not_require_optional_hotkeys_or_flag_installing(self):
         fogg = _load_fogg_module()
-        with mock.patch.object(fogg, "_svc_active", return_value=False), \
-             mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
-             mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
-             mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
-             mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
-             mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \
-             mock.patch.object(fogg, "read_stt_install_progress", return_value={
-                 "active": True, "percent": 42, "stage": "packages",
-                 "label": "Installing local Whisper…", "detail": "", "error": "", "updated_at": 1,
-             }), \
-             mock.patch.object(fogg, "read_voice_install_progress", return_value={
-                 "active": False, "percent": 0, "stage": "", "label": "", "detail": "", "error": "",
-             }), \
-             mock.patch.object(fogg, "overlay_send", return_value=True):
-            snap = fogg.status_snapshot({})
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir, mode=0o700)
+            os.makedirs(state_dir, mode=0o700)
+            with mock.patch.object(fogg, "RUN", run_dir), \
+                 mock.patch.object(fogg, "STATE_DIR", state_dir), \
+                 mock.patch.object(fogg, "_svc_active", return_value=False), \
+                 mock.patch.object(fogg, "stt_transducer_running", return_value=False), \
+                 mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
+                 mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
+                 mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
+                 mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \
+                 mock.patch.object(fogg, "read_stt_install_progress", return_value={
+                     "active": True, "percent": 42, "stage": "packages",
+                     "label": "Installing local Whisper…", "detail": "", "error": "", "updated_at": 1,
+                 }), \
+                 mock.patch.object(fogg, "read_voice_install_progress", return_value={
+                     "active": False, "percent": 0, "stage": "", "label": "", "detail": "", "error": "",
+                 }), \
+                 mock.patch.object(fogg, "overlay_send", return_value=True):
+                snap = fogg.status_snapshot({})
         self.assertFalse(snap["setup_needed"])
         self.assertEqual(snap["setup_missing"], [])
         self.assertTrue(snap["stt_installing"])

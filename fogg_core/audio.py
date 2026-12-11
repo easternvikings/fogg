@@ -4807,6 +4807,45 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
         raise Problem("Local STT server timed out starting up")
 
 
+def _transducer_wants_final(ss):
+    raw = str((ss or {}).get("transducer_final_spec") or "off").strip().lower()
+    return raw not in ("", "off", "none", "false", "disabled")
+
+
+def _transducer_ready_to_start(ss):
+    return bool(
+        stt_transducer_installed()
+        and _is_valid_transducer_dir((ss or {}).get("transducer_model") or "")
+        and (
+            not _transducer_wants_final(ss)
+            or _is_valid_transducer_dir((ss or {}).get("transducer_final_model") or "")
+        )
+    )
+
+
+def _effective_stt_backend(ss):
+    import shutil
+    b = str((ss or {}).get("backend") or "auto").strip().lower()
+    if b == "transducer":
+        return "transducer"
+    if b == "whisper":
+        return "whisper"
+    return "whisper" if shutil.which("whisper-server") else "transducer"
+
+
+def _stt_ready_to_start(ss):
+    import shutil
+    eff = _effective_stt_backend(ss)
+    if eff == "transducer":
+        if _transducer_ready_to_start(ss):
+            return True
+        return str((ss or {}).get("backend") or "auto").strip().lower() == "auto" and stt_userspace_installed()
+    return bool(
+        (shutil.which("whisper-server") and os.path.exists((ss or {}).get("model") or ""))
+        or stt_userspace_installed()
+    )
+
+
 def ensure_stt_ready(cfg):
     """Ensure a local STT endpoint is ready — automatic setup always uses the private authenticated Unix socket."""
     ep = subtitles_endpoint(cfg)
@@ -4832,15 +4871,17 @@ def ensure_stt_ready(cfg):
         if ep:
             return ep
         try:
-            if ss["backend"] == "transducer":
-                want_final = str(ss.get("transducer_final_spec") or "off").strip().lower() not in (
-                    "", "off", "none", "false", "disabled",
+            want_transducer = (
+                ss["backend"] == "transducer"
+                or (
+                    ss["backend"] == "auto"
+                    and _effective_stt_backend(ss) == "transducer"
+                    and not stt_userspace_installed()
                 )
-                need_install = (
-                    not stt_transducer_installed()
-                    or not _is_valid_transducer_dir(ss["transducer_model"])
-                    or (want_final and not ss["transducer_final_model"])
-                )
+            )
+            if want_transducer:
+                want_final = _transducer_wants_final(ss)
+                need_install = not _transducer_ready_to_start(ss)
                 if need_install:
                     prep_lbl = "Preparing 2-pass streaming STT…" if want_final else "Preparing streaming STT…"
                     _write_stt_install_progress(True, 4, stage="starting", label=prep_lbl)
@@ -4924,9 +4965,10 @@ def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
             close_fds=True,
         )
         log_fh.close()
+        bg_backend, _ = _subtitles_backend_and_url(cfg)
         _write_stt_install_progress(
             True, 3, stage="starting",
-            label="Preparing local speech recognition…" if _subtitles_backend_and_url(cfg)[0] == "transducer" else "Preparing local Whisper…",
+            label="Preparing local Whisper…" if bg_backend == "whisper" else "Preparing local speech recognition…",
             pid=proc.pid,
         )
         return True
@@ -4959,6 +5001,8 @@ def _transducer_server_argv(cfg):
     if ss["transducer_punct_model"]:
         argv.extend(["--punct-dir", ss["transducer_punct_model"]])
     if ss["transducer_final_model"]:
+        if not _is_valid_transducer_dir(ss["transducer_final_model"]):
+            raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
         argv.extend(["--final-model-dir", ss["transducer_final_model"]])
     return argv, shlex.join(argv)
 
@@ -5004,7 +5048,32 @@ def _stt_server_argv(cfg):
     return argv, shlex.join(argv)
 
 
-def _stt_hw_summary(ss):
+def _stt_hw_summary(ss, *, info=None):
+    import shutil
+    if info and info.get("streaming"):
+        t_model = str(info.get("model") or os.path.basename(ss.get("transducer_model") or "") or "streaming transducer")
+        f_model = str(
+            info.get("final_model")
+            or (os.path.basename(ss["transducer_final_model"]) if ss.get("transducer_final_model") else "")
+        )
+        prov = str(info.get("provider") or "cpu").upper()
+        if info.get("two_pass") and f_model:
+            return f"2-pass {t_model} -> {f_model} · {prov}"
+        return f"{t_model}, streaming Transducer · {prov}"
+    if info and info.get("backend") == "faster-whisper":
+        us_model = str(info.get("model") or "faster-whisper")
+        return f"{us_model}, user-space · CPU (faster-whisper)"
+    is_transducer = (
+        ss.get("backend") == "transducer"
+        or (ss.get("backend") == "auto" and not shutil.which("whisper-server") and _transducer_ready_to_start(ss))
+    )
+    if is_transducer:
+        t_model = os.path.basename(ss.get("transducer_model") or "") or "streaming transducer"
+        f_model = os.path.basename(ss.get("transducer_final_model") or "") if ss.get("transducer_final_model") else ""
+        threads = ss.get("threads") or min(4, max(2, (os.cpu_count() or 4) // 2))
+        if f_model:
+            return f"2-pass {t_model} -> {f_model}, CPU ({threads} threads)"
+        return f"{t_model}, streaming Transducer · CPU ({threads} threads)"
     vram = detect_gpu_vram_mb()
     is_auto = ss.get("model_spec", "").lower() in ("", "auto")
     has_backend = has_ggml_gpu_backend()
@@ -5079,16 +5148,19 @@ STT_TRANSDUCER_DEFAULT_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
     + STT_TRANSDUCER_DEFAULT_ARCHIVE
 )
+STT_TRANSDUCER_DEFAULT_SHA256 = "c8676e5ff9ac2a85296e53ee0fd4d5fb1db6770e7a7647166eeafe349ade6834"
 STT_TRANSDUCER_PUNCT_ARCHIVE = "sherpa-onnx-online-punct-en-2024-08-06.tar.bz2"
 STT_TRANSDUCER_PUNCT_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/"
     + STT_TRANSDUCER_PUNCT_ARCHIVE
 )
+STT_TRANSDUCER_PUNCT_SHA256 = "9f5e5a72c7d2829635bd074fce92b6bbd5b78da8a52e7ad8ed1be933f366b99d"
 STT_TRANSDUCER_FINAL_ARCHIVE = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2"
 STT_TRANSDUCER_FINAL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
     + STT_TRANSDUCER_FINAL_ARCHIVE
 )
+STT_TRANSDUCER_FINAL_SHA256 = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714"
 
 
 def stt_transducer_venv_dir():
@@ -5114,29 +5186,85 @@ def stt_transducer_running():
     return _stt_transducer_healthy()
 
 
-def _download_and_extract_tar_bz2(url, dest_parent, expected_dir_name, *, label=""):
+def _download_and_extract_tar_bz2(url, dest_parent, expected_dir_name, *, label="", sha256=""):
+    import shutil
     import tarfile
+    import tempfile
+    if (
+        not expected_dir_name
+        or "/" in expected_dir_name
+        or "\\" in expected_dir_name
+        or "\x00" in expected_dir_name
+        or expected_dir_name in (".", "..")
+    ):
+        raise Problem(f"Invalid archive destination directory: {expected_dir_name!r}")
     os.makedirs(dest_parent, exist_ok=True)
     target_dir = os.path.join(dest_parent, expected_dir_name)
+    if os.path.islink(target_dir):
+        raise Problem(f"Unsafe symlink at archive destination: {target_dir}")
     if os.path.isdir(target_dir):
         return target_dir
-    archive_path = os.path.join(dest_parent, os.path.basename(url))
+    stage_dir = tempfile.mkdtemp(prefix=f".extract-{expected_dir_name}-", dir=dest_parent)
+    archive_name = os.path.basename(str(url or "").split("?", 1)[0]) or "archive.tar.bz2"
+    archive_path = os.path.join(stage_dir, f".download-{archive_name}")
+    extract_dir = os.path.join(stage_dir, "root")
     try:
-        _download_file(url, archive_path, label=label or os.path.basename(url))
-        with tarfile.open(archive_path, "r:bz2") as tf:
-            # Guard against path traversal in downloaded archives.
-            base_real = os.path.realpath(dest_parent)
-            for member in tf.getmembers():
-                dst = os.path.realpath(os.path.join(dest_parent, member.name))
-                if not (dst == base_real or dst.startswith(base_real + os.sep)):
-                    raise Problem(f"Unsafe path in archive: {member.name}")
-            tf.extractall(dest_parent)
-    finally:
+        os.makedirs(extract_dir, mode=0o700, exist_ok=True)
+        dl_kwargs = {"label": label or archive_name}
+        if sha256:
+            dl_kwargs["sha256"] = sha256
+        _download_file(url, archive_path, **dl_kwargs)
         try:
-            if os.path.lexists(archive_path):
-                os.unlink(archive_path)
-        except OSError:
-            pass
+            with tarfile.open(archive_path, "r:bz2") as tf:
+                stage_real = os.path.realpath(extract_dir)
+                members = tf.getmembers()
+                for member in members:
+                    if (
+                        member.issym()
+                        or member.islnk()
+                        or member.isdev()
+                        or member.ischr()
+                        or member.isblk()
+                        or member.isfifo()
+                        or not (member.isreg() or member.isdir())
+                    ):
+                        raise Problem(f"Unsafe entry type in archive: {member.name}")
+                    if member.mode & 0o7000:
+                        raise Problem(f"Unsafe special permissions in archive: {member.name}")
+                    raw = member.name
+                    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+                        raise Problem(f"Unsafe path in archive: {member.name}")
+                    parts = raw.split("/")
+                    if ".." in parts:
+                        raise Problem(f"Unsafe path in archive: {member.name}")
+                    while parts and parts[0] == ".":
+                        parts.pop(0)
+                    while parts and parts[-1] == "":
+                        parts.pop()
+                    if not parts or any(p in ("", ".") for p in parts) or parts[0] != expected_dir_name:
+                        raise Problem(f"Unexpected archive path outside {expected_dir_name}: {member.name}")
+                    dst = os.path.realpath(os.path.join(extract_dir, *parts))
+                    if not (dst == stage_real or dst.startswith(stage_real + os.sep)):
+                        raise Problem(f"Unsafe path in archive: {member.name}")
+                    member.mode &= 0o777
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(extract_dir, filter="data")
+                else:
+                    tf.extractall(extract_dir)
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise Problem(f"Failed to extract {label or archive_name}: {exc}") from exc
+        extracted_root = os.path.join(extract_dir, expected_dir_name)
+        if not os.path.isdir(extracted_root) or os.path.islink(extracted_root):
+            raise Problem(f"Archive did not contain expected directory: {expected_dir_name}")
+        if os.path.islink(target_dir):
+            raise Problem(f"Unsafe symlink at archive destination: {target_dir}")
+        if os.path.isdir(target_dir):
+            return target_dir
+        if os.path.lexists(target_dir):
+            raise Problem(f"Destination path is not a directory: {target_dir}")
+        os.replace(extracted_root, target_dir)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
     return target_dir
 
 
@@ -5209,6 +5337,7 @@ def install_transducer_stt(cfg=None, *, download_models=True):
                 models_root,
                 _TRANSDUCER_MODEL_PREFS[0],
                 label="Kroko Zipformer-EN INT8 (68 MB)",
+                sha256=STT_TRANSDUCER_DEFAULT_SHA256,
             )
         if not ss["transducer_punct_model"]:
             try:
@@ -5217,17 +5346,17 @@ def install_transducer_stt(cfg=None, *, download_models=True):
                     models_root,
                     _TRANSDUCER_PUNCT_PREFS[0],
                     label="OnlinePunctuation INT8 (7 MB)",
+                    sha256=STT_TRANSDUCER_PUNCT_SHA256,
                 )
             except Problem:
                 pass
-        final_spec = str(ss.get("transducer_final_spec") or "off").strip().lower()
-        want_final = final_spec not in ("", "off", "none", "false", "disabled")
-        if want_final and not ss["transducer_final_model"]:
+        if _transducer_wants_final(ss) and not ss["transducer_final_model"]:
             _download_and_extract_tar_bz2(
                 STT_TRANSDUCER_FINAL_URL,
                 models_root,
                 _TRANSDUCER_FINAL_PREFS[0],
                 label="Parakeet-TDT-0.6B-v2 INT8 (482 MB)",
+                sha256=STT_TRANSDUCER_FINAL_SHA256,
             )
     return py_path
 
@@ -5312,6 +5441,8 @@ def start_transducer_stt(cfg, *, wait_s=45.0):
         if ss["transducer_punct_model"]:
             argv.extend(["--punct-dir", ss["transducer_punct_model"]])
         if ss["transducer_final_model"]:
+            if not _is_valid_transducer_dir(ss["transducer_final_model"]):
+                raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
             argv.extend(["--final-model-dir", ss["transducer_final_model"]])
         try:
             log_fh = open(log_path, "ab")
@@ -5376,7 +5507,12 @@ def cmd_subtitles(cfg, argv):
         set_stt_explicitly_stopped(False)
         ss = subtitles_settings(cfg)
         model_arg = argv[1].strip() if len(argv) > 1 and not argv[1].startswith("-") else ""
-        if ss["backend"] == "transducer" or model_arg.lower() == "transducer":
+        use_transducer = (
+            ss["backend"] == "transducer"
+            or model_arg.lower() == "transducer"
+            or (ss["backend"] == "auto" and not model_arg and _effective_stt_backend(ss) == "transducer")
+        )
+        if use_transducer:
             install_transducer_stt(cfg, download_models=True)
             if "--no-start" not in argv:
                 start_cfg = cfg
@@ -5388,15 +5524,16 @@ def cmd_subtitles(cfg, argv):
     elif what in ("start", "restart"):
         set_stt_explicitly_stopped(False)
         ss = subtitles_settings(cfg)
-        if ss["backend"] == "transducer":
-            want_final = str(ss.get("transducer_final_spec") or "off").strip().lower() not in (
-                "", "off", "none", "false", "disabled",
+        use_transducer = (
+            ss["backend"] == "transducer"
+            or (
+                ss["backend"] == "auto"
+                and _effective_stt_backend(ss) == "transducer"
+                and (_transducer_ready_to_start(ss) or not stt_userspace_installed())
             )
-            if (
-                not stt_transducer_installed()
-                or not _is_valid_transducer_dir(ss["transducer_model"])
-                or (want_final and not ss["transducer_final_model"])
-            ):
+        )
+        if use_transducer:
+            if not _transducer_ready_to_start(ss):
                 install_transducer_stt(cfg, download_models=True)
                 ss = subtitles_settings(cfg)
             mode_lbl = (

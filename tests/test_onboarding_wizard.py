@@ -511,14 +511,22 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             prompts.append(prompt)
             return next(answers, "")
 
+        default_cfg = {
+            "model": {"provider": "claude"},
+            "subtitles": {"backend": "transducer", "transducer_final_model": "off", "model": "auto", "gpu": False},
+            "voice": {"url": "http://127.0.0.1:8177/stream"},
+        }
         with mock.patch.object(fogg, "STATE_DIR", st_dir), \
              mock.patch.object(fogg, "RUN", run_dir), \
              mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
              mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
              mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
-             mock.patch.object(fogg, "load_config", return_value={"model": {"provider": "claude"}, "subtitles": {"model": "auto", "gpu": False}, "voice": {"url": "http://127.0.0.1:8177/stream"}}), \
+             mock.patch.object(fogg, "load_config", return_value=default_cfg), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
-             mock.patch.object(fogg, "install_stt", return_value=0) as m_stt, \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=False), \
+             mock.patch.object(fogg, "install_transducer_stt", return_value="/tmp/py") as m_trans, \
+             mock.patch.object(fogg, "cmd_subtitles", return_value=0) as m_sub, \
+             mock.patch.object(fogg, "install_stt") as m_stt, \
              mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
              mock.patch.object(ui_onb, "check_hyprland_binding", return_value=False), \
              mock.patch.object(ui_onb, "install_hyprland_binding", return_value={"installed": True, "path": lua_f, "reload_error": ""}) as m_bind, \
@@ -532,7 +540,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
             rc = fogg.cmd_init({}, [], input_fn=fake_input, output_fn=outputs.append)
 
         self.assertEqual(rc, 0)
-        m_stt.assert_called_once()
+        m_trans.assert_called_once_with(default_cfg, download_models=True)
+        m_sub.assert_called_once_with(default_cfg, ["start"])
+        m_stt.assert_not_called()
         m_bind.assert_called_once()
         m_bgv.assert_called_once()
         m_notif.assert_called_once()
@@ -568,6 +578,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         # 4. status_snapshot accurately reports setup_needed / setup_missing / stt_ready / voice_installing:
         # optional hotkeys never block setup, while an STT auto-provision error surfaces Speech recognition.
         with mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "stt_transducer_running", return_value=False), \
              mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
@@ -617,7 +628,7 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         open(fake_model, "wb").close()
         base_cfg = {
             "model": {"provider": "claude"},
-            "subtitles": {"enabled": True, "model": fake_model, "gpu": False},
+            "subtitles": {"enabled": True, "backend": "whisper", "model": fake_model, "gpu": False},
             "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
         }
 
@@ -2335,6 +2346,192 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         self.assertIn("https://github.com/easternvikings/fogg", inst)
         self.assertNotIn("Eastern-Vikings", inst)
         self.assertIn("systemctl --user disable --now fogg-overlay.service fogg-tray.service", inst)
+
+    def test_init_ensure_services_status_and_readiness_transducer_alignment(self):
+        from ui import onboarding as ui_onb
+
+        st_dir = os.path.join(self.tmp.name, "state-trans")
+        run_dir = os.path.join(self.tmp.name, "run-trans")
+        os.makedirs(st_dir)
+        os.makedirs(run_dir)
+        trans_dir = os.path.join(self.tmp.name, "kroko")
+        os.makedirs(trans_dir)
+        for name in ("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"):
+            open(os.path.join(trans_dir, name), "wb").close()
+
+        cfg_trans = {
+            "model": {"provider": "claude"},
+            "subtitles": {"enabled": True, "backend": "transducer", "transducer_model": trans_dir, "transducer_final_model": "off"},
+            "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+        }
+        cfg_auto = {
+            "model": {"provider": "claude"},
+            "subtitles": {"enabled": True, "backend": "auto", "transducer_model": trans_dir, "transducer_final_model": "off"},
+            "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+        }
+
+        # 1. cmd_init with backend='transducer' already installed skips install_transducer_stt and starts directly
+        out_cached = []
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value=cfg_trans), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=True), \
+             mock.patch.object(fogg, "install_transducer_stt") as m_inst_t, \
+             mock.patch.object(fogg, "cmd_subtitles", return_value=0) as m_sub, \
+             mock.patch.object(fogg, "install_stt") as m_inst_w, \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}), \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc = fogg.cmd_init(cfg_trans, ["--no-tutorial", "--no-voice"], input_fn=lambda _p: "n", output_fn=out_cached.append)
+        self.assertEqual(rc, 0)
+        m_inst_t.assert_not_called()
+        m_sub.assert_called_once_with(cfg_trans, ["start"])
+        m_inst_w.assert_not_called()
+        self.assertTrue(any("starting streaming Transducer" in ln for ln in out_cached))
+
+        # 2. cmd_init with backend='auto': uses transducer when whisper-server is absent, whisper when present
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value=cfg_auto), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch("shutil.which", side_effect=lambda name: None if name == "whisper-server" else "/usr/bin/true"), \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=False), \
+             mock.patch.object(fogg, "install_transducer_stt", return_value="/tmp/py") as m_it_auto, \
+             mock.patch.object(fogg, "cmd_subtitles", return_value=0) as m_sub_auto, \
+             mock.patch.object(fogg, "install_stt") as m_iw_auto, \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}), \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc_auto_t = fogg.cmd_init(cfg_auto, ["--no-tutorial", "--no-voice"], input_fn=lambda _p: "n", output_fn=lambda _s: None)
+        self.assertEqual(rc_auto_t, 0)
+        m_it_auto.assert_called_once()
+        m_sub_auto.assert_called_once_with(cfg_auto, ["start"])
+        m_iw_auto.assert_not_called()
+
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+             mock.patch.object(fogg, "user_config_path", return_value=os.path.join(self.tmp.name, "config.toml")), \
+             mock.patch.object(fogg, "load_config", return_value=cfg_auto), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
+             mock.patch.object(fogg, "install_stt", return_value=0) as m_iw_auto2, \
+             mock.patch.object(fogg, "install_transducer_stt") as m_it_auto2, \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}), \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc_auto_w = fogg.cmd_init(cfg_auto, ["--no-tutorial", "--no-voice"], input_fn=lambda _p: "n", output_fn=lambda _s: None)
+        self.assertEqual(rc_auto_w, 0)
+        m_iw_auto2.assert_called_once()
+        m_it_auto2.assert_not_called()
+
+        # 3. cmd_init --ensure-services starts installed transducer (and skips uninstalled)
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=True), \
+             mock.patch.object(fogg, "cmd_subtitles", return_value=0) as m_ens_t, \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}):
+            self.assertEqual(fogg.cmd_init(cfg_trans, ["--ensure-services"]), 0)
+        m_ens_t.assert_called_once_with(cfg_trans, ["start"])
+
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=False), \
+             mock.patch.object(fogg, "stt_userspace_installed", return_value=False), \
+             mock.patch.object(fogg, "cmd_subtitles") as m_ens_no, \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}):
+            self.assertEqual(fogg.cmd_init(cfg_trans, ["--ensure-services"]), 0)
+        m_ens_no.assert_not_called()
+
+        # 4. status_snapshot reports subtitles_active=True and stt_ready=True when stt_transducer_running() is True
+        with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "stt_transducer_running", return_value=True), \
+             mock.patch.object(fogg, "stt_userspace_running", return_value=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=[]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=[]), \
+             mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]):
+            snap_t = fogg.status_snapshot(cfg_trans)
+        self.assertTrue(snap_t["subtitles_active"])
+        self.assertTrue(snap_t["stt_ready"])
+
+        # 5. system_readiness + ui_onb.summarize_readiness across transducer states & auto
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "detect_gpu_vram_mb", side_effect=AssertionError("no GPU probe for transducer")), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "voice_runtime_installed", return_value=False), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=False):
+            r_uninst = fogg.system_readiness(cfg_trans)
+        row_uninst = next(r for r in ui_onb.summarize_readiness(r_uninst) if r["id"] == "stt")
+        self.assertEqual(row_uninst["action_label"], "Install")
+        self.assertEqual(row_uninst["argv"][-2:], ["subtitles", "install"])
+        self.assertIn("Transducer", row_uninst["detail"])
+        self.assertNotIn("whisper-cpp", row_uninst["detail"])
+
+        r_missing = dict(r_uninst, transducer_installed=True, transducer_model_exists=False)
+        row_missing = next(r for r in ui_onb.summarize_readiness(r_missing) if r["id"] == "stt")
+        self.assertEqual(row_missing["action_label"], "Download")
+
+        r_stopped = dict(r_uninst, transducer_installed=True, transducer_model_exists=True)
+        row_stopped = next(r for r in ui_onb.summarize_readiness(r_stopped) if r["id"] == "stt")
+        self.assertEqual(row_stopped["action_label"], "Start")
+        self.assertEqual(row_stopped["argv"][-2:], ["subtitles", "start"])
+
+        r_ready = dict(r_stopped, stt_ready=True)
+        row_ready = next(r for r in ui_onb.summarize_readiness(r_ready) if r["id"] == "stt")
+        self.assertTrue(row_ready["ok"])
+        self.assertIn("Ready · kroko", row_ready["detail"])
+
+        # backend='auto' without whisper-server chooses transducer; with whisper-server chooses whisper
+        r_auto_t = dict(r_uninst, stt_backend="auto", stt_effective_backend="transducer", whisper_server=False)
+        self.assertIn("Transducer", next(r for r in ui_onb.summarize_readiness(r_auto_t) if r["id"] == "stt")["detail"])
+        r_auto_w = dict(r_uninst, stt_backend="auto", stt_effective_backend="whisper", whisper_server=True, whisper_model_exists=False)
+        self.assertEqual(next(r for r in ui_onb.summarize_readiness(r_auto_w) if r["id"] == "stt")["action_label"], "Download")
+
+        # Explicit nonexistent transducer_final_model reports transducer_final_model_exists=False and Download action
+        cfg_missing_final = {
+            "model": {"provider": "claude"},
+            "subtitles": {
+                "enabled": True,
+                "backend": "transducer",
+                "transducer_model": trans_dir,
+                "transducer_final_model": os.path.join(self.tmp.name, "missing-parakeet"),
+            },
+            "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+        }
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(fogg, "detect_gpu_vram_mb", side_effect=AssertionError("no GPU probe for transducer")), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+             mock.patch.object(fogg, "voice_health", return_value=None), \
+             mock.patch.object(fogg, "voice_runtime_installed", return_value=False), \
+             mock.patch.object(fogg, "overlay_send", return_value=True), \
+             mock.patch.object(fogg, "_svc_active", return_value=False), \
+             mock.patch.object(fogg, "stt_transducer_installed", return_value=True):
+            r_missing_final = fogg.system_readiness(cfg_missing_final)
+        self.assertTrue(r_missing_final["transducer_want_final"])
+        self.assertFalse(r_missing_final["transducer_final_model_exists"])
+        row_missing_final = next(r for r in ui_onb.summarize_readiness(r_missing_final) if r["id"] == "stt")
+        self.assertEqual(row_missing_final["action_label"], "Download")
+        self.assertIn("Model missing · missing-parakeet", row_missing_final["detail"])
 
 if __name__ == "__main__":
     unittest.main()

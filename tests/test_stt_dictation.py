@@ -641,13 +641,14 @@ class TestDictationMode(unittest.TestCase):
             m_start.assert_called_once_with({"subtitles": {"model": "auto", "gpu": True}}, ["start"])
 
         # 4. cmd_subtitles start fails fast when systemd unit enters failed state
-        with mock.patch.object(fogg, "_stt_server_argv", return_value=(["whisper-server"], "whisper-server")), \
+        with mock.patch.object(fogg, "stt_userspace_installed", return_value=False), \
+             mock.patch.object(fogg, "_stt_server_argv", return_value=(["whisper-server"], "whisper-server")), \
              mock.patch.object(fogg, "_install_and_start_unit"), \
              mock.patch.object(fogg, "_tcp_open", return_value=False), \
              mock.patch.object(fogg, "_svc_state", return_value="failed"), \
              mock.patch.object(fogg, "_unit_last_error", return_value="missing shared lib"):
             with self.assertRaises(fogg.Problem) as ctx:
-                fogg.cmd_subtitles({}, ["start"])
+                fogg.cmd_subtitles({"subtitles": {"backend": "whisper"}}, ["start"])
         self.assertIn("missing shared lib", str(ctx.exception))
 
         # 5. install_voice provisions lean kokoro-onnx by default and CPU torch index on VM/CPU for pytorch backend

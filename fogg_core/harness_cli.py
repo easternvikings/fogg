@@ -1799,7 +1799,13 @@ def system_readiness(cfg):
     )
     stt_ep = subtitles_endpoint(cfg)
     voice_info = voice_health(cfg, timeout=1.0) if vs["url"] else None
-    rec_model, rec_mb = recommended_stt_model(gpu=ss["gpu"])
+    eff_backend = _effective_stt_backend(ss)
+    vram_mb = 0 if ss["backend"] == "transducer" else detect_gpu_vram_mb()
+    rec_model, rec_mb = (
+        recommended_stt_model(gpu=False, vram_mb=0, ggml_gpu=False)
+        if ss["backend"] == "transducer"
+        else recommended_stt_model(gpu=ss["gpu"], vram_mb=vram_mb)
+    )
     c_auth = claude_auth_status(cfg)
     return {
         "config_path": user_config_path(create=False),
@@ -1811,7 +1817,15 @@ def system_readiness(cfg):
         "whisper_model_name": os.path.basename(ss["model"]),
         "whisper_model_recommended": rec_model,
         "whisper_model_mb": rec_mb,
-        "stt_gpu_vram_mb": detect_gpu_vram_mb(),
+        "stt_gpu_vram_mb": vram_mb,
+        "stt_backend": ss["backend"],
+        "stt_effective_backend": eff_backend,
+        "transducer_installed": stt_transducer_installed(),
+        "transducer_model_exists": _is_valid_transducer_dir(ss["transducer_model"]),
+        "transducer_model_name": os.path.basename(ss["transducer_model"]),
+        "transducer_want_final": _transducer_wants_final(ss),
+        "transducer_final_model_exists": _is_valid_transducer_dir(ss["transducer_final_model"]),
+        "transducer_final_model_name": os.path.basename(ss["transducer_final_model"]) if ss["transducer_final_model"] else "",
         "overlay": overlay_send({"state": "ping"}),
         "tray_active": _svc_active(TRAY_UNIT),
         "wake_active": _svc_active(WAKE_UNIT),
@@ -2879,7 +2893,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         # Non-interactive helper: bring already-installed local STT & Kokoro runtimes online.
         if subtitles_enabled(cfg) and not subtitles_endpoint(cfg):
             ss_pre = subtitles_settings(cfg)
-            if shutil.which("whisper-server") and os.path.exists(ss_pre["model"]):
+            if _stt_ready_to_start(ss_pre):
                 try:
                     cmd_subtitles(cfg, ["start"])
                 except Problem as e:
@@ -2927,20 +2941,38 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     elif os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
         output_fn(_format_init_row("•", "Spark overlay", "starts automatically on first press", kind="muted", color=color))
 
-    # 2. Local speech recognition (whisper-cpp + hardware-matched model + fogg-stt.service).
+    # 2. Local speech recognition (streaming Transducer by default, or Whisper if configured).
     stt_ep = subtitles_endpoint(cfg)
     if stt_ep:
         ss = subtitles_settings(cfg)
-        output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
+        stt_info = stt_health(cfg, timeout=0.4)
+        output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss, info=stt_info), kind="ok", color=color))
     else:
         ss_pre = subtitles_settings(cfg)
-        already_cached = bool(shutil.which("whisper-server")) and os.path.exists(ss_pre["model"])
-        output_fn(_format_init_row(
-            "→", "Speech recognition",
-            "starting local whisper-server (fogg-stt)…" if already_cached else "installing whisper-cpp + model…",
-            kind="live", color=color,
-        ))
-        install_stt(cfg, start=True)
+        eff_backend = _effective_stt_backend(ss_pre)
+        if eff_backend == "transducer":
+            already_cached = _transducer_ready_to_start(ss_pre)
+            live_msg = (
+                "starting streaming Transducer (fogg-stt)…"
+                if already_cached
+                else (
+                    "installing 2-pass streaming Transducer…"
+                    if _transducer_wants_final(ss_pre)
+                    else "installing streaming Transducer (sherpa-onnx + Kroko ~68 MB)…"
+                )
+            )
+            output_fn(_format_init_row("→", "Speech recognition", live_msg, kind="live", color=color))
+            if not already_cached:
+                install_transducer_stt(cfg, download_models=True)
+            cmd_subtitles(cfg, ["start"])
+        else:
+            already_cached = bool(shutil.which("whisper-server")) and os.path.exists(ss_pre["model"])
+            output_fn(_format_init_row(
+                "→", "Speech recognition",
+                "starting local whisper-server (fogg-stt)…" if already_cached else "installing whisper-cpp + model…",
+                kind="live", color=color,
+            ))
+            install_stt(cfg, start=True)
         ss = subtitles_settings(cfg)
         output_fn(_format_init_row("✓", "Speech recognition", _stt_hw_summary(ss), kind="ok", color=color))
 
@@ -4337,8 +4369,13 @@ def status_snapshot(cfg, *, light=False):
             "providers": providers,
         })
 
+    ss_backend, _ = _subtitles_backend_and_url(cfg)
     with _svc_active_batch_scope((STT_UNIT, WAKE_UNIT, VOICE_UNIT, VOICE_INSTALL_UNIT)):
-        stt_active = bool(_svc_active(STT_UNIT) or stt_userspace_running())
+        stt_active = bool(
+            _svc_active(STT_UNIT)
+            or (stt_transducer_running() if ss_backend != "whisper" else False)
+            or stt_userspace_running()
+        )
         stt_ready = bool(stt_active or subtitles_endpoint(cfg))
         stt_prog = read_stt_install_progress()
         voice_prog = read_voice_install_progress()

@@ -445,24 +445,62 @@ def install_hyprland_binding(
 def summarize_readiness(info: dict, *, overlay_unit: str = "fogg-overlay.service") -> list[dict[str, Any]]:
     """Turn fogg.system_readiness() output into structured readiness rows with install/start actions."""
     stt_ready = bool(info.get("stt_ready"))
-    has_whisper = bool(info.get("whisper_server"))
-    has_model = bool(info.get("whisper_model_exists"))
-    model_name = str(info.get("whisper_model_name") or "").strip()
-    rec_model = str(info.get("whisper_model_recommended") or "ggml-base.en.bin").strip()
-    rec_mb = int(info.get("whisper_model_mb") or 141)
+    eff_backend = str(info.get("stt_effective_backend") or info.get("stt_backend") or "").strip().lower()
+    use_transducer = (
+        eff_backend == "transducer"
+        or (
+            eff_backend == "auto"
+            and not info.get("whisper_server")
+            and ("transducer_installed" in info or "transducer_model_exists" in info)
+        )
+    )
 
-    if stt_ready:
-        stt_detail = f"Ready · {model_name}" if model_name else "Ready"
-        stt_ok, stt_action, stt_argv = True, "", []
-    elif not has_whisper:
-        stt_detail = f"Not installed · whisper-cpp + {rec_model} (~{rec_mb} MB)"
-        stt_ok, stt_action, stt_argv = False, "Install", [FOGG_BIN, "subtitles", "install"]
-    elif not has_model:
-        stt_detail = f"Model missing · {rec_model} (~{rec_mb} MB)"
-        stt_ok, stt_action, stt_argv = False, "Download", [FOGG_BIN, "subtitles", "install"]
+    if use_transducer:
+        t_installed = bool(info.get("transducer_installed"))
+        t_model_ok = bool(info.get("transducer_model_exists"))
+        t_name = str(info.get("transducer_model_name") or "Kroko Zipformer-EN INT8").strip()
+        t_want_final = bool(info.get("transducer_want_final"))
+        t_final_ok = bool(info.get("transducer_final_model_exists"))
+        t_final_name = str(info.get("transducer_final_model_name") or "Parakeet-TDT-0.6B-v2 INT8").strip()
+        if stt_ready:
+            ready_lbl = f"{t_name} -> {t_final_name}" if (t_want_final and t_final_ok and t_final_name) else t_name
+            stt_detail = f"Ready · {ready_lbl}" if ready_lbl else "Ready"
+            stt_ok, stt_action, stt_argv = True, "", []
+        elif not t_installed:
+            stt_detail = (
+                "Not installed · 2-pass streaming Transducer (Kroko + Parakeet-TDT)"
+                if t_want_final
+                else "Not installed · streaming Transducer (sherpa-onnx + Kroko ~68 MB)"
+            )
+            stt_ok, stt_action, stt_argv = False, "Install", [FOGG_BIN, "subtitles", "install"]
+        elif not t_model_ok:
+            stt_detail = f"Model missing · {t_name}"
+            stt_ok, stt_action, stt_argv = False, "Download", [FOGG_BIN, "subtitles", "install"]
+        elif t_want_final and not t_final_ok:
+            stt_detail = f"Model missing · {t_final_name}"
+            stt_ok, stt_action, stt_argv = False, "Download", [FOGG_BIN, "subtitles", "install"]
+        else:
+            stt_detail = f"Stopped · {t_name}" if t_name else "Stopped"
+            stt_ok, stt_action, stt_argv = False, "Start", [FOGG_BIN, "subtitles", "start"]
     else:
-        stt_detail = f"Stopped · {model_name}" if model_name else "Stopped"
-        stt_ok, stt_action, stt_argv = False, "Start", [FOGG_BIN, "subtitles", "start"]
+        has_whisper = bool(info.get("whisper_server"))
+        has_model = bool(info.get("whisper_model_exists"))
+        model_name = str(info.get("whisper_model_name") or "").strip()
+        rec_model = str(info.get("whisper_model_recommended") or "ggml-base.en.bin").strip()
+        rec_mb = int(info.get("whisper_model_mb") or 141)
+
+        if stt_ready:
+            stt_detail = f"Ready · {model_name}" if model_name else "Ready"
+            stt_ok, stt_action, stt_argv = True, "", []
+        elif not has_whisper:
+            stt_detail = f"Not installed · whisper-cpp + {rec_model} (~{rec_mb} MB)"
+            stt_ok, stt_action, stt_argv = False, "Install", [FOGG_BIN, "subtitles", "install"]
+        elif not has_model:
+            stt_detail = f"Model missing · {rec_model} (~{rec_mb} MB)"
+            stt_ok, stt_action, stt_argv = False, "Download", [FOGG_BIN, "subtitles", "install"]
+        else:
+            stt_detail = f"Stopped · {model_name}" if model_name else "Stopped"
+            stt_ok, stt_action, stt_argv = False, "Start", [FOGG_BIN, "subtitles", "start"]
 
     ov_ok = bool(info.get("overlay"))
     voice_ready = bool(info.get("voice_ready"))

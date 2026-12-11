@@ -912,7 +912,7 @@ class BrandCapitalizationTests(unittest.TestCase):
         with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as fh:
             manifest = json.load(fh)
         self.assertEqual(manifest["id"], "easternvikings.fogg")
-        self.assertEqual(manifest["name"], "fogg: Voice Layer for Omarchy")
+        self.assertEqual(manifest["name"], "Fogg: Voice Layer for Omarchy")
         self.assertEqual(manifest["barWidget"]["displayName"], "Fogg")
 
         with open(os.path.join(HERE, "pipewire", "99-fogg-echo-cancel.conf"), encoding="utf-8") as fh:

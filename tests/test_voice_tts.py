@@ -1374,5 +1374,72 @@ class TestGPUIdleUnload(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(fogg.speech_settings(fogg.load_config())["idle_unload_s"], 90)
 
+    def test_kokoro_onnx_download_sha256_verification(self):
+        import hashlib
+
+        spec = importlib.util.spec_from_file_location(
+            "fogg_voice_server_sha_test",
+            os.path.join(HERE, "voice", "server.py"),
+        )
+        vsrv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vsrv)
+
+        self.assertRegex(vsrv.DEFAULT_ONNX_SHA256[vsrv.DEFAULT_ONNX_MODEL_NAME], r"^[0-9a-f]{64}$")
+        self.assertRegex(vsrv.DEFAULT_ONNX_SHA256[vsrv.DEFAULT_ONNX_VOICES_NAME], r"^[0-9a-f]{64}$")
+
+        payload = b"fake-kokoro-onnx-weights"
+        good_sha = hashlib.sha256(payload).hexdigest()
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            ok_path = os.path.join(td, "kokoro-v1.0.int8.onnx")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp(payload)):
+                vsrv._download_file_atomic("https://example.invalid/m.onnx", ok_path, sha256=good_sha)
+            with open(ok_path, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertEqual([n for n in os.listdir(td) if n.endswith(".part")], [])
+
+            bad_path = os.path.join(td, "bad.onnx")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp(payload)):
+                with self.assertRaises(RuntimeError):
+                    vsrv._download_file_atomic("https://example.invalid/bad.onnx", bad_path, sha256="0" * 64)
+            self.assertFalse(os.path.lexists(bad_path))
+            self.assertEqual([n for n in os.listdir(td) if n.endswith(".part")], [])
+
+            empty_path = os.path.join(td, "empty.onnx")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp(b"")):
+                with self.assertRaises(RuntimeError):
+                    vsrv._download_file_atomic("https://example.invalid/empty.onnx", empty_path, sha256=good_sha)
+            self.assertFalse(os.path.lexists(empty_path))
+
+            # ensure_onnx_models passes pinned SHA-256 for default Kokoro ONNX assets and "" for custom .onnx
+            dl_dir = os.path.join(td, "dl")
+            os.makedirs(dl_dir)
+            seen = []
+            def fake_dl(url, dst, sha256=""):
+                seen.append((os.path.basename(dst), sha256))
+                return dst
+
+            with mock.patch.object(vsrv, "_download_file_atomic", side_effect=fake_dl):
+                vsrv.ensure_onnx_models(
+                    os.path.join(dl_dir, vsrv.DEFAULT_ONNX_MODEL_NAME),
+                    os.path.join(dl_dir, vsrv.DEFAULT_ONNX_VOICES_NAME),
+                )
+                vsrv.ensure_onnx_models(
+                    os.path.join(dl_dir, "custom-kokoro.onnx"),
+                    os.path.join(dl_dir, vsrv.DEFAULT_ONNX_VOICES_NAME),
+                )
+        self.assertEqual(seen[0], (vsrv.DEFAULT_ONNX_MODEL_NAME, vsrv.DEFAULT_ONNX_SHA256[vsrv.DEFAULT_ONNX_MODEL_NAME]))
+        self.assertEqual(seen[1], (vsrv.DEFAULT_ONNX_VOICES_NAME, vsrv.DEFAULT_ONNX_SHA256[vsrv.DEFAULT_ONNX_VOICES_NAME]))
+        self.assertEqual(seen[2], ("custom-kokoro.onnx", ""))
+        self.assertEqual(seen[3], (vsrv.DEFAULT_ONNX_VOICES_NAME, vsrv.DEFAULT_ONNX_SHA256[vsrv.DEFAULT_ONNX_VOICES_NAME]))
+
 if __name__ == "__main__":
     unittest.main()

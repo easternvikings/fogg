@@ -37,19 +37,19 @@ for unit in "${UNITS[@]}"; do
   systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
   rm -f "$HOME/.config/systemd/user/$unit"
 done
+systemctl --user stop fogg-voice-install.service >/dev/null 2>&1 || true
+systemctl --user reset-failed fogg-voice-install.service >/dev/null 2>&1 || true
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
-# Stop any Fogg-managed user-space local STT server via authenticated POST /shutdown
-# over its private 0600 Unix socket, serialized on $XDG_RUNTIME_DIR/fogg/stt_start.
+# Stop any Fogg-managed user-space local STT servers (faster-whisper + streaming Transducer)
+# via authenticated POST /shutdown over their private 0600 Unix sockets.
 # Retains socket/token credentials if shutdown is not confirmed (fail closed, zero PID kills).
-if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR/fogg" ]]; then
-  python3 - "$XDG_RUNTIME_DIR/fogg" <<'PY' || true
+FOGG_RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/${UID:-$(id -u)}}/fogg"
+if [[ -d "$FOGG_RUN_DIR" ]]; then
+  python3 - "$FOGG_RUN_DIR" <<'PY' || true
 import fcntl, http.client, os, socket, stat, sys, time
 
 run_dir = sys.argv[1]
-lock_path = os.path.join(run_dir, "stt_start")
-sock_path = os.path.join(run_dir, "stt.sock")
-tok_path = os.path.join(run_dir, "stt.token")
 uid = os.getuid()
 
 def _private(path, check_fn):
@@ -72,47 +72,60 @@ def _connectable(path):
     finally:
         s.close()
 
-lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-try:
-    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    if _private(sock_path, stat.S_ISSOCK) and _private(tok_path, stat.S_ISREG):
-        try:
-            with open(tok_path, encoding="utf-8") as fh:
-                token = fh.read().strip()
-            if token:
-                class _UnixConn(http.client.HTTPConnection):
-                    def connect(self):
-                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        s.settimeout(self.timeout)
-                        s.connect(sock_path)
-                        self.sock = s
-                conn = _UnixConn("localhost", timeout=1.5)
-                try:
-                    conn.request("POST", "/shutdown", headers={"Authorization": f"Bearer {token}"})
-                    resp = conn.getresponse()
-                    resp.read()
-                    if resp.status == 200:
-                        deadline = time.monotonic() + 3.0
-                        while time.monotonic() < deadline and _connectable(sock_path):
-                            time.sleep(0.05)
-                finally:
-                    conn.close()
-        except OSError:
-            pass
-
-    # Only delete control state once no live server is listening on stt.sock.
-    if not _connectable(sock_path):
-        for stale in (sock_path, tok_path):
-            try:
-                if os.path.lexists(stale):
-                    os.unlink(stale)
-            except OSError:
-                pass
-finally:
+def _stop_unix_stt(lock_name, sock_name, tok_name):
+    lock_path = os.path.join(run_dir, lock_name)
+    sock_path = os.path.join(run_dir, sock_name)
+    tok_path = os.path.join(run_dir, tok_name)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if _private(sock_path, stat.S_ISSOCK) and _private(tok_path, stat.S_ISREG):
+            try:
+                with open(tok_path, encoding="utf-8") as fh:
+                    token = fh.read().strip()
+                if token and "\r" not in token and "\n" not in token:
+                    class _UnixConn(http.client.HTTPConnection):
+                        def connect(self, _sock=sock_path):
+                            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            s.settimeout(self.timeout)
+                            s.connect(_sock)
+                            self.sock = s
+                    conn = _UnixConn("localhost", timeout=1.5)
+                    try:
+                        conn.request("POST", "/shutdown", headers={"Authorization": f"Bearer {token}"})
+                        resp = conn.getresponse()
+                        resp.read()
+                        if resp.status == 200:
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and _connectable(sock_path):
+                                time.sleep(0.05)
+                    finally:
+                        conn.close()
+            except (OSError, http.client.HTTPException, UnicodeError, ValueError):
+                pass
+
+        # Only delete control state once no live server is listening on the socket.
+        if not _connectable(sock_path):
+            for stale in (sock_path, tok_path):
+                try:
+                    if os.path.lexists(stale):
+                        os.unlink(stale)
+                except OSError:
+                    pass
     finally:
-        os.close(lock_fd)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+for lock_name, sock_name, tok_name in (
+    ("stt_start", "stt.sock", "stt.token"),
+    ("stt_transducer_start", "stt-transducer.sock", "stt-transducer.token"),
+):
+    try:
+        _stop_unix_stt(lock_name, sock_name, tok_name)
+    except (OSError, http.client.HTTPException, UnicodeError, ValueError):
+        pass
 PY
 fi
 
@@ -158,7 +171,8 @@ elif [[ -e "$HOME/.config/omarchy/plugins/easternvikings.fogg" || -L "$HOME/.con
 fi
 
 if (( PURGE )); then
-  rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg" "$HOME/.local/share/fogg/stt-venv" "$HOME/.local/share/fogg/voice-venv" "$HOME/.local/share/fogg/models"
+  rm -rf "$HOME/.config/fogg" "$HOME/.local/state/fogg" "$HOME/.local/share/fogg/stt-venv" "$HOME/.local/share/fogg/stt-transducer-venv" "$HOME/.local/share/fogg/voice-venv" "$HOME/.local/share/fogg/models"
+  rmdir "$HOME/.local/share/fogg" 2>/dev/null || true
   echo "Removed Fogg services, launchers, config (~/.config/fogg), state (~/.local/state/fogg), and local runtimes (~/.local/share/fogg)."
 else
   # Clear ephemeral mute toggle so a later reinstall does not inherit a stale silent state.

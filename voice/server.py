@@ -17,6 +17,7 @@ and drop to P8 idle power; the next request (or `/warmup`) reloads it on demand.
 """
 
 import argparse
+import hashlib
 import http.client
 import http.server
 import importlib.util
@@ -56,6 +57,10 @@ DEFAULT_MODEL = "hexgrad/Kokoro-82M"
 DEFAULT_ONNX_MODEL_NAME = "kokoro-v1.0.int8.onnx"
 DEFAULT_ONNX_VOICES_NAME = "voices-v1.0.bin"
 DEFAULT_ONNX_RELEASE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
+DEFAULT_ONNX_SHA256 = {
+    DEFAULT_ONNX_MODEL_NAME: "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
+    DEFAULT_ONNX_VOICES_NAME: "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+}
 DEFAULT_SPEAKER = "af_bella"
 DEFAULT_LANGUAGE = "English"
 DEFAULT_SPEED = 1.1
@@ -139,19 +144,33 @@ def _hf_model_cached(model_id: str, speaker: str | None = None) -> bool:
     return False
 
 
-def _download_file_atomic(url: str, dst_path: str, timeout: float = 120.0) -> str:
+def _download_file_atomic(url: str, dst_path: str, timeout: float = 120.0, sha256: str = "") -> str:
     parent = os.path.dirname(os.path.abspath(dst_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp_path = f"{dst_path}.{os.getpid()}.part"
+    expected_sha = str(sha256 or "").strip().lower()
+    hasher = hashlib.sha256() if expected_sha else None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "fogg-voice/1.0"})
+        done = 0
         with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, "wb") as out:
             while True:
                 chunk = resp.read(256 * 1024)
                 if not chunk:
                     break
                 out.write(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
+                done += len(chunk)
+        if done == 0:
+            raise RuntimeError(f"Downloaded empty file for {os.path.basename(dst_path)}")
+        if hasher is not None:
+            got_sha = hasher.hexdigest().lower()
+            if got_sha != expected_sha:
+                raise RuntimeError(
+                    f"Checksum mismatch for {os.path.basename(dst_path)}: expected {expected_sha}, got {got_sha}"
+                )
         os.replace(tmp_path, dst_path)
         return dst_path
     except Exception:
@@ -645,12 +664,12 @@ def ensure_onnx_models(model_path: str, voices_path: str) -> tuple[str, str]:
         fname = os.path.basename(model_path)
         url = f"{DEFAULT_ONNX_RELEASE_BASE}/{fname}"
         log.info("Downloading Kokoro ONNX model (%s)...", fname)
-        _download_file_atomic(url, model_path)
+        _download_file_atomic(url, model_path, sha256=DEFAULT_ONNX_SHA256.get(fname, ""))
     if not os.path.isfile(voices_path):
         fname = os.path.basename(voices_path)
         url = f"{DEFAULT_ONNX_RELEASE_BASE}/{fname}"
         log.info("Downloading Kokoro ONNX voices (%s)...", fname)
-        _download_file_atomic(url, voices_path)
+        _download_file_atomic(url, voices_path, sha256=DEFAULT_ONNX_SHA256.get(fname, ""))
     return model_path, voices_path
 
 

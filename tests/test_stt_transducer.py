@@ -1454,5 +1454,560 @@ class TestLiveCursorTyping(unittest.TestCase):
             self.assertEqual(fogg.wake_whisper_url(cfg_wake, {"reuse_stt": True}), fogg.stt_transducer_endpoint_url())
 
 
+class TestM1HardeningAndTransducerAlignment(unittest.TestCase):
+    """Offline regression tests for M1 SHA-256 verification, tar.bz2 hardening, uninstall, and auto alignment."""
+
+    @staticmethod
+    def _make_tar_bz2(entries):
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:bz2") as tf:
+            for item in entries:
+                name = item["name"]
+                kind = item.get("type", tarfile.REGTYPE)
+                ti = tarfile.TarInfo(name)
+                ti.type = kind
+                ti.mode = item.get("mode", 0o755 if kind == tarfile.DIRTYPE else 0o644)
+                if kind == tarfile.REGTYPE:
+                    data = item.get("data", b"ok")
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+                else:
+                    if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                        ti.linkname = item.get("linkname", "/etc/passwd")
+                    elif kind in (tarfile.CHRTYPE, tarfile.BLKTYPE):
+                        ti.devmajor = 1
+                        ti.devminor = 3
+                    tf.addfile(ti)
+        return buf.getvalue()
+
+    @staticmethod
+    def _mock_urlopen_bytes(payload):
+        import io
+
+        class _FakeResp(io.BytesIO):
+            headers = {"Content-Length": str(len(payload))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+                return False
+
+        return mock.patch("urllib.request.urlopen", side_effect=lambda *a, **kw: _FakeResp(payload))
+
+    def test_download_file_sha256_pass_mismatch_and_empty_cleanup(self):
+        import hashlib
+
+        payload = b"fogg-model-bytes-123456"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "model.bin")
+            with self._mock_urlopen_bytes(payload):
+                fogg._download_file("https://example.invalid/model.bin", dest, label="test-model", sha256=digest.upper())
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertFalse(os.path.lexists(dest + ".part"))
+
+            bad_dest = os.path.join(td, "bad.bin")
+            with self._mock_urlopen_bytes(payload):
+                with self.assertRaises(fogg.Problem) as ctx:
+                    fogg._download_file("https://example.invalid/bad.bin", bad_dest, label="bad-model", sha256="0" * 64)
+            self.assertIn("Checksum mismatch", str(ctx.exception))
+            self.assertFalse(os.path.lexists(bad_dest))
+            self.assertFalse(os.path.lexists(bad_dest + ".part"))
+
+            empty_dest = os.path.join(td, "empty.bin")
+            with self._mock_urlopen_bytes(b""):
+                with self.assertRaises(fogg.Problem) as ctx_empty:
+                    fogg._download_file("https://example.invalid/empty.bin", empty_dest, label="empty-model", sha256=digest)
+            self.assertIn("empty", str(ctx_empty.exception).lower())
+            self.assertFalse(os.path.lexists(empty_dest))
+            self.assertFalse(os.path.lexists(empty_dest + ".part"))
+
+    def test_download_and_extract_tar_bz2_hardening_and_dot_slash_layout(self):
+        import hashlib
+        import tarfile
+
+        # 1. Standard layout + SHA-256 verification + atomic staging cleanup
+        exp_dir = "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
+        good_archive = self._make_tar_bz2([
+            {"name": exp_dir, "type": tarfile.DIRTYPE},
+            {"name": f"{exp_dir}/encoder.onnx", "data": b"enc-bytes"},
+            {"name": f"{exp_dir}/tokens.txt", "data": b"tok\n"},
+        ])
+        good_sha = hashlib.sha256(good_archive).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            with self._mock_urlopen_bytes(good_archive):
+                out_dir = fogg._download_and_extract_tar_bz2(
+                    "https://example.invalid/kroko.tar.bz2", td, exp_dir, sha256=good_sha
+                )
+            self.assertEqual(out_dir, os.path.join(td, exp_dir))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "encoder.onnx")))
+            self.assertEqual(os.listdir(td), [exp_dir])
+
+        # 2. Leading "./" layout (OnlinePunctuation release archive)
+        punct_dir = "sherpa-onnx-online-punct-en-2024-08-06"
+        punct_archive = self._make_tar_bz2([
+            {"name": f"./{punct_dir}", "type": tarfile.DIRTYPE},
+            {"name": f"./{punct_dir}/model.int8.onnx", "data": b"punct-bytes"},
+            {"name": f"./{punct_dir}/bpe.vocab", "data": b"a\n"},
+        ])
+        punct_sha = hashlib.sha256(punct_archive).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            with self._mock_urlopen_bytes(punct_archive):
+                out_punct = fogg._download_and_extract_tar_bz2(
+                    "https://example.invalid/punct.tar.bz2", td, punct_dir, sha256=punct_sha
+                )
+            self.assertTrue(os.path.isfile(os.path.join(out_punct, "model.int8.onnx")))
+            self.assertEqual(os.listdir(td), [punct_dir])
+
+        # 3. SHA-256 mismatch leaves dest_parent completely clean
+        with tempfile.TemporaryDirectory() as td:
+            with self._mock_urlopen_bytes(good_archive):
+                with self.assertRaises(fogg.Problem):
+                    fogg._download_and_extract_tar_bz2(
+                        "https://example.invalid/kroko.tar.bz2", td, exp_dir, sha256="f" * 64
+                    )
+            self.assertEqual(os.listdir(td), [])
+
+        # 4. Reject symlinks, hardlinks, devices, FIFOs, traversal, absolute/backslash/outside paths, special modes,
+        #    and ensure partial staging cleanup leaves dest_parent empty.
+        bad_cases = [
+            ("symlink", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/ok.txt", "data": b"1"}, {"name": f"{exp_dir}/link", "type": tarfile.SYMTYPE, "linkname": "/etc/passwd"}]),
+            ("hardlink", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/hard", "type": tarfile.LNKTYPE, "linkname": f"{exp_dir}/ok.txt"}]),
+            ("chrdev", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/dev", "type": tarfile.CHRTYPE}]),
+            ("blkdev", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/blk", "type": tarfile.BLKTYPE}]),
+            ("fifo", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/pipe", "type": tarfile.FIFOTYPE}]),
+            ("dotdot", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/../evil.txt", "data": b"x"}]),
+            ("abs_path", [{"name": f"/{exp_dir}/evil.txt", "data": b"x"}]),
+            ("backslash", [{"name": f"{exp_dir}\\evil.txt", "data": b"x"}]),
+            ("outside_dir", [{"name": "other-dir/evil.txt", "data": b"x"}]),
+            ("bare_file", [{"name": "evil.txt", "data": b"x"}]),
+            ("setuid", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/bin", "data": b"x", "mode": 0o4755}]),
+            ("setgid", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/bin", "data": b"x", "mode": 0o2755}]),
+            ("sticky", [{"name": exp_dir, "type": tarfile.DIRTYPE}, {"name": f"{exp_dir}/bin", "data": b"x", "mode": 0o1755}]),
+        ]
+        for label, entries in bad_cases:
+            raw_archive = self._make_tar_bz2(entries)
+            with tempfile.TemporaryDirectory() as td:
+                with self._mock_urlopen_bytes(raw_archive):
+                    with self.assertRaises(fogg.Problem, msg=f"expected rejection for {label}"):
+                        fogg._download_and_extract_tar_bz2(
+                            f"https://example.invalid/{label}.tar.bz2", td, exp_dir
+                        )
+                self.assertEqual(os.listdir(td), [], f"leftover staging artifacts for {label}: {os.listdir(td)}")
+
+        # 5. URL basename matching expected_dir_name must not collide with extracted directory
+        with tempfile.TemporaryDirectory() as td:
+            with self._mock_urlopen_bytes(good_archive):
+                out_same = fogg._download_and_extract_tar_bz2(
+                    f"https://example.invalid/{exp_dir}", td, exp_dir, sha256=good_sha
+                )
+            self.assertEqual(out_same, os.path.join(td, exp_dir))
+            self.assertTrue(os.path.isfile(os.path.join(out_same, "encoder.onnx")))
+            self.assertEqual(os.listdir(td), [exp_dir])
+
+        # 6. Corrupt/truncated tar.bz2 (even with matching SHA-256) raises Problem and leaves dest_parent clean
+        corrupt_bz = b"BZh91AY&SY-truncated-corrupt-stream"
+        corrupt_sha = hashlib.sha256(corrupt_bz).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            with self._mock_urlopen_bytes(corrupt_bz):
+                with self.assertRaises(fogg.Problem):
+                    fogg._download_and_extract_tar_bz2(
+                        "https://example.invalid/corrupt.tar.bz2", td, exp_dir, sha256=corrupt_sha
+                    )
+            self.assertEqual(os.listdir(td), [])
+
+    def test_install_transducer_stt_passes_pinned_sha256_digests(self):
+        for digest in (
+            fogg.STT_TRANSDUCER_DEFAULT_SHA256,
+            fogg.STT_TRANSDUCER_PUNCT_SHA256,
+            fogg.STT_TRANSDUCER_FINAL_SHA256,
+        ):
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+        with tempfile.TemporaryDirectory() as td:
+            py_fake = os.path.join(td, "stt-transducer-venv", "bin", "python")
+            os.makedirs(os.path.dirname(py_fake), exist_ok=True)
+            open(py_fake, "w").close()
+            calls = []
+
+            def fake_extract(url, dest_parent, expected_dir_name, *, label="", sha256=""):
+                calls.append((url, expected_dir_name, sha256))
+                out = os.path.join(dest_parent, expected_dir_name)
+                os.makedirs(out, exist_ok=True)
+                return out
+
+            with mock.patch.object(fogg, "DATA_DIR", td), \
+                 mock.patch.object(fogg, "_find_uv_bin", return_value="/usr/bin/uv"), \
+                 mock.patch.object(fogg, "_run_userspace_stt_step"), \
+                 mock.patch.object(fogg, "resolve_transducer_model_dir", return_value=""), \
+                 mock.patch.object(fogg, "resolve_transducer_punct_dir", return_value=""), \
+                 mock.patch.object(fogg, "resolve_transducer_final_dir", return_value=""), \
+                 mock.patch.object(fogg, "_download_and_extract_tar_bz2", side_effect=fake_extract):
+                fogg.install_transducer_stt({"subtitles": {"backend": "transducer", "transducer_final_model": "auto"}}, download_models=True)
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][2], fogg.STT_TRANSDUCER_DEFAULT_SHA256)
+        self.assertEqual(calls[1][2], fogg.STT_TRANSDUCER_PUNCT_SHA256)
+        self.assertEqual(calls[2][2], fogg.STT_TRANSDUCER_FINAL_SHA256)
+
+    def test_cmd_subtitles_auto_without_whisper_server_uses_transducer_and_hw_summary(self):
+        cfg_auto = {"subtitles": {"backend": "auto"}}
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("shutil.which", return_value=None), \
+                 mock.patch.object(fogg, "stt_userspace_installed", return_value=False), \
+                 mock.patch.object(fogg, "install_transducer_stt", return_value="/tmp/py") as m_it, \
+                 mock.patch.object(fogg, "install_stt") as m_iw:
+                rc = fogg.cmd_subtitles(cfg_auto, ["install", "--no-start"])
+            self.assertEqual(rc, 0)
+            m_it.assert_called_once_with(cfg_auto, download_models=True)
+            m_iw.assert_not_called()
+
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("shutil.which", return_value=None), \
+                 mock.patch.object(fogg, "stt_userspace_installed", return_value=False), \
+                 mock.patch.object(fogg, "_transducer_ready_to_start", return_value=True), \
+                 mock.patch.object(fogg, "start_transducer_stt", return_value="unix:///tmp/stt-transducer.sock") as m_st, \
+                 mock.patch.object(fogg, "_stt_server_argv", side_effect=AssertionError("must not invoke whisper argv")):
+                rc2 = fogg.cmd_subtitles(cfg_auto, ["start"])
+            self.assertEqual(rc2, 0)
+            m_st.assert_called_once()
+
+        # _stt_hw_summary avoids GPU probing on transducer and formats 1-pass, 2-pass, live info, and whisper
+        with mock.patch.object(fogg, "detect_gpu_vram_mb", side_effect=AssertionError("no GPU probe for transducer")):
+            s1 = fogg._stt_hw_summary({
+                "backend": "transducer",
+                "transducer_model": "/models/kroko-2025",
+                "transducer_final_model": "",
+                "threads": 4,
+            })
+            self.assertIn("kroko-2025, streaming Transducer", s1)
+            self.assertIn("4 threads", s1)
+
+            s2 = fogg._stt_hw_summary({
+                "backend": "transducer",
+                "transducer_model": "/models/kroko-2025",
+                "transducer_final_model": "/models/parakeet-v2",
+                "threads": 4,
+            })
+            self.assertIn("2-pass kroko-2025 -> parakeet-v2", s2)
+
+            s_live = fogg._stt_hw_summary(
+                {"backend": "transducer"},
+                info={"streaming": True, "two_pass": False, "model": "kroko-live", "provider": "cpu"},
+            )
+            self.assertEqual(s_live, "kroko-live, streaming Transducer · CPU")
+
+        with mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0), \
+             mock.patch.object(fogg, "has_ggml_gpu_backend", return_value=False):
+            s_w = fogg._stt_hw_summary({
+                "backend": "whisper",
+                "model": "/models/ggml-base.en.bin",
+                "model_spec": "auto",
+                "gpu": True,
+                "threads": 4,
+            })
+            self.assertEqual(s_w, "ggml-base.en.bin, auto · CPU (4 threads)")
+
+    def test_uninstall_sh_transducer_socket_service_and_purge(self):
+        import socketserver
+        import subprocess
+        from http.server import BaseHTTPRequestHandler
+
+        uninstall_path = os.path.join(HERE, "uninstall.sh")
+        self.assertEqual(subprocess.run(["bash", "-n", uninstall_path]).returncode, 0)
+        help_res = subprocess.run(["bash", uninstall_path, "-h"], capture_output=True, text=True, check=True)
+        self.assertIn("--purge", help_res.stdout)
+        with open(uninstall_path, encoding="utf-8") as fh:
+            script_txt = fh.read()
+        self.assertIn("/run/user/", script_txt)
+
+        def _spawn_unix_stt(sock_path, expected_token):
+            hits = []
+            stop_evt = threading.Event()
+
+            class _Handler(BaseHTTPRequestHandler):
+                def address_string(self):
+                    return "unix"
+
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    auth = self.headers.get("Authorization", "")
+                    if self.path == "/shutdown" and auth == f"Bearer {expected_token}":
+                        hits.append(auth)
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"ok":true}')
+                        threading.Thread(target=lambda: (srv.shutdown(), stop_evt.set()), daemon=True).start()
+                    else:
+                        self.send_response(403)
+                        self.end_headers()
+
+            class _UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+                daemon_threads = True
+
+            srv = _UnixHTTP(sock_path, _Handler)
+            os.chmod(sock_path, 0o600)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            return srv, hits, stop_evt
+
+        # 1. Valid tokens: both stt.sock and stt-transducer.sock receive authenticated POST /shutdown,
+        #    sockets + tokens are unlinked, fogg-voice-install.service is stopped/reset-failed,
+        #    and --purge deletes stt-transducer-venv.
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            xdg_run = os.path.join(td, "run")
+            fogg_run = os.path.join(xdg_run, "fogg")
+            bin_dir = os.path.join(td, "bin")
+            for d in (home, fogg_run, bin_dir):
+                os.makedirs(d, mode=0o700, exist_ok=True)
+            trans_venv = os.path.join(home, ".local", "share", "fogg", "stt-transducer-venv")
+            os.makedirs(os.path.join(trans_venv, "bin"), exist_ok=True)
+            open(os.path.join(trans_venv, "bin", "python"), "w").close()
+
+            sys_log = os.path.join(td, "systemctl.log")
+            sys_stub = os.path.join(bin_dir, "systemctl")
+            with open(sys_stub, "w", encoding="utf-8") as fh:
+                fh.write(f'#!/bin/sh\necho "$*" >> "{sys_log}"\nexit 0\n')
+            os.chmod(sys_stub, 0o755)
+
+            sock_w = os.path.join(fogg_run, "stt.sock")
+            tok_w = os.path.join(fogg_run, "stt.token")
+            sock_t = os.path.join(fogg_run, "stt-transducer.sock")
+            tok_t = os.path.join(fogg_run, "stt-transducer.token")
+            for p, val in ((tok_w, "tok-whisper"), (tok_t, "tok-transducer")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(val)
+                os.chmod(p, 0o600)
+
+            srv_w, hits_w, evt_w = _spawn_unix_stt(sock_w, "tok-whisper")
+            srv_t, hits_t, evt_t = _spawn_unix_stt(sock_t, "tok-transducer")
+            try:
+                env = {
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "HOME": home,
+                    "XDG_RUNTIME_DIR": xdg_run,
+                }
+                res = subprocess.run(["bash", uninstall_path, "--purge"], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(evt_w.wait(timeout=2.0))
+                self.assertTrue(evt_t.wait(timeout=2.0))
+                self.assertEqual(hits_w, ["Bearer tok-whisper"])
+                self.assertEqual(hits_t, ["Bearer tok-transducer"])
+                self.assertFalse(os.path.lexists(sock_w))
+                self.assertFalse(os.path.lexists(tok_w))
+                self.assertFalse(os.path.lexists(sock_t))
+                self.assertFalse(os.path.lexists(tok_t))
+                self.assertFalse(os.path.exists(trans_venv))
+                with open(sys_log, encoding="utf-8") as fh:
+                    scalls = fh.read()
+                self.assertIn("--user stop fogg-voice-install.service", scalls)
+                self.assertIn("--user reset-failed fogg-voice-install.service", scalls)
+            finally:
+                srv_w.server_close()
+                srv_t.server_close()
+
+        # 2. Fail-closed: wrong token on stt-transducer.token leaves live server + socket + token intact.
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            xdg_run = os.path.join(td, "run")
+            fogg_run = os.path.join(xdg_run, "fogg")
+            bin_dir = os.path.join(td, "bin")
+            for d in (home, fogg_run, bin_dir):
+                os.makedirs(d, mode=0o700, exist_ok=True)
+            sys_stub = os.path.join(bin_dir, "systemctl")
+            with open(sys_stub, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(sys_stub, 0o755)
+            sock_t = os.path.join(fogg_run, "stt-transducer.sock")
+            tok_t = os.path.join(fogg_run, "stt-transducer.token")
+            with open(tok_t, "w", encoding="utf-8") as fh:
+                fh.write("wrong-token")
+            os.chmod(tok_t, 0o600)
+            srv_t, hits_t, _ = _spawn_unix_stt(sock_t, "real-token")
+            try:
+                env = {
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "HOME": home,
+                    "XDG_RUNTIME_DIR": xdg_run,
+                }
+                res = subprocess.run(["bash", uninstall_path], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(hits_t, [])
+                self.assertTrue(os.path.lexists(sock_t))
+                self.assertTrue(os.path.lexists(tok_t))
+            finally:
+                srv_t.shutdown()
+                srv_t.server_close()
+
+        # 3. Non-HTTP garbage from stt.sock (BadStatusLine) does not abort stopping stt-transducer.sock.
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            xdg_run = os.path.join(td, "run")
+            fogg_run = os.path.join(xdg_run, "fogg")
+            bin_dir = os.path.join(td, "bin")
+            for d in (home, fogg_run, bin_dir):
+                os.makedirs(d, mode=0o700, exist_ok=True)
+            sys_stub = os.path.join(bin_dir, "systemctl")
+            with open(sys_stub, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(sys_stub, 0o755)
+            sock_w = os.path.join(fogg_run, "stt.sock")
+            tok_w = os.path.join(fogg_run, "stt.token")
+            sock_t = os.path.join(fogg_run, "stt-transducer.sock")
+            tok_t = os.path.join(fogg_run, "stt-transducer.token")
+            for p, val in ((tok_w, "tok-whisper"), (tok_t, "tok-transducer")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(val)
+                os.chmod(p, 0o600)
+
+            class _GarbageHandler(socketserver.BaseRequestHandler):
+                def handle(self):
+                    try:
+                        self.request.recv(1024)
+                        self.request.sendall(b"NOT_HTTP_GARBAGE\r\n\r\n")
+                    except OSError:
+                        pass
+
+            class _GarbageUnix(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+                daemon_threads = True
+
+            srv_g = _GarbageUnix(sock_w, _GarbageHandler)
+            os.chmod(sock_w, 0o600)
+            threading.Thread(target=srv_g.serve_forever, daemon=True).start()
+            srv_t, hits_t, evt_t = _spawn_unix_stt(sock_t, "tok-transducer")
+            try:
+                env = {
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "HOME": home,
+                    "XDG_RUNTIME_DIR": xdg_run,
+                }
+                res = subprocess.run(["bash", uninstall_path], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(evt_t.wait(timeout=2.0))
+                self.assertEqual(hits_t, ["Bearer tok-transducer"])
+                self.assertFalse(os.path.lexists(sock_t))
+                self.assertFalse(os.path.lexists(tok_t))
+                # Fail-closed: still-listening stt.sock retains socket + token
+                self.assertTrue(os.path.lexists(sock_w))
+                self.assertTrue(os.path.lexists(tok_w))
+            finally:
+                srv_g.shutdown()
+                srv_g.server_close()
+                srv_t.server_close()
+
+        # 4. Embedded newline in stt.token (ValueError from HTTPConnection.putheader) fails closed
+        #    without aborting shutdown/cleanup of stt-transducer.{sock,token}.
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            xdg_run = os.path.join(td, "run")
+            fogg_run = os.path.join(xdg_run, "fogg")
+            bin_dir = os.path.join(td, "bin")
+            for d in (home, fogg_run, bin_dir):
+                os.makedirs(d, mode=0o700, exist_ok=True)
+            sys_stub = os.path.join(bin_dir, "systemctl")
+            with open(sys_stub, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(sys_stub, 0o755)
+            sock_w = os.path.join(fogg_run, "stt.sock")
+            tok_w = os.path.join(fogg_run, "stt.token")
+            sock_t = os.path.join(fogg_run, "stt-transducer.sock")
+            tok_t = os.path.join(fogg_run, "stt-transducer.token")
+            for p, val in ((tok_w, "tok1\ntok2\n"), (tok_t, "tok-transducer")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(val)
+                os.chmod(p, 0o600)
+
+            srv_w, hits_w, _ = _spawn_unix_stt(sock_w, "real-whisper-token")
+            srv_t, hits_t, evt_t = _spawn_unix_stt(sock_t, "tok-transducer")
+            try:
+                env = {
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "HOME": home,
+                    "XDG_RUNTIME_DIR": xdg_run,
+                }
+                res = subprocess.run(["bash", uninstall_path], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertNotIn("ValueError", res.stderr)
+                self.assertTrue(evt_t.wait(timeout=2.0))
+                self.assertEqual(hits_t, ["Bearer tok-transducer"])
+                self.assertEqual(hits_w, [])
+                self.assertFalse(os.path.lexists(sock_t))
+                self.assertFalse(os.path.lexists(tok_t))
+                # Fail-closed: still-listening stt.sock retains socket + token
+                self.assertTrue(os.path.lexists(sock_w))
+                self.assertTrue(os.path.lexists(tok_w))
+            finally:
+                srv_w.shutdown()
+                srv_w.server_close()
+                srv_t.server_close()
+
+    def test_transducer_final_model_explicit_path_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            kdir = os.path.join(td, "kroko")
+            os.makedirs(kdir)
+            for name in ("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"):
+                open(os.path.join(kdir, name), "wb").close()
+
+            pkdir = os.path.join(td, "parakeet-int8")
+            os.makedirs(pkdir)
+            for name in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"):
+                open(os.path.join(pkdir, name), "wb").close()
+
+            missing_final = os.path.join(td, "does_not_exist_parakeet")
+            incomplete_final = os.path.join(td, "incomplete_parakeet")
+            os.makedirs(incomplete_final)
+            open(os.path.join(incomplete_final, "tokens.txt"), "w").close()
+
+            with mock.patch.object(fogg, "stt_transducer_installed", return_value=True), \
+                 mock.patch.object(fogg, "stt_transducer_python", return_value=os.path.join(td, "py")), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value=""), \
+                 mock.patch.object(fogg, "voice_health", return_value=None), \
+                 mock.patch.object(fogg, "voice_runtime_installed", return_value=False), \
+                 mock.patch.object(fogg, "overlay_send", return_value=False), \
+                 mock.patch.object(fogg, "_svc_active", return_value=False), \
+                 mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0):
+                open(os.path.join(td, "py"), "w").close()
+                # Nonexistent final model path -> not ready, exists=False, argv rejects
+                cfg_missing = {"subtitles": {"backend": "transducer", "transducer_model": kdir, "transducer_final_model": missing_final}}
+                ss_missing = fogg.subtitles_settings(cfg_missing)
+                self.assertFalse(fogg._transducer_ready_to_start(ss_missing))
+                self.assertFalse(fogg.system_readiness(cfg_missing)["transducer_final_model_exists"])
+                with self.assertRaises(fogg.Problem):
+                    fogg._transducer_server_argv(cfg_missing)
+
+                # Incomplete final model dir -> not ready, exists=False
+                cfg_incomplete = {"subtitles": {"backend": "transducer", "transducer_model": kdir, "transducer_final_model": incomplete_final}}
+                ss_incomplete = fogg.subtitles_settings(cfg_incomplete)
+                self.assertFalse(fogg._transducer_ready_to_start(ss_incomplete))
+                self.assertFalse(fogg.system_readiness(cfg_incomplete)["transducer_final_model_exists"])
+
+                # "off" -> ready (single-pass), want_final=False, exists=False
+                cfg_off = {"subtitles": {"backend": "transducer", "transducer_model": kdir, "transducer_final_model": "off"}}
+                ss_off = fogg.subtitles_settings(cfg_off)
+                self.assertTrue(fogg._transducer_ready_to_start(ss_off))
+                rd_off = fogg.system_readiness(cfg_off)
+                self.assertFalse(rd_off["transducer_want_final"])
+                self.assertFalse(rd_off["transducer_final_model_exists"])
+
+                # Valid 2-pass Parakeet-TDT INT8 dir -> ready, exists=True
+                cfg_ok = {"subtitles": {"backend": "transducer", "transducer_model": kdir, "transducer_final_model": pkdir}}
+                ss_ok = fogg.subtitles_settings(cfg_ok)
+                self.assertTrue(fogg._transducer_ready_to_start(ss_ok))
+                rd_ok = fogg.system_readiness(cfg_ok)
+                self.assertTrue(rd_ok["transducer_want_final"])
+                self.assertTrue(rd_ok["transducer_final_model_exists"])
+
+
 if __name__ == "__main__":
     unittest.main()
