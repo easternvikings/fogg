@@ -1022,9 +1022,10 @@ class TestLiveCursorTyping(unittest.TestCase):
         for sym in ("float tick;", "float tickAt(", "TICK_HALO", "vec4 holdA = vec4("):
             self.assertIn(sym, frag)
         for sym in ('m.state === "typed"', "function dictateTick()", "property real tick: 0",
-                    "readonly property bool polishing:", 'm.kind === "polish"', "id: lockFlashAnim",
-                    "root.polishing"):
+                    "readonly property bool polishing:", 'm.kind === "polish"',
+                    "if (isLock && caption.length === 0)", "root.polishing"):
             self.assertIn(sym, qml)
+        self.assertNotIn("lockFlashAnim", qml)
         # A latched dictation takes the hands-free bloom like a latched fogg turn does.
         self.assertIn('property real poise: (root.phase === "listening" && root.latched) ? 1 : 0', qml)
         # Dictation's polish is the gathering pinwheel, not the thinking ring; ticks honour reduced motion.

@@ -73,7 +73,7 @@
 //   {"state": "thinking", "mode": "dictate", "kind": "polish"}
 //       the key is up and the last pass is running: the light winds in tight
 //   {"state": "done", "mode": "dictate", "kind": "lock", "hold": 280}
-//       the words are set in the textbox: a crisp burst, and the bead dissolves
+//       the words are set in the textbox: the spin smoothly fades out with no twinkle flash
 //   {"state": "done", "mode": "dictate", "kind": "clipboard", "text": "Copied · Ctrl+V", "full_text": "...", "hold": 1400}
 //       text was placed on the clipboard instead of the textbox: tactile copy pop
 //
@@ -2165,8 +2165,6 @@ Item {
             if (m.state === "done" && !quietNotice) {
                 if (isLock) {
                     flashAnim.stop();
-                    lockFlashAnim.restart();
-                    dictateTick();
                 } else if (isClipboard) {
                     flashAnim.stop();
                     tapFlashAnim.restart();
@@ -2174,8 +2172,14 @@ Item {
                     flashAnim.restart();
                 }
             }
-            hideTimer.interval = holdMs;
-            hideTimer.restart();
+            if (isLock && caption.length === 0) {
+                // Live cursor typing: keep the polish spin going and fade out smoothly (no twinkle flash).
+                if (!restoreFocusedTask())
+                    beginFadeOut();
+            } else {
+                hideTimer.interval = holdMs;
+                hideTimer.restart();
+            }
             break;
         }
         default:
@@ -2206,6 +2210,7 @@ Item {
                 spark.wane = 0;
                 spark.dusk = 0;
                 spark.countdownFade = 0;
+                spark.gather = 0;
                 matrixRain.mix = 0;
             }
             // Coming onto the screen, the lobes are already where they belong.
@@ -2715,12 +2720,15 @@ Item {
                         rainAccum = 0;
                     }
                 }
-                // Quiet fade-out after a response display timeout.
+                // Quiet fade-out after a response display timeout (or end of dictation spin).
                 if (root.fadingOut) {
-                    // A dictation is over when its words are down: crisp vanish right after lock-in.
+                    if (root.isDictate && spark.gather > 0)
+                        spark.gather = Math.min(1, spark.gather + dt / 0.14);
                     root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.20 : (root.isDictate ? 0.26 : 0.70)));
-                    if (root.fadeOut >= 1)
+                    if (root.fadeOut >= 1) {
                         root.fadingOut = false;
+                        spark.gather = 0;
+                    }
                     return;
                 }
                 // The follow-up wait: night falls across the bead as the window runs out.
@@ -2996,15 +3004,6 @@ Item {
                 from: 1
                 to: 0
                 duration: 750
-                easing.type: Easing.OutCubic
-            }
-            NumberAnimation {
-                id: lockFlashAnim
-                target: spark
-                property: "flash"
-                from: 0.80
-                to: 0
-                duration: 280
                 easing.type: Easing.OutCubic
             }
             NumberAnimation {

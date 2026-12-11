@@ -10,9 +10,9 @@ description: >-
 
 Only run this workflow when the user **explicitly asks** to "push", push to prod, promote, or install Fogg to production (`/usr/lib/fogg`). Never prompt for a sudo password or push to prod automatically after finishing a coding task.
 
-> **Local only — never touch GitHub:** Bare **"push"** and **"push to prod"** BOTH mean local `/usr/lib/fogg` via `./bin/install` ONLY. They **NEVER** authorize `git push` (branches or tags), `gh release create`, or `gh issue create`. Always stop and ask the user explicitly before running any GitHub write action.
+> **Local only — never touch GitHub:** Bare **"push"** and **"push to prod"** BOTH mean **commit local changes first** (so prod gets a clean version without `.dirty`), then install to local `/usr/lib/fogg` via `./bin/install` ONLY. They **NEVER** authorize `git push` (branches or tags), `gh release create`, or `gh issue create`. Always stop and ask the user explicitly before running any GitHub write action.
 
-## Step 1: Verify Branch & Clean Tree (`master`/`dev`-only by default)
+## Step 1: Verify Branch & Commit Local Changes (`master`/`dev`-first)
 
 Check the current checkout, branch, and working tree:
 
@@ -20,11 +20,12 @@ Check the current checkout, branch, and working tree:
 git rev-parse --show-toplevel && git rev-parse --abbrev-ref HEAD && git status -s
 ```
 
+- **On `master` or `dev` with uncommitted changes**: stage and commit the local changes first with a concise message (never `git push`), then proceed cleanly to Step 2 without `--allow-dirty`.
 - **On clean `master` or `dev`**: proceed to Step 2.
-- **On a feature branch / worktree or dirty tree**: `./bin/install` refuses by default unless `--allow-branch` / `--allow-dirty` are passed, because installing an unmerged worktree overwrites other changes in `/usr/lib/fogg` and stamps `.dirty` into `/usr/lib/fogg/VERSION`.
+- **On a feature branch / worktree**: `./bin/install` refuses by default unless `--allow-branch` is passed, because installing an unmerged worktree overwrites other changes in `/usr/lib/fogg`.
   - Ask the user concisely whether to:
-    1. Promote clean `master` / `dev` from `/home/teo/Work/fogg` instead (recommended — merge this branch first if they want its changes included), or
-    2. Install this feature branch / dirty tree anyway (`--allow-branch` / `--allow-dirty`) for temporary dogfooding (recoverable anytime via `./bin/install --rollback`).
+    1. Merge into clean `dev` / `master` from `/home/teo/Work/fogg` and install (recommended), or
+    2. Commit and install this feature branch anyway (`--allow-branch`) for temporary dogfooding (recoverable anytime via `./bin/install --rollback`).
 
 ## Step 2: Sudo Auth & Install
 
