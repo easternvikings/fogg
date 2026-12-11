@@ -1840,7 +1840,7 @@ def cmd_dictate_worker(cfg, session):
                 # it self-releases when it observes `stop_audio_defer`.
                 stop_audio_defer.set()
                 write("claimed", session)
-                # The key is up: the orb gathers at once, while finalization runs. No caption.
+                # The key is up: trigger Instant Snap on the orb immediately while finalization runs.
                 _emit_dictate_overlay("thinking", spark=shared_spark, mode="dictate", kind="polish")
                 final_text = ""
                 stream_confirmed_empty = False

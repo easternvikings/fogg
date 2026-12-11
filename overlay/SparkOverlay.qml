@@ -71,9 +71,10 @@
 //   {"state": "typed", "mode": "dictate"}  (or {"state": "listening", "mode": "dictate", "typed": true})
 //       words have just landed at the cursor: the bead ticks, a ring runs out
 //   {"state": "thinking", "mode": "dictate", "kind": "polish"}
-//       the key is up and the last pass is running: the light winds in tight
+//       the key is up: Instant Snap immediately contracts & extinguishes the bead (140 ms, zero spin)
+//       or melts back into a focused running task
 //   {"state": "done", "mode": "dictate", "kind": "lock", "hold": 280}
-//       the words are set in the textbox: the spin smoothly fades out with no twinkle flash
+//       the words are set in the textbox: suppressed if already snapped on key-up, otherwise Instant Snap
 //   {"state": "done", "mode": "dictate", "kind": "clipboard", "text": "Copied · Ctrl+V", "full_text": "...", "hold": 1400}
 //       text was placed on the clipboard instead of the textbox: tactile copy pop
 //
@@ -191,11 +192,32 @@ Item {
     property bool warming: false    // cold STT model warming up during dictation
     property bool warmingCaptionShown: false
     readonly property bool dictateWarming: isDictate && phase === "listening" && warming
-    // Dictation's last pass over the words, between the key coming up and the
-    // text being set: nothing to read, the bead gathers.
+    // Dictation's release state (kept for Service/BarWidget compatibility).
     property bool polish: false
     readonly property bool polishing: polish && isDictate && phase === "thinking"
-    property real spinOutT: -1      // seconds since dictation release spin-out began (-1 when inactive)
+    // Instant Snap dictation exit: 140 ms zero-spin contraction & extinguish (80 ms linear under reduceMotion).
+    property bool snapOut: false
+    property real snapT: 0
+    property bool dictateReleased: false
+    readonly property real snapDur: reduceMotion ? 0.08 : 0.14
+    readonly property bool snapActive: snapOut || snapT > 0
+    readonly property real snapProgress: snapActive ? Math.max(0, Math.min(1, snapT / snapDur)) : 0
+    readonly property real snapAlpha: {
+        const e = snapProgress;
+        return reduceMotion ? (1 - e) : (1 - (e * e * (3 - 2 * e)));
+    }
+    readonly property real snapScale: (snapActive && !reduceMotion) ? (1 - 0.14 * snapProgress * snapProgress) : 1
+    readonly property real snapBubbleProgress: snapActive ? Math.max(0, Math.min(1, snapT / (reduceMotion ? 0.08 : 0.10))) : 0
+    readonly property real snapBubbleAlpha: {
+        const b = snapBubbleProgress;
+        return reduceMotion ? (1 - b) : (1 - (b * b * (3 - 2 * b)));
+    }
+    readonly property real snapBubbleSink: (snapActive && !reduceMotion)
+                                           ? (5 * (snapBubbleProgress * snapBubbleProgress * (3 - 2 * snapBubbleProgress)))
+                                           : 0
+    readonly property real snapBubbleScale: (snapActive && !reduceMotion)
+                                            ? (1 - 0.03 * snapBubbleProgress * snapBubbleProgress)
+                                            : 1
     property bool gatherActive: false
     property real gatherTotalMs: 0
     property real gatherRemainingMs: 0
@@ -233,8 +255,9 @@ Item {
     property bool softwareRender: Quickshell.env("LIBGL_ALWAYS_SOFTWARE") === "1"
                                   || Quickshell.env("FOGG_SOFTWARE_RENDER") === "1"
 
-    property real presence: (phase === "idle" && !fadingOut) ? 0 : 1
+    property real presence: (phase === "idle" && !fadingOut && !snapOut) ? 0 : 1
     Behavior on presence {
+        enabled: !(root.phase === "idle" && root.snapT > 0)
         NumberAnimation { duration: root.reduceMotion ? 0 : (root.isDictate ? 110 : 180); easing.type: Easing.OutCubic }
     }
 
@@ -1118,8 +1141,11 @@ Item {
         thinkingStartedAt = Date.now() - t.elapsed_s * 1000;
         thinkingElapsedSec = t.elapsed_s;
         phase = "thinking";
+        polish = false;
         fadingOut = false;
         fadeOut = 0;
+        snapOut = false;
+        snapT = 0;
         stuckTimer.interval = 10 * 60 * 1000;
         stuckTimer.restart();
     }
@@ -1803,8 +1829,60 @@ Item {
         copyFlashAnim.stop();
         bubble.scale = 1.0;
         copyFlash.opacity = 0;
+        polish = false;
+        snapOut = false;
+        snapT = 0;
         fadeOut = 0;
         fadingOut = true;
+        phase = "idle";
+    }
+
+    function beginDictateSnap() {
+        if (phase === "idle" && !fadingOut && !snapOut)
+            return;
+        hideTimer.stop();
+        stuckTimer.stop();
+        clearTimer.stop();
+        orphanTimer.stop();
+        openTickTimer.stop();
+        warmingCaptionTimer.stop();
+        hideDeferred = false;
+        clearDeferred = false;
+        followup = false;
+        followupPaused = false;
+        followupTotalMs = 0;
+        followupRemainingMs = 0;
+        followupEndAt = 0;
+        confirm = false;
+        latched = false;
+        warming = false;
+        warmingCaptionShown = false;
+        polish = false;
+        gatherActive = false;
+        gatherTotalMs = 0;
+        gatherRemainingMs = 0;
+        gatherEndAt = 0;
+        thinkingStartedAt = 0;
+        thinkingElapsedSec = 0;
+        turnTaskId = "";
+        turnRestored = false;
+        bugId = "";
+        progressVisible = false;
+        tourActive = false;
+        tourIndex = 0;
+        tourTotal = 0;
+        gearVisible = false;
+        copiedFeedback = false;
+        copiedTimer.stop();
+        copyPulseAnim.stop();
+        copyFlashAnim.stop();
+        bubble.scale = 1.0;
+        copyFlash.opacity = 0;
+        fadingOut = false;
+        fadeOut = 0;
+        spark.gather = 0;
+        snapT = 0;
+        snapOut = true;
         phase = "idle";
     }
 
@@ -1944,6 +2022,9 @@ Item {
                 clearTimer.stop();
                 fadingOut = false;
                 fadeOut = 0;
+                snapOut = false;
+                snapT = 0;
+                dictateReleased = false;
                 if (wasIdleStream) {
                     spark.wane = 0;
                     spark.dusk = 0;
@@ -1984,6 +2065,13 @@ Item {
             }
             if (typeof m.said === "number" && phase === "speaking")
                 spoken = m.said;
+            return close;
+        }
+        // Instant Snap already started (or restored a live task) at key release:
+        // consume the trailing text-free lock-in `done` so the orb never flickers back.
+        if (m.state === "done" && m.mode === "dictate" && dictateReleased
+                && (m.kind === "lock" || (!m.quiet && !(m.text && m.text.length > 0)))) {
+            dictateReleased = false;
             return close;
         }
         const ownTask = m.state === "thinking" && typeof m.task_id === "string" ? m.task_id.slice(0, 32) : "";
@@ -2031,7 +2119,9 @@ Item {
         latched = false;
         warming = false;
         warmingCaptionShown = false;
-        polish = m.state === "thinking" && m.kind === "polish";
+        const isDictatePolish = m.state === "thinking" && m.mode === "dictate" && m.kind === "polish";
+        dictateReleased = isDictatePolish;
+        polish = false;
         gatherActive = false;
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
@@ -2120,15 +2210,19 @@ Item {
             stuckTimer.restart();
             break;
         case "thinking":
-            // Dictation's last pass has nothing to say: words still in the
-            // bubble stay as they are until the final ones replace them.
-            if (!polish) {
-                caption = m.text || "";
-                kind = m.kind || "heard";
-            } else if (prevWarmingCaption) {
-                caption = "";
-                kind = "";
+            if (isDictatePolish) {
+                // Instant Snap on key release: restore any live task or contract & extinguish
+                // in 140 ms with zero spin (80 ms linear under reduceMotion).
+                if (prevWarmingCaption) {
+                    caption = "";
+                    kind = "";
+                }
+                if (!restoreFocusedTask())
+                    beginDictateSnap();
+                break;
             }
+            caption = m.text || "";
+            kind = m.kind || "heard";
             if (wasPhase !== "thinking" || thinkingStartedAt <= 0) {
                 thinkingStartedAt = Date.now();
                 thinkingElapsedSec = 0;
@@ -2136,7 +2230,7 @@ Item {
             if (m.tap_send && wasPhase === "listening")
                 tapFlashAnim.restart();
             phase = "thinking";
-            stuckTimer.interval = polish ? 30 * 1000 : 10 * 60 * 1000;
+            stuckTimer.interval = 10 * 60 * 1000;
             stuckTimer.restart();
             break;
         case "done":
@@ -2153,9 +2247,9 @@ Item {
                                                || m.text.startsWith("No microphone"))));
             if (isLock && !(m.text && m.text.length > 0) && prevCaption.length > 0 && !prevWarmingCaption
                     && wasPhase !== "idle" && prevKind === "heard") {
-                // Bubble-mode delivery: keep the bubble for the brief lock-in flash as text lands.
+                // Bubble-mode delivery: keep upright writing style through the 100 ms bubble snap.
                 caption = prevCaption;
-                kind = "lock";
+                kind = "heard";
             } else {
                 caption = m.text || "";
                 kind = m.kind || (m.state === "error" ? "error" : "action");
@@ -2174,12 +2268,13 @@ Item {
                 }
             }
             if (isLock && caption.length === 0) {
-                // Live cursor typing: Whip spin-out directly into smooth fade (no twinkle flash).
-                if (!restoreFocusedTask()) {
-                    if (!reduceMotion)
-                        root.spinOutT = Math.max(0, root.spinOutT);
-                    beginFadeOut();
-                }
+                // Live cursor typing: Instant Snap (no spin, no twinkle flash).
+                if (!restoreFocusedTask())
+                    beginDictateSnap();
+            } else if (isLock) {
+                // Bubble-mode lock-in: Instant Snap (100 ms bubble, 140 ms orb, zero spin).
+                if (!restoreFocusedTask())
+                    beginDictateSnap();
             } else {
                 hideTimer.interval = holdMs;
                 hideTimer.restart();
@@ -2190,7 +2285,8 @@ Item {
             if (m.reason === "cancel") {
                 fadingOut = false;
                 fadeOut = 0;
-                spinOutT = -1;
+                snapOut = false;
+                snapT = 0;
                 matrixRain.mix = 0;
             } else if (!wasIdle && wasFollowup && spark.countdownFade >= 0.995
                        && !bubble.hasSpeech && !matrixRain.visible) {
@@ -2211,12 +2307,13 @@ Item {
         if (phase !== "idle") {
             fadingOut = false;
             fadeOut = 0;
+            snapOut = false;
+            snapT = 0;
             if (wasIdle) {
                 spark.wane = 0;
                 spark.dusk = 0;
                 spark.countdownFade = 0;
                 spark.gather = 0;
-                spinOutT = -1;
                 matrixRain.mix = 0;
             }
             // Coming onto the screen, the lobes are already where they belong.
@@ -2596,7 +2693,7 @@ Item {
             }
         }
 
-        visible: root.fadingOut || root.presence > 0.004 || root.phase !== "idle"
+        visible: root.fadingOut || root.snapOut || root.presence > 0.004 || root.phase !== "idle"
         onVisibleChanged: if (!visible) {
             openTickTimer.stop();
             warmingCaptionTimer.stop();
@@ -2615,6 +2712,8 @@ Item {
             root.gatherEndAt = 0;
             root.fadingOut = false;
             root.fadeOut = 0;
+            root.snapOut = false;
+            root.snapT = 0;
             root.mode = "fogg";
             root.lobesSettle();
         }
@@ -2665,12 +2764,6 @@ Item {
                 const dt = Math.min(frameTime, 0.05);
                 const reduced = root.reduceMotion;
                 const sw = root.softwareRender;
-                const whipSs = x => {
-                    const c = Math.max(0, Math.min(1, x));
-                    return c * c * (3 - 2 * c);
-                };
-                const spinOut = root.isDictate && !reduced && (root.polishing || (root.fadingOut && (spark.gather > 0 || root.spinOutT >= 0)));
-                root.spinOutT = spinOut ? Math.max(0, root.spinOutT) + dt : -1;
                 const minVisualStep = reduced ? 0.10 : (sw ? 0.05 : 0.0);
                 visualAccum += dt;
                 const doVisual = minVisualStep <= 0 || visualAccum >= minVisualStep;
@@ -2680,14 +2773,12 @@ Item {
 
                 if (doVisual) {
                     const goal = root.phase === "listening" || root.phase === "speaking" ? root.heard : 0;
-                    // Quick to rise, slow to fall, like a level meter.
-                    root.level += (goal - root.level) * Math.min(1, vdt * (goal > root.level ? 18 : 5));
-                    if (!reduced) {
+                    // Quick to rise, slow to fall, like a level meter; during Instant Snap damp rapidly.
+                    const fallRate = root.snapOut ? 20 : 5;
+                    root.level += (goal - root.level) * Math.min(1, vdt * (goal > root.level ? 18 : fallRate));
+                    if (!reduced && !root.snapOut) {
                         spark.time += vdt * (0.9 + 2.3 * root.level * (1.0 - 0.6 * spark.poise) + 0.7 * spark.think + 0.5 * spark.gather);
-                        // Dictation Whip spin-out: torque burst (22 rad/s) on key-up, coasting to 4.5 rad/s.
-                        const gSpin = root.spinOutT >= 0
-                                      ? whipSs(root.spinOutT / 0.05) * (4.5 + 17.5 * Math.exp(-Math.max(0, root.spinOutT - 0.05) / 0.15))
-                                      : (1.0 * spark.gather + 4.2 * spark.gather * spark.gather);
+                        const gSpin = 1.0 * spark.gather + 4.2 * spark.gather * spark.gather;
                         spark.spin += vdt * (0.22 * spark.poise * (1.0 - spark.gather) + gSpin);
                     }
                     if (spark.tick > 0)
@@ -2697,7 +2788,7 @@ Item {
                 }
 
                 // Breathing live-dictation caret (0.35..0.95 over 900 ms; throttled to ~16 Hz to avoid relayout churn).
-                if (!reduced && bubble.writing && !root.polishing && win.visible) {
+                if (!reduced && bubble.writing && !root.polishing && !root.snapActive && win.visible) {
                     caretAccum += dt;
                     if (caretAccum >= 0.06) {
                         caretPhase = (caretPhase + caretAccum * (Math.PI * 2 / 0.90)) % (Math.PI * 2);
@@ -2735,18 +2826,25 @@ Item {
                         rainAccum = 0;
                     }
                 }
-                // Quiet fade-out after a response display timeout (or Whip dictation spin-out).
-                if (root.fadingOut) {
-                    if (root.spinOutT >= 0)
-                        spark.gather = Math.min(1, root.spinOutT / 0.07) * (1 - 0.5 * whipSs(root.fadeOut));
-                    if (root.spinOutT < 0 || root.spinOutT >= 0.30) {
-                        const fadeDur = reduced ? 0.20 : (root.spinOutT >= 0 ? 0.42 : (root.isDictate ? 0.26 : 0.70));
-                        root.fadeOut = Math.min(1, root.fadeOut + dt / fadeDur);
+                // Instant Snap dictation exit: 140 ms zero-spin contraction & extinguish (80 ms linear under reduceMotion).
+                if (root.snapOut) {
+                    root.snapT = Math.min(root.snapDur, root.snapT + dt);
+                    if (spark.gather > 0)
+                        spark.gather = Math.max(0, spark.gather - Math.max(spark.gather * 16, 2.5) * dt);
+                    if (root.snapT >= root.snapDur) {
+                        root.snapT = root.snapDur;
+                        root.snapOut = false;
+                        spark.gather = 0;
                     }
+                    return;
+                }
+                // Quiet fade-out after a response display timeout.
+                if (root.fadingOut) {
+                    const fadeDur = reduced ? 0.20 : (root.isDictate ? 0.26 : 0.70);
+                    root.fadeOut = Math.min(1, root.fadeOut + dt / fadeDur);
                     if (root.fadeOut >= 1) {
                         root.fadingOut = false;
                         spark.gather = 0;
-                        root.spinOutT = -1;
                     }
                     return;
                 }
@@ -2782,10 +2880,8 @@ Item {
                     const gRate = Math.max(Math.abs(gGap) * (gGap < 0 ? 16 : 6), 1.2);
                     spark.gather += Math.sign(gGap) * Math.min(Math.abs(gGap), gRate * dt);
                 } else if (root.polishing) {
-                    // Dictation Whip spin-out: rapid 70 ms wind-in, relaxing halfway as it fades.
-                    spark.gather = root.spinOutT >= 0
-                                   ? Math.min(1, root.spinOutT / 0.07) * (1 - 0.5 * whipSs(root.fadeOut))
-                                   : Math.min(1, spark.gather + dt / 0.07);
+                    if (spark.gather > 0)
+                        spark.gather = Math.max(0, spark.gather - Math.max(spark.gather * 16, 2.5) * dt);
                 } else if (root.dictateWarming) {
                     // Cold STT warmup: subtle gentle inward shimmer until streaming is ready.
                     const wGoal = reduced ? 0.25 : (0.24 + 0.10 * (0.5 + 0.5 * Math.sin(spark.time * 2.2)));
@@ -2932,8 +3028,8 @@ Item {
             height: win.effectiveOrbSize * 2.2
             x: (parent.width - width) / 2
             y: win.orbCenterY - height / 2
-            opacity: root.presence * root.fadeAlpha * countdownAlpha
-            scale: root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)
+            opacity: root.presence * root.fadeAlpha * root.snapAlpha * countdownAlpha
+            scale: (root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)) * root.snapScale
 
             property real countdownFade: 0 // 0 solid -> 1 faded (75%..100% of follow-up countdown)
             readonly property real countdownAlpha: {
@@ -3188,7 +3284,7 @@ Item {
             // Dictated words on their way to the cursor: upright and bright, with a
             // breathing caret after them, where fogg's own hearing is dim and slanted.
             property real caretAlpha: 0.85
-            readonly property bool writing: root.isDictate && (root.phase === "listening" || root.polishing)
+            readonly property bool writing: root.isDictate && (root.phase === "listening" || root.polishing || root.snapActive)
                                             && root.kind === "heard"
             readonly property string displayCaption: root.isCommand ? root.commandDisplayText : root.caption
             readonly property bool hasSpeech: root.isCommand
@@ -3198,6 +3294,9 @@ Item {
             readonly property bool fadeShowing: root.fadingOut
                                                 && hasSpeech
                                                 && root.fadeAlpha > 0.004
+            readonly property bool snapShowing: root.snapActive
+                                                && hasSpeech
+                                                && root.snapBubbleAlpha > 0.004
             // The reply, command, heard words, clipboard fallback, or error on screen is what a click copies;
             // otherwise fall back to the user's words shown above it.
             readonly property bool captionCopyable: displayCaption.length > 0
@@ -3216,7 +3315,13 @@ Item {
                                                  || reportMouse.containsMouse || gearRow.hovered)
 
             x: (parent.width - width) / 2
-            y: Math.max(8, parent.height - win.effectiveBottomGap - win.effectiveOrbSize - 26 - height)
+            y: Math.max(8, parent.height - win.effectiveBottomGap - win.effectiveOrbSize - 26 - height) + root.snapBubbleSink
+            transform: Scale {
+                origin.x: bubble.width * 0.5
+                origin.y: bubble.height * 0.5
+                xScale: root.snapBubbleScale
+                yScale: root.snapBubbleScale
+            }
             width: Math.min(parent.width - 16, Math.max(tourDots.visible ? tourDots.width : 0,
                             captionRow.visible ? captionRow.width : 0,
                             saidLine.visible ? saidLine.width : 0,
@@ -3242,14 +3347,14 @@ Item {
                         : bubble.holdOpen ? ui.lineHover
                         : root.followupEnding ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.30)
                         : ui.line
-            opacity: wanted ? 1 : (fadeShowing ? root.fadeAlpha : 0)
+            opacity: wanted ? 1 : (snapShowing ? root.snapBubbleAlpha : (fadeShowing ? root.fadeAlpha : 0))
             visible: opacity > 0.004
             Behavior on width {
-                enabled: !root.reduceMotion && bubble.writing && bubble.opacity > 0.5 && win.visible
+                enabled: !root.reduceMotion && bubble.writing && !root.snapActive && bubble.opacity > 0.5 && win.visible
                 NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
             }
             Behavior on opacity {
-                enabled: !root.fadingOut
+                enabled: !root.fadingOut && !root.snapActive
                 NumberAnimation { duration: 100 }
             }
             Behavior on color {
@@ -3439,9 +3544,9 @@ Item {
                             width: Math.min(implicitWidth, captionBox.maxWidth)
                             y: (!useEdit && bubble.writing && height > captionBox.height) ? (captionBox.height - height) : 0
                             opacity: useEdit ? 0 : 1
-                            textFormat: lighting || (bubble.writing && !root.polishing) ? Text.StyledText : Text.PlainText
+                            textFormat: lighting || (bubble.writing && !root.polishing && !root.snapActive) ? Text.StyledText : Text.PlainText
                             text: lighting ? root.lit(bubble.displayCaption, root.spoken)
-                                : (bubble.writing && !root.polishing)
+                                : (bubble.writing && !root.polishing && !root.snapActive)
                                     ? root.plain(bubble.displayCaption) + '<font color="' + root.caretHex(root.reduceMotion ? 0.85 : bubble.caretAlpha) + '">▏</font>'
                                 : bubble.displayCaption
                             color: root.phase === "error" ? ui.errorText

@@ -2186,8 +2186,8 @@ class TestDesktopSkills(unittest.TestCase):
         self.assertIn("readonly property real countdownAlpha:", qml)
         self.assertIn("(1 - root.followupProgress - 0.75) / 0.25", qml)
         self.assertIn("function beginFadeOut()", qml)
-        self.assertIn("opacity: root.presence * root.fadeAlpha * countdownAlpha", qml)
-        self.assertIn("opacity: wanted ? 1 : (fadeShowing ? root.fadeAlpha : 0)", qml)
+        self.assertIn("opacity: root.presence * root.fadeAlpha * root.snapAlpha * countdownAlpha", qml)
+        self.assertIn("opacity: wanted ? 1 : (snapShowing ? root.snapBubbleAlpha : (fadeShowing ? root.fadeAlpha : 0))", qml)
         self.assertIn('m.reason === "timeout"', qml)
         self.assertIn('m.reason === "cancel"', qml)
 

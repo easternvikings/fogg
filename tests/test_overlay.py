@@ -1930,15 +1930,22 @@ class TestAnswerReplyWindow(unittest.TestCase):
             qml = fh.read()
 
         # Snappy dictation entrance (110ms presence, 0.84->1.0 scale, 45ms delayed opening tick)
-        # and Whip spin-out completion (torque burst + 300ms min spin + 420ms coast-out fade, no twinkle).
+        # and Instant Snap release (140ms zero-spin contract & extinguish, 100ms bubble fade+sink,
+        # 80ms linear reduced-motion fallback, trailing lock-in suppression, no twinkle/spin-out).
         self.assertIn("root.isDictate ? 110 : 180", qml)
         self.assertIn("0.84 + 0.16 * root.presence", qml)
         self.assertIn("id: openTickTimer", qml)
         self.assertIn("interval: 45", qml)
         self.assertIn("vdt / 0.26", qml)
-        self.assertIn("property real spinOutT: -1", qml)
-        self.assertIn("root.spinOutT >= 0 ? 0.42 : (root.isDictate ? 0.26 : 0.70)", qml)
-        self.assertIn("root.spinOutT < 0 || root.spinOutT >= 0.30", qml)
+        self.assertNotIn("spinOutT", qml)
+        self.assertIn("property bool snapOut: false", qml)
+        self.assertIn("property bool dictateReleased: false", qml)
+        self.assertIn("readonly property real snapDur: reduceMotion ? 0.08 : 0.14", qml)
+        self.assertIn("1 - 0.14 * snapProgress * snapProgress", qml)
+        self.assertIn("function beginDictateSnap()", qml)
+        self.assertIn("if (!reduced && !root.snapOut)", qml)
+        self.assertIn("const fallRate = root.snapOut ? 20 : 5;", qml)
+        self.assertIn("enabled: !(root.phase === \"idle\" && root.snapT > 0)", qml)
         self.assertNotIn("lockFlashAnim", qml)
         self.assertIn("if (isLock && caption.length === 0)", qml)
 
