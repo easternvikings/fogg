@@ -112,24 +112,24 @@ double_tap = []
 
 [speech]
 timeout_s = 60
-stream = true               # stream STT via warm local Whisper server
+stream = true               # stream STT via warm local speech server (Transducer or Whisper)
 stream_replies = true       # stream replies live above the spark
 stream_clauses = true       # flush long opening clauses to TTS early
 fast_path = true            # handle unambiguous local commands (<20ms, 0 LLM tokens)
 talkback = false            # keep the mic active for 6s after Fogg replies so you can respond hands-free
 reply_window_s = 6          # seconds the mic stays active during talkback
-idle_unload_s = 300         # unload GPU voice models (Whisper & Kokoro) after inactivity in seconds (0 = never)
+idle_unload_s = 300         # unload local voice models (STT & Kokoro) after inactivity in seconds (0 = never)
 
 [dictation]
 enabled = true
 output = "type"             # "type" (at cursor, clipboard fallback if window gone) or "clipboard"
-live_type = true            # stream words directly into the focused text box as you speak (tap-to-latch / toggle / non-modifier keys)
+live_type = true            # stream words directly into the focused text box as you speak (hold, tap-to-latch, or toggle)
 trailing = ""               # optional text appended after each dictation (e.g. " " or "\n")
 max_seconds = 300           # safety cap for latched hands-free dictation
 
 [vocabulary]
 enabled = true
-include_apps = true         # include installed desktop app names in Whisper hints
+include_apps = true         # include installed desktop app names in STT hotwords and Whisper hints
 words = ["Fogg", "Omarchy", "Hyprland", "Wayland", "PipeWire", "T3 Code", "VoxType"]
 replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "amarchy" = "Omarchy", "a marchi" = "Omarchy", "hyperland" = "Hyprland", "pipe wire" = "PipeWire", "t three code" = "T3 Code", "vox type" = "VoxType" }
 

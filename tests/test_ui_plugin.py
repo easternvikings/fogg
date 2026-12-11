@@ -199,9 +199,14 @@ class TestSettingsAndTray(unittest.TestCase):
         self.assertEqual(ui_settings.resolve_page_id("conversation"), "model")
         self.assertEqual(ui_settings.resolve_page_id("evolve"), "system")
         self.assertEqual(ui_settings.resolve_page_id("preferences"), "system")
-        self.assertEqual(ui_settings.format_services_summary(True, True, False, True), "Voice · Whisper · Overlay running")
+        self.assertEqual(ui_settings.format_services_summary(True, True, False, True), "Voice · STT · Overlay running")
         self.assertEqual(ui_settings.format_services_summary(True, True, True, True), "All 4 services running")
         self.assertEqual(ui_settings.format_services_summary(False, False, False, False), "No background services running")
+        self.assertEqual(ui_settings.format_services_summary(False, True, False, False), "STT running")
+        self.assertEqual(
+            ui_settings.format_services_summary(True, True, False, True, stt_label="Transducer"),
+            "Voice · Transducer · Overlay running",
+        )
 
         title, desc = ui_tray.format_tooltip(state)
         self.assertEqual(title, "Fogg")

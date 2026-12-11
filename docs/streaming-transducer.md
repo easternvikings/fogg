@@ -1,6 +1,6 @@
 # Streaming Transducer STT Architecture & Mobile Portability
 
-Fogg includes an optional, phone-class **incremental streaming Transducer** speech-to-text backend built on [`sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) alongside Fogg's existing `whisper-server` (GPU/CPU) and `faster-whisper` backends.
+Fogg's default speech-to-text backend is a phone-class **incremental streaming Transducer** built on [`sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) (`subtitles.backend = "transducer"`), alongside Fogg's optional `whisper-server` (GPU/CPU) and `faster-whisper` fallback backends.
 
 ## 1. Model Shootout (Empirical Benchmark)
 
@@ -55,29 +55,38 @@ Measured on an AMD Ryzen 7 5700 (restricted to **4 CPU threads** to model a thin
     - `POST /inference` → backward-compatible multipart WAV endpoint (used by wake word & fallback paths).
     - `POST /warmup`, `POST /unload`, `POST /config`, `POST /shutdown` → identical idle-unload lifecycle (`idle_unload_s`) as `WhisperServerSupervisor`.
 - **Client (`fogg_core/audio.py`):**
-  - `subtitles.backend = "auto" | "transducer" | "whisper"` (Whisper remains intact and serves as an automatic fallback whenever no streaming Transducer server is active).
+  - `subtitles.backend = "transducer" | "auto" | "whisper"` (`"transducer"` is the default in `config.toml`; Whisper remains intact as an opt-in backend or automatic fallback whenever no streaming Transducer server is active).
   - `TransducerStreamClient` keeps a single persistent HTTP/1.1 connection open per dictation or push-to-talk session.
   - `LiveSubtitles` auto-detects `"streaming": true` on `/health`: streams 160 ms PCM frames incrementally via `_infer_loop_streaming()`, sends `[vocabulary]` hotwords on stream start, applies `apply_vocabulary()` on partials & `finalize()`, and falls back to `whisper_infer_url()` if the stream disconnects mid-utterance.
 
 ### Quick Sandbox Test
 
-2-pass `Kroko -> Parakeet-TDT-0.6B-v2 INT8` is the default in `config.toml`:
+Single-pass `Kroko Zipformer-EN INT8 + OnlinePunctuation` (~75 MB disk, ~212 MB peak RAM, ~35 ms finalize) is the default in `config.toml`, with `Parakeet-TDT-0.6B-v2 INT8` available as an opt-in 2-pass finalizer:
 
 ```toml
 [subtitles]
 backend = "transducer"
-transducer_model = "auto"         # Kroko Zipformer-EN INT8 (live streaming partials + hotwords)
-transducer_punct_model = "auto"   # 7 MB OnlinePunctuation fallback when 2-pass is disabled
-transducer_final_model = "auto"   # Parakeet-TDT-0.6B-v2 INT8 (2-pass final polish; set "off" for 75 MB single-pass)
+transducer_model = "auto"         # auto-discovers Kroko Zipformer-EN INT8 (live streaming partials + hotwords)
+transducer_punct_model = "auto"   # lightweight 7 MB OnlinePunctuation (used in single-pass default; skipped when 2-pass is enabled)
+transducer_final_model = "off"    # single-pass Kroko + OnlinePunct by default (~35ms finalize); set "auto" for opt-in 2-pass Parakeet-TDT-0.6B
 transducer_chunk_ms = 160
 hotwords_score = 2.0
 ```
 
 ```bash
 # Auto-sandboxed dev checkout (isolated profile & sockets, never touches prod):
-./fogg subtitles install transducer   # installs sherpa-onnx + Kroko + OnlinePunct + Parakeet-TDT-0.6B
-./fogg subtitles status               # shows 2-pass Kroko -> Parakeet-TDT-0.6B · CPU · ready
+./fogg subtitles install transducer   # installs sherpa-onnx==2.0.4 + Kroko (68 MB) + OnlinePunct (7 MB) (+ Parakeet-TDT if enabled)
+./fogg subtitles status               # shows Kroko streaming Transducer · CPU · ready
 ```
+
+### Setup, Integrity Pinning & Uninstall
+
+- **`fogg init` alignment:**
+  - `fogg init` honors `subtitles.backend = "transducer"` by default, provisioning `sherpa-onnx==2.0.4` + `numpy==2.2.6` into `~/.local/share/fogg/stt-transducer-venv` via `uv` (Python 3.12, plus Kroko + OnlinePunct models) and running `cmd_subtitles(cfg, ["start"])` (which starts `fogg-stt.service` on `127.0.0.1:8179` under systemd, or `voice/stt_server.py --backend transducer` on `$XDG_RUNTIME_DIR/fogg/stt-transducer.sock` when sandboxed or without `systemctl`).
+  - `fogg init --ensure-services` checks `_stt_ready_to_start` and starts an **already-installed** Transducer (or configured) runtime without provisioning missing packages.
+  - `fogg subtitles ensure` / `ensure_stt_ready()` (also triggered automatically on first plugin load) auto-provisions `stt-transducer-venv` if missing and starts `voice/stt_server.py --backend transducer` on `$XDG_RUNTIME_DIR/fogg/stt-transducer.sock`.
+- **SHA-256 pinning & hardened archive extraction:** All `sherpa-onnx` `.tar.bz2` archives (`Kroko Zipformer-EN INT8`, `OnlinePunctuation INT8`, and opt-in `Parakeet-TDT-0.6B-v2 INT8`) are stream-verified against pinned SHA-256 digests (`fogg_core/core.py:_download_file`, `fogg_core/audio.py:STT_TRANSDUCER_*_SHA256`) before atomic `os.replace`. `_download_and_extract_tar_bz2()` extracts inside a private staging directory (`tempfile.mkdtemp(dir=dest_parent)`), rejects symlinks, hardlinks, devices, FIFOs, `0o7000` special mode bits, NUL/`\`/leading `/`/`..` traversal, and entries outside the expected model directory, uses `filter="data"` when supported, and atomically replaces the target directory.
+- **Clean uninstall & purge:** `./uninstall.sh` stops both `stt.sock` and `stt-transducer.sock` via authenticated `POST /shutdown` (retaining socket/token files fail-closed if shutdown is unconfirmed, with zero PID kills), and `./uninstall.sh --purge` deletes `~/.local/share/fogg/stt-transducer-venv` alongside `stt-venv`, `voice-venv`, and `models`.
 
 ---
 

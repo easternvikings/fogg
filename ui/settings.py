@@ -256,12 +256,13 @@ def format_key_status(ks: dict) -> tuple[str, str]:
 
 def format_services_summary(
     voice_ready: bool, stt_ready: bool, wake_active: bool, overlay_active: bool,
+    *, stt_label: str = "STT",
 ) -> str:
     """Compact one-line status summary for the collapsed Background Services expander."""
     running = [
         name for name, ok in (
             ("Voice", voice_ready),
-            ("Whisper", stt_ready),
+            (stt_label, stt_ready),
             ("Wake", wake_active),
             ("Overlay", overlay_active),
         ) if ok
