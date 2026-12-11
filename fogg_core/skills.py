@@ -2649,3 +2649,255 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False, turn_fact
     )
 
 
+# ------------------------------------------------------------ makase bridge --
+
+def makase_settings(cfg=None):
+    m = (cfg or {}).get("makase", {}) if isinstance(cfg, dict) else {}
+    raw_en = m.get("enabled", "auto")
+    if isinstance(raw_en, bool):
+        enabled = raw_en
+    else:
+        s = str(raw_en or "auto").strip().lower()
+        enabled = "auto" if s == "auto" else (s in ("true", "1", "yes", "on"))
+    try:
+        timeout_s = max(2, min(120, int(round(float(m.get("timeout_s", 12))))))
+    except (TypeError, ValueError):
+        timeout_s = 12
+    return {
+        "enabled": enabled,
+        "auto_apply_safe": bool(m.get("auto_apply_safe", True)),
+        "timeout_s": timeout_s,
+    }
+
+
+def makase_binary():
+    """Return path to `makase` binary on PATH / ~/.local/bin, or empty string."""
+    return _which_with_user_bins("makase") or ""
+
+
+def makase_available(cfg=None):
+    """True when the optional Makase CLI bridge is enabled and `makase` is installed."""
+    if makase_settings(cfg)["enabled"] is False:
+        return False
+    return bool(makase_binary())
+
+
+def makase_route_spec():
+    return {
+        "name": "makase",
+        "description": (
+            "Change Omarchy/Hyprland desktop settings locally via Makase "
+            "(themes, fonts, wallpapers, bar/dock position, gaps, borders, corners, blur, opacity, "
+            "mouse/touchpad/keyboard settings, keybindings, autostart, Omarchy menu entries, "
+            "or 'undo' last desktop change). Never use for volume, brightness, Bluetooth, "
+            "night light, lock, reminders, screenshots, windows, apps, vision, clipboard, or coding tasks."
+        ),
+        "action": "makase",
+        "args": {
+            "op": {
+                "map": {"ask": "ask", "undo": "undo", "apply": "apply"},
+                "optional": True,
+            },
+            "request": {
+                "description": "plain-English desktop change request",
+                "optional": True,
+            },
+            "plan_id": {
+                "description": "saved Makase plan id (internal)",
+                "optional": True,
+            },
+        },
+    }
+
+
+def makase_last_path():
+    return os.path.join(RUN, "makase_last.json")
+
+
+def _makase_record_applied(summary, undoable):
+    p = makase_last_path()
+    if undoable:
+        try:
+            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            _write_json_atomic(p, {"ts": time.time(), "summary": str(summary or ""), "undoable": True}, mode=0o600)
+        except OSError:
+            pass
+    else:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def makase_has_recent_undo(max_age_s=300):
+    data = _read_json(makase_last_path(), default=None)
+    if not isinstance(data, dict) or not data.get("undoable"):
+        return False
+    ts = float(data.get("ts") or 0)
+    return ts > 0 and (time.time() - ts) <= float(max_age_s)
+
+
+def _makase_exec(binary, args, *, stdin_text=None, timeout_s=12):
+    """Run `makase` with piped stdio (never passing user request on argv) and parse last JSON event."""
+    import json
+    import subprocess
+    try:
+        r = subprocess.run(
+            [binary, *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise Problem("Makase timed out.") from e
+    except OSError as e:
+        raise Problem(f"Could not run makase: {e}") from e
+
+    event = None
+    for line in reversed((r.stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+            if isinstance(parsed, dict):
+                event = parsed
+                break
+        except ValueError:
+            continue
+    return r.returncode, event, (r.stderr or "").strip()
+
+
+def _makase_confirm_prompt(summary, replaces="", changed=False):
+    clean = str(summary or "Apply this desktop change").strip().rstrip(".")
+    rep = str(replaces or "").strip().rstrip(".")
+    prefix = "Desktop state changed. Updated plan: " if changed else ""
+    if rep:
+        return f"{prefix}{clean}. {rep}. Say yes to apply, or no to cancel."
+    return f"{prefix}{clean}. Say yes to apply, or no to cancel."
+
+
+def _makase_applied_reply(summary, undoable):
+    clean = str(summary or "Desktop change applied").strip().rstrip(".")
+    return f"{clean}. Say undo to revert." if undoable else f"{clean}."
+
+
+def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, confirmed=False):
+    """Execute a local Omarchy/Hyprland desktop change or undo via optional `makase` CLI."""
+    ms = makase_settings(cfg)
+    if ms["enabled"] is False:
+        raise Problem("Makase bridge is disabled (enable with `fogg config set makase.enabled auto`).")
+    binary = makase_binary()
+    if not binary:
+        raise Problem("Makase is not installed on PATH.")
+
+    op_norm = str(op or "").strip().lower()
+    pid = str(plan_id or "").strip()
+    if not op_norm:
+        op_norm = "apply" if pid else "ask"
+    if op_norm not in ("ask", "apply", "undo"):
+        raise Problem(f"Unknown makase operation: {op!r}")
+
+    if op_norm == "undo":
+        if dry:
+            return _ans("Would undo the last Makase desktop change.", makase_op="undo")
+        rc, ev, err = _makase_exec(binary, ["undo"], timeout_s=ms["timeout_s"])
+        if isinstance(ev, dict) and ev.get("event") == "undone":
+            _makase_record_applied("", False)
+            summary = str(ev.get("summary") or "").strip().rstrip(".")
+            reply = f"Undid: {summary}." if summary else "Undid the last desktop change."
+            return _ans(reply, makase_event="undone")
+        msg = (ev.get("message") if isinstance(ev, dict) else "") or err or "Nothing to undo."
+        raise Problem(str(msg).strip())
+
+    if op_norm == "apply":
+        if not pid:
+            raise Problem("Missing Makase plan id to apply.")
+        if dry:
+            return _ans(f"Would apply Makase plan {pid}.", makase_op="apply", makase_plan_id=pid)
+        rc, ev, err = _makase_exec(binary, ["apply", pid], timeout_s=ms["timeout_s"])
+        if isinstance(ev, dict) and ev.get("event") == "applied":
+            summary = str(ev.get("summary") or "").strip()
+            undoable = bool(ev.get("undoable"))
+            _makase_record_applied(summary, undoable)
+            return _ans(
+                _makase_applied_reply(summary, undoable),
+                makase_event="applied",
+                makase_plan_id=pid,
+                makase_undoable=undoable,
+            )
+        if isinstance(ev, dict) and ev.get("event") == "proposal":
+            new_pid = str(ev.get("id") or pid).strip()
+            summary = str(ev.get("summary") or "").strip()
+            replaces = str(ev.get("replaces") or "").strip()
+            prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=bool(ev.get("changed")))
+            return _ans(
+                prompt,
+                makase_event="proposal",
+                makase_plan_id=new_pid,
+                makase_confirm={
+                    "plan_id": new_pid,
+                    "summary": summary or f"Apply Makase plan {new_pid}",
+                    "replaces": replaces,
+                    "prompt": prompt,
+                    "reason": "makase_confirm",
+                },
+            )
+        msg = (ev.get("message") if isinstance(ev, dict) else "") or err or f"Makase apply failed (exit {rc})."
+        raise Problem(str(msg).strip())
+
+    # op == "ask"
+    req = str(request or heard or "").strip()
+    if not req:
+        raise Problem("Tell me what desktop setting to change.")
+    if dry:
+        return _ans(f"Would ask Makase: {req}", makase_op="ask", makase_request=req)
+
+    rc, ev, err = _makase_exec(binary, ["ask"], stdin_text=req + "\n", timeout_s=ms["timeout_s"])
+    if not isinstance(ev, dict):
+        raise Problem(err or f"Makase returned no JSON event (exit {rc}).")
+
+    ev_kind = str(ev.get("event") or "").strip().lower()
+    if ev_kind == "undone":
+        _makase_record_applied("", False)
+        summary = str(ev.get("summary") or "").strip().rstrip(".")
+        reply = f"Undid: {summary}." if summary else "Undid the last desktop change."
+        return _ans(reply, makase_event="undone")
+    if ev_kind == "question":
+        q = str(ev.get("text") or "Which option would you like?").strip()
+        return _ans(q, makase_event="question")
+    if ev_kind == "handoff":
+        reason = str(ev.get("reason") or "Makase cannot make that change.").strip()
+        return _ans(reason, makase_event="handoff")
+    if ev_kind == "setup":
+        return _ans("Makase hasn't downloaded its local model yet. Run makase setup first.", makase_event="setup")
+    if ev_kind == "error":
+        raise Problem(str(ev.get("message") or err or "Makase could not plan that change.").strip())
+    if ev_kind == "proposal":
+        prop_id = str(ev.get("id") or "").strip()
+        tier = str(ev.get("tier") or "confirm").strip().lower()
+        summary = str(ev.get("summary") or "").strip()
+        replaces = str(ev.get("replaces") or "").strip()
+        if not prop_id:
+            raise Problem("Makase returned a proposal without a plan id.")
+        auto_ok = confirmed or (tier == "apply" and ms["auto_apply_safe"] and not replaces)
+        if auto_ok:
+            return makase_run(cfg, op="apply", plan_id=prop_id, heard=heard, dry=False, confirmed=True)
+        prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=False)
+        return _ans(
+            prompt,
+            makase_event="proposal",
+            makase_plan_id=prop_id,
+            makase_confirm={
+                "plan_id": prop_id,
+                "summary": summary or f"Apply Makase plan {prop_id}",
+                "replaces": replaces,
+                "prompt": prompt,
+                "reason": "makase_confirm",
+            },
+        )
+    raise Problem(err or f"Unexpected Makase event: {ev_kind or 'empty'}")
+
+
+

@@ -12,6 +12,8 @@ BarWidget {
   moduleName: "easternvikings.fogg"
 
   readonly property var foggService: bar && bar.shell ? bar.shell.serviceFor("easternvikings.fogg") : null
+  // When loaded from a content-hashed ui-<hash>/ bundle dir, resolve plugin assets from parent root.
+  readonly property string pluginAssetPrefix: /\/ui-[0-9a-f]{6,}\/?$/.test(String(Qt.resolvedUrl(".") || "")) ? "../" : ""
   readonly property string phase: foggService ? foggService.phase : "idle"
   readonly property string overlayCaption: foggService && foggService.caption ? String(foggService.caption) : ""
   readonly property string overlayKind: foggService && foggService.kind ? String(foggService.kind) : ""
@@ -752,7 +754,7 @@ BarWidget {
           mipmap: true
           sourceSize.width: iconRoot.supersampleSize
           sourceSize.height: iconRoot.supersampleSize
-          source: Qt.resolvedUrl("assets/icons/" + root.iconFile)
+          source: Qt.resolvedUrl(root.pluginAssetPrefix + "assets/icons/" + root.iconFile)
           visible: false
           layer.enabled: true
           layer.smooth: true
@@ -924,7 +926,7 @@ BarWidget {
                 cache: false
                 sourceSize.width: Math.round(width * Screen.devicePixelRatio)
                 sourceSize.height: Math.round(height * Screen.devicePixelRatio)
-                source: Qt.resolvedUrl("assets/icons/" + root.iconFile)
+                source: Qt.resolvedUrl(root.pluginAssetPrefix + "assets/icons/" + root.iconFile)
                 visible: false
                 layer.enabled: true
               }

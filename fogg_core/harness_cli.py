@@ -4768,6 +4768,20 @@ HELP_SECTIONS = (
                 ("status",),
             ),
             (
+                "updates",
+                "Check or toggle daily plugin release notifications",
+                ("fogg updates [status | check | on | off]",),
+                "Checks release tags via `git ls-remote --tags` once a day (zero telemetry; opt-out with `fogg updates off`).",
+                ("updates",),
+            ),
+            (
+                "makase",
+                "Optional local Makase desktop-config bridge (if installed)",
+                ("fogg makase [status | ask TEXT... | undo]",),
+                "Automatically registers the `makase` voice route when `makase` is installed (`fogg config set makase.enabled false` to disable).",
+                ("makase",),
+            ),
+            (
                 "check",
                 "Verify STT, TTS, model, and keybindings",
                 ("fogg check",),
@@ -5110,6 +5124,311 @@ def cmd_gpu_idle(cfg, argv):
     return 0
 
 
+def updates_settings(cfg=None):
+    u = (cfg or {}).get("updates", {}) if isinstance(cfg, dict) else {}
+    return {
+        "check": bool(u.get("check", True)),
+    }
+
+
+def updates_state_path():
+    return os.path.join(STATE_DIR, "updates.json")
+
+
+def _parse_semver(raw):
+    import re
+    s = str(raw or "").strip()
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", s)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _current_plugin_version():
+    import json
+    try:
+        with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as fh:
+            return str(json.load(fh).get("version") or "").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _plugin_update_source():
+    """Return (remote_url, update_command) for plugin release tag checks."""
+    import json
+    import subprocess
+    fallback_remote = "https://github.com/easternvikings/fogg"
+    try:
+        with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as fh:
+            hp = str(json.load(fh).get("homepage") or "").strip()
+            if hp:
+                fallback_remote = hp
+    except (OSError, ValueError):
+        pass
+
+    plugins_dir = os.path.expanduser("~/.config/omarchy/plugins/easternvikings.fogg")
+    candidates = []
+    if os.path.exists(os.path.join(HERE, ".git")):
+        candidates.append(HERE)
+    if os.path.exists(os.path.join(plugins_dir, ".git")) and os.path.realpath(plugins_dir) != os.path.realpath(HERE):
+        candidates.append(plugins_dir)
+
+    remote = fallback_remote
+    for git_dir in candidates:
+        try:
+            r = subprocess.run(
+                ["git", "-C", git_dir, "remote", "get-url", "origin"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                remote = r.stdout.strip()
+                break
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if os.path.realpath(HERE) == "/usr/lib/fogg" and not os.path.exists(os.path.join(plugins_dir, ".git")):
+        update_cmd = "./bin/install (from your Fogg repo)"
+    else:
+        update_cmd = "omarchy plugin update easternvikings.fogg"
+    return remote, update_cmd
+
+
+def _fetch_latest_release_tag(remote, timeout_s=8):
+    """Query git tags on `remote` with zero telemetry and return highest vX.Y.Z version string."""
+    import subprocess
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+    try:
+        r = subprocess.run(
+            ["git", "ls-remote", "--tags", "--refs", remote],
+            capture_output=True, text=True, timeout=timeout_s, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    best_tuple = None
+    best_ver = ""
+    for line in (r.stdout or "").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        ref = parts[1].strip()
+        if not ref.startswith("refs/tags/"):
+            continue
+        tag = ref[len("refs/tags/"):]
+        sv = _parse_semver(tag)
+        if sv is not None and (best_tuple is None or sv > best_tuple):
+            best_tuple = sv
+            best_ver = f"{sv[0]}.{sv[1]}.{sv[2]}"
+    return best_ver
+
+
+def _notify_plugin_update(latest, update_cmd):
+    import shutil
+    import subprocess
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return False
+    try:
+        r = subprocess.run(
+            [notify_bin, "--app-name=Fogg", f"Fogg v{latest} is available", f"Run: {update_cmd}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def check_plugin_updates(cfg=None, *, force=False, notify=True, if_due=False):
+    """Check once a day for newer Fogg vX.Y.Z release tags via `git ls-remote --tags`."""
+    enabled = updates_settings(cfg)["check"]
+    current = _current_plugin_version()
+    remote, update_cmd = _plugin_update_source()
+    state = _read_json(updates_state_path(), default={})
+    if not isinstance(state, dict):
+        state = {}
+
+    now_t = time.time()
+    checked_at = float(state.get("checked_at") or 0)
+    last_ok = bool(state.get("ok"))
+    cooldown = 86400.0 if last_ok else 3600.0
+
+    def _is_newer(latest_s):
+        cur_sv = _parse_semver(current)
+        lat_sv = _parse_semver(latest_s)
+        return bool(cur_sv and lat_sv and lat_sv > cur_sv)
+
+    if if_due and not force:
+        if not enabled or os.environ.get("FOGG_DEV_PROFILE"):
+            latest_cached = str(state.get("latest") or "")
+            return {
+                "checked": False,
+                "skipped": "dev_sandbox" if os.environ.get("FOGG_DEV_PROFILE") else "disabled",
+                "enabled": enabled,
+                "current": current,
+                "latest": latest_cached,
+                "available": _is_newer(latest_cached),
+                "update_cmd": update_cmd,
+                "remote": remote,
+                "checked_at": checked_at,
+                "notified": str(state.get("notified") or ""),
+            }
+        if checked_at > 0 and (now_t - checked_at) < cooldown:
+            latest_cached = str(state.get("latest") or "")
+            return {
+                "checked": False,
+                "skipped": "fresh",
+                "enabled": enabled,
+                "current": current,
+                "latest": latest_cached,
+                "available": _is_newer(latest_cached),
+                "update_cmd": update_cmd,
+                "remote": remote,
+                "checked_at": checked_at,
+                "notified": str(state.get("notified") or ""),
+            }
+
+    latest_res = _fetch_latest_release_tag(remote)
+    ok = latest_res is not None
+    latest = latest_res if ok else str(state.get("latest") or "")
+    available = _is_newer(latest)
+    notified = str(state.get("notified") or "")
+    sent_now = False
+    if ok and available and notify and notified != latest:
+        if _notify_plugin_update(latest, update_cmd):
+            notified = latest
+            sent_now = True
+
+    new_state = {
+        "checked_at": int(now_t),
+        "ok": ok,
+        "current": current,
+        "latest": latest,
+        "notified": notified,
+        "remote": remote,
+        "update_cmd": update_cmd,
+    }
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        _write_json_atomic(updates_state_path(), new_state, mode=0o600)
+    except OSError:
+        pass
+    return {
+        "checked": True,
+        "ok": ok,
+        "enabled": enabled,
+        "current": current,
+        "latest": latest,
+        "available": available,
+        "notified_now": sent_now,
+        "notified": notified,
+        "update_cmd": update_cmd,
+        "remote": remote,
+        "checked_at": int(now_t),
+    }
+
+
+def cmd_updates(cfg, argv):
+    """fogg updates [status | check [--quiet] [--if-due] | on | off]"""
+    args = list(argv or [])
+    quiet = "--quiet" in args or "-q" in args
+    if_due = "--if-due" in args
+    pos = [a for a in args if not a.startswith("-")]
+    op = pos[0].strip().lower() if pos else "status"
+
+    if op in ("on", "enable", "enabled", "true"):
+        apply_setting("updates", "check", True)
+        if not quiet:
+            print("Daily plugin update checks enabled.")
+        return 0
+    if op in ("off", "disable", "disabled", "false"):
+        apply_setting("updates", "check", False)
+        if not quiet:
+            print("Daily plugin update checks disabled.")
+        return 0
+    if op == "check":
+        res = check_plugin_updates(cfg, force=not if_due, notify=True, if_due=if_due)
+        if quiet:
+            return 0
+        if not res.get("checked") and res.get("skipped"):
+            cur = res.get("current") or "?"
+            lat = res.get("latest") or ""
+            if res.get("available"):
+                print(f"Fogg v{lat} is available (installed: v{cur}). Update: {res['update_cmd']}")
+            else:
+                print(f"Fogg v{cur} (check skipped: {res['skipped']}).")
+            return 0
+        if not res.get("ok"):
+            print(f"Could not check {res['remote']} for newer tags.", file=sys.stderr)
+            return 1
+        cur = res.get("current") or "?"
+        lat = res.get("latest") or ""
+        if res.get("available"):
+            print(f"Fogg v{lat} is available (installed: v{cur}). Update: {res['update_cmd']}")
+        elif lat:
+            print(f"Fogg v{cur} is up to date (latest tag: v{lat}).")
+        else:
+            print(f"Fogg v{cur} (no release tags found at {res['remote']}).")
+        return 0
+    if op in ("status", "get", "show"):
+        enabled = updates_settings(cfg)["check"]
+        current = _current_plugin_version() or "?"
+        remote, update_cmd = _plugin_update_source()
+        state = _read_json(updates_state_path(), default={})
+        if not isinstance(state, dict):
+            state = {}
+        latest = str(state.get("latest") or "")
+        cur_sv, lat_sv = _parse_semver(current), _parse_semver(latest)
+        avail = bool(cur_sv and lat_sv and lat_sv > cur_sv)
+        if not quiet:
+            print(f"Fogg v{current} · daily update check: {'on' if enabled else 'off'}")
+            if avail:
+                print(f"Newer release available: v{latest} · run: {update_cmd}")
+            elif latest:
+                print(f"Latest known tag: v{latest} (up to date)")
+            else:
+                print("Latest known tag: not checked yet (run `fogg updates check`)")
+            print(f"Remote: {remote}")
+        return 0
+    raise Problem(f"Unknown updates subcommand: {op!r}. Use status, check, on, or off.")
+
+
+def cmd_makase(cfg, argv):
+    """fogg makase [status | ask [-n] TEXT... | undo [-n]]"""
+    args = list(argv or [])
+    dry = "-n" in args or "--dry-run" in args
+    pos = [a for a in args if a not in ("-n", "--dry-run")]
+    op = pos[0].strip().lower() if pos else "status"
+    rest = pos[1:]
+
+    if op in ("status", "get", "show"):
+        ms = makase_settings(cfg)
+        binary = makase_binary()
+        active = makase_available(cfg)
+        mode_lbl = "auto" if ms["enabled"] == "auto" else ("on" if ms["enabled"] else "off")
+        print(f"Makase bridge: {'active' if active else 'inactive'} (config={mode_lbl}, auto_apply_safe={ms['auto_apply_safe']})")
+        print(f"Binary: {binary or 'not found on PATH'}")
+        return 0
+    if op == "undo":
+        res = makase_run(cfg, op="undo", dry=dry)
+        print(res.get("answer") or res.get("label") or "")
+        return 0
+    if op == "ask":
+        req = " ".join(rest).strip()
+        if not req:
+            raise Problem("Usage: fogg makase ask [-n] TEXT...")
+        res = makase_run(cfg, op="ask", request=req, dry=dry)
+        print(res.get("answer") or res.get("label") or "")
+        return 0
+    if op == "apply" and rest:
+        res = makase_run(cfg, op="apply", plan_id=rest[0], dry=dry, confirmed=True)
+        print(res.get("answer") or res.get("label") or "")
+        return 0
+    raise Problem(f"Unknown makase subcommand: {op!r}. Use status, ask, or undo.")
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         return cmd_help(argv[1:] if argv and argv[0] == "help" else [])
@@ -5182,6 +5501,8 @@ def main(argv):
         "routes": lambda c, _: cmd_routes(c),
         "check": lambda c, _: cmd_check(c),
         "status": cmd_status,
+        "updates": cmd_updates,
+        "makase": cmd_makase,
         "show": cmd_show,
         "hide": lambda _c, _r: (overlay("idle"), 0)[1],
         "speak": cmd_speak,
@@ -5191,7 +5512,7 @@ def main(argv):
     if handler is None:
         _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "note", "status"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "note", "status", "updates"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)

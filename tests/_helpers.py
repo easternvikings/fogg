@@ -27,8 +27,16 @@ for _stub_name in ("qs", "omarchy", "omarchy-shell", "pw-play", "paplay", "parec
         _stub.write("#!/bin/sh\nexit 0\n")
     os.chmod(_stub_path, 0o755)
 os.environ["PATH"] = _STUB_BIN + os.pathsep + os.environ.get("PATH", "")
-# Never spawn a real GTK4 approval card on the user's desktop during unit tests.
+# Isolate unit tests (and any child subprocesses they spawn) from live prod Fogg dirs/sockets.
+for _k in ("FOGG_ENV", "FOGG_DEV_PROFILE", "FOGG_CONFIG"):
+    os.environ.pop(_k, None)
+os.environ["FOGG_RUNTIME_DIR"] = os.path.join(_TEST_SANDBOX.name, "runtime", "fogg")
+os.environ["FOGG_CONFIG_DIR"] = os.path.join(_TEST_SANDBOX.name, "config")
+os.environ["FOGG_STATE_DIR"] = os.path.join(_TEST_SANDBOX.name, "state")
+os.environ["FOGG_DATA_DIR"] = os.path.join(_TEST_SANDBOX.name, "data")
+# Never spawn a real GTK4 approval card or inject real Wayland keystrokes during unit tests.
 os.environ["FOGG_APPROVAL_UI"] = "0"
+os.environ["FOGG_NO_WAYLAND_VK"] = "1"
 # Isolate unit tests from the host's live Omarchy Agents widget usage directory.
 os.environ["FOGG_OMARCHY_AGENTS_DIR"] = os.path.join(_TEST_SANDBOX.name, "omarchy-agents-usage")
 

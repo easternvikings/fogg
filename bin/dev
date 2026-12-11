@@ -4,6 +4,7 @@
 # Usage:
 #   ./bin/dev status                        Show checkout, sandbox paths/ports, prod drift, and worktree count
 #   ./bin/dev shader                        Compile overlay/spark.frag -> overlay/spark.frag.qsb via Qt6 qsb
+#   ./bin/dev qml                           Rebuild content-hashed ui-<hash>/ live-reload QML bundle & manifest.json
 #   ./bin/dev overlay [STATE]               Rebuild stale shader, start sandboxed orb, optionally send demo state
 #   ./bin/dev look [OUT.png] [--set K=V..]  Headless render of BarWidget.qml via `omarchy agent look plugin`
 #   ./bin/dev worktrees [--prune-clean]     Audit all git worktrees (only prunes clean + merged worktrees & branches)
@@ -47,6 +48,11 @@ cmd_shader() {
   fi
   "$qsb" --qt6 -o "$REPO_ROOT/overlay/spark.frag.qsb" "$REPO_ROOT/overlay/spark.frag"
   ui_ok "Compiled overlay/spark.frag -> overlay/spark.frag.qsb"
+  cmd_qml
+}
+
+cmd_qml() {
+  "$REPO_ROOT/bin/check" --fix-qml --quick --skip-tests
 }
 
 cmd_status() {
@@ -462,6 +468,7 @@ EOF
 case "$CMD" in
   status) cmd_status "$@" ;;
   shader) cmd_shader "$@" ;;
+  qml) cmd_qml "$@" ;;
   overlay) cmd_overlay "$@" ;;
   look) cmd_look "$@" ;;
   worktrees) cmd_worktrees "$@" ;;

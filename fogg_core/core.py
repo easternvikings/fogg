@@ -283,6 +283,10 @@ SETTING_RULES = {
     ("memory", "max_learned_chars"): ("int", 200, 20000, None),
     ("memory", "archive_max_entries"): ("int", 1, 10000, None),
     ("memory", "archive_retention_days"): ("int", 1, 3650, None),
+    ("updates", "check"): ("bool", None, None, None),
+    ("makase", "enabled"): ("barge_in", None, None, None),
+    ("makase", "auto_apply_safe"): ("bool", None, None, None),
+    ("makase", "timeout_s"): ("int", 2, 120, None),
 }
 
 
@@ -792,6 +796,10 @@ def routes_of(cfg):
             name = r["name"]
             if name not in out and name not in disabled:
                 out[name] = r
+    if "makase_available" in globals() and makase_available(cfg):
+        mr = makase_route_spec()
+        if mr["name"] not in out and mr["name"] not in disabled:
+            out[mr["name"]] = mr
     return out
 
 
@@ -2880,6 +2888,12 @@ _FAST_PATH_CANCEL = frozenset((
     "cancel", "never mind", "nevermind", "cancel that", "forget it",
 ))
 
+_FAST_PATH_MAKASE_UNDO = frozenset((
+    "undo", "undo that", "undo it", "undo last", "undo change",
+    "undo last change", "undo the last change",
+    "revert", "revert that", "revert last", "revert last change", "revert the last change",
+))
+
 
 def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     """Deterministic <20ms, 0-token local router for unambiguous short commands.
@@ -2936,6 +2950,8 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             return [("task", {"op": "cancel"})]
         if not running and "ignore" in routes:
             return [("ignore", {})]
+    if phrase in _FAST_PATH_MAKASE_UNDO and "makase" in routes and "makase_has_recent_undo" in globals() and makase_has_recent_undo():
+        return [("makase", {"op": "undo"})]
     return None
 
 
@@ -3823,6 +3839,9 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
     elif action == "setup_wizard":
         result.update(setup_wizard_run(cfg, command=val("command"), target=val("target"),
                                        dry=dry, source="voice", window=window))
+    elif action == "makase":
+        result.update(makase_run(cfg, op=val("op"), request=val("request"),
+                                 plan_id=val("plan_id"), heard=heard, dry=dry, confirmed=confirmed))
     elif action == "none":
         result["kind"] = "none"
     elif "run" in route:
@@ -3910,7 +3929,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 else:
                     calls = [(c[0], c[1] if isinstance(c[1], dict) else {})
                              for c in pending.get("calls") or ()
-                             if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))]
+                             if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect", "makase"))]
                 exec_heard = str(pending.get("heard") or heard)
                 exec_window = pending.get("window") or window
                 exec_confirmed = True
@@ -4049,6 +4068,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     routes.get(name)
                     or (_bug_report_route_spec() if name == "bug_report"
                         else _t3_connect_route_spec() if name == "t3_connect"
+                        else makase_route_spec() if name == "makase"
                         else routes[name])
                 )
                 if not exec_confirmed:
@@ -4122,6 +4142,32 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     target = None
                 if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
                     entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
+                if result.get("makase_confirm"):
+                    mc = result["makase_confirm"]
+                    entry.update(
+                        needs_confirmation=True,
+                        confirm_prompt=mc["prompt"],
+                        confirm_reason=mc["reason"],
+                        makase_event=result.get("makase_event", "proposal"),
+                        makase_plan_id=mc["plan_id"],
+                    )
+                    answer = mc["prompt"]
+                    if not dry:
+                        if voice_stream is not None:
+                            voice_stream.abort()
+                            voice_stream = None
+                        saved_conf = save_pending_confirmation(
+                            cfg,
+                            [("makase", {"op": "apply", "plan_id": mc["plan_id"]})],
+                            exec_heard,
+                            exec_window,
+                            mc,
+                        )
+                        confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
+                        facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
+                        entry["answer"] = answer
+                    done.append(entry)
+                    break
                 entry.update({k: v for k, v in result.items()
                               if k in ("command", "typed", "copied", "clipboard_source", "web_source",
                                        "window_address", "watch_id", "note_id", "timer_id",
@@ -4133,6 +4179,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                                        "configured_provider", "configured_model", "fallback_from",
                                        "media_verify",
                                        "bug_report_id", "bug_report_action",
+                                       "makase_event", "makase_plan_id", "makase_undoable",
                                        "voice_muted", "voice_toggle")})
                 if result["kind"] == "answer":
                     answer = result["label"]

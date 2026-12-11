@@ -250,18 +250,30 @@ fi
 qml_fingerprint() {
   local dir="/usr/lib/fogg"
   [[ -d "$dir" ]] || return 0
-  find "$dir" -maxdepth 2 \( -name '*.qml' -o -name '*.qsb' -o -name 'manifest.json' \) -type f 2>/dev/null \
+  find "$dir" -maxdepth 3 \( -name '*.qml' -o -name '*.qsb' -o -name 'manifest.json' \) -type f 2>/dev/null \
     | LC_ALL=C sort \
     | xargs -r sha256sum 2>/dev/null \
     | sha256sum | awk '{print $1}'
 }
 
+qml_entrypoints_fingerprint() {
+  local mf="/usr/lib/fogg/manifest.json"
+  [[ -f "$mf" ]] || return 0
+  python3 - "$mf" 2>/dev/null <<'PY' || true
+import json, sys
+eps = (json.load(open(sys.argv[1], encoding="utf-8")).get("entryPoints") or {})
+print(f"{eps.get('service','')}|{eps.get('barWidget','')}")
+PY
+}
+
 QML_FP_BEFORE="$(qml_fingerprint)"
+QML_EP_BEFORE="$(qml_entrypoints_fingerprint)"
 
 ui_step "Installing $(basename "$PKG_FILE") via pacman…"
 run_sudo pacman -U --noconfirm "$PKG_FILE"
 
 QML_FP_AFTER="$(qml_fingerprint)"
+QML_EP_AFTER="$(qml_entrypoints_fingerprint)"
 
 if command -v omarchy >/dev/null 2>&1; then
   if ! omarchy plugin validate /usr/lib/fogg >"$TMP_BUILD/validate-prod.log" 2>&1; then
@@ -424,9 +436,23 @@ if (( ! NO_RESTART )); then
     /usr/bin/fogg init --ensure-services || true
   fi
   if [[ -e "$PLUGIN_LINK" ]]; then
-    # omarchy-shell's rescanPlugins does not clear Qt's QML component cache, so
-    # restart the shell when QML/shader assets changed on an upgrade (or when taking over the socket).
-    if (( OMARCHY_SHELL_HOSTING )) && { { (( ! PLUGIN_FRESHLY_ENABLED )) && [[ -n "$QML_FP_BEFORE" ]] && [[ "$QML_FP_BEFORE" != "$QML_FP_AFTER" ]]; } || (( STOPPED_OVERLAY )); } \
+    # When QML/shader assets changed and manifest.json moved to a new content-hashed ui-<hash>/
+    # directory, `omarchy-shell shell reloadPlugins` loads the fresh QML live with no shell restart.
+    # Fall back to `omarchy-restart-shell` only when taking over the standalone socket, when the
+    # hashed entryPoints path did not change, or if reloadPlugins fails.
+    if (( OMARCHY_SHELL_HOSTING )) && (( ! PLUGIN_FRESHLY_ENABLED )) && (( ! STOPPED_OVERLAY )) \
+        && [[ -n "$QML_FP_BEFORE" ]] && [[ "$QML_FP_BEFORE" != "$QML_FP_AFTER" ]] \
+        && [[ -n "$QML_EP_AFTER" ]] && [[ "$QML_EP_BEFORE" != "$QML_EP_AFTER" ]] \
+        && [[ "$QML_EP_AFTER" == ui-* ]] \
+        && command -v omarchy-shell >/dev/null 2>&1; then
+      ui_step "Live-reloading omarchy-shell plugin with updated QML/shader bundle…"
+      if ! omarchy-shell shell reloadPlugins >/dev/null 2>&1; then
+        if command -v omarchy-restart-shell >/dev/null 2>&1; then
+          ui_note "reloadPlugins failed; restarting omarchy-shell…"
+          omarchy-restart-shell >/dev/null 2>&1 || true
+        fi
+      fi
+    elif (( OMARCHY_SHELL_HOSTING )) && { { (( ! PLUGIN_FRESHLY_ENABLED )) && [[ -n "$QML_FP_BEFORE" ]] && [[ "$QML_FP_BEFORE" != "$QML_FP_AFTER" ]]; } || (( STOPPED_OVERLAY )); } \
         && command -v omarchy-restart-shell >/dev/null 2>&1; then
       ui_step "Reloading omarchy-shell with updated QML/shader assets…"
       if ! omarchy-restart-shell >/dev/null 2>&1; then

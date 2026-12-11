@@ -92,6 +92,15 @@ package() {
     done < <(find "$src/$dir" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '*.pyo' -print0)
   done
 
+  # Content-hashed live-reload QML bundle (ui-<hash>/)
+  for dir in "$src"/ui-*; do
+    [[ -d "$dir" ]] || continue
+    while IFS= read -r -d '' f; do
+      local rel="${f#"$src/"}"
+      install -Dm644 "$f" "$dest/$rel"
+    done < <(find "$dir" -type f -print0)
+  done
+
   # Precompile bytecode for read-only /usr/lib/fogg
   python3 -m compileall -q -f -d /usr/lib/fogg "$dest/fogg_core" "$dest/ui" "$dest/voice" "$dest/providers.py"
 

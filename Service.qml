@@ -21,7 +21,11 @@ Item {
       var p = u.slice(7)
       try { p = decodeURIComponent(p) } catch (e) {}
       var slash = p.lastIndexOf("/")
-      if (slash > 0) return p.slice(0, slash)
+      if (slash > 0) {
+        p = p.slice(0, slash)
+        // When loaded from a content-hashed ui-<hash>/ bundle dir, step up to plugin root.
+        return p.replace(/\/ui-[0-9a-f]{6,}$/, "")
+      }
     }
     return ""
   }
@@ -732,6 +736,35 @@ Item {
       root.busy = false
       root.refreshStatus()
     }
+  }
+
+  // Opt-out daily release check (`fogg updates off` disables; zero telemetry, git ls-remote --tags only).
+  Process {
+    id: updateCheckProcess
+    stdout: SplitParser {
+      onRead: function(_line) {}
+    }
+  }
+
+  function maybeCheckUpdates() {
+    if (updateCheckProcess.running || root.foggBin === "") return
+    updateCheckProcess.command = [root.foggBin, "updates", "check", "--quiet", "--if-due"]
+    updateCheckProcess.running = true
+  }
+
+  Timer {
+    id: updateStartupTimer
+    interval: 20000
+    running: true
+    onTriggered: root.maybeCheckUpdates()
+  }
+
+  Timer {
+    id: updateDailyTimer
+    interval: 86400000
+    repeat: true
+    running: true
+    onTriggered: root.maybeCheckUpdates()
   }
 
   readonly property bool needsFastPoll: root.runningTaskCount > 0 || root.voiceInstalling || root.sttInstalling

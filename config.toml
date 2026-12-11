@@ -315,6 +315,14 @@ answer_ms_per_char = 55
 software = false            # true = draw on CPU (restart fogg-overlay after changing)
 tray_icon = "monochrome"    # "monochrome" (adapts to Omarchy theme) or "color" (full-color spark orb)
 
+[updates]
+check = true                # check once a day for newer Fogg plugin releases via `git ls-remote --tags` (`fogg updates off` to disable)
+
+[makase]
+enabled = "auto"            # "auto" (enable local Makase desktop-config bridge when `makase` is on PATH), true, or false
+auto_apply_safe = true      # auto-apply low-risk reversible plans (`tier = "apply"`); risky (`tier = "confirm"`) or replacing plans always ask first
+timeout_s = 12              # seconds to wait for `makase ask|apply|undo`
+
 
 # ---------------------------------------------------------------- routes --
 # Drop extra route files into ~/.config/fogg/routes.d/*.toml to extend or override.

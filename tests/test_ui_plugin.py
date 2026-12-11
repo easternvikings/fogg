@@ -819,10 +819,19 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         self.assertEqual(manifest["author"], "Eastern Vikings")
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest["kinds"], ["service", "bar-widget"])
-        self.assertEqual(manifest["entryPoints"]["service"], "Service.qml")
-        self.assertEqual(manifest["entryPoints"]["barWidget"], "BarWidget.qml")
+        import re as _re
+        svc_ep = manifest["entryPoints"]["service"]
+        bar_ep = manifest["entryPoints"]["barWidget"]
+        self.assertRegex(svc_ep, r"^ui-[0-9a-f]{8}/Service\.qml$")
+        self.assertRegex(bar_ep, r"^ui-[0-9a-f]{8}/BarWidget\.qml$")
+        self.assertEqual(os.path.dirname(svc_ep), os.path.dirname(bar_ep))
         with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
             bw = fh.read()
+        with open(os.path.join(HERE, bar_ep), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), bw)
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh, \
+             open(os.path.join(HERE, svc_ep), encoding="utf-8") as bf:
+            self.assertEqual(bf.read(), fh.read())
         self.assertIn(f'moduleName: "{manifest["id"]}"', bw)
         self.assertIn(f'serviceFor("{manifest["id"]}")', bw)
         self.assertIn(manifest["barWidget"]["defaultSection"], ("left", "centerBegin", "centerEnd", "tray", "right"))

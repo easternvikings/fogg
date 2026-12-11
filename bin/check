@@ -9,11 +9,13 @@ Options:
     --skip-tests   Run static/syntax/shader/manifest/plugin checks only
     --serial       Run unittest discover serially instead of parallel workers
     --fix-shader   Rebuild overlay/spark.frag.qsb if overlay/spark.frag is newer
+    --fix-qml      Rebuild content-hashed ui-<hash>/ QML bundle & manifest.json entryPoints
     -h, --help     Show this help message
 """
 
 import concurrent.futures
 import glob
+import hashlib
 import json
 import os
 import py_compile
@@ -117,6 +119,119 @@ def check_shader_freshness(fix=False):
     return True
 
 
+# QML/shader files loaded inside omarchy-shell. Because Quickshell 0.3.2 does not
+# expose Qt.clearComponentCache(), `omarchy plugin update` (which runs reloadPlugins)
+# keeps cached QML until its file URL changes. Publishing these under `ui-<hash>/`
+# gives live zero-restart updates on `omarchy plugin update`.
+QML_BUNDLE_FILES = (
+    "Service.qml",
+    "BarWidget.qml",
+    "overlay/SparkOverlay.qml",
+    "overlay/Soundcheck.qml",
+    "overlay/spark.frag.qsb",
+)
+
+
+def compute_qml_bundle_hash(repo_root=REPO_ROOT):
+    h = hashlib.sha256()
+    for rel in QML_BUNDLE_FILES:
+        src = os.path.join(repo_root, rel)
+        if not os.path.isfile(src):
+            return ""
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with open(src, "rb") as fh:
+            h.update(fh.read())
+        h.update(b"\0")
+    return h.hexdigest()[:8]
+
+
+def sync_qml_bundle(repo_root=REPO_ROOT):
+    digest = compute_qml_bundle_hash(repo_root)
+    if not digest:
+        return "", "Missing one or more canonical QML/shader files"
+    bundle_name = f"ui-{digest}"
+    bundle_dir = os.path.join(repo_root, bundle_name)
+
+    # Remove stale ui-<old>/ folders
+    for entry in os.listdir(repo_root):
+        if re.fullmatch(r"ui-[0-9a-f]{6,}", entry) and entry != bundle_name:
+            shutil.rmtree(os.path.join(repo_root, entry), ignore_errors=True)
+
+    # Write canonical files into ui-<hash>/
+    for rel in QML_BUNDLE_FILES:
+        src = os.path.join(repo_root, rel)
+        dst = os.path.join(bundle_dir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+
+    # Point manifest.json entryPoints at ui-<hash>/
+    manifest_path = os.path.join(repo_root, "manifest.json")
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    eps = manifest.setdefault("entryPoints", {})
+    eps["service"] = f"{bundle_name}/Service.qml"
+    eps["barWidget"] = f"{bundle_name}/BarWidget.qml"
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    return bundle_name, ""
+
+
+def check_qml_bundle(fix=False):
+    digest = compute_qml_bundle_hash(REPO_ROOT)
+    if not digest:
+        ui_fail("Missing canonical QML/shader files for ui-<hash>/ bundle")
+        return False
+    expected_dir = f"ui-{digest}"
+    existing_dirs = sorted(
+        entry for entry in os.listdir(REPO_ROOT)
+        if re.fullmatch(r"ui-[0-9a-f]{6,}", entry) and os.path.isdir(os.path.join(REPO_ROOT, entry))
+    )
+    manifest_path = os.path.join(REPO_ROOT, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except Exception as exc:
+        ui_fail(f"Invalid manifest.json: {exc}")
+        return False
+
+    eps = manifest.get("entryPoints") or {}
+    stale_reasons = []
+    if existing_dirs != [expected_dir]:
+        stale_reasons.append(f"expected single {expected_dir}/ (found {existing_dirs or 'none'})")
+    if eps.get("service") != f"{expected_dir}/Service.qml":
+        stale_reasons.append(f"manifest.json entryPoints.service={eps.get('service')!r} != {expected_dir}/Service.qml")
+    if eps.get("barWidget") != f"{expected_dir}/BarWidget.qml":
+        stale_reasons.append(f"manifest.json entryPoints.barWidget={eps.get('barWidget')!r} != {expected_dir}/BarWidget.qml")
+    if not stale_reasons:
+        for rel in QML_BUNDLE_FILES:
+            src = os.path.join(REPO_ROOT, rel)
+            dst = os.path.join(REPO_ROOT, expected_dir, rel)
+            if not os.path.isfile(dst) or os.path.islink(dst):
+                stale_reasons.append(f"missing {expected_dir}/{rel}")
+            else:
+                with open(src, "rb") as sf, open(dst, "rb") as df:
+                    if sf.read() != df.read():
+                        stale_reasons.append(f"out-of-sync {expected_dir}/{rel}")
+
+    if stale_reasons and fix:
+        bundle_name, err = sync_qml_bundle(REPO_ROOT)
+        if err:
+            ui_fail(f"Failed to sync QML bundle: {err}")
+            return False
+        ui_ok(f"Synced live-reload QML bundle ({bundle_name}/)")
+        return True
+    if stale_reasons:
+        ui_fail(
+            "Stale QML live-reload bundle (" + "; ".join(stale_reasons) + ") — "
+            "run `./bin/dev qml` (or `./bin/check --fix-qml`)"
+        )
+        return False
+    ui_ok(f"QML live-reload bundle fresh ({expected_dir}/)")
+    return True
+
+
 def check_manifest_and_packaging():
     manifest_path = os.path.join(REPO_ROOT, "manifest.json")
     try:
@@ -217,15 +332,32 @@ def _resolve_test_targets(raw_targets):
     return resolved
 
 
+def _clean_test_env():
+    env = dict(os.environ)
+    for k in (
+        "FOGG_ENV",
+        "FOGG_DEV_PROFILE",
+        "FOGG_CONFIG",
+        "FOGG_CONFIG_DIR",
+        "FOGG_STATE_DIR",
+        "FOGG_DATA_DIR",
+        "FOGG_RUNTIME_DIR",
+    ):
+        env.pop(k, None)
+    env["FOGG_NO_WAYLAND_VK"] = "1"
+    return env
+
+
 def run_unit_tests(targets, serial=False):
     t0 = time.monotonic()
+    test_env = _clean_test_env()
     if serial:
         cmd = [sys.executable, "-W", "ignore::ResourceWarning", "-m", "unittest"]
         if targets:
             cmd.extend(targets)
         else:
             cmd.extend(["discover", "-s", "tests"])
-        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=REPO_ROOT, env=test_env, capture_output=True, text=True)
         dt = time.monotonic() - t0
         if r.returncode != 0:
             ui_fail(f"Offline unit tests failed ({dt:.2f}s)")
@@ -247,6 +379,7 @@ def run_unit_tests(targets, serial=False):
         r = subprocess.run(
             [sys.executable, "-W", "ignore::ResourceWarning", "-m", "unittest", rel],
             cwd=REPO_ROOT,
+            env=test_env,
             capture_output=True,
             text=True,
         )
@@ -279,6 +412,7 @@ def main(argv):
     skip_tests = False
     serial = False
     fix_shader = False
+    fix_qml = False
     targets = []
 
     for arg in argv:
@@ -293,6 +427,8 @@ def main(argv):
             serial = True
         elif arg == "--fix-shader":
             fix_shader = True
+        elif arg == "--fix-qml":
+            fix_qml = True
         elif arg.startswith("-"):
             print(f"Unknown option: {arg}", file=sys.stderr)
             return 2
@@ -303,6 +439,7 @@ def main(argv):
     ok = True
     ok = check_python_syntax() and ok
     ok = check_shader_freshness(fix=fix_shader) and ok
+    ok = check_qml_bundle(fix=fix_qml) and ok
     ok = check_manifest_and_packaging() and ok
     if not quick:
         ok = check_omarchy_plugin() and ok
