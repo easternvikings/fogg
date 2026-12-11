@@ -249,6 +249,17 @@ for ln in out.splitlines() + [""]:
         cur["branch"] = "(detached)"
 
 primary = entries[0]["path"] if entries else repo
+integration_refs = [
+    ref for ref in ("dev", "master")
+    if git(primary, "rev-parse", "--verify", f"refs/heads/{ref}")[0] == 0
+]
+
+def is_merged_into_integration(cwd, target="HEAD"):
+    return any(
+        git(cwd, "merge-base", "--is-ancestor", target, f"refs/heads/{ref}")[0] == 0
+        for ref in integration_refs
+    )
+
 prunable = []
 for idx, e in enumerate(entries):
     wt = e["path"]
@@ -260,15 +271,19 @@ for idx, e in enumerate(entries):
         continue
     _, st_out, _ = git(wt, "status", "--porcelain")
     dirty = len([l for l in st_out.splitlines() if l.strip()])
-    _, ah_s, _ = git(wt, "rev-list", "--count", "master..HEAD")
-    _, bh_s, _ = git(wt, "rev-list", "--count", "HEAD..master")
+    cmp_ref = "master" if (is_main and "master" in integration_refs) else (integration_refs[0] if integration_refs else "master")
+    _, ah_s, _ = git(wt, "rev-list", "--count", f"{cmp_ref}..HEAD")
+    _, bh_s, _ = git(wt, "rev-list", "--count", f"HEAD..{cmp_ref}")
     ahead = int(ah_s) if ah_s.isdigit() else 0
     behind = int(bh_s) if bh_s.isdigit() else 0
+    merged = (ahead == 0) if not integration_refs else is_merged_into_integration(wt)
+    if merged and not is_main:
+        ahead = 0
     if is_main:
         tag = "MAIN"
     elif is_cur:
         tag = "CURRENT"
-    elif dirty == 0 and ahead == 0:
+    elif dirty == 0 and merged:
         tag = "CLEAN+MERGED"
         prunable.append((wt, br))
     elif dirty > 0:
@@ -287,6 +302,8 @@ if prune_clean:
                 print(f"  ✓ pruned clean+merged worktree: {wt} ({br})")
                 if br not in ("master", "dev", "(detached)"):
                     rc_bd, _, _ = git(primary, "branch", "-d", br)
+                    if rc_bd != 0 and is_merged_into_integration(primary, f"refs/heads/{br}"):
+                        rc_bd, _, _ = git(primary, "branch", "-D", br)
                     if rc_bd == 0:
                         print(f"  ✓ deleted merged branch: {br}")
             else:
@@ -332,6 +349,20 @@ if rc == 0:
             cur["branch"] = "(detached)"
 
 primary = entries[0]["path"] if entries else repo
+integration_refs = [
+    ref for ref in ("dev", "master")
+    if git(primary, "rev-parse", "--verify", f"refs/heads/{ref}")[0] == 0
+]
+
+def is_merged_into_integration(cwd, target="HEAD"):
+    if not integration_refs:
+        _, ah_s, _ = git(cwd, "rev-list", "--count", "master..HEAD")
+        return ah_s.isdigit() and int(ah_s) == 0
+    return any(
+        git(cwd, "merge-base", "--is-ancestor", target, f"refs/heads/{ref}")[0] == 0
+        for ref in integration_refs
+    )
+
 live_profiles = {"fogg-dev"}
 pruned_wt = 0
 for idx, e in enumerate(entries):
@@ -344,16 +375,17 @@ for idx, e in enumerate(entries):
         continue
     _, st_out, _ = git(wt, "status", "--porcelain")
     dirty = len([l for l in st_out.splitlines() if l.strip()])
-    _, ah_s, _ = git(wt, "rev-list", "--count", "master..HEAD")
-    ahead = int(ah_s) if ah_s.isdigit() else 1
-    if dirty == 0 and ahead == 0:
+    if dirty == 0 and is_merged_into_integration(wt):
         pruned_wt += 1
         print(f"  {prefix}prune clean+merged worktree: {wt} ({br})")
         if not dry:
             rc_rm, _, _ = git(primary, "worktree", "remove", wt)
-            if rc_rm == 0 and br not in ("master", "dev", "(detached)"):
-                git(primary, "branch", "-d", br)
+            if rc_rm == 0:
                 live_profiles.discard(f"fogg-dev-{hashlib.sha256(wt.encode('utf-8')).hexdigest()[:6]}")
+                if br not in ("master", "dev", "(detached)"):
+                    rc_bd, _, _ = git(primary, "branch", "-d", br)
+                    if rc_bd != 0 and is_merged_into_integration(primary, f"refs/heads/{br}"):
+                        git(primary, "branch", "-D", br)
 
 if not dry and rc == 0:
     git(primary, "worktree", "prune")

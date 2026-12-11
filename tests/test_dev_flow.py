@@ -306,6 +306,82 @@ class TestDevFlowScriptsAndGuards(unittest.TestCase):
         self.assertIn("[Verify]: easternvikings.fogg", r_rel.stdout)
         self.assertIn("FOGG_ALLOW_MASTER_PUSH=1", r_rel.stdout)
 
+    def test_bin_dev_worktrees_and_clean_recognize_branches_merged_into_dev(self):
+        dev_bin_src = os.path.join(HERE, "bin", "dev")
+        with tempfile.TemporaryDirectory(prefix="fogg-wt-dev-merge-") as td:
+            repo = os.path.join(td, "repo")
+            wt_merged = os.path.join(td, "wt-merged-dev")
+            wt_unmerged = os.path.join(td, "wt-unmerged")
+            os.makedirs(os.path.join(repo, "bin"))
+            with open(dev_bin_src, encoding="utf-8") as sf, \
+                 open(os.path.join(repo, "bin", "dev"), "w", encoding="utf-8") as df:
+                df.write(sf.read())
+            os.chmod(os.path.join(repo, "bin", "dev"), 0o755)
+
+            def run_git(cwd, *args):
+                subprocess.run(
+                    ["git", "-C", cwd, *args],
+                    check=True, capture_output=True, text=True,
+                )
+
+            run_git(repo, "init", "-q", "-b", "master")
+            run_git(repo, "config", "user.name", "Test")
+            run_git(repo, "config", "user.email", "test@example.com")
+            run_git(repo, "add", "bin/dev")
+            run_git(repo, "commit", "-q", "-m", "Initial master commit")
+
+            # Create dev branch ahead of master.
+            run_git(repo, "checkout", "-q", "-b", "dev")
+            with open(os.path.join(repo, "dev.txt"), "w", encoding="utf-8") as fh:
+                fh.write("dev base\n")
+            run_git(repo, "add", "dev.txt")
+            run_git(repo, "commit", "-q", "-m", "Advance dev ahead of master")
+
+            # Worktree 1: branched off dev, committed, and fast-forwarded into dev (not yet master).
+            run_git(repo, "worktree", "add", "-q", "-b", "feat/merged-into-dev", wt_merged, "dev")
+            with open(os.path.join(wt_merged, "feature.txt"), "w", encoding="utf-8") as fh:
+                fh.write("done\n")
+            run_git(wt_merged, "add", "feature.txt")
+            run_git(wt_merged, "commit", "-q", "-m", "Add feature")
+            run_git(repo, "merge", "-q", "--ff-only", "feat/merged-into-dev")
+
+            # Worktree 2: unmerged work ahead of dev.
+            run_git(repo, "worktree", "add", "-q", "-b", "feat/still-wip", wt_unmerged, "dev")
+            with open(os.path.join(wt_unmerged, "wip.txt"), "w", encoding="utf-8") as fh:
+                fh.write("wip\n")
+            run_git(wt_unmerged, "add", "wip.txt")
+            run_git(wt_unmerged, "commit", "-q", "-m", "WIP feature")
+
+            env = {
+                **os.environ,
+                "XDG_CONFIG_HOME": os.path.join(td, "cfg"),
+                "XDG_STATE_HOME": os.path.join(td, "state"),
+                "XDG_DATA_HOME": os.path.join(td, "data"),
+                "XDG_RUNTIME_DIR": os.path.join(td, "run"),
+            }
+            r_list = subprocess.run(
+                [os.path.join(repo, "bin", "dev"), "worktrees"],
+                capture_output=True, text=True, env=env, timeout=15,
+            )
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            self.assertRegex(r_list.stdout, r"CLEAN\+MERGED\s+feat/merged-into-dev\s+dirty=0\s+ahead=0")
+            self.assertRegex(r_list.stdout, r"UNMERGED\s+feat/still-wip\s+dirty=0\s+ahead=1")
+
+            r_clean = subprocess.run(
+                [os.path.join(repo, "bin", "dev"), "clean"],
+                capture_output=True, text=True, env=env, timeout=15,
+            )
+            self.assertEqual(r_clean.returncode, 0, r_clean.stderr)
+            self.assertIn("feat/merged-into-dev", r_clean.stdout)
+            self.assertFalse(os.path.exists(wt_merged))
+            self.assertTrue(os.path.exists(wt_unmerged))
+            branches = subprocess.run(
+                ["git", "-C", repo, "branch", "--list"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertNotIn("feat/merged-into-dev", branches)
+            self.assertIn("feat/still-wip", branches)
+
 
 if __name__ == "__main__":
     unittest.main()
