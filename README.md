@@ -1,14 +1,22 @@
 # Fogg
 
-**Local Whisper dictation + a screen-aware Omarchy voice agent** (`easternvikings.fogg`).
+**Voice for Omarchy: local Whisper dictation + a screen-aware agent that asks before it acts** (`easternvikings.fogg`).
 
-- **Zero-sudo one-command install:** auto-provisions local Whisper in user space (or uses native `whisper-server` and reuses existing GGML models on disk), runs on **any GPU or CPU** (NVIDIA, AMD, Intel, or CPU-only), and **automatically unloads VRAM when idle** so your GPU drops back to low power.
-- **No API key required — with automatic quota fallback:** uses your signed-in **Claude Code**, **Codex (`codex`)**, **OpenCode (`opencode`)**, or **Antigravity (`agy`)** CLI subscription — plus **Google Gemini**, Anthropic, OpenAI, OpenRouter, or 100% local Ollama. When a provider hits quota or rate limits, Fogg **automatically fails over** to your next ready provider.
-- **Two modes, safe by default:** click **Dictate** (or hold/tap `Left Alt`) to type anywhere with 100% local Whisper (zero LLM calls). Click **Speak** (or hold/tap `Right Alt`) for a multi-task agent that sees your active Hyprland window, screen, and clipboard — and asks via a **per-action approval card** before running risky commands.
+```bash
+omarchy plugin add https://github.com/easternvikings/fogg --enable
+```
 
-![Fogg local dictation and screen-aware Omarchy voice agent](docs/preview.gif)
+<p align="center">
+  <img src="docs/themes-preview.gif" width="800" alt="The Fogg orb recoloring itself live as the Omarchy theme changes: tokyo-night, gruvbox, matte-black, rose-pine, hackerman, solitude">
+</p>
+<p align="center"><sub>The real orb, following <code>omarchy-theme-set</code> live — dark, monochrome, and light themes, with Matrix rain while a command runs.</sub></p>
 
-[Quick Start](#quick-start) · [Models & Fallback](#models-subscriptions-fallback-gemini--local) · [Two Modes](#two-modes-two-jobs) · [Real Workflows](#what-people-actually-use-it-for-on-omarchy) · [Architecture & Safety](#core-architecture--safety) · [CLI Reference](#cli-reference)
+- **Dictate — `Left Alt`:** click **Dictate** (or hold/tap `Left Alt`) and your words are typed at the cursor by 100% local Whisper. Zero LLM calls, never logged.
+- **Agent — `Right Alt`:** click **Speak** (or hold/tap `Right Alt`) for a multi-task agent that sees your active Hyprland window, screen, and clipboard — and asks via a **per-action approval card** before running risky commands.
+- **Native on every Omarchy theme:** `[overlay] theme = "omarchy"` (the default) recolors the orb and its captions live from your active theme — dark, monochrome (`solitude`), or a light pearl (`rose-pine`) — with falling Matrix rain while commands run.
+- **Zero friction:** one command, zero `sudo`, **no API key** — uses your signed-in **Claude Code**, **Codex**, **OpenCode**, or **Antigravity** CLI (or Gemini, Anthropic, OpenAI, OpenRouter, 100% local Ollama) with **automatic quota fallback**. Local Whisper is auto-provisioned on **any GPU or CPU** and unloads VRAM when idle.
+
+[Quick Start](#quick-start) · [Models & Fallback](#models-subscriptions-fallback-gemini--local) · [Two Modes](#two-modes-two-jobs) · [Hotkeys](#optional-setup-hotkeys-spoken-voice--cli) · [Real Workflows](#what-people-actually-use-it-for-on-omarchy) · [Architecture & Safety](#core-architecture--safety) · [CLI Reference](#cli-reference)
 
 ---
 
@@ -87,6 +95,8 @@ fogg model list                              # inspect all providers, keys, and 
 ---
 
 ## Two Modes, Two Jobs
+
+![Fogg on Omarchy: Left Alt dictates with local Whisper, Right Alt runs a screen-aware agent that asks before risky actions, and the orb adapts to every Omarchy theme](preview.png)
 
 | Trigger | Mode | What it does |
 | :--- | :--- | :--- |
@@ -222,6 +232,7 @@ Settings live in `~/.config/fogg/config.toml` and reload fresh on every press. E
 
 - **Providers & fallback (`[model]`)**: `"claude"`, `"codex"`, `"opencode"`, `"antigravity"`, `"gemini"`, `"anthropic"`, `"openai"`, `"openrouter"`, or `"local"`, with `fallback = "auto"` (or an explicit priority list / `"off"`). API keys are stored locally in `~/.config/fogg/keys/` (`0600`). Switch anytime with `fogg model use PROVIDER [MODEL]` or `fogg settings --page model`.
 - **T3 Code (`[t3]`) & 3-tier memory (`[memory]`)**: connect live T3 Code threads via `fogg t3 connect` (with `fallback_to_local = true`); configure working-task slot caps, TTL, learned rules, and SQLite FTS5 archive retention under `[memory]`.
+- **Orb theme (`[overlay]`)**: `theme = "omarchy"` (default) follows your active Omarchy theme live; `"classic"` keeps the original prism, and `"custom"` uses your own four `colors`.
 - **Power & responsiveness**: tune GPU idle unload (`idle_unload_s = 300` or `fogg gpu-idle`), local fast-path (`fast_path = true`), hybrid latch timing (`latch_grace_s`, `latch_gather_s`), and speaker-safe barge-in (`barge_in = "auto"`).
 - **Custom routes (`[[route]]`)**: define in `config.toml` or drop `.toml` files into `~/.config/fogg/routes.d/`.
 - **Echo cancellation (hands-free over speakers)**: copy `pipewire/99-fogg-echo-cancel.conf` to `~/.config/pipewire/pipewire.conf.d/` and restart PipeWire.
@@ -346,8 +357,8 @@ Build and install Fogg as an immutable system package in `/usr/lib/fogg` + `/usr
 manifest.json        Omarchy shell plugin manifest (id: easternvikings.fogg)
 Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
-preview.png          Marketplace preview screenshot (1600x900)
-docs/preview.gif     Animated README hero preview generated from preview.png
+preview.png          Marketplace preview (1600x900): two modes, approval card, and the orb across Omarchy themes
+docs/themes-preview.gif  Animated README hero: the real orb following Omarchy themes live (800x450)
 fogg                 Main CLI entry point (bytecode-cached loader for fogg_core/)
 fogg_core/           Modular Python implementation (core, wake, voice, audio, dictation, memory, t3_connect, tasks, evolve_logs, skills, harness_cli)
 providers.py         Provider-agnostic ModelClient and per-provider LLM adapters

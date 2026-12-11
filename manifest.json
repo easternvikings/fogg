@@ -6,7 +6,7 @@
   "author": "Eastern Vikings",
   "license": "MIT",
   "homepage": "https://github.com/easternvikings/fogg",
-  "description": "Local voice dictation and commands — a theme-aware orb connected to your AI helps you get shit done. Left Alt to dictate, Right Alt to AI (asks first).",
+  "description": "Snappy dictation + AI voice agent. Type into any window offline, or speak to a theme-aware orb that sees your screen and controls Omarchy — asking for approval is the default. No API key: plugs into Omarchy's built-in Agents widget (Claude Code, Codex, OpenCode, Antigravity, or Ollama) with live quota fallback. Optional T3 Code link: run voice tasks as live threads you can watch and steer.",
   "kinds": [
     "service",
     "bar-widget"

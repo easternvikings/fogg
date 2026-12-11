@@ -2,13 +2,15 @@
 name: push-to-prod
 description: >-
   On-demand workflow for promoting Fogg to production (`/usr/lib/fogg`) via `./bin/install`.
-  Use ONLY when the user explicitly asks to push, deploy, promote, or install Fogg to prod.
+  Use ONLY when the user explicitly asks to "push", push to prod, deploy, promote, or install Fogg to prod.
   Never trigger automatically at the end of dev or worktree tasks.
 ---
 
 # Push Fogg to Prod (On-Demand, `master`-First)
 
-Only run this workflow when the user **explicitly asks** to push, promote, or install Fogg to production (`/usr/lib/fogg`). Never prompt for a sudo password or push to prod automatically after finishing a coding task.
+Only run this workflow when the user **explicitly asks** to "push", push to prod, promote, or install Fogg to production (`/usr/lib/fogg`). Never prompt for a sudo password or push to prod automatically after finishing a coding task.
+
+> **Local only — never touch GitHub:** Bare **"push"** and **"push to prod"** BOTH mean local `/usr/lib/fogg` via `./bin/install` ONLY. They **NEVER** authorize `git push` (branches or tags), `gh release create`, or `gh issue create`. Always stop and ask the user explicitly before running any GitHub write action.
 
 ## Step 1: Verify Branch & Clean Tree (`master`/`dev`-only by default)
 
