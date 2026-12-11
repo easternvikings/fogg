@@ -1734,6 +1734,286 @@ class TestTextboxInjectionAndOmarchyCompat(unittest.TestCase):
         # Client modifiers cleared ONCE per held session, not on every delta.
         m_clear.assert_called_once()
 
+    def test_wayland_vk_rotates_write_once_for_hyprland_ime_and_multibatch_unicode(self):
+        """Regression test for Hyprland CInputMethodKeyboardGrabV2::sendKeyboardData caching.
+
+        Hyprland 0.57+ caches `m_lastKeyboard` by `IKeyboard` pointer on the IME grab
+        (`fcitx5`) and skips re-sending `keymap` when a second keymap is uploaded on the
+        same `zwp_virtual_keyboard_v1` resource. Rotating to a fresh virtual keyboard
+        (create + keymap BEFORE destroying the old one) guarantees both `fcitx5` IME
+        clients (T3 Code/Chromium/Electron/GTK/Qt) and direct `wl_keyboard` clients
+        (Ghostty/Foot/Alacritty) always decode every ASCII, digit, symbol, and Unicode
+        character cleanly with zero keymap desync.
+        """
+        import ctypes
+        import ctypes.util
+        import re
+        import struct
+
+        # 1. Defensive keymap invariants: exact 47-slot preload, deduplication, control filtering.
+        non_fixed_common = [c for c in fogg._COMMON_VK_ASCII if c not in fogg._FIXED_EVDEV_KEYCODES]
+        self.assertEqual(len(non_fixed_common), len(fogg._SAFE_EVDEV_KEYCODES))
+        self.assertEqual(len(set(non_fixed_common)), len(fogg._SAFE_EVDEV_KEYCODES))
+        km_dup, map_dup = fogg._build_virtual_keymap(["a", "a", "\n", "\r", "\b", "\x1b", "\x85", "\ud800", "🎉"])
+        self.assertEqual(map_dup["\n"], 28)
+        self.assertEqual(map_dup["\r"], 28)
+        self.assertNotIn("\x1b", map_dup)
+        self.assertNotIn("\x85", map_dup)
+        self.assertNotIn("\ud800", map_dup)
+        self.assertEqual(km_dup.decode("utf-8").count("= 36;"), 1, "Duplicate Return evdev=28 (xkb=36) must only be emitted once")
+        self.assertIn(b"U1F389", km_dup)
+
+        # Optional real libxkbcommon validation when available on the host.
+        xkb_lib = None
+        xkb_ctx = None
+        xkb_path = ctypes.util.find_library("xkbcommon")
+        if xkb_path:
+            xkb_lib = ctypes.CDLL(xkb_path)
+            xkb_lib.xkb_context_new.restype = ctypes.c_void_p
+            xkb_lib.xkb_context_new.argtypes = [ctypes.c_int]
+            xkb_lib.xkb_keymap_new_from_string.restype = ctypes.c_void_p
+            xkb_lib.xkb_keymap_new_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            xkb_lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+            xkb_ctx = xkb_lib.xkb_context_new(0)
+
+        def _parse_xkb_keymap(raw_bytes):
+            if xkb_lib and xkb_ctx:
+                compiled = xkb_lib.xkb_keymap_new_from_string(xkb_ctx, raw_bytes.rstrip(b"\x00"), 1, 0)
+                self.assertTrue(compiled, f"libxkbcommon rejected generated keymap:\n{raw_bytes!r}")
+                xkb_lib.xkb_keymap_unref(compiled)
+            text = raw_bytes.rstrip(b"\x00").decode("utf-8")
+            name_to_evdev = {
+                m.group(1): int(m.group(2)) - 8
+                for m in re.finditer(r"<(K\d+)>\s*=\s*(\d+);", text)
+            }
+            evdev_to_ch = {}
+            for m in re.finditer(r"key\s+<(K\d+)>\s*\{\[\s*([^\s\]]+)\s*\]\};", text):
+                evdev = name_to_evdev[m.group(1)]
+                sym = m.group(2)
+                if sym == "BackSpace":
+                    ch = "\b"
+                elif sym == "space":
+                    ch = " "
+                elif sym == "Return":
+                    ch = "\n"
+                elif sym == "Tab":
+                    ch = "\t"
+                elif sym.startswith("U"):
+                    ch = chr(int(sym[1:], 16))
+                else:
+                    raise AssertionError(f"Unexpected keysym {sym!r}")
+                evdev_to_ch[evdev] = ch
+            return evdev_to_ch
+
+        def _pack_str(s):
+            b = s.encode("utf-8") + b"\x00"
+            return struct.pack("<I", len(b)) + b + (b"\x00" * ((-len(b)) % 4))
+
+        def _wl_msg(obj, op, payload=b""):
+            return struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload
+
+        def _run_hyprland_ime_sim(sock_name, action_fn):
+            wl_path = os.path.join(self.run_dir, sock_name)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(wl_path)
+            srv.listen(4)
+            state = {
+                "ops": [],
+                "vk_keymap_counts": {},
+                "modifiers": 0,
+                "keycodes": [],
+                "ime_out": [],
+                "wl_out": [],
+                "clear_calls_at_op": [],
+            }
+
+            def _apply_key(out_buf, ch):
+                if ch == "\b":
+                    if out_buf:
+                        out_buf.pop()
+                else:
+                    out_buf.append(ch)
+
+            def _serve():
+                conn, _ = srv.accept()
+                conn.settimeout(3.0)
+                buf = bytearray()
+                fd_queue = []
+                reg_id = vkm_id = None
+                vk_keymaps = {}       # vk_id -> {evdev: ch}
+                live_vks = []         # mirrors Hyprland m_keyboards stack
+                wl_active_vk = None   # direct wl_keyboard active keyboard
+                wl_keymap = {}        # direct wl_keyboard current keymap
+                ime_last_vk = None    # mirrors CInputMethodKeyboardGrabV2::m_lastKeyboard
+                ime_keymap = {}       # fcitx5 current keymap
+                try:
+                    while True:
+                        data, anc, _flags, _addr = conn.recvmsg(65536, socket.CMSG_SPACE(256))
+                        for c_lvl, c_type, c_data in anc:
+                            if c_lvl == socket.SOL_SOCKET and c_type == socket.SCM_RIGHTS:
+                                fds = array.array("i")
+                                fds.frombytes(c_data[: (len(c_data) // fds.itemsize) * fds.itemsize])
+                                for fd in fds:
+                                    try:
+                                        os.lseek(fd, 0, os.SEEK_SET)
+                                        fd_queue.append(os.read(fd, 262144))
+                                    finally:
+                                        os.close(fd)
+                        if not data:
+                            break
+                        buf.extend(data)
+                        while len(buf) >= 8:
+                            obj, size_op = struct.unpack_from("<II", buf, 0)
+                            size, op = size_op >> 16, size_op & 0xFFFF
+                            if len(buf) < size:
+                                break
+                            body = bytes(buf[8:size])
+                            del buf[:size]
+                            if obj == 1 and op == 1:
+                                reg_id = struct.unpack_from("<I", body, 0)[0]
+                                conn.sendall(
+                                    _wl_msg(reg_id, 0, struct.pack("<I", 1) + _pack_str("wl_seat") + struct.pack("<I", 5))
+                                    + _wl_msg(reg_id, 0, struct.pack("<I", 2) + _pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<I", 1))
+                                )
+                            elif obj == 1 and op == 0:
+                                cb_id = struct.unpack_from("<I", body, 0)[0]
+                                conn.sendall(_wl_msg(cb_id, 0, struct.pack("<I", 1)))
+                            elif obj == reg_id and op == 0:
+                                _gn, slen = struct.unpack_from("<II", body, 0)
+                                iface = body[8:8 + slen - 1].decode("utf-8")
+                                off = 8 + slen + ((-slen) % 4)
+                                _ver, new_id = struct.unpack_from("<II", body, off)
+                                if iface == "zwp_virtual_keyboard_manager_v1":
+                                    vkm_id = new_id
+                            elif obj == vkm_id and op == 0:
+                                _sid, new_vk = struct.unpack_from("<II", body, 0)
+                                live_vks.append(new_vk)
+                                vk_keymaps[new_vk] = {}
+                                wl_active_vk = new_vk
+                                wl_keymap = {}  # mirrors setupKeyboard(new_vk) default layout
+                                state["ops"].append(("create", new_vk))
+                            elif obj in vk_keymaps and op == 0:  # keymap
+                                raw_km = fd_queue.pop(0)
+                                parsed = _parse_xkb_keymap(raw_km)
+                                vk_keymaps[obj] = parsed
+                                state["vk_keymap_counts"][obj] = state["vk_keymap_counts"].get(obj, 0) + 1
+                                # Direct wl_keyboard updates on SKeymapEvent when obj == wl_active_vk;
+                                # Hyprland IME grab (`fcitx5`) does NOT update here — only on key() when obj != ime_last_vk!
+                                if wl_active_vk == obj:
+                                    wl_keymap = parsed
+                                state["ops"].append(("keymap", obj))
+                            elif obj in vk_keymaps and op == 1:  # key
+                                _t, kc, st = struct.unpack_from("<III", body, 0)
+                                state["keycodes"].append(kc)
+                                # Mirrors CInputMethodKeyboardGrabV2::sendKeyboardData(obj):
+                                if obj != ime_last_vk:
+                                    ime_last_vk = obj
+                                    ime_keymap = vk_keymaps[obj]
+                                if st == 1:
+                                    _apply_key(state["ime_out"], ime_keymap.get(kc, "\ufffd"))
+                                    _apply_key(state["wl_out"], wl_keymap.get(kc, "\ufffd"))
+                            elif obj in vk_keymaps and op == 2:  # modifiers
+                                state["modifiers"] += 1
+                            elif obj in vk_keymaps and op == 3:  # destroy
+                                if obj in live_vks:
+                                    live_vks.remove(obj)
+                                # Mirrors CInputManager::destroyKeyboard: setKeyboard(m_keyboards.back())
+                                if live_vks:
+                                    back_vk = live_vks[-1]
+                                    if wl_active_vk != back_vk:
+                                        wl_active_vk = back_vk
+                                        wl_keymap = vk_keymaps[back_vk]
+                                state["ops"].append(("destroy", obj))
+                finally:
+                    conn.close()
+                    srv.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            env = dict(os.environ)
+            env.pop("FOGG_NO_WAYLAND_VK", None)
+            env["WAYLAND_DISPLAY"] = wl_path
+
+            def _spy_clear():
+                state["clear_calls_at_op"].append(len(state["ops"]))
+                return True
+
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(fogg, "_clear_client_modifiers", side_effect=_spy_clear), \
+                 mock.patch.object(fogg, "focused_window", return_value={"address": "0xabc", "xwayland": False}):
+                action_fn()
+            th.join(timeout=3.0)
+            return state
+
+        # 2. Exact regression reproduction: held Left Alt live dictation hitting uncached
+        #    capitals/digits/symbols/Unicode mid-sentence, then reusing them without thrashing.
+        def _run_live_dictation():
+            now = fogg.now_ms()
+            fogg.write("dictate_down_at", now)
+            fogg.write("dictate_up_at", now - 500)
+            typer = fogg.LiveCursorTyper({"typing": {"delay_ms": 0}}, {"address": "0xabc", "xwayland": False}, key_is_modifier=True)
+            partials = [
+                "I'm about",
+                "I'm about to finish all the changes and push v1.0.4",
+                "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins",
+                "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins and ship to Master Git",
+                "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins and ship to Master GitHub #42",
+                "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins and ship to Master GitHub #42 (2026) — ąčę",
+                "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins and ship to Master GitHub #42 (2026) — ąčę and Fogg v1.0.4 on GitHub so that it's",
+            ]
+            for p in partials:
+                self.assertTrue(typer.feed(p))
+            # Release Left Alt and finalize with trailing word.
+            fogg.write("dictate_up_at", now + 200)
+            with mock.patch.object(fogg, "key_released"):
+                typer.finalize(
+                    "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins "
+                    "and ship to Master GitHub #42 (2026) — ąčę and Fogg v1.0.4 on GitHub so that it's verified."
+                )
+            typer.close()
+
+        st_live = _run_hyprland_ime_sim("wayland-ime-live", _run_live_dictation)
+        want_live = (
+            "I'm about to finish all the changes and push v1.0.4 of Fogg to the Omarchy plugins "
+            "and ship to Master GitHub #42 (2026) — ąčę and Fogg v1.0.4 on GitHub so that it's verified."
+        )
+        self.assertEqual("".join(st_live["ime_out"]), want_live, "fcitx5 IME output must never desync on mid-stream keymap reloads")
+        self.assertEqual("".join(st_live["wl_out"]), want_live, "Direct wl_keyboard output must never desync on mid-stream keymap reloads")
+        self.assertEqual(st_live["modifiers"], 0)
+        self.assertTrue(all(cnt == 1 for cnt in st_live["vk_keymap_counts"].values()),
+                        f"Every virtual keyboard must be write-once: {st_live['vk_keymap_counts']}")
+        self.assertGreaterEqual(len(st_live["vk_keymap_counts"]), 3, "Must actually exercise multiple virtual keyboard rotations")
+        # Anti-ABA ordering: every rotation must create + keymap new_vk BEFORE destroying old_vk.
+        ops = st_live["ops"]
+        destroys = [i for i, (kind, _vid) in enumerate(ops) if kind == "destroy"]
+        for d_idx in destroys[:-1]:  # all non-final destroys are rotations
+            _k, old_vid = ops[d_idx]
+            prev_creates = [vid for k, vid in ops[:d_idx] if k == "create" and vid != old_vid]
+            prev_keymaps = [vid for k, vid in ops[:d_idx] if k == "keymap" and vid != old_vid]
+            self.assertTrue(prev_creates and prev_keymaps and prev_creates[-1] == prev_keymaps[-1],
+                            f"Rotation must create+keymap fresh vk before destroying {old_vid}: {ops}")
+        # Client modifiers cleared once per live vk activation while Left Alt held (and never after release).
+        self.assertEqual(len(st_live["clear_calls_at_op"]), len(st_live["vk_keymap_counts"]))
+        self.assertTrue(all(kc not in (1, 15, 29, 42, 54, 56) for kc in st_live["keycodes"]))
+
+        # 3. Single-shot multi-batch stress test: >130 distinct ASCII + multilingual + emoji chars
+        #    (forces 3+ batches inside one `_wayland_virtual_type` call).
+        mega_text = (
+            "".join(chr(c) for c in range(0x20, 0x7F))
+            + "\t\n"
+            + "ąčęėįšųūžĄČĘĖĮŠŲŪŽäöüßÄÖÜéèêçñПриветαβγΩ日本語—–‘’“”…€£°🎉🚀"
+        )
+        st_mega = _run_hyprland_ime_sim(
+            "wayland-ime-mega",
+            lambda: self.assertTrue(fogg._wayland_virtual_type(mega_text, backspaces=0, delay_ms=0, clear_mods=False)),
+        )
+        self.assertEqual("".join(st_mega["ime_out"]), mega_text)
+        self.assertEqual("".join(st_mega["wl_out"]), mega_text)
+        self.assertEqual(st_mega["modifiers"], 0)
+        self.assertGreaterEqual(len(st_mega["vk_keymap_counts"]), 3)
+        self.assertTrue(all(cnt == 1 for cnt in st_mega["vk_keymap_counts"].values()))
+        self.assertEqual(st_mega["clear_calls_at_op"], [])
+
     def test_wl_copy_stdin_sensitive_universal_paste_and_async_restore_race_guard(self):
         # 1. _wl_copy_stdin pipes via stdin (never argv) and retries without --sensitive if rejected.
         seen = []

@@ -72,15 +72,18 @@ _SAFE_EVDEV_KEYCODES = (
 )
 
 # Pre-populated 47-slot ASCII pool for persistent live virtual keyboards: covers
-# all lowercase letters, common punctuation, and most frequent English capitals so
-# 90%+ of live dictation deltas require zero XKB keymap re-uploads.
+# all 26 lowercase letters, core prose punctuation, and the 15 most frequent
+# English/tech capitals & symbols (rarest last so eviction drops rare symbols first).
 _COMMON_VK_ASCII = (
     "\b", " ", "\n",
     "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
     "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
-    ".", ",", "?", "!", "'", "-", ":", ";", "/", "(", ")", "\"",
-    "T", "I", "A", "S", "O", "W", "H", "C", "P",
+    ".", ",", "'", "?", "-", "!",
+    "I", "T", "A", "S", "O", "W", "H", "C", "P", "M", "F", "G",
+    ":", "/", "\"",
 )
+
+_LOWER_VK_ASCII = tuple("abcdefghijklmnopqrstuvwxyz")
 
 # Use neutral F24 (never Shift_L, which is Omarchy's fcitx5 AltTriggerKeys=Shift_L).
 _CLEAR_CLIENT_MODS_LUA = (
@@ -107,7 +110,7 @@ def _xkb_keysym_for_char(ch):
     if ch == "\t":
         return "Tab"
     cp = ord(ch)
-    if cp < 0x20 or cp == 0x7F:
+    if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or (0xD800 <= cp <= 0xDFFF) or cp > 0x10FFFF:
         return ""
     return f"U{cp:04X}"
 
@@ -117,8 +120,11 @@ def _build_virtual_keymap(unique_chars):
     kc_lines = []
     sym_lines = []
     char_to_evdev = {}
+    used_evdev = set()
     pool_idx = 0
-    for idx, ch in enumerate(unique_chars):
+    for ch in unique_chars:
+        if ch in char_to_evdev:
+            continue
         sym = _xkb_keysym_for_char(ch)
         if not sym:
             continue
@@ -130,10 +136,14 @@ def _build_virtual_keymap(unique_chars):
                 continue
             evdev_kc = _SAFE_EVDEV_KEYCODES[pool_idx]
             pool_idx += 1
-        xkb_kc = evdev_kc + 8
-        kc_lines.append(f"    <K{idx}> = {xkb_kc};")
-        sym_lines.append(f"    key <K{idx}> {{[ {sym} ]}};")
         char_to_evdev[ch] = evdev_kc
+        if evdev_kc in used_evdev:
+            continue
+        used_evdev.add(evdev_kc)
+        slot = len(kc_lines)
+        xkb_kc = evdev_kc + 8
+        kc_lines.append(f"    <K{slot}> = {xkb_kc};")
+        sym_lines.append(f"    key <K{slot}> {{[ {sym} ]}};")
     km = (
         'xkb_keymap {\n'
         'xkb_keycodes "(unnamed)" {\n'
@@ -166,8 +176,15 @@ class _WaylandVirtualKeyboard:
     """Persistent `zwp_virtual_keyboard_v1` session for zero-churn burst typing.
 
     Keeps one AF_UNIX Wayland connection and one reusable XKB keymap open across
-    a dictation session, avoiding per-word socket handshakes and double XKB keymap
-    reloads in Hyprland, Chromium/Electron, GTK/Qt, and `fcitx5`.
+    a dictation session, avoiding per-word socket handshakes and XKB reloads in
+    Hyprland, Chromium/Electron, GTK/Qt, and `fcitx5`.
+
+    Keymaps are strictly write-once per `zwp_virtual_keyboard_v1` resource: if a
+    new character requires a fresh keymap, we create a brand-new virtual keyboard,
+    upload its keymap, and then destroy the old one so Hyprland's IME grab
+    (`CInputMethodKeyboardGrabV2::sendKeyboardData`) always sees a distinct
+    `IKeyboard` and forwards the new keymap to `fcitx5` without ever flapping the
+    seat back to the physical layout.
     """
 
     def __init__(self, *, preload_ascii=True, timeout=15.0):
@@ -177,9 +194,17 @@ class _WaylandVirtualKeyboard:
         self._next_id = 2
         self._buf = bytearray()
         self._reg_id = 0
+        self._seat_id = 0
+        self._vkm_id = 0
         self._vk_id = 0
+        self._keymap_uploaded = False
         self._char_to_evdev = {}
+        self._session_chars = []
+        self._mods_held = False
         self._unavailable = False
+
+    def set_mods_held(self, held):
+        self._mods_held = bool(held)
 
     def _alloc(self):
         oid = self._next_id
@@ -239,7 +264,12 @@ class _WaylandVirtualKeyboard:
         self._sock = sock
         self._next_id = 2
         self._buf = bytearray()
+        self._seat_id = 0
+        self._vkm_id = 0
+        self._vk_id = 0
+        self._keymap_uploaded = False
         self._char_to_evdev = {}
+        self._session_chars = []
         try:
             self._reg_id = self._alloc()
             cb0 = self._alloc()
@@ -255,19 +285,19 @@ class _WaylandVirtualKeyboard:
                 return False
             seat_name, seat_ver = globals_map["wl_seat"]
             vkm_name, _vkm_ver = globals_map["zwp_virtual_keyboard_manager_v1"]
-            seat_id = self._alloc()
-            vkm_id = self._alloc()
+            self._seat_id = self._alloc()
+            self._vkm_id = self._alloc()
             self._vk_id = self._alloc()
             sock.sendall(
                 _wl_msg(
                     self._reg_id, 0,
-                    struct.pack("<I", seat_name) + _wl_pack_str("wl_seat") + struct.pack("<II", min(seat_ver, 5), seat_id),
+                    struct.pack("<I", seat_name) + _wl_pack_str("wl_seat") + struct.pack("<II", min(seat_ver, 5), self._seat_id),
                 )
                 + _wl_msg(
                     self._reg_id, 0,
-                    struct.pack("<I", vkm_name) + _wl_pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<II", 1, vkm_id),
+                    struct.pack("<I", vkm_name) + _wl_pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<II", 1, self._vkm_id),
                 )
-                + _wl_msg(vkm_id, 0, struct.pack("<II", seat_id, self._vk_id))
+                + _wl_msg(self._vkm_id, 0, struct.pack("<II", self._seat_id, self._vk_id))
             )
             return True
         except Exception:
@@ -281,7 +311,17 @@ class _WaylandVirtualKeyboard:
         import tempfile
         km_bytes, char_to_evdev = _build_virtual_keymap(unique_chars)
         if not char_to_evdev:
-            return
+            return False
+        old_vk_id = 0
+        target_vk_id = self._vk_id
+        rotated = False
+        if self._keymap_uploaded or not target_vk_id:
+            old_vk_id = self._vk_id
+            target_vk_id = self._alloc()
+            self._sock.sendall(
+                _wl_msg(self._vkm_id, 0, struct.pack("<II", self._seat_id, target_vk_id))
+            )
+            rotated = bool(old_vk_id)
         fd = -1
         tmp_f = None
         try:
@@ -295,17 +335,37 @@ class _WaylandVirtualKeyboard:
                 tmp_f.flush()
                 tmp_f.seek(0)
                 fd = tmp_f.fileno()
-            km_msg = _wl_msg(self._vk_id, 0, struct.pack("<II", 1, len(km_bytes)))
-            self._sock.sendmsg([km_msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+            km_msg = _wl_msg(target_vk_id, 0, struct.pack("<II", 1, len(km_bytes)))
+            sent = self._sock.sendmsg([km_msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+            if sent < len(km_msg):
+                self._sock.sendall(km_msg[sent:])
         finally:
             if tmp_f is not None:
                 tmp_f.close()
             elif fd >= 0:
                 os.close(fd)
+        tail = bytearray()
+        if old_vk_id:
+            tail.extend(_wl_msg(old_vk_id, 3))
         cb_km = self._alloc()
-        self._sock.sendall(_wl_msg(1, 0, struct.pack("<I", cb_km)))
+        tail.extend(_wl_msg(1, 0, struct.pack("<I", cb_km)))
+        self._sock.sendall(tail)
         self._sync_wait(cb_km)
+        self._vk_id = target_vk_id
+        self._keymap_uploaded = True
         self._char_to_evdev = char_to_evdev
+        return rotated
+
+    def _remember_session_chars(self, chars):
+        for ch in chars:
+            if ch in _FIXED_EVDEV_KEYCODES or ("a" <= ch <= "z"):
+                continue
+            if ch in self._session_chars:
+                self._session_chars.remove(ch)
+            self._session_chars.insert(0, ch)
+        cap = len(_SAFE_EVDEV_KEYCODES)
+        if len(self._session_chars) > cap:
+            del self._session_chars[cap:]
 
     def _send_batch_keys(self, batch_ops, delay_s):
         import struct
@@ -347,40 +407,50 @@ class _WaylandVirtualKeyboard:
             return True
         if not self.open():
             return False
-        if clear_mods:
-            _clear_client_modifiers()
+        rearm_clear = bool(self._mods_held or clear_mods)
         delay_s = max(0, int(delay_ms or 0)) / 1000.0
         cap = len(_SAFE_EVDEV_KEYCODES)
         try:
             # Fast path: every needed character is already mapped in the loaded keymap.
             if self._char_to_evdev and all(ch in self._char_to_evdev for ch in ops):
+                if clear_mods:
+                    _clear_client_modifiers()
                 self._send_batch_keys(ops, delay_s)
+                if self.preload_ascii:
+                    self._remember_session_chars(ops)
                 return True
 
-            # Persistent preload path: pack needed unique chars + common ASCII up to 47 slots
-            # so subsequent words reuse the same keymap with zero compositor reloads.
+            # Persistent preload path: pack needed unique chars (deterministic order) +
+            # lowercase a-z + recently used session chars + common ASCII up to 47 slots
+            # so subsequent words reuse the same keymap without thrashing.
+            needed_order = []
             needed_pool = []
             needed_seen = set()
             for ch in ops:
                 if ch not in needed_seen:
                     needed_seen.add(ch)
+                    needed_order.append(ch)
                     if ch not in _FIXED_EVDEV_KEYCODES:
                         needed_pool.append(ch)
             if self.preload_ascii and len(needed_pool) <= cap:
-                merged = list(needed_seen)
+                merged = list(needed_order)
                 pool_count = len(needed_pool)
-                for ch in _COMMON_VK_ASCII:
-                    if ch in needed_seen:
-                        continue
-                    if ch in _FIXED_EVDEV_KEYCODES:
-                        merged.append(ch)
-                        needed_seen.add(ch)
-                    elif pool_count < cap:
-                        merged.append(ch)
-                        needed_seen.add(ch)
-                        pool_count += 1
-                self._upload_keymap(merged)
+                for source in (_LOWER_VK_ASCII, self._session_chars, _COMMON_VK_ASCII):
+                    for ch in source:
+                        if ch in needed_seen:
+                            continue
+                        if ch in _FIXED_EVDEV_KEYCODES:
+                            merged.append(ch)
+                            needed_seen.add(ch)
+                        elif pool_count < cap:
+                            merged.append(ch)
+                            needed_seen.add(ch)
+                            pool_count += 1
+                rotated = self._upload_keymap(merged)
+                if clear_mods or (rotated and rearm_clear):
+                    _clear_client_modifiers()
                 self._send_batch_keys(ops, delay_s)
+                self._remember_session_chars(needed_pool)
                 return True
 
             # General batched path (one-shot or >47 distinct non-fixed characters).
@@ -401,9 +471,13 @@ class _WaylandVirtualKeyboard:
             if cur_ops:
                 batches.append((cur_ops, cur_uniq))
 
-            for batch_ops, batch_uniq in batches:
-                self._upload_keymap(batch_uniq)
+            for batch_idx, (batch_ops, batch_uniq) in enumerate(batches):
+                rotated = self._upload_keymap(batch_uniq)
+                if (batch_idx == 0 and clear_mods) or (rotated and rearm_clear):
+                    _clear_client_modifiers()
                 self._send_batch_keys(batch_ops, delay_s)
+            if self.preload_ascii:
+                self._remember_session_chars(needed_pool)
             return True
         except Problem:
             self.close()
@@ -416,7 +490,12 @@ class _WaylandVirtualKeyboard:
         import struct
         sock, self._sock = self._sock, None
         vk_id, self._vk_id = self._vk_id, 0
+        self._seat_id = 0
+        self._vkm_id = 0
+        self._keymap_uploaded = False
         self._char_to_evdev = {}
+        self._session_chars = []
+        self._mods_held = False
         if sock is None:
             return
         try:
@@ -1019,7 +1098,10 @@ class LiveCursorTyper:
             if not mods_held:
                 self._mods_cleared = False
             try:
-                with _use_virtual_keyboard(self._ensure_vk()):
+                vk = self._ensure_vk()
+                if vk is not None:
+                    vk.set_mods_held(mods_held)
+                with _use_virtual_keyboard(vk):
                     type_text_delta(self.cfg, suffix, backspaces=0, target=self.target, clear_mods=need_clear)
             except Problem as exc:
                 self.last_error = str(exc)
@@ -1043,7 +1125,10 @@ class LiveCursorTyper:
             if bs <= 0 and not suffix:
                 return self.emitted
             key_released(key_is_modifier=self._uses_modifier())
-            with _use_virtual_keyboard(self._ensure_vk()):
+            vk = self._ensure_vk()
+            if vk is not None:
+                vk.set_mods_held(False)
+            with _use_virtual_keyboard(vk):
                 type_text_delta(self.cfg, suffix, backspaces=bs, target=self.target, clear_mods=False)
             self.emitted = (self.emitted[:len(self.emitted) - bs] if bs else self.emitted) + suffix
             return self.emitted
