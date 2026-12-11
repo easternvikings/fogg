@@ -602,20 +602,33 @@ class TestAltGrXWaylandAudioAndOverlayContracts(unittest.TestCase):
             win = fogg.focused_window()
         self.assertTrue(win["xwayland"])
 
-        # 2. XWayland window copies via wl-copy and skips wtype completely.
+        # 2. XWayland window injects via sensitive stdin clipboard + universal paste (skipping wtype).
         calls = []
+        pasted = []
 
         def fake_run(argv, **kw):
-            calls.append(list(argv))
+            calls.append((list(argv), kw.get("input")))
             return mock.MagicMock(returncode=0, stdout="", stderr="")
 
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}, clear=False), \
+             mock.patch.object(fogg, "key_released"), \
+             mock.patch.object(fogg, "return_to", return_value={"address": "0x1", "xwayland": True}), \
+             mock.patch.object(fogg, "_paste_text_universal", side_effect=lambda t, w=None: (pasted.append((t, w)), True)[1]), \
+             mock.patch("subprocess.run", side_effect=fake_run):
+            fogg.type_text({}, "Never lose these words", target={"address": "0x1", "xwayland": True})
+        self.assertEqual(pasted, [("Never lose these words", {"address": "0x1", "xwayland": True})])
+        self.assertEqual(calls, [])
+
+        # 2b. When Hyprland paste is unavailable, XWayland preserves clipboard via stdin (never argv).
+        calls.clear()
         with mock.patch.object(fogg, "key_released"), \
              mock.patch.object(fogg, "return_to", return_value={"address": "0x1", "xwayland": True}), \
+             mock.patch.object(fogg, "_paste_text_universal", return_value=False), \
              mock.patch("subprocess.run", side_effect=fake_run):
             with self.assertRaises(fogg.Problem) as ctx:
                 fogg.type_text({}, "Never lose these words", target={"address": "0x1", "xwayland": True})
         self.assertIn("Copied to clipboard · Ctrl+V", str(ctx.exception))
-        self.assertEqual(calls, [["wl-copy", "--", "Never lose these words"]])
+        self.assertEqual(calls, [(["wl-copy"], b"Never lose these words")])
 
         # 3. wtype non-zero exit also preserves clipboard after resuming Escape bind.
         calls.clear()

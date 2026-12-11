@@ -1016,8 +1016,39 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "copyReply",
             "testVoice",
             "openBugId",
+            "readonly property alias mode: sparkOverlay.mode",
+            "readonly property alias isDictate: sparkOverlay.isDictate",
+            "readonly property alias latched: sparkOverlay.latched",
+            "readonly property alias polishing: sparkOverlay.polishing",
         ):
             self.assertIn(token, svc_qml, f"Missing expected service helper in Service.qml: {token}")
+
+        # Service skips redundant status/history subprocess polls on dictation done/idle.
+        self.assertIn('if (sparkOverlay.isDictate && phase !== "error")', svc_qml)
+
+        # BarWidget distinguishes Dictating/Finalizing status and separates Dictate vs Agent hero buttons.
+        for token in (
+            "readonly property bool isDictate:",
+            "readonly property bool isDictatingActive:",
+            "readonly property bool isAgentActive:",
+            '"Dictating"',
+            '"Finalizing…"',
+            "active: root.isDictatingActive",
+            "active: root.isAgentActive",
+        ):
+            self.assertIn(token, bar_qml, f"Missing expected dictation state token in BarWidget.qml: {token}")
+
+    def test_shipped_dictation_audio_typing_defaults_and_settings_wording(self):
+        import tomllib
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        self.assertEqual(shipped["subtitles"]["transducer_final_model"], "off")
+        self.assertEqual(shipped["typing"]["delay_ms"], 0)
+        self.assertIs(shipped["sounds"]["enabled"], True)
+        self.assertIs(shipped["sounds"]["dictation"], True)
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            settings_src = fh.read()
+        self.assertIn("Subtle cues for dictation, wake word, and errors", settings_src)
 
     def test_t3_code_status_omits_sudo_pacman_fallback(self):
         cfg = {"self_improve": {"enabled": False, "repo": HERE}}

@@ -60,18 +60,31 @@ _FIXED_EVDEV_KEYCODES = {
 }
 
 _SAFE_EVDEV_KEYCODES = (
-    # Standard typing-block evdev keycodes (47 slots, all with valid Chromium DomCodes
-    # Digit1..Slash). Deliberately excludes KEY_ESC (1), KEY_BACKSPACE (14), KEY_TAB (15),
+    # Letter and punctuation typing-block evdev keycodes first (avoiding digits 2..11
+    # at the front so Alt+1..9 tab/tmux window shortcuts cannot collide even on race).
+    # Deliberately excludes KEY_ESC (1), KEY_BACKSPACE (14), KEY_TAB (15),
     # KEY_ENTER (28), KEY_SPACE (57), all modifiers (29/42/54/56/97/100/125/126),
     # F1-F24, and all XF86 media/mic-mute/touchpad keys (183-240).
-    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
     30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
     43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    12, 13, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
 )
 
+# Pre-populated 47-slot ASCII pool for persistent live virtual keyboards: covers
+# all lowercase letters, common punctuation, and most frequent English capitals so
+# 90%+ of live dictation deltas require zero XKB keymap re-uploads.
+_COMMON_VK_ASCII = (
+    "\b", " ", "\n",
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+    "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    ".", ",", "?", "!", "'", "-", ":", ";", "/", "(", ")", "\"",
+    "T", "I", "A", "S", "O", "W", "H", "C", "P",
+)
+
+# Use neutral F24 (never Shift_L, which is Omarchy's fcitx5 AltTriggerKeys=Shift_L).
 _CLEAR_CLIENT_MODS_LUA = (
-    'hl.dispatch(hl.dsp.send_key_state({ mods = "", key = "Shift_L", state = "up" }))'
+    'hl.dispatch(hl.dsp.send_key_state({ mods = "", key = "F24", state = "up" }))'
 )
 
 
@@ -81,17 +94,7 @@ def _clear_client_modifiers():
     Allows live typing via `zwp_virtual_keyboard_v1` while a physical modifier key
     (like `Left Alt` push-to-talk) is still held down.
     """
-    import subprocess
-    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        return False
-    try:
-        r = subprocess.run(
-            ["hyprctl", "eval", _CLEAR_CLIENT_MODS_LUA],
-            capture_output=True, text=True, timeout=1.5,
-        )
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return _hypr_eval(_CLEAR_CLIENT_MODS_LUA, timeout=1.5)
 
 
 def _xkb_keysym_for_char(ch):
@@ -148,199 +151,386 @@ def _build_virtual_keymap(unique_chars):
     return km.encode("utf-8") + b"\x00", char_to_evdev
 
 
-def _wayland_virtual_type(text="", *, backspaces=0, delay_ms=1, clear_mods=False, timeout=15.0):
+def _wl_pack_str(s):
+    import struct
+    b = s.encode("utf-8") + b"\x00"
+    return struct.pack("<I", len(b)) + b + (b"\x00" * ((-len(b)) % 4))
+
+
+def _wl_msg(obj, op, payload=b""):
+    import struct
+    return struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload
+
+
+class _WaylandVirtualKeyboard:
+    """Persistent `zwp_virtual_keyboard_v1` session for zero-churn burst typing.
+
+    Keeps one AF_UNIX Wayland connection and one reusable XKB keymap open across
+    a dictation session, avoiding per-word socket handshakes and double XKB keymap
+    reloads in Hyprland, Chromium/Electron, GTK/Qt, and `fcitx5`.
+    """
+
+    def __init__(self, *, preload_ascii=True, timeout=15.0):
+        self.preload_ascii = bool(preload_ascii)
+        self.timeout = max(1.0, float(timeout))
+        self._sock = None
+        self._next_id = 2
+        self._buf = bytearray()
+        self._reg_id = 0
+        self._vk_id = 0
+        self._char_to_evdev = {}
+        self._unavailable = False
+
+    def _alloc(self):
+        oid = self._next_id
+        self._next_id += 1
+        return oid
+
+    def _sync_wait(self, cb_id, globals_out=None):
+        import struct
+        while True:
+            while len(self._buf) >= 8:
+                obj, size_op = struct.unpack_from("<II", self._buf, 0)
+                size, op = size_op >> 16, size_op & 0xFFFF
+                if size < 8 or len(self._buf) < size:
+                    break
+                body = bytes(self._buf[8:size])
+                del self._buf[:size]
+                if obj == 1 and op == 0 and len(body) >= 12:
+                    _err_obj, code, slen = struct.unpack_from("<III", body, 0)
+                    msg = body[12:12 + max(0, slen - 1)].decode("utf-8", "replace")
+                    raise Problem(f"Wayland virtual keyboard error ({code}): {msg}")
+                if globals_out is not None and obj == self._reg_id and op == 0 and len(body) >= 12:
+                    g_name, slen = struct.unpack_from("<II", body, 0)
+                    iface = body[8:8 + max(0, slen - 1)].decode("utf-8", "replace")
+                    ver_off = 8 + slen + ((-slen) % 4)
+                    g_ver = struct.unpack_from("<I", body, ver_off)[0] if ver_off + 4 <= len(body) else 1
+                    globals_out[iface] = (g_name, g_ver)
+                elif obj == cb_id and op == 0:
+                    return
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise Problem("Wayland display closed connection")
+            self._buf.extend(chunk)
+
+    def open(self):
+        import socket
+        import struct
+        if self._sock is not None:
+            return True
+        if self._unavailable or os.environ.get("FOGG_NO_WAYLAND_VK"):
+            return False
+        wl_disp = (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+        if not wl_disp:
+            return False
+        wl_path = wl_disp if os.path.isabs(wl_disp) else os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR") or RUNTIME or f"/run/user/{os.getuid()}", wl_disp,
+        )
+        if not os.path.exists(wl_path):
+            return False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(wl_path)
+        except OSError:
+            sock.close()
+            self._unavailable = True
+            return False
+        self._sock = sock
+        self._next_id = 2
+        self._buf = bytearray()
+        self._char_to_evdev = {}
+        try:
+            self._reg_id = self._alloc()
+            cb0 = self._alloc()
+            sock.sendall(
+                _wl_msg(1, 1, struct.pack("<I", self._reg_id))
+                + _wl_msg(1, 0, struct.pack("<I", cb0))
+            )
+            globals_map = {}
+            self._sync_wait(cb0, globals_out=globals_map)
+            if "wl_seat" not in globals_map or "zwp_virtual_keyboard_manager_v1" not in globals_map:
+                self.close()
+                self._unavailable = True
+                return False
+            seat_name, seat_ver = globals_map["wl_seat"]
+            vkm_name, _vkm_ver = globals_map["zwp_virtual_keyboard_manager_v1"]
+            seat_id = self._alloc()
+            vkm_id = self._alloc()
+            self._vk_id = self._alloc()
+            sock.sendall(
+                _wl_msg(
+                    self._reg_id, 0,
+                    struct.pack("<I", seat_name) + _wl_pack_str("wl_seat") + struct.pack("<II", min(seat_ver, 5), seat_id),
+                )
+                + _wl_msg(
+                    self._reg_id, 0,
+                    struct.pack("<I", vkm_name) + _wl_pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<II", 1, vkm_id),
+                )
+                + _wl_msg(vkm_id, 0, struct.pack("<II", seat_id, self._vk_id))
+            )
+            return True
+        except Exception:
+            self.close()
+            raise
+
+    def _upload_keymap(self, unique_chars):
+        import array
+        import socket
+        import struct
+        import tempfile
+        km_bytes, char_to_evdev = _build_virtual_keymap(unique_chars)
+        if not char_to_evdev:
+            return
+        fd = -1
+        tmp_f = None
+        try:
+            if hasattr(os, "memfd_create"):
+                fd = os.memfd_create("fogg-vk", getattr(os, "MFD_CLOEXEC", 0))
+                os.write(fd, km_bytes)
+                os.lseek(fd, 0, os.SEEK_SET)
+            else:
+                tmp_f = tempfile.TemporaryFile()
+                tmp_f.write(km_bytes)
+                tmp_f.flush()
+                tmp_f.seek(0)
+                fd = tmp_f.fileno()
+            km_msg = _wl_msg(self._vk_id, 0, struct.pack("<II", 1, len(km_bytes)))
+            self._sock.sendmsg([km_msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+        finally:
+            if tmp_f is not None:
+                tmp_f.close()
+            elif fd >= 0:
+                os.close(fd)
+        cb_km = self._alloc()
+        self._sock.sendall(_wl_msg(1, 0, struct.pack("<I", cb_km)))
+        self._sync_wait(cb_km)
+        self._char_to_evdev = char_to_evdev
+
+    def _send_batch_keys(self, batch_ops, delay_s):
+        import struct
+        if delay_s <= 0:
+            payload = bytearray()
+            t_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+            for ch in batch_ops:
+                kc = self._char_to_evdev.get(ch)
+                if kc is None:
+                    continue
+                payload.extend(_wl_msg(self._vk_id, 1, struct.pack("<III", t_ms, kc, 1)))
+                payload.extend(_wl_msg(self._vk_id, 1, struct.pack("<III", t_ms, kc, 0)))
+            if payload:
+                cb_keys = self._alloc()
+                payload.extend(_wl_msg(1, 0, struct.pack("<I", cb_keys)))
+                self._sock.sendall(payload)
+                self._sync_wait(cb_keys)
+            return
+        for ch in batch_ops:
+            kc = self._char_to_evdev.get(ch)
+            if kc is None:
+                continue
+            t_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+            self._sock.sendall(
+                _wl_msg(self._vk_id, 1, struct.pack("<III", t_ms, kc, 1))
+                + _wl_msg(self._vk_id, 1, struct.pack("<III", t_ms, kc, 0))
+            )
+            if ch != "\b":
+                time.sleep(delay_s)
+        cb_keys = self._alloc()
+        self._sock.sendall(_wl_msg(1, 0, struct.pack("<I", cb_keys)))
+        self._sync_wait(cb_keys)
+
+    def type_text(self, text="", *, backspaces=0, delay_ms=0, clear_mods=False):
+        bs = max(0, int(backspaces or 0))
+        txt = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        ops = ["\b"] * bs + [ch for ch in txt if _xkb_keysym_for_char(ch)]
+        if not ops:
+            return True
+        if not self.open():
+            return False
+        if clear_mods:
+            _clear_client_modifiers()
+        delay_s = max(0, int(delay_ms or 0)) / 1000.0
+        cap = len(_SAFE_EVDEV_KEYCODES)
+        try:
+            # Fast path: every needed character is already mapped in the loaded keymap.
+            if self._char_to_evdev and all(ch in self._char_to_evdev for ch in ops):
+                self._send_batch_keys(ops, delay_s)
+                return True
+
+            # Persistent preload path: pack needed unique chars + common ASCII up to 47 slots
+            # so subsequent words reuse the same keymap with zero compositor reloads.
+            needed_pool = []
+            needed_seen = set()
+            for ch in ops:
+                if ch not in needed_seen:
+                    needed_seen.add(ch)
+                    if ch not in _FIXED_EVDEV_KEYCODES:
+                        needed_pool.append(ch)
+            if self.preload_ascii and len(needed_pool) <= cap:
+                merged = list(needed_seen)
+                pool_count = len(needed_pool)
+                for ch in _COMMON_VK_ASCII:
+                    if ch in needed_seen:
+                        continue
+                    if ch in _FIXED_EVDEV_KEYCODES:
+                        merged.append(ch)
+                        needed_seen.add(ch)
+                    elif pool_count < cap:
+                        merged.append(ch)
+                        needed_seen.add(ch)
+                        pool_count += 1
+                self._upload_keymap(merged)
+                self._send_batch_keys(ops, delay_s)
+                return True
+
+            # General batched path (one-shot or >47 distinct non-fixed characters).
+            batches = []
+            cur_ops, cur_uniq, cur_set = [], [], set()
+            cur_pool = 0
+            for ch in ops:
+                is_fixed = ch in _FIXED_EVDEV_KEYCODES
+                if ch not in cur_set and not is_fixed and cur_pool >= cap:
+                    batches.append((cur_ops, cur_uniq))
+                    cur_ops, cur_uniq, cur_set, cur_pool = [], [], set(), 0
+                if ch not in cur_set:
+                    cur_set.add(ch)
+                    cur_uniq.append(ch)
+                    if not is_fixed:
+                        cur_pool += 1
+                cur_ops.append(ch)
+            if cur_ops:
+                batches.append((cur_ops, cur_uniq))
+
+            for batch_ops, batch_uniq in batches:
+                self._upload_keymap(batch_uniq)
+                self._send_batch_keys(batch_ops, delay_s)
+            return True
+        except Problem:
+            self.close()
+            raise
+        except OSError as exc:
+            self.close()
+            raise Problem(f"Could not type over Wayland: {exc}") from None
+
+    def close(self):
+        import struct
+        sock, self._sock = self._sock, None
+        vk_id, self._vk_id = self._vk_id, 0
+        self._char_to_evdev = {}
+        if sock is None:
+            return
+        try:
+            if vk_id:
+                cb_done = self._alloc()
+                self._sock = sock
+                try:
+                    sock.sendall(_wl_msg(vk_id, 3) + _wl_msg(1, 0, struct.pack("<I", cb_done)))
+                    self._sync_wait(cb_done)
+                finally:
+                    self._sock = None
+        except Exception:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+_ACTIVE_VK = _fogg_contextvars.ContextVar("_fogg_active_vk", default=None)
+
+
+class _use_virtual_keyboard:
+    """Bind a persistent `_WaylandVirtualKeyboard` for nested `type_text_delta` calls."""
+
+    def __init__(self, vk):
+        self._vk = vk
+        self._tok = None
+
+    def __enter__(self):
+        if self._vk is not None:
+            self._tok = _ACTIVE_VK.set(self._vk)
+        return self._vk
+
+    def __exit__(self, *_exc):
+        if self._tok is not None:
+            _ACTIVE_VK.reset(self._tok)
+            self._tok = None
+        return False
+
+
+def _wayland_virtual_type(text="", *, backspaces=0, delay_ms=0, clear_mods=False, timeout=15.0):
     """Type optional BackSpaces + Unicode `text` directly over `zwp_virtual_keyboard_v1`.
 
     Uses collision-free evdev keycodes (`_SAFE_EVDEV_KEYCODES`, never touching KEY_ESC = 1)
     and never sends `modifiers()`, so both IME clients (fcitx5) and direct Wayland clients
     receive clean unmodified characters even while `Left Alt` is physically held down.
-    Returns True on success, False if the Wayland virtual keyboard protocol is unavailable.
+    Reuses an active persistent `_WaylandVirtualKeyboard` session when bound via
+    `_use_virtual_keyboard()`. Returns True on success, False if unavailable.
     """
-    import array
-    import socket
-    import struct
-    import tempfile
-
     if os.environ.get("FOGG_NO_WAYLAND_VK"):
         return False
-    wl_disp = (os.environ.get("WAYLAND_DISPLAY") or "").strip()
-    if not wl_disp:
-        return False
-    wl_path = wl_disp if os.path.isabs(wl_disp) else os.path.join(
-        os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", wl_disp,
-    )
-    if not os.path.exists(wl_path):
-        return False
-
-    bs = max(0, int(backspaces or 0))
-    txt = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    ops = ["\b"] * bs + [ch for ch in txt if _xkb_keysym_for_char(ch)]
-    if not ops:
-        return True
-
-    def _pack_str(s):
-        b = s.encode("utf-8") + b"\x00"
-        return struct.pack("<I", len(b)) + b + (b"\x00" * ((-len(b)) % 4))
-
-    def _wl_msg(obj, op, payload=b""):
-        return struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload
-
-    cap = len(_SAFE_EVDEV_KEYCODES)
-    batches = []
-    cur_ops, cur_uniq, cur_set = [], [], set()
-    for ch in ops:
-        if ch not in cur_set and len(cur_uniq) >= cap:
-            batches.append((cur_ops, cur_uniq))
-            cur_ops, cur_uniq, cur_set = [], [], set()
-        if ch not in cur_set:
-            cur_set.add(ch)
-            cur_uniq.append(ch)
-        cur_ops.append(ch)
-    if cur_ops:
-        batches.append((cur_ops, cur_uniq))
-
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(max(1.0, float(timeout)))
+    active_vk = _ACTIVE_VK.get()
+    if active_vk is not None:
+        return active_vk.type_text(text, backspaces=backspaces, delay_ms=delay_ms, clear_mods=clear_mods)
+    vk = _WaylandVirtualKeyboard(preload_ascii=False, timeout=timeout)
     try:
-        try:
-            sock.connect(wl_path)
-        except OSError:
-            return False
-
-        next_id = 2
-        buf = bytearray()
-
-        def _alloc():
-            nonlocal next_id
-            oid = next_id
-            next_id += 1
-            return oid
-
-        def _sync_wait(cb_id, globals_out=None):
-            nonlocal buf
-            while True:
-                while len(buf) >= 8:
-                    obj, size_op = struct.unpack_from("<II", buf, 0)
-                    size, op = size_op >> 16, size_op & 0xFFFF
-                    if size < 8 or len(buf) < size:
-                        break
-                    body = bytes(buf[8:size])
-                    del buf[:size]
-                    if obj == 1 and op == 0 and len(body) >= 12:
-                        err_obj, code, slen = struct.unpack_from("<III", body, 0)
-                        msg = body[12:12 + max(0, slen - 1)].decode("utf-8", "replace")
-                        raise Problem(f"Wayland virtual keyboard error ({code}): {msg}")
-                    if globals_out is not None and obj == reg_id and op == 0 and len(body) >= 12:
-                        g_name, slen = struct.unpack_from("<II", body, 0)
-                        iface = body[8:8 + max(0, slen - 1)].decode("utf-8", "replace")
-                        ver_off = 8 + slen + ((-slen) % 4)
-                        g_ver = struct.unpack_from("<I", body, ver_off)[0] if ver_off + 4 <= len(body) else 1
-                        globals_out[iface] = (g_name, g_ver)
-                    elif obj == cb_id and op == 0:
-                        return
-                chunk = sock.recv(4096)
-                if not chunk:
-                    raise Problem("Wayland display closed connection")
-                buf.extend(chunk)
-
-        reg_id = _alloc()
-        cb0 = _alloc()
-        sock.sendall(_wl_msg(1, 1, struct.pack("<I", reg_id)) + _wl_msg(1, 0, struct.pack("<I", cb0)))
-        globals_map = {}
-        _sync_wait(cb0, globals_out=globals_map)
-
-        if "wl_seat" not in globals_map or "zwp_virtual_keyboard_manager_v1" not in globals_map:
-            return False
-
-        seat_name, seat_ver = globals_map["wl_seat"]
-        vkm_name, _vkm_ver = globals_map["zwp_virtual_keyboard_manager_v1"]
-        seat_id = _alloc()
-        vkm_id = _alloc()
-        vk_id = _alloc()
-        sock.sendall(
-            _wl_msg(reg_id, 0, struct.pack("<I", seat_name) + _pack_str("wl_seat") + struct.pack("<II", min(seat_ver, 5), seat_id))
-            + _wl_msg(reg_id, 0, struct.pack("<I", vkm_name) + _pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<II", 1, vkm_id))
-            + _wl_msg(vkm_id, 0, struct.pack("<II", seat_id, vk_id))
-        )
-
-        if clear_mods:
-            _clear_client_modifiers()
-
-        delay_s = max(0, int(delay_ms or 0)) / 1000.0
-        for batch_ops, batch_uniq in batches:
-            km_bytes, char_to_evdev = _build_virtual_keymap(batch_uniq)
-            if not char_to_evdev:
-                continue
-            fd = -1
-            tmp_f = None
-            try:
-                if hasattr(os, "memfd_create"):
-                    fd = os.memfd_create("fogg-vk", getattr(os, "MFD_CLOEXEC", 0))
-                    os.write(fd, km_bytes)
-                    os.lseek(fd, 0, os.SEEK_SET)
-                else:
-                    tmp_f = tempfile.TemporaryFile()
-                    tmp_f.write(km_bytes)
-                    tmp_f.flush()
-                    tmp_f.seek(0)
-                    fd = tmp_f.fileno()
-                km_msg = _wl_msg(vk_id, 0, struct.pack("<II", 1, len(km_bytes)))
-                sock.sendmsg([km_msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
-            finally:
-                if tmp_f is not None:
-                    tmp_f.close()
-                elif fd >= 0:
-                    os.close(fd)
-
-            cb_km = _alloc()
-            sock.sendall(_wl_msg(1, 0, struct.pack("<I", cb_km)))
-            _sync_wait(cb_km)
-
-            for ch in batch_ops:
-                kc = char_to_evdev.get(ch)
-                if kc is None:
-                    continue
-                t_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
-                sock.sendall(
-                    _wl_msg(vk_id, 1, struct.pack("<III", t_ms, kc, 1))
-                    + _wl_msg(vk_id, 1, struct.pack("<III", t_ms, kc, 0))
-                )
-                if ch != "\b" and delay_s > 0:
-                    time.sleep(delay_s)
-
-            cb_keys = _alloc()
-            sock.sendall(_wl_msg(1, 0, struct.pack("<I", cb_keys)))
-            _sync_wait(cb_keys)
-
-        cb_done = _alloc()
-        sock.sendall(_wl_msg(vk_id, 3) + _wl_msg(1, 0, struct.pack("<I", cb_done)))
-        _sync_wait(cb_done)
-        return True
-    except Problem:
-        raise
-    except OSError as exc:
-        raise Problem(f"Could not type over Wayland: {exc}") from None
+        return vk.type_text(text, backspaces=backspaces, delay_ms=delay_ms, clear_mods=clear_mods)
     finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
+        vk.close()
+
+
+_DICTATION_MOD_CACHE = {"sig": None, "ts": 0.0, "val": None}
 
 
 def _dictation_key_uses_modifier(binds=None):
-    """True when the bound dictation key includes a physical modifier (Alt/Ctrl/Super/Shift)."""
+    """True when the bound dictation key includes a physical modifier (Alt/Ctrl/Super/Shift).
+
+    Caches the result in memory and `RUN/dictate_mod_cache.json` (TTL 30 s) when
+    using the live compositor binds so dictation startup avoids repeated `binds -j` queries.
+    """
+    import json
+    use_cache = (binds is None and detect_dictation_keys is _ORIG_DETECT_DICTATION_KEYS)
+    sig = (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip() if use_cache else ""
+    now_t = time.monotonic()
+    if use_cache and _DICTATION_MOD_CACHE["val"] is not None and _DICTATION_MOD_CACHE["sig"] == sig:
+        if (now_t - _DICTATION_MOD_CACHE["ts"]) < 30.0:
+            return _DICTATION_MOD_CACHE["val"]
+    cache_fp = os.path.join(RUN, "dictate_mod_cache.json") if use_cache else ""
+    if use_cache and cache_fp:
+        try:
+            st = os.stat(cache_fp)
+            if (time.time() - st.st_mtime) < 30.0:
+                with open(cache_fp, encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if isinstance(cached, dict) and cached.get("sig") == sig and "val" in cached:
+                    val = bool(cached["val"])
+                    _DICTATION_MOD_CACHE.update(sig=sig, ts=now_t, val=val)
+                    return val
+        except (OSError, ValueError):
+            pass
     try:
         chords = detect_dictation_keys(binds=binds)
     except Exception:
         chords = []
     if not chords:
-        return True
-    mod_tokens = ("alt", "ctrl", "control", "super", "meta", "shift")
-    return any(any(tok in c.lower() for tok in mod_tokens) for c in chords)
+        val = True
+    else:
+        mod_tokens = ("alt", "ctrl", "control", "super", "meta", "shift")
+        val = any(any(tok in c.lower() for tok in mod_tokens) for c in chords)
+    if use_cache:
+        _DICTATION_MOD_CACHE.update(sig=sig, ts=now_t, val=val)
+        try:
+            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            with open(cache_fp, "w", encoding="utf-8") as fh:
+                json.dump({"sig": sig, "val": val}, fh)
+        except OSError:
+            pass
+    return val
 
 
 def _live_type_modifiers_clear(*, key_is_modifier=True):
-    """True when no physical modifier hold can collide with live `wtype` keystrokes."""
+    """True when no physical modifier hold can collide with live typing keystrokes."""
     if not key_is_modifier:
         return True
     d_down = read_ms("dictate_down_at")
@@ -349,7 +539,7 @@ def _live_type_modifiers_clear(*, key_is_modifier=True):
         return False
     if read_ms("down_at") > read_ms("up_at"):
         return False
-    if d_up > 0 and (now_ms() - d_up) < 120:
+    if d_up > 0 and (now_ms() - d_up) < 25:
         return False
     return True
 
@@ -419,48 +609,391 @@ def _forward_only_suffix(emitted, desired):
     return " " + " ".join(want[len(have):])
 
 
+def return_to(target):
+    """Dictated text belongs in the window the user was speaking into. If
+    something else took the keyboard while the words were being recognized,
+    go back there; if that window is gone, say so instead of typing blind."""
+    if not target or not target.get("address"):
+        return target if isinstance(target, dict) else None
+    for _ in range(3):
+        now = focused_window()
+        if now["address"] == target["address"]:
+            return now
+        _hypr_dispatch_cmd(f'hl.dsp.focus({{ window = "address:{target["address"]}" }})', timeout=2)
+        time.sleep(0.06)
+    now = focused_window()
+    if now["address"] != target["address"]:
+        raise Problem("The window you spoke into is gone")
+    return now
+
+
+_ESCAPE_PAUSE_LUA = (
+    "_G.__fogg_esc = _G.__fogg_esc or { kbs = {}, closed = {} }; "
+    "local st = _G.__fogg_esc; "
+    "st.typing = (st.typing or 0) + 1; "
+    "for _, kb in pairs(st.kbs or {}) do "
+    "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
+    "end"
+)
+
+_ESCAPE_RESUME_LUA = (
+    "local st = _G.__fogg_esc; "
+    "if not st then return end; "
+    "st.typing = math.max(0, (st.typing or 0) - 1); "
+    "if st.typing == 0 and st.armed then "
+    "for _, kb in pairs(st.kbs or {}) do "
+    "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(true) end "
+    "end end"
+)
+
+
+def _pause_escape_bind():
+    """Temporarily disable Fogg's dynamic Hyprland Escape bind while `wtype` runs.
+
+    `wtype` assigns its temporary virtual keymap starting at XKB keycode 9
+    (evdev 1 = KEY_ESC), so Hyprland's Escape bind would otherwise intercept
+    the first typed character and cancel Fogg / the orb tour.
+    """
+    return _hypr_eval(_ESCAPE_PAUSE_LUA, timeout=2)
+
+
+def _resume_escape_bind(paused):
+    if not paused:
+        return
+    _hypr_eval(_ESCAPE_RESUME_LUA, timeout=2)
+
+
+_TERMINAL_CLASS_RE = (
+    r"^(?:alacritty|kitty|com\.mitchellh\.ghostty|ghostty|foot|org\.codeberg\.dnkl\.foot|"
+    r"wezterm|org\.wezfurlong\.wezterm|org\.omarchy\..*|tui\..*|konsole|"
+    r"org\.gnome\.terminal|gnome-terminal|xterm|urxvt|st|tilix|terminator|rio)$"
+)
+
+
+def _is_terminal_window(win):
+    """True when `win` is an Omarchy/Wayland terminal or TUI window."""
+    import re
+    if not isinstance(win, dict):
+        return False
+    for tag in (win.get("tags") or ()):
+        if str(tag).rstrip("*").lower() == "terminal":
+            return True
+    cls = str(win.get("class") or "").strip().lower()
+    return bool(cls and re.match(_TERMINAL_CLASS_RE, cls))
+
+
+def _wl_copy_stdin(data, *, mime=None, sensitive=False, timeout=2.0):
+    """Copy `data` (str or bytes) to the Wayland clipboard via stdin (never argv).
+
+    When `sensitive=True`, passes `--sensitive` so Omarchy's clipboard watcher
+    skips history capture, retrying cleanly without `--sensitive` on older `wl-copy`.
+    """
+    import subprocess
+    payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+    base = ["wl-copy"]
+    if mime:
+        base.extend(["--type", str(mime)])
+    attempts = (["wl-copy", "--sensitive"] + (["--type", str(mime)] if mime else []), base) if sensitive else (base,)
+    for argv in attempts:
+        try:
+            r = subprocess.run(
+                argv,
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+            if r.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+def _preserve_clipboard(text, *, sensitive=False):
+    return _wl_copy_stdin(text, sensitive=sensitive, timeout=2.0)
+
+
+def _snapshot_clipboard(max_bytes=2_000_000, timeout=0.25):
+    """Snapshot the current Wayland clipboard (text or small image) for later restoration."""
+    import subprocess
+    try:
+        lt = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if lt.returncode != 0:
+        return {"empty": True}
+    types = [ln.strip() for ln in (lt.stdout or "").splitlines() if ln.strip()]
+    if not types:
+        return {"empty": True}
+    sensitive = "x-kde-passwordManagerHint" in types
+    chosen_mime = ""
+    for pref in ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"):
+        if pref in types:
+            chosen_mime = pref
+            break
+    if not chosen_mime:
+        for t in types:
+            if t.startswith("image/"):
+                chosen_mime = t
+                break
+    if not chosen_mime:
+        return None
+    try:
+        rd = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", chosen_mime],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if rd.returncode != 0:
+        return None
+    data = rd.stdout or b""
+    if not data or len(data) > max_bytes:
+        return None
+    return {"empty": False, "mime": chosen_mime, "data": data, "sensitive": sensitive}
+
+
+def _dispatch_universal_paste(active_win=None):
+    """Trigger paste in the focused surface (Omarchy `o.universal_paste` -> Ctrl+Shift+V / Ctrl+V)."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    if _hypr_dispatch_cmd("o.universal_paste", timeout=1.5):
+        return True
+    mods = "CTRL SHIFT" if _is_terminal_window(active_win) else "CTRL"
+    lua = (
+        f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "V", state = "down" }})); '
+        f'hl.timer(function() hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "V", state = "up" }})) end, '
+        f'{{ timeout = 50, type = "oneshot" }})'
+    )
+    if _hypr_eval(lua, timeout=1.5):
+        return True
+    return _hypr_dispatch_cmd(f"sendshortcut {mods}, V, ", timeout=1.5)
+
+
+def _schedule_clipboard_restore(expected_text, snapshot, *, grace_s=0.35):
+    """Restore `snapshot` asynchronously after paste settles, unless the user copied something else."""
+    import subprocess
+    import threading
+    if snapshot is None:
+        return None
+    expected_bytes = str(expected_text).encode("utf-8")
+
+    def _restore():
+        if grace_s > 0:
+            time.sleep(grace_s)
+        try:
+            cur = subprocess.run(
+                ["wl-paste", "--no-newline", "--type", "text/plain"],
+                capture_output=True,
+                timeout=0.35,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if cur.returncode != 0 or (cur.stdout or b"") != expected_bytes:
+            return
+        if snapshot.get("empty"):
+            try:
+                subprocess.run(
+                    ["wl-copy", "--clear"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        elif snapshot.get("data"):
+            _wl_copy_stdin(
+                snapshot["data"],
+                mime=snapshot.get("mime") or None,
+                sensitive=bool(snapshot.get("sensitive")),
+                timeout=1.5,
+            )
+
+    t = threading.Thread(target=_restore, name="fogg-clip-restore", daemon=False)
+    t.start()
+    return t
+
+
+def _paste_text_universal(text, active_win=None, *, restore_grace_s=0.35):
+    """Atomically inject `text` via sensitive clipboard + Hyprland universal paste, restoring async."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    snapshot = _snapshot_clipboard()
+    if not _wl_copy_stdin(text, sensitive=True, timeout=2.0):
+        return False
+    if not _dispatch_universal_paste(active_win):
+        return False
+    if snapshot is not None:
+        _schedule_clipboard_restore(text, snapshot, grace_s=restore_grace_s)
+    return True
+
+
+def _wtype_run(cfg, text="", *, backspaces=0, timeout=120, clear_mods=False):
+    """Send optional BackSpace presses followed by `text` via Wayland virtual keyboard or `wtype`.
+
+    Prefers Fogg's collision-free `zwp_virtual_keyboard_v1` client (never triggering KEY_ESC
+    binds and never leaking held physical modifiers), falling back to `wtype` wrapped in
+    `_pause_escape_bind()` when needed.
+    """
+    import subprocess
+    bs = max(0, int(backspaces or 0))
+    txt = str(text or "")
+    if bs <= 0 and not txt:
+        return
+    t = cfg.get("typing", {}) if isinstance(cfg, dict) else {}
+    vk_delay_ms = max(0, int(t.get("delay_ms", 0)))
+    vk_fn = globals().get("_wayland_virtual_type")
+    if callable(vk_fn) and vk_fn(txt, backspaces=bs, delay_ms=vk_delay_ms, clear_mods=clear_mods, timeout=timeout):
+        return
+    wtype_delay_ms = max(0, int(t.get("delay_ms", 1)))
+    argv = ["wtype", "-d", str(wtype_delay_ms)]
+    if bs > 0:
+        # Use 0 ms delay for rapid backspace corrections, then configured delay for text.
+        if wtype_delay_ms > 0:
+            argv = ["wtype", "-d", "0"]
+        for _ in range(bs):
+            argv.extend(["-k", "BackSpace"])
+        if txt and wtype_delay_ms > 0:
+            argv.extend(["-d", str(wtype_delay_ms)])
+    if txt:
+        argv.extend(["--", txt])
+    paused_esc = _pause_escape_bind()
+    wtype_err = ""
+    wtype_missing = False
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            wtype_err = (r.stderr or "").strip() or "wtype failed"
+    except FileNotFoundError:
+        wtype_missing = True
+    except subprocess.TimeoutExpired:
+        wtype_err = "wtype timed out"
+    finally:
+        _resume_escape_bind(paused_esc)
+    if wtype_missing:
+        raise Problem("wtype is not installed") from None
+    if wtype_err:
+        raise Problem("Could not type: " + wtype_err)
+
+
+def type_text_delta(cfg, text="", *, backspaces=0, target=None, clear_mods=False):
+    """Type an incremental live-dictation delta (optional BackSpaces + suffix) directly into `target`.
+
+    Strictly verifies that the original target Wayland window is still focused before
+    injecting any keystrokes so live typing never spills into another app. Supports
+    empty `target` dicts so focused Wayland layer-shell panels/launchers work cleanly.
+    """
+    if target is not None and (not isinstance(target, dict) or target.get("xwayland")):
+        raise Problem("Target window does not accept live Wayland typing")
+    target_addr = str((target or {}).get("address") or "")
+    if target_addr:
+        cur = focused_window()
+        cur_addr = str((cur or {}).get("address") or "")
+        if cur_addr and cur_addr != target_addr:
+            raise Problem("Focus moved away from dictation target")
+        if cur and cur.get("xwayland"):
+            raise Problem("XWayland window does not accept Wayland typing")
+    _wtype_run(cfg, text, backspaces=backspaces, timeout=15, clear_mods=clear_mods)
+
+
+def type_text(cfg, text, target=None):
+    t = cfg.get("typing", {}) if isinstance(cfg, dict) else {}
+    txt = str(text or "")
+    key_released()
+    try:
+        live_win = return_to(target)
+    except Problem:
+        if _preserve_clipboard(txt):
+            raise Problem("Window gone · copied to clipboard · Ctrl+V") from None
+        raise Problem("The window you spoke into is gone") from None
+    active_win = live_win if isinstance(live_win, dict) else (target if isinstance(target, dict) else {})
+    is_xwayland = bool(active_win.get("xwayland"))
+    want_paste = is_xwayland or ("\n" in txt) or ("\r" in txt) or (len(txt) > 40)
+    if want_paste and t.get("paste", True) is not False:
+        if _paste_text_universal(txt, active_win):
+            return
+    if is_xwayland:
+        if _preserve_clipboard(txt):
+            raise Problem("Copied to clipboard · Ctrl+V")
+        raise Problem("XWayland window does not accept Wayland typing")
+    try:
+        _wtype_run(cfg, txt, backspaces=0, timeout=120)
+    except Problem as exc:
+        if _preserve_clipboard(txt):
+            raise Problem("Copied to clipboard · Ctrl+V") from None
+        raise exc
+
+
 class LiveCursorTyper:
     """Streams live dictation directly into the focused Wayland text box via minimal deltas.
 
-    Designed for zero-rewrite streaming Transducer backends (Kroko -> Parakeet-TDT):
+    Designed for zero-rewrite streaming Transducer backends (Kroko -> optional Parakeet-TDT):
     - Types completed words directly at the cursor from the very first word for BOTH
       push-to-talk holds (`Left Alt` held) and tap-to-latch / toggle sessions.
+    - Holds a persistent `_WaylandVirtualKeyboard` session with a pre-loaded ASCII keymap
+      so words burst in <2 ms without per-word keymap churn.
     - Strictly checks that the original target Wayland window is still focused before
       every keystroke so live text never spills into another window.
     - While the session is live the cursor only ever moves forward: `feed()` appends and
       never sends a BackSpace, so the text box stays calm while the user is talking.
     - Each time words land, the dictation orb is told (`{"state": "typed"}`) and ticks
       with them. The message carries no text.
-    - On `finalize()`, applies only the minimal BackSpace + suffix polish (e.g.
-      Parakeet-TDT terminal punctuation or casing tweak) instead of retyping everything.
+    - On `finalize()`, short-circuits at 0 ms if already identical, otherwise applies
+      minimal BackSpace + suffix polish (conservatively bounded in terminals/TUIs).
     """
 
-    def __init__(self, cfg, target, *, max_backspaces=160, key_is_modifier=None):
+    def __init__(self, cfg, target, *, max_backspaces=None, key_is_modifier=None, spark=None):
+        import threading
         self.cfg = cfg
         self.target = dict(target) if isinstance(target, dict) else {}
-        self.max_backspaces = max(0, int(max_backspaces))
-        self._key_is_modifier = (
-            bool(key_is_modifier) if key_is_modifier is not None else _dictation_key_uses_modifier()
-        )
+        if max_backspaces is None:
+            self.max_backspaces = 32 if _is_terminal_window(self.target) else 160
+        else:
+            self.max_backspaces = max(0, int(max_backspaces))
+        self._key_is_modifier = bool(key_is_modifier) if key_is_modifier is not None else None
         self.emitted = ""
         self.active = False
         self.disabled = False
         self.last_error = ""
-        self._spark = None  # one open line to the overlay for the word-commit pulses
+        self._spark = spark
+        self._owns_spark = spark is None
+        self._vk = None
+        self._mods_cleared = False
+        self._lock = threading.Lock()
+
+    def _uses_modifier(self):
+        if self._key_is_modifier is None:
+            self._key_is_modifier = _dictation_key_uses_modifier()
+        return self._key_is_modifier
+
+    def _ensure_vk(self):
+        if os.environ.get("FOGG_NO_WAYLAND_VK"):
+            return None
+        if self._vk is None:
+            self._vk = _WaylandVirtualKeyboard(preload_ascii=True, timeout=15.0)
+        return self._vk
 
     def _target_usable(self):
-        return bool(self.target and not self.target.get("xwayland"))
+        return not bool(self.target.get("xwayland"))
 
     def _pulse(self):
         """Tick the dictation orb: words have just landed in the text box."""
         if self._spark is None:
             self._spark = Spark()
+            self._owns_spark = True
         self._spark.send({"state": "typed", "mode": "dictate"})
 
     def close(self):
-        if self._spark is not None:
-            self._spark.close()
-            self._spark = None
+        with self._lock:
+            if self._vk is not None:
+                self._vk.close()
+                self._vk = None
+            if self._spark is not None:
+                if self._owns_spark:
+                    self._spark.close()
+                self._spark = None
 
     def feed(self, text, *, settled=False):
         """Incrementally type stable words into the focused text box.
@@ -468,39 +1001,52 @@ class LiveCursorTyper:
         Returns True whenever live cursor typing owns the display (so the Spark
         overlay never shows a duplicate floating transcription box).
         """
-        if self.disabled or not self._target_usable():
-            return False
-        desired = _stable_live_prefix(text, settled=settled)
-        if not desired:
-            # Armed and waiting for the first word boundary: suppress the redundant Spark bubble.
+        with self._lock:
+            if self.disabled or not self._target_usable():
+                return False
+            desired = _stable_live_prefix(text, settled=settled)
+            if not desired:
+                # Armed and waiting for the first word boundary: suppress the redundant Spark bubble.
+                return True
+            if desired == self.emitted:
+                return True
+            # Forward-only until the key is released: every correction waits for finalize().
+            suffix = _forward_only_suffix(self.emitted, desired)
+            if not suffix:
+                return True
+            mods_held = not _live_type_modifiers_clear(key_is_modifier=self._uses_modifier())
+            need_clear = bool(mods_held and not self._mods_cleared)
+            if not mods_held:
+                self._mods_cleared = False
+            try:
+                with _use_virtual_keyboard(self._ensure_vk()):
+                    type_text_delta(self.cfg, suffix, backspaces=0, target=self.target, clear_mods=need_clear)
+            except Problem as exc:
+                self.last_error = str(exc)
+                self.disabled = True
+                if self._vk is not None:
+                    self._vk.close()
+                    self._vk = None
+                return False
+            if need_clear:
+                self._mods_cleared = True
+            self.emitted += suffix
+            self.active = True
+            self._pulse()
             return True
-        if desired == self.emitted:
-            return True
-        # Forward-only until the key is released: every correction waits for finalize().
-        suffix = _forward_only_suffix(self.emitted, desired)
-        if not suffix:
-            return True
-        mods_held = not _live_type_modifiers_clear(key_is_modifier=self._key_is_modifier)
-        try:
-            type_text_delta(self.cfg, suffix, backspaces=0, target=self.target, clear_mods=mods_held)
-        except Problem as exc:
-            self.last_error = str(exc)
-            self.disabled = True
-            return False
-        self.emitted += suffix
-        self.active = True
-        self._pulse()
-        return True
 
     def finalize(self, final_text, *, trailing=""):
-        """Apply final 2-pass polish + trailing string against what was already typed live."""
-        target_text = str(final_text or "") + str(trailing or "")
-        key_released()
-        bs, suffix = _compute_cursor_diff(self.emitted, target_text, max_backspaces=self.max_backspaces)
-        if bs > 0 or suffix:
-            type_text_delta(self.cfg, suffix, backspaces=bs, target=self.target, clear_mods=False)
+        """Apply final polish + trailing string against what was already typed live."""
+        with self._lock:
+            target_text = str(final_text or "") + str(trailing or "")
+            bs, suffix = _compute_cursor_diff(self.emitted, target_text, max_backspaces=self.max_backspaces)
+            if bs <= 0 and not suffix:
+                return self.emitted
+            key_released(key_is_modifier=self._uses_modifier())
+            with _use_virtual_keyboard(self._ensure_vk()):
+                type_text_delta(self.cfg, suffix, backspaces=bs, target=self.target, clear_mods=False)
             self.emitted = (self.emitted[:len(self.emitted) - bs] if bs else self.emitted) + suffix
-        return self.emitted
+            return self.emitted
 
 
 def detect_dictation_keys(binds=None):
@@ -545,6 +1091,7 @@ def _cancel_dictation_locked(now):
     remove("rec_kind")
     remove("latched")
     remove("dictate_target")
+    remove("dictate_ep")
     write("cancel_at", now)
 
 
@@ -594,15 +1141,60 @@ def _dictation_hint(cfg):
     return build_stt_hint(cfg, "")
 
 
-DICTATE_LOCK_IN_MS = 260  # how long the orb holds its lock-in burst before it dissolves
+DICTATE_LOCK_IN_MS = 280  # how long the orb holds its lock-in burst before it dissolves
 
 
-def _dictate_idle_or_restore(cfg, *, reason="cancel"):
+def _dictate_cue(cfg, name):
+    """Fire a subtle dictation earcon if available; never blocks or fails dictation."""
+    fn = globals().get("cue")
+    if not callable(fn):
+        return
+    try:
+        fn(cfg, name)
+    except Exception:
+        pass
+
+
+def _emit_dictate_overlay(state, *, spark=None, wait=True, **fields):
+    """Emit a dictation overlay update over a shared persistent `Spark` in strict FIFO order."""
+    clean = {k: v for k, v in fields.items() if v is not None}
+    if overlay is not _ORIG_OVERLAY:
+        if spark is not None:
+            spark.close()
+        return overlay(state, **clean)
+    if spark is not None and spark.send({"state": state, **clean}):
+        return True
+    return overlay(state, wait=wait, **clean)
+
+
+def _schedule_audio_release(cfg, delay_s=0.12):
+    """Release MPRIS media pause asynchronously after text lands and `dictate_done` plays."""
+    import threading
+    has_saved = globals().get("audio_has_saved_state")
+    if callable(has_saved) and not has_saved():
+        return None
+
+    def _run():
+        if delay_s > 0:
+            time.sleep(delay_s)
+        if read("recording"):
+            return
+        try:
+            audio_release(cfg, "fogg-key")
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_run, name="fogg-dictate-audio-release", daemon=False)
+    t.start()
+    return t
+
+
+def _dictate_idle_or_restore(cfg, *, reason="cancel", spark=None):
     """Restore any live focused agent task on the Spark, or dismiss to idle."""
     restore = globals().get("_restore_focused_task_overlay")
     if callable(restore) and restore(cfg):
         return
-    overlay("idle", reason=reason)
+    _emit_dictate_overlay("idle", spark=spark, reason=reason)
 
 
 def _preempt_for_dictation_locked(now, cur_rec, free):
@@ -614,6 +1206,7 @@ def _preempt_for_dictation_locked(now, cur_rec, free):
             remove("recording")
             remove("rec_kind")
             remove("dictate_target")
+            remove("dictate_ep")
             remove("latched")
         else:
             remove("latched")
@@ -627,10 +1220,10 @@ def _preempt_for_dictation_locked(now, cur_rec, free):
 
 
 def _finish_dictation(cfg, session="", text="", *, from_latch=False,
-                      started_ms=0, stream_confirmed_empty=False, live_typer=None):
+                      started_ms=0, stream_confirmed_empty=False, live_typer=None,
+                      spark=None, finalize_ms=None):
     """Finalize dictation: emit text at cursor (or clipboard) without touching the LLM."""
     import json
-    import subprocess
 
     ds = dictation_settings(cfg)
     released_ms = now_ms()
@@ -649,63 +1242,113 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
     remove("recording")
     remove("rec_kind")
     remove("dictate_target")
+    remove("dictate_ep")
     if not session or read("latched") == session:
         remove("latched")
-    audio_release(cfg, "fogg-key")
 
     t0 = time.monotonic()
     heard = (text or "").strip()
     if heard:
         heard = apply_vocabulary(cfg, heard).strip()
-    heard_ms = int((time.monotonic() - t0) * 1000)
+    heard_ms = int(finalize_ms) if finalize_ms is not None else int((time.monotonic() - t0) * 1000)
 
     if not heard:
+        audio_release(cfg, "fogg-key")
         if from_latch:
             now = now_ms()
             write("cancel_at", now)
-            _dictate_idle_or_restore(cfg, reason="cancel")
+            _dictate_idle_or_restore(cfg, reason="cancel", spark=spark)
             return
         held_ms = (released_ms - started_ms) if started_ms > 0 else (released_ms - int(session) if session.isdigit() else 0)
         if held_ms >= 700:
             has_live = callable(globals().get("tasks_list")) and bool(tasks_list())
             mh = mic_health()
             if mh["state"] in ("muted", "missing"):
-                overlay("done", mode="dictate", text=mh["detail"], quiet=True, hold=2400)
+                _emit_dictate_overlay("done", spark=spark, mode="dictate", text=mh["detail"], quiet=True, hold=2400)
+                _dictate_cue(cfg, "error")
             else:
-                overlay("done", mode="dictate", text="Heard nothing", quiet=True, hold=650 if has_live else 850)
+                _emit_dictate_overlay("done", spark=spark, mode="dictate", text="Heard nothing", quiet=True,
+                                      hold=650 if has_live else 750)
         else:
-            _dictate_idle_or_restore(cfg, reason="cancel")
+            _dictate_idle_or_restore(cfg, reason="cancel", spark=spark)
         return
 
     out_text = heard + ds["trailing"]
     output_used = ds["output"]
-    shown = subtitles_display_text(heard, 120)
     has_live_task = callable(globals().get("tasks_list")) and bool(tasks_list())
+    clip_hold = 1100 if has_live_task else 1400
 
     if output_used == "clipboard":
-        try:
-            subprocess.run(["wl-copy", "--", out_text], timeout=2, check=True)
-        except (OSError, subprocess.SubprocessError):
-            overlay("error", mode="dictate", text="Could not copy to clipboard", hold=2400)
+        if not _wl_copy_stdin(out_text, sensitive=False, timeout=2.0):
+            _emit_dictate_overlay("error", spark=spark, mode="dictate", text="Could not copy to clipboard", hold=2400)
+            _dictate_cue(cfg, "error")
+            audio_release(cfg, "fogg-key")
             return
-        overlay("done", mode="dictate", text=f"Copied · {shown}", full_text=heard, kind="heard",
-                hold=600 if has_live_task else 900)
+        _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="clipboard",
+                              text="Copied", full_text=out_text, hold=600 if has_live_task else 850)
+        _dictate_cue(cfg, "dictate_clipboard")
     elif live_typer is not None and not getattr(live_typer, "disabled", False):
         # Live cursor typing owns the focused text box; apply only the minimal final diff
-        # (including short 1-word utterances), then the orb locks in: a short burst of light with
-        # no text, after which the overlay dissolves or goes back to a running task by itself.
+        # (including short 1-word utterances), then the orb locks in cleanly.
         try:
             live_typer.finalize(heard, trailing=ds["trailing"])
         except Problem as e:
             if _preserve_clipboard(out_text):
                 output_used = "clipboard"
-                overlay("done", mode="dictate", text="Copied to clipboard · Ctrl+V", full_text=heard, kind="heard",
-                        hold=1100 if has_live_task else 1800)
+                _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="clipboard",
+                                      text="Copied · Ctrl+V", full_text=out_text, hold=clip_hold)
+                _dictate_cue(cfg, "dictate_clipboard")
             else:
-                overlay("error", mode="dictate", text=str(e), hold=2600)
+                _emit_dictate_overlay("error", spark=spark, mode="dictate", text=str(e), hold=2600)
+                _dictate_cue(cfg, "error")
+                audio_release(cfg, "fogg-key")
                 return
         else:
-            overlay("done", mode="dictate", text="", hold=DICTATE_LOCK_IN_MS)
+            _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="lock",
+                                  text="", hold=DICTATE_LOCK_IN_MS)
+            _dictate_cue(cfg, "dictate_done")
+    elif live_typer is not None and getattr(live_typer, "emitted", ""):
+        # Live typing was disabled mid-stream after emitting a prefix: never duplicate
+        # already-typed text into the same window. Append only the unsent tail if the
+        # original target is focused again; otherwise copy the full transcript cleanly.
+        already = live_typer.emitted
+        target_addr = str(target.get("address") or "")
+        same_win = False
+        if target_addr:
+            cur = focused_window()
+            same_win = bool(cur and cur.get("address") == target_addr and not cur.get("xwayland"))
+        if same_win and out_text.startswith(already):
+            rem = out_text[len(already):]
+            try:
+                if rem:
+                    type_text(cfg, rem, target=target)
+            except Problem as e:
+                if _preserve_clipboard(out_text):
+                    output_used = "clipboard"
+                    _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="clipboard",
+                                          text="Copied · Ctrl+V", full_text=out_text, hold=clip_hold)
+                    _dictate_cue(cfg, "dictate_clipboard")
+                else:
+                    _emit_dictate_overlay("error", spark=spark, mode="dictate", text=str(e), hold=2600)
+                    _dictate_cue(cfg, "error")
+                    audio_release(cfg, "fogg-key")
+                    return
+            else:
+                _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="lock",
+                                      text="", hold=DICTATE_LOCK_IN_MS)
+                _dictate_cue(cfg, "dictate_done")
+        else:
+            if _preserve_clipboard(out_text):
+                output_used = "clipboard"
+                _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="clipboard",
+                                      text="Copied · Ctrl+V", full_text=out_text, hold=clip_hold)
+                _dictate_cue(cfg, "dictate_clipboard")
+            else:
+                _emit_dictate_overlay("error", spark=spark, mode="dictate",
+                                      text=getattr(live_typer, "last_error", "") or "Could not type", hold=2600)
+                _dictate_cue(cfg, "error")
+                audio_release(cfg, "fogg-key")
+                return
     else:
         try:
             type_text(cfg, out_text, target=target)
@@ -713,15 +1356,21 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
             msg = str(e)
             if "copied to clipboard" in msg.lower():
                 output_used = "clipboard"
-                toast = msg if "ctrl+v" in msg.lower() else "Copied to clipboard · Ctrl+V"
-                overlay("done", mode="dictate", text=toast, full_text=heard, kind="heard",
-                        hold=1100 if has_live_task else 1800)
+                toast = msg if "window gone" in msg.lower() else "Copied · Ctrl+V"
+                _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="clipboard",
+                                      text=toast, full_text=out_text, hold=clip_hold)
+                _dictate_cue(cfg, "dictate_clipboard")
             else:
-                overlay("error", mode="dictate", text=msg, hold=2600)
+                _emit_dictate_overlay("error", spark=spark, mode="dictate", text=msg, hold=2600)
+                _dictate_cue(cfg, "error")
+                audio_release(cfg, "fogg-key")
                 return
         else:
-            overlay("done", mode="dictate", text=shown, full_text=heard, kind="heard",
-                    hold=450 if has_live_task else 750)
+            _emit_dictate_overlay("done", spark=spark, mode="dictate", kind="lock",
+                                  text="", hold=DICTATE_LOCK_IN_MS)
+            _dictate_cue(cfg, "dictate_done")
+
+    _schedule_audio_release(cfg, delay_s=0.12)
 
     # Privacy: never log raw dictated text — only word/char counts and timing.
     log_event(
@@ -734,26 +1383,59 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
     )
 
 
+def _signal_dictation_worker(session):
+    """Send SIGUSR1 to the active `_dictate_worker` PID so it wakes in <0.2 ms."""
+    import signal
+    pid_s, _, its = read("worker").partition(" ")
+    if its != session or not pid_s.isdigit():
+        return False
+    try:
+        os.kill(int(pid_s), signal.SIGUSR1)
+        return True
+    except OSError:
+        return False
+
+
 def _release_dictation(cfg, latched=False):
     session = read("recording")
     if not session or read("rec_kind") != "dictate":
         return
     is_latched = bool(latched or read("latched") == session)
+    # Mirror core.release()'s quick-hold boot wait (~300 ms) so crisp holds (~260 ms)
+    # never drop while `_dictate_worker` is still booting.
+    if not _dictation_worker_alive(session):
+        sess_ms = _session_ms(session) if callable(globals().get("_session_ms")) else (int(session) if session.isdigit() else 0)
+        if sess_ms and 0 <= (now_ms() - sess_ms) < 1500:
+            deadline = time.monotonic() + 0.30
+            while time.monotonic() < deadline:
+                if read("recording") != session or _dictation_worker_alive(session):
+                    break
+                time.sleep(0.005)
     if _dictation_worker_alive(session):
         write("release", f"{session} latch" if is_latched else session)
-        for _ in range(50):
-            time.sleep(0.01)
+        _signal_dictation_worker(session)
+        for _ in range(100):
+            time.sleep(0.005)
             if read("recording") != session or read("claimed") == session:
                 return
     _finish_dictation(cfg, session=session, text="", from_latch=is_latched)
 
 
 def _start_dictation_session_locked(cfg, session, now):
-    """Initialize native dictation recording state under `lock`."""
+    """Initialize native dictation recording state under `lock` and persist verified endpoint info."""
+    import json
     import shutil
     if not shutil.which("parec"):
         raise Problem("PipeWire recorder (parec) is not installed")
-    ep = subtitles_endpoint(cfg)
+    ep_info_fn = globals().get("subtitles_endpoint_info")
+    ep_info = None
+    if callable(ep_info_fn) and subtitles_endpoint is globals().get("_ORIG_SUBTITLES_ENDPOINT", subtitles_endpoint):
+        ep_info = ep_info_fn(cfg)
+    if isinstance(ep_info, dict) and ep_info.get("endpoint"):
+        ep = str(ep_info["endpoint"])
+    else:
+        ep = subtitles_endpoint(cfg)
+        ep_info = {"endpoint": ep, "streaming": None, "loaded": None} if ep else None
     if ep:
         prewarm_endpoint_now(ep)
     else:
@@ -772,31 +1454,39 @@ def _start_dictation_session_locked(cfg, session, now):
     write("rec_kind", "dictate")
     write("dictate_pressed", now)
     write("dictate_mode", "started")
-    return "native"
+    try:
+        write("dictate_ep", json.dumps({
+            "session": session,
+            "endpoint": ep,
+            "streaming": ep_info.get("streaming") if isinstance(ep_info, dict) else None,
+            "loaded": ep_info.get("loaded") if isinstance(ep_info, dict) else None,
+        }))
+    except Exception:
+        pass
+    return ep_info or {"endpoint": ep, "streaming": None, "loaded": None}
 
 
-def _after_dictate_start(cfg, session, target):
+def _after_dictate_start(cfg, session, target, *, play_start_cue=False, warming=False):
     import json
     if read("recording") != session or read("rec_kind") != "dictate":
         return
-    ds = dictation_settings(cfg)
-    if (ds["output"] == "type" and ds["live_type"]
-            and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
-            and not (isinstance(target, dict) and target.get("address"))):
-        with locked("lock"):
-            if read("recording") == session and read("rec_kind") == "dictate":
-                _cancel_dictation_locked(now_ms())
-        overlay("done", mode="dictate", text="Focus a window to dictate", quiet=True, hold=1200)
-        return
-    if target:
+    # Allow empty `target` (empty address) so focused Wayland layer-shell panels and
+    # launchers on empty workspaces work cleanly via zwp_virtual_keyboard_v1 / paste.
+    if isinstance(target, dict) and target:
         write("dictate_target", json.dumps(target))
+    if play_start_cue:
+        _dictate_cue(cfg, "dictate_start")
+    # Spawn `_dictate_worker` BEFORE overlay IPC so worker boot & `parec` startup
+    # overlap with Quickshell's UI frame (0 ms overlay latency on the mic-open path).
+    if read("recording") == session and read("rec_kind") == "dictate":
+        spawn([os.path.join(HERE, "fogg"), "_dictate_worker", session], "worker.log")
     fields = {"mode": "dictate", "style": style_of(cfg)}
+    if warming:
+        fields["warming"] = True
     if not overlay("listening", **fields):
         if overlay_start():
             if read("recording") == session and read("rec_kind") == "dictate":
                 overlay("listening", **fields)
-    if read("recording") == session and read("rec_kind") == "dictate":
-        spawn([os.path.join(HERE, "fogg"), "_dictate_worker", session], "worker.log")
 
 
 def cmd_dictate_down(cfg):
@@ -804,7 +1494,7 @@ def cmd_dictate_down(cfg):
     if not ds["enabled"]:
         return 0
     todo, session = None, str(now_ms())
-    target = {}
+    ep_info = {}
     with locked("lock"):
         now = now_ms()
         write("dictate_down_at", now)
@@ -829,7 +1519,7 @@ def cmd_dictate_down(cfg):
             elif cur_rec or not free or speaking_now() or read("followup") or read("stay") or read("awake"):
                 _preempt_for_dictation_locked(now, cur_rec, free)
             try:
-                _start_dictation_session_locked(cfg, session, now)
+                ep_info = _start_dictation_session_locked(cfg, session, now)
             except Problem as e:
                 write("dictate_mode", "ignore")
                 overlay_start()
@@ -838,6 +1528,7 @@ def cmd_dictate_down(cfg):
                     overlay("done", mode="dictate", text=msg, quiet=True, hold=3200)
                 else:
                     overlay("error", mode="dictate", text=msg, hold=2600)
+                    _dictate_cue(cfg, "error")
                 return 1
             todo = "started"
 
@@ -845,7 +1536,9 @@ def cmd_dictate_down(cfg):
         _release_dictation(cfg, latched=True)
     elif todo == "started":
         target = focused_window()
-        _after_dictate_start(cfg, session, target)
+        play_cue = not _dictation_key_uses_modifier()
+        warming = bool(isinstance(ep_info, dict) and ep_info.get("loaded") is False)
+        _after_dictate_start(cfg, session, target, play_start_cue=play_cue, warming=warming)
     return 0
 
 
@@ -880,6 +1573,7 @@ def cmd_dictate_up(cfg):
             if not cancelled:
                 if cur_rec:
                     write("latched", cur_rec)
+                    _signal_dictation_worker(cur_rec)
                 return 0
     if cancelled:
         audio_release(cfg, "fogg-key")
@@ -894,9 +1588,11 @@ def cmd_dictate_toggle(cfg):
     if not ds["enabled"]:
         return 0
     todo, session = None, str(now_ms())
+    ep_info = {}
     with locked("lock"):
         now = now_ms()
         write("dictate_down_at", now)
+        write("dictate_up_at", now)
         cur_rec = read("recording")
         cur_kind = read("rec_kind")
         with locked("busy", wait=False) as busy:
@@ -907,7 +1603,7 @@ def cmd_dictate_toggle(cfg):
             if cur_rec or not free or speaking_now() or read("followup") or read("stay") or read("awake"):
                 _preempt_for_dictation_locked(now, cur_rec, free)
             try:
-                _start_dictation_session_locked(cfg, session, now)
+                ep_info = _start_dictation_session_locked(cfg, session, now)
             except Problem as e:
                 overlay_start()
                 msg = str(e)
@@ -915,6 +1611,7 @@ def cmd_dictate_toggle(cfg):
                     overlay("done", mode="dictate", text=msg, quiet=True, hold=3200)
                 else:
                     overlay("error", mode="dictate", text=msg, hold=2600)
+                    _dictate_cue(cfg, "error")
                 return 1
             write("latched", session)
             remove("dictate_mode")
@@ -923,7 +1620,8 @@ def cmd_dictate_toggle(cfg):
     if todo == "finish_latched":
         _release_dictation(cfg, latched=True)
     elif todo == "started":
-        _after_dictate_start(cfg, session, focused_window())
+        warming = bool(isinstance(ep_info, dict) and ep_info.get("loaded") is False)
+        _after_dictate_start(cfg, session, focused_window(), play_start_cue=True, warming=warming)
     return 0
 
 
@@ -940,48 +1638,105 @@ def cmd_dictate_cancel(cfg):
 
 def cmd_dictate_worker(cfg, session):
     """Stream live dictation partials & audio levels, then finalize and type on release."""
+    import inspect
+    import json
+    import signal
     import threading
 
     ds = dictation_settings(cfg)
     live = None
     live_typer = None
+    shared_spark = Spark()
     stop_audio_defer = threading.Event()
-    audio_defer_thread = None
+    wake_event = threading.Event()
+    finished_cleanly = False
+    prev_usr1 = None
+    installed_usr1 = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGUSR1"):
+        try:
+            prev_usr1 = signal.signal(signal.SIGUSR1, lambda *_a: wake_event.set())
+            installed_usr1 = True
+        except (OSError, ValueError):
+            pass
+
     write("worker", f"{os.getpid()} {session}")
     try:
         if read("recording") != session or read("rec_kind") != "dictate":
             return 0
-        prewarm_voice_models(cfg, stt=True, tts=False)
-        audio_defer_thread = _start_deferred_dictate_audio_hold(cfg, session, stop_audio_defer)
+
+        # Reuse endpoint & streaming probe passed by `cmd_dictate_down` to skip duplicate startup probes.
+        ep_val = None
+        ep_streaming = None
+        ep_loaded = None
+        raw_ep = read("dictate_ep")
+        if raw_ep:
+            try:
+                parsed_ep = json.loads(raw_ep)
+                if isinstance(parsed_ep, dict) and parsed_ep.get("session") == session and parsed_ep.get("endpoint"):
+                    ep_val = str(parsed_ep["endpoint"])
+                    ep_streaming = parsed_ep.get("streaming")
+                    ep_loaded = parsed_ep.get("loaded")
+            except ValueError:
+                pass
+        if not ep_val:
+            prewarm_voice_models(cfg, stt=True, tts=False)
+
         want_partials = subtitles_enabled(cfg) and cfg.get("overlay", {}).get("show_heard", True)
-        if ds["output"] == "type" and ds["live_type"]:
-            import json
-            raw_target = read("dictate_target")
-            target_win = {}
-            if raw_target:
-                try:
-                    parsed = json.loads(raw_target)
-                    if isinstance(parsed, dict):
-                        target_win = parsed
-                except ValueError:
-                    pass
-            if target_win and not target_win.get("xwayland"):
-                live_typer = LiveCursorTyper(cfg, target_win)
-        live = LiveSubtitles(
-            cfg, session,
-            emit_partials=(want_partials and live_typer is None),
-            emit_levels=True,
-            mode="dictate",
-            hint_override=_dictation_hint(cfg),
-            max_seconds=ds["max_seconds"],
-            on_partial=(live_typer.feed if live_typer is not None else None),
-        )
+        target_win = {}
+        raw_target = read("dictate_target")
+        if raw_target:
+            try:
+                parsed = json.loads(raw_target)
+                if isinstance(parsed, dict):
+                    target_win = parsed
+            except ValueError:
+                pass
+        if ds["output"] == "type" and ds["live_type"] and not target_win.get("xwayland"):
+            # Lazy init (<0.05 ms, zero subprocesses): keeps `on_partial` bound directly to `live_typer.feed`.
+            live_typer = LiveCursorTyper(cfg, target_win, spark=shared_spark)
+
+        def _on_warming(is_warming):
+            shared_spark.send({"state": "listening", "mode": "dictate", "warming": bool(is_warming)})
+
+        # Skip Whisper-only `_dictation_hint()` (`desktop_apps` scan) in streaming transducer mode.
+        cfg_backend = str((cfg.get("subtitles") or {}).get("backend", "transducer")).strip().lower()
+        skip_hint = bool(ep_streaming is True or (ep_streaming is None and cfg_backend == "transducer"))
+        hint_override = "" if skip_hint else _dictation_hint(cfg)
+
+        live_kw = {
+            "emit_partials": (want_partials and live_typer is None),
+            "emit_levels": True,
+            "mode": "dictate",
+            "hint_override": hint_override,
+            "max_seconds": ds["max_seconds"],
+            "on_partial": (live_typer.feed if live_typer is not None else None),
+        }
+        try:
+            sig_params = inspect.signature(LiveSubtitles.__init__).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            for opt_k, opt_v in (
+                ("spark", shared_spark),
+                ("endpoint", ep_val),
+                ("streaming", ep_streaming),
+                ("loaded", ep_loaded),
+                ("warming_cb", _on_warming),
+            ):
+                if opt_v is not None and (has_varkw or opt_k in sig_params):
+                    live_kw[opt_k] = opt_v
+        except (TypeError, ValueError):
+            pass
+
+        live = LiveSubtitles(cfg, session, **live_kw)
         if not live.start():
             live = None
             mh = mic_health()
             err_txt = mh["detail"] if mh["state"] in ("muted", "missing") else "Could not open microphone for dictation"
-            overlay("error", mode="dictate", text=err_txt, hold=2600)
+            _emit_dictate_overlay("error", spark=shared_spark, mode="dictate", text=err_txt, hold=2600)
+            _dictate_cue(cfg, "error")
             return 1
+        # Defer MPRIS audio hold until after `parec` is already capturing audio.
+        _start_deferred_dictate_audio_hold(cfg, session, stop_audio_defer)
+
         started_ms = read_ms("dictate_pressed") or now_ms()
         started = time.monotonic()
         max_s = ds["max_seconds"]
@@ -990,22 +1745,25 @@ def cmd_dictate_worker(cfg, session):
             elapsed = time.monotonic() - started
             if not latched_ui_sent and read("latched") == session:
                 latched_ui_sent = True
-                overlay_send({"state": "latched", "mode": "dictate", "latched": True})
+                shared_spark.send({"state": "latched", "mode": "dictate", "latched": True})
+                _dictate_cue(cfg, "dictate_latch")
             stopped_itself = elapsed >= max_s
             rel_val = read("release")
             if _release_matches(rel_val, session) or stopped_itself:
                 from_latch = (rel_val == f"{session} latch") or (read("latched") == session)
+                # Signal audio-defer thread without blocking finalize; if it entered `audio_hold`
+                # it self-releases when it observes `stop_audio_defer`.
                 stop_audio_defer.set()
-                if audio_defer_thread is not None:
-                    audio_defer_thread.join(timeout=0.5)
-                    audio_defer_thread = None
                 write("claimed", session)
-                # The key is up: the orb gathers at once, while the second pass runs. No caption.
-                overlay("thinking", mode="dictate", kind="polish")
+                # The key is up: the orb gathers at once, while finalization runs. No caption.
+                _emit_dictate_overlay("thinking", spark=shared_spark, mode="dictate", kind="polish")
                 final_text = ""
                 stream_confirmed_empty = False
+                finalize_ms = None
                 if live is not None:
+                    t_fin = time.monotonic()
                     final_text = live.finalize()
+                    finalize_ms = int((time.monotonic() - t_fin) * 1000)
                     stream_confirmed_empty = bool(not final_text and getattr(live, "final_ok", False))
                     live = None
                 _finish_dictation(
@@ -1014,22 +1772,32 @@ def cmd_dictate_worker(cfg, session):
                     started_ms=started_ms,
                     stream_confirmed_empty=stream_confirmed_empty,
                     live_typer=live_typer,
+                    spark=shared_spark,
+                    finalize_ms=finalize_ms,
                 )
+                finished_cleanly = True
                 break
-            time.sleep(0.01)
+            wake_event.wait(0.015)
+            wake_event.clear()
     except Exception as e:
         try:
-            overlay("error", mode="dictate", text=f"Dictation failed: {e}", hold=2600)
+            _emit_dictate_overlay("error", spark=shared_spark, mode="dictate",
+                                  text=f"Dictation failed: {e}", hold=2600)
+            _dictate_cue(cfg, "error")
         except Exception:
             pass
     finally:
         stop_audio_defer.set()
-        if audio_defer_thread is not None:
-            audio_defer_thread.join(timeout=0.5)
+        if installed_usr1:
+            try:
+                signal.signal(signal.SIGUSR1, prev_usr1)
+            except (OSError, ValueError):
+                pass
         if live is not None:
             live.stop()
         if live_typer is not None:
             live_typer.close()
+        shared_spark.close()
         if read("worker").endswith(" " + session):
             remove("worker")
         if _release_matches(read("release"), session):
@@ -1042,8 +1810,10 @@ def cmd_dictate_worker(cfg, session):
             remove("recording")
             remove("rec_kind")
             remove("dictate_target")
-            audio_release(cfg, "fogg-key")
-        elif not read("recording"):
+            remove("dictate_ep")
+            if not finished_cleanly:
+                audio_release(cfg, "fogg-key")
+        elif not finished_cleanly and not read("recording"):
             audio_release(cfg, "fogg-key")
     return 0
 

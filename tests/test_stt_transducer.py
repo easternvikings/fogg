@@ -168,7 +168,7 @@ class TestTransducerHelpers(unittest.TestCase):
             shipped = tomllib.load(fh)
         self.assertEqual(shipped["subtitles"]["backend"], "transducer")
         self.assertEqual(shipped["subtitles"]["transducer_model"], "auto")
-        self.assertEqual(shipped["subtitles"]["transducer_final_model"], "auto")
+        self.assertEqual(shipped["subtitles"]["transducer_final_model"], "off")
         self.assertEqual(shipped["vocabulary"]["replacements"].get("amarchy"), "Omarchy")
 
         self.assertEqual(fogg.normalize_setting("subtitles", "backend", "sherpa-onnx"), "transducer")
@@ -196,7 +196,8 @@ class TestTransducerHelpers(unittest.TestCase):
             for name in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"):
                 open(os.path.join(pk, name), "wb").close()
             self.assertEqual(fogg.resolve_transducer_final_dir("auto", dirs=(td,)), pk)
-            self.assertEqual(fogg.resolve_transducer_final_dir("", dirs=(td,)), pk)
+            self.assertEqual(fogg.resolve_transducer_final_dir("", dirs=(td,)), "")
+            self.assertEqual(fogg.resolve_transducer_final_dir(None, dirs=(td,)), "")
             self.assertEqual(fogg.resolve_transducer_final_dir("off", dirs=(td,)), "")
             self.assertEqual(fogg.resolve_transducer_final_dir("/custom/parakeet", dirs=(td,)), "/custom/parakeet")
 
@@ -226,10 +227,11 @@ class TestTransducerServerAndClient(unittest.TestCase):
         self.overlay_srv.close()
         self.tmp.cleanup()
 
-    def _make_state(self, *, auth_token="", idle_unload_s=0.0, two_pass=False, stream_ttl_s=60.0):
+    def _make_state(self, *, auth_token="", idle_unload_s=0.0, two_pass=False, stream_ttl_s=60.0,
+                    keep_primary_resident=None, final_text="PipeWire runs cleanly under Omarchy?"):
         rec = _FakeOnlineRecognizer()
         tokens = {"\u2581Om", "arch", "y", "\u2581F", "ogg", "\u2581Pipe", "Wire", "\u2581Way", "land"}
-        load_count = {"n": 0}
+        load_count = {"n": 0, "final_n": 0}
 
         def rec_factory(_st):
             load_count["n"] += 1
@@ -243,16 +245,22 @@ class TestTransducerServerAndClient(unittest.TestCase):
         def punct_factory(_st):
             return lambda s: s.capitalize() + "."
 
-        final_rec = _FakeOfflineRecognizer() if two_pass else None
+        final_rec = _FakeOfflineRecognizer(text=final_text) if two_pass else None
+
+        def final_factory(_st):
+            load_count["final_n"] += 1
+            return final_rec
+
         state = self.srv._TransducerState(
             model_dir="/fake/model",
             auth_token=auth_token,
             idle_unload_s=idle_unload_s,
             poll_interval_s=0.03,
             stream_ttl_s=stream_ttl_s,
+            keep_primary_resident=keep_primary_resident,
             recognizer_factory=rec_factory,
             punct_factory=punct_factory,
-            final_recognizer_factory=(lambda _st: final_rec) if two_pass else None,
+            final_recognizer_factory=final_factory if two_pass else None,
         )
         state.start(eager=False)
         state.load(reason="test")
@@ -312,7 +320,10 @@ class TestTransducerServerAndClient(unittest.TestCase):
             state.stop()
 
     def test_two_pass_finalizer_and_idle_unload_reload(self):
-        state, _, final_rec, load_count = self._make_state(idle_unload_s=0.18, two_pass=True)
+        # Non-resident (e.g. GPU) mode performs full idle unload to standby and reloads cleanly.
+        state, rec, final_rec, load_count = self._make_state(
+            idle_unload_s=0.18, two_pass=True, keep_primary_resident=False,
+        )
         httpd = self.srv._ReusableThreadingHTTPServer(("127.0.0.1", 0), self.srv._make_transducer_handler(state))
         port = httpd.server_address[1]
         th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True)
@@ -325,9 +336,10 @@ class TestTransducerServerAndClient(unittest.TestCase):
             part = client.send_chunk(b"\x01\x02" * 2560)
             self.assertTrue(part)
             final = client.finish()
-            # 2-pass finalizer output replaces raw streaming text on finish
+            # 2-pass finalizer output replaces raw streaming text on finish AND skips Pass-1 tail flush
             self.assertEqual(final, "PipeWire runs cleanly under Omarchy?")
             self.assertEqual(final_rec.calls, 1)
+            self.assertFalse(rec.created_streams[0].finished, "Pass-1 flush must be skipped when 2-pass succeeds")
             self.assertEqual(state.health()["final_model"], "2-pass-final")
 
             # Wait for idle unload -> enters standby while staying ready=True
@@ -351,6 +363,266 @@ class TestTransducerServerAndClient(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             state.stop()
+
+    def test_cpu_resident_keeps_kroko_warm_and_unloads_only_finalizer(self):
+        # 1. Single-pass CPU Kroko stays resident across idle timeout (0 ms cold start).
+        state_1p, _, _, lc1 = self._make_state(idle_unload_s=0.12, two_pass=False)
+        try:
+            time.sleep(0.28)
+            h1 = state_1p.health()
+            self.assertEqual(h1["state"], "ready")
+            self.assertTrue(h1["loaded"])
+            self.assertEqual(lc1["n"], 1)
+            # Manual unload still unloads on explicit request
+            u = state_1p.unload_now(reason="manual")
+            self.assertTrue(u["unloaded"])
+            self.assertEqual(state_1p.health()["state"], "standby")
+        finally:
+            state_1p.stop()
+
+        # 2. 2-pass CPU mode unloads ONLY _final_recognizer on idle while keeping Kroko hot.
+        state_2p, _, final_rec, lc2 = self._make_state(idle_unload_s=0.12, two_pass=True)
+        try:
+            # Wait for initial background finalizer load
+            state_2p._wait_final_ready(timeout_s=2.0)
+            self.assertTrue(state_2p.health()["final_loaded"])
+            self.assertEqual(lc2["final_n"], 1)
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not state_2p.health()["final_loaded"]:
+                    break
+                time.sleep(0.03)
+            h_idle = state_2p.health()
+            self.assertEqual(h_idle["state"], "ready")
+            self.assertTrue(h_idle["loaded"], "CPU Kroko primary model must remain resident")
+            self.assertFalse(h_idle["final_loaded"], "Heavy 2-pass finalizer should idle-unload")
+
+            # Next stream reloads ONLY the 2-pass finalizer without reloading Kroko
+            meta = state_2p.create_stream(sample_rate=16000)
+            res = state_2p.finish_stream(meta["stream_id"], b"\x01\x02" * 2560)
+            self.assertEqual(res["text"], "PipeWire runs cleanly under Omarchy?")
+            self.assertEqual(lc2["n"], 1)
+            self.assertEqual(lc2["final_n"], 2)
+            self.assertEqual(final_rec.calls, 1)
+        finally:
+            state_2p.stop()
+
+    def test_kroko_dynamic_tail_pad_recovers_short_and_boundary_utterances(self):
+        """Simulate Kroko Zipformer's 1.44s first-decode / 1.28s step chunk cadence."""
+        class _FakeKrokoRecognizer:
+            FIRST_CHUNK = 23040   # 1.44 s @ 16 kHz (128 frames + 16 pad)
+            STEP_CHUNK = 20480    # 1.28 s @ 16 kHz (128 frames)
+
+            def __init__(self, speech_samples, first_text, full_text):
+                self.speech_samples = speech_samples
+                self.first_text = first_text
+                self.full_text = full_text
+                self.decodes = 0
+                self.decoded_to = {}
+
+            def create_stream(self, hotwords=None):
+                st = _FakeOnlineStream(hotwords=hotwords or "")
+                self.decoded_to[id(st)] = 0
+                return st
+
+            def _next_boundary(self, decoded):
+                return self.FIRST_CHUNK if decoded == 0 else decoded + self.STEP_CHUNK
+
+            def is_ready(self, stream):
+                return stream.total_samples >= self._next_boundary(self.decoded_to[id(stream)])
+
+            def decode_stream(self, stream):
+                self.decodes += 1
+                self.decoded_to[id(stream)] = self._next_boundary(self.decoded_to[id(stream)])
+
+            def get_result(self, stream):
+                d = self.decoded_to[id(stream)]
+                if d == 0:
+                    return ""
+                # Full text is emitted once the stream has decoded past speech + 0.16s lookahead
+                if d >= self.speech_samples + 2560:
+                    return self.full_text
+                return self.first_text
+
+        # Case 1: 0.48s short clip ("you are good") — previously dropped to "" under fixed 0.90s pad!
+        short_n = int(0.48 * 16000)
+        rec_short = _FakeKrokoRecognizer(short_n, "", "you are good")
+        st_short = self.srv._TransducerState(
+            model_dir="/fake/kroko",
+            recognizer_factory=lambda _s: (rec_short, {"name": "kroko", "supports_hotwords": False}),
+            punct_factory=lambda _s: (lambda s: s.capitalize() + "."),
+        )
+        st_short.load(reason="test")
+        sid = st_short.create_stream(sample_rate=16000)["stream_id"]
+        st_short.feed_chunk(sid, b"\x10\x04" * short_n)
+        self.assertEqual(rec_short.decodes, 0)
+        res_short = st_short.finish_stream(sid, b"")
+        self.assertEqual(rec_short.decodes, 1, "Dynamic pad must trigger exact 1 decode for 0.48s clip")
+        self.assertEqual(res_short["text"], "You are good.")
+
+        # Case 2: 1.45s boundary clip — decode #1 ran at 1.44s leaving 0.01s + final word "check".
+        # Fixed 0.90s pad failed to reach 1.44+1.28=2.72s and dropped "check"; dynamic pad recovers it!
+        b_n = int(1.45 * 16000)
+        rec_bound = _FakeKrokoRecognizer(b_n, "Prep your gear for a sound", "Prep your gear for a sound check")
+        st_bound = self.srv._TransducerState(
+            model_dir="/fake/kroko",
+            recognizer_factory=lambda _s: (rec_bound, {"name": "kroko", "supports_hotwords": False}),
+            punct_factory=lambda _s: (lambda s: s.capitalize() + "."),
+        )
+        st_bound.load(reason="test")
+        sid2 = st_bound.create_stream(sample_rate=16000)["stream_id"]
+        partial = st_bound.feed_chunk(sid2, b"\x10\x04" * b_n)["text"]
+        self.assertEqual(partial, "Prep your gear for a sound")
+        self.assertEqual(rec_bound.decodes, 1)
+        res_bound = st_bound.finish_stream(sid2, b"")
+        self.assertEqual(rec_bound.decodes, 2, "Must run exact 1 final flush decode across 1.28s boundary")
+        self.assertEqual(res_bound["text"], "Prep your gear for a sound check.")
+
+        # Case 3: 1.20s clip (0.24s shy of 1.44s) — stops at 0.32s min pad, exact 1 decode (no double decode).
+        mid_n = int(1.20 * 16000)
+        rec_mid = _FakeKrokoRecognizer(mid_n, "", "Quick test")
+        st_mid = self.srv._TransducerState(
+            model_dir="/fake/kroko",
+            recognizer_factory=lambda _s: (rec_mid, {"name": "kroko", "supports_hotwords": False}),
+            punct_factory=lambda _s: (lambda s: s + "."),
+        )
+        st_mid.load(reason="test")
+        sid3 = st_mid.create_stream(sample_rate=16000)["stream_id"]
+        st_mid.feed_chunk(sid3, b"\x10\x04" * mid_n)
+        res_mid = st_mid.finish_stream(sid3, b"")
+        self.assertEqual(rec_mid.decodes, 1, "Must stop padding once is_ready() fires once")
+        self.assertEqual(res_mid["text"], "Quick test.")
+
+    def test_two_pass_skips_silence_falls_back_when_empty_and_lazy_loads_finalizer(self):
+        # 1. Pure silence skips 2-pass finalizer completely (0 calls, instant empty return).
+        state_s, rec_s, final_s, _ = self._make_state(two_pass=True)
+        try:
+            state_s._wait_final_ready(timeout_s=2.0)
+            sid = state_s.create_stream(sample_rate=16000)["stream_id"]
+            res = state_s.finish_stream(sid, b"\x00\x00" * 4800)
+            self.assertEqual(res["text"], "")
+            self.assertEqual(final_s.calls, 0)
+            self.assertFalse(res["two_pass"])
+        finally:
+            state_s.stop()
+
+        # 2. When 2-pass returns empty on real speech, falls back to Pass-1 flush + OnlinePunct.
+        state_fb, rec_fb, final_fb, _ = self._make_state(two_pass=True, final_text="")
+        try:
+            state_fb._wait_final_ready(timeout_s=2.0)
+            sid = state_fb.create_stream(sample_rate=16000)["stream_id"]
+            res = state_fb.finish_stream(sid, b"\x01\x02" * 2560)
+            self.assertEqual(final_fb.calls, 1)
+            self.assertFalse(res["two_pass"])
+            self.assertTrue(rec_fb.created_streams[0].finished)
+            self.assertEqual(res["text"], "Pipewire runs cleanly under Omarchy.")
+        finally:
+            state_fb.stop()
+
+        # 3. Lazy background finalizer load: load() returns ready BEFORE slow finalizer completes.
+        release_final = threading.Event()
+        final_lazy = _FakeOfflineRecognizer(text="Lazy final ready.")
+
+        def slow_final(_st):
+            release_final.wait(timeout=2.0)
+            return final_lazy
+
+        state_l = self.srv._TransducerState(
+            model_dir="/fake/kroko",
+            recognizer_factory=lambda _s: (_FakeOnlineRecognizer(), {"name": "kroko", "supports_hotwords": False}),
+            final_recognizer_factory=slow_final,
+        )
+        try:
+            t0 = time.monotonic()
+            state_l.load(reason="test")
+            self.assertLess(time.monotonic() - t0, 0.5, "load() must not block on slow 2-pass finalizer")
+            h = state_l.health()
+            self.assertTrue(h["loaded"])
+            self.assertTrue(h["two_pass"])
+            self.assertFalse(h["final_loaded"])
+            self.assertTrue(h["final_warming"])
+            sid = state_l.create_stream(sample_rate=16000)["stream_id"]
+            release_final.set()
+            res = state_l.finish_stream(sid, b"\x01\x02" * 2560)
+            self.assertEqual(res["text"], "Lazy final ready.")
+            self.assertTrue(res["two_pass"])
+        finally:
+            release_final.set()
+            state_l.stop()
+
+    def test_stt_proxy_keep_alive_and_local_http_client_reuse(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _FakeChild(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args):
+                return
+            def do_GET(self):
+                raw = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(n)
+                raw = b'{"text":"hello keepalive"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        child = HTTPServer(("127.0.0.1", 0), _FakeChild)
+        child_port = child.server_address[1]
+        threading.Thread(target=child.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True).start()
+
+        class _FakeProc:
+            pid = 99999
+            def poll(self):
+                return None
+            def terminate(self):
+                pass
+            def wait(self, timeout=None):
+                return 0
+
+        sup = self.srv.WhisperServerSupervisor(
+            ["whisper-server", "-m", "fake.bin"],
+            idle_unload_s=0.0,
+            spawn_fn=lambda _argv: (_FakeProc(), child_port),
+            health_fn=lambda _p: True,
+        )
+        sup.start(eager=True)
+        proxy_handler_cls = self.srv._make_proxy_handler(sup)
+        client_ports = []
+
+        class _TrackingProxy(proxy_handler_cls):
+            def setup(self):
+                super().setup()
+                client_ports.append(self.client_address[1])
+
+        proxy = self.srv._ReusableThreadingHTTPServer(("127.0.0.1", 0), _TrackingProxy)
+        proxy_port = proxy.server_address[1]
+        threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{proxy_port}/inference"
+            http_client = fogg._LocalHTTPClient(url, timeout=3.0)
+            try:
+                t1 = fogg.whisper_infer_url(url, b"\x01\x02" * 800, http_conn=http_client)
+                t2 = fogg.whisper_infer_url(url, b"\x01\x02" * 800, http_conn=http_client)
+            finally:
+                http_client.close()
+            self.assertEqual(t1, "hello keepalive")
+            self.assertEqual(t2, "hello keepalive")
+            self.assertEqual(len(client_ports), 1, "Two consecutive Whisper polls must reuse one keep-alive socket")
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            sup.stop()
+            child.shutdown()
+            child.server_close()
 
     def test_live_subtitles_incremental_streaming_and_vocabulary_biasing(self):
         state, rec, _, _ = self._make_state()
@@ -728,8 +1000,8 @@ class TestLiveCursorTyping(unittest.TestCase):
         self.assertEqual([m["state"] for m in states], ["latched", "typed", "thinking", "done"])
         self.assertEqual(states[2], {"state": "thinking", "mode": "dictate", "kind": "polish"})
         # Lock-in: a burst with no text, so no bubble; the overlay dissolves or restores a task itself.
-        self.assertEqual(states[3], {"state": "done", "mode": "dictate", "text": "", "hold": fogg.DICTATE_LOCK_IN_MS})
-        self.assertEqual(fogg.DICTATE_LOCK_IN_MS, 260)
+        self.assertEqual(states[3], {"state": "done", "mode": "dictate", "kind": "lock", "text": "", "hold": fogg.DICTATE_LOCK_IN_MS})
+        self.assertEqual(fogg.DICTATE_LOCK_IN_MS, 280)
         for m in states:
             self.assertNotIn(m["state"], ("idle", "partial"))
             self.assertFalse(m.get("text"))
@@ -958,6 +1230,227 @@ class TestLiveCursorTyping(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             state.stop()
+
+    def test_on_partial_false_triggers_dynamic_bubble_fallback_on_shared_spark(self):
+        srv = _load_stt_server_module()
+        rec = _FakeOnlineRecognizer(words=("PipeWire", "runs", "cleanly", "under", "Omarchy"))
+        state = srv._TransducerState(
+            model_dir="/fake",
+            recognizer_factory=lambda _s: (rec, {"name": "fake-kroko", "supports_hotwords": False}),
+            punct_factory=lambda _s: (lambda s: s + "."),
+        )
+        state.start(eager=False)
+        state.load(reason="test")
+        httpd = srv._ReusableThreadingHTTPServer(("127.0.0.1", 0), srv._make_transducer_handler(state))
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True).start()
+
+        r_fd, w_fd = os.pipe()
+        tone = array.array("h", (int(5000 * math.sin(2 * math.pi * 1000 * i / 16000)) for i in range(640))).tobytes()
+        stop_feed = threading.Event()
+
+        def feed():
+            try:
+                while not stop_feed.is_set():
+                    os.write(w_fd, tone)
+                    time.sleep(0.02)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = os.fdopen(r_fd, "rb", buffering=0)
+        fake_proc.terminate.side_effect = stop_feed.set
+        fake_proc.wait.return_value = 0
+
+        calls = []
+
+        def failing_on_partial(text, settled=False):
+            calls.append(text)
+            return len(calls) == 1  # Succeeds once, then returns False mid-stream!
+
+        shared_spark = fogg.Spark()
+        try:
+            fogg.write("recording", "951")
+            cfg = {"subtitles": {
+                "enabled": True, "backend": "transducer",
+                "url": f"http://127.0.0.1:{port}/inference",
+                "transducer_chunk_ms": 80, "device": "@DEFAULT_SOURCE@",
+            }}
+            with mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch("subprocess.Popen", return_value=fake_proc):
+                live = fogg.LiveSubtitles(
+                    cfg, "951", emit_partials=False, mode="dictate",
+                    on_partial=failing_on_partial, spark=shared_spark,
+                    endpoint=f"http://127.0.0.1:{port}/inference", streaming=True, loaded=True,
+                )
+                self.assertTrue(live.start())
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    if any(m.get("state") == "partial" and m.get("text") for m in self.overlay_srv.messages):
+                        break
+                    time.sleep(0.02)
+                live.finalize()
+
+            self.assertGreaterEqual(len(calls), 2)
+            partials = [m for m in self.overlay_srv.messages if m.get("state") == "partial" and m.get("text")]
+            self.assertTrue(partials, "Returning False from on_partial must dynamically enable bubble partials")
+            self.assertEqual(partials[0].get("mode"), "dictate")
+            # Shared Spark socket must NOT be closed by LiveSubtitles
+            self.assertIsNotNone(shared_spark.sock)
+        finally:
+            shared_spark.close()
+            stop_feed.set()
+            feeder.join(timeout=1.0)
+            httpd.shutdown()
+            httpd.server_close()
+            state.stop()
+
+    def test_pipeline_fast_paths_endpoint_info_warming_cb_eof_drain_noise_guard_and_aec_norm(self):
+        # 1. subtitles_endpoint_info() and transducer subtitles_settings() NEVER invoke detect_gpu_info()
+        cfg_t = {"subtitles": {"backend": "transducer", "url": "http://127.0.0.1:9992/inference"}}
+        stream_standby = {
+            "_http_status": 200, "status": "ok", "service": "fogg-stt",
+            "backend": "sherpa-onnx", "streaming": True, "loaded": False,
+        }
+        with mock.patch.object(fogg, "detect_gpu_info", side_effect=AssertionError("must not probe GPU")), \
+             mock.patch.object(fogg, "_stt_http_health_info", return_value=stream_standby):
+            ss = fogg.subtitles_settings(cfg_t)
+            self.assertFalse(ss["gpu_ready"])
+            self.assertEqual(ss["transducer_final_model"], "")
+            info = fogg.subtitles_endpoint_info(cfg_t)
+            self.assertEqual(info, {"endpoint": "http://127.0.0.1:9992/inference", "streaming": True, "loaded": False})
+
+        # 2. LiveSubtitles reuses passed endpoint/streaming without re-probing, emits warming_cb(True/False),
+        #    passes >=12s timeout to client.start(), and cleanly drains trailing pipe bytes before EOF.
+        srv = _load_stt_server_module()
+        received_bytes = []
+
+        class _ByteCountingRec(_FakeOnlineRecognizer):
+            def create_stream(self, hotwords=None):
+                st = super().create_stream(hotwords=hotwords)
+                return st
+
+        rec = _ByteCountingRec(words=("Final", "syllable", "saved"))
+        state = srv._TransducerState(
+            model_dir="/fake",
+            recognizer_factory=lambda _s: (rec, {"name": "kroko", "supports_hotwords": False}),
+            punct_factory=lambda _s: (lambda s: s + "."),
+        )
+        state.load(reason="test")
+        httpd = srv._ReusableThreadingHTTPServer(("127.0.0.1", 0), srv._make_transducer_handler(state))
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True).start()
+
+        r_fd, w_fd = os.pipe()
+        quiet_tone = array.array("h", (int(120 * math.sin(2 * math.pi * 800 * i / 16000)) for i in range(320))).tobytes()
+        trailing_burst = array.array("h", (int(200 * math.sin(2 * math.pi * 800 * i / 16000)) for i in range(640))).tobytes()
+
+        def on_terminate():
+            # Simulate parec flushing its final buffered bytes right before closing pipe on SIGTERM
+            try:
+                os.write(w_fd, trailing_burst)
+                os.close(w_fd)
+            except OSError:
+                pass
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = os.fdopen(r_fd, "rb", buffering=0)
+        fake_proc.terminate.side_effect = on_terminate
+        fake_proc.wait.return_value = 0
+
+        warming_events = []
+        start_timeouts = []
+        orig_start = fogg.TransducerStreamClient.start
+
+        def spy_start(self_c, *a, **kw):
+            start_timeouts.append(kw.get("timeout"))
+            return orig_start(self_c, *a, **kw)
+
+        try:
+            fogg.write("recording", "952")
+            ep_url = f"http://127.0.0.1:{port}/inference"
+            cfg = {"subtitles": {"backend": "transducer", "transducer_chunk_ms": 80, "device": fogg.AEC_SOURCE}}
+            with mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+                 mock.patch("subprocess.Popen", return_value=fake_proc), \
+                 mock.patch.object(fogg, "subtitles_endpoint_info", side_effect=AssertionError("must reuse endpoint")), \
+                 mock.patch.object(fogg, "_endpoint_health_info", side_effect=AssertionError("must not re-probe health")), \
+                 mock.patch.object(fogg.TransducerStreamClient, "start", spy_start):
+                live = fogg.LiveSubtitles(
+                    cfg, "952", emit_partials=False, mode="dictate",
+                    endpoint=ep_url, streaming=True, loaded=False,
+                    warming_cb=warming_events.append,
+                )
+                self.assertTrue(live.start())
+                for _ in range(5):
+                    os.write(w_fd, quiet_tone)
+                time.sleep(0.08)
+                final_txt = live.finalize()
+
+            self.assertEqual(warming_events, [True, False])
+            self.assertTrue(start_timeouts and start_timeouts[0] >= 12.0)
+            self.assertEqual(final_txt, "Final syllable saved.")
+            # Verify all 5*640 + 1280 = 4480 bytes were drained (trailing burst after terminate wasn't dropped!)
+            self.assertEqual(live._total_bytes, len(quiet_tone) * 5 + len(trailing_burst))
+            # Verify quiet AEC streaming audio was smoothly amplified without clipping
+            boosted = live._normalize_stream_chunk(quiet_tone)
+            in_arr = array.array("h"); in_arr.frombytes(quiet_tone)
+            out_arr = array.array("h"); out_arr.frombytes(boosted)
+            self.assertGreater(max(abs(x) for x in out_arr), max(abs(x) for x in in_arr) * 4)
+            self.assertLessEqual(max(abs(x) for x in out_arr), 32767)
+            # Dead silence stays un-amplified
+            zeros = b"\x00\x00" * 320
+            self.assertEqual(live._normalize_stream_chunk(zeros), zeros)
+        finally:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+            httpd.shutdown()
+            httpd.server_close()
+            state.stop()
+
+        # 3. Initial earcon transient guard in _chunk_is_loud()
+        live_g = fogg.LiveSubtitles({"subtitles": {"backend": "transducer"}}, "953")
+        live_g._use_norm = False
+        # Opening 20ms earcon bleed spike (rms=0.02) must NOT inflate noise_floor above 0.004
+        live_g._chunk_is_loud(0.02)
+        self.assertLessEqual(live_g._noise_floor, 0.004)
+        # Quiet room frame drops floor further, then soft speech (0.006) is cleanly detected as loud
+        live_g._chunk_is_loud(0.001)
+        self.assertTrue(live_g._chunk_is_loud(0.006))
+
+        # 4. aec_device fast-skips pactl when 99-fogg-echo-cancel.conf is absent
+        with tempfile.TemporaryDirectory() as empty_cfg:
+            with mock.patch("subprocess.run", side_effect=AssertionError("must not spawn pactl without AEC conf")):
+                self.assertEqual(fogg.aec_device(config_home=empty_cfg), "@DEFAULT_SOURCE@")
+            pw_dir = os.path.join(empty_cfg, "pipewire", "pipewire.conf.d")
+            os.makedirs(pw_dir)
+            open(os.path.join(pw_dir, fogg.AEC_CONF_NAME), "w").close()
+            fake_r = types.SimpleNamespace(stdout=f"42\t{fogg.AEC_SOURCE}\tPipeWire\n")
+            with mock.patch("subprocess.run", return_value=fake_r) as m_run:
+                self.assertEqual(fogg.aec_device(config_home=empty_cfg), fogg.AEC_SOURCE)
+                m_run.assert_called_once()
+
+        # 5. _fogg_is_hot_keypress includes _dictate_worker, and _active_orb_tour_state skips import when absent
+        self.assertTrue(fogg._fogg_is_hot_keypress(["_dictate_worker", "12345"]))
+        self.assertFalse(fogg._fogg_is_hot_keypress(["_dictate_worker"]))
+        with mock.patch.object(fogg, "setup_wizard_ipc", side_effect=AssertionError("must not import wizard")):
+            self.assertIsNone(fogg._active_orb_tour_state())
+
+        # 6. wake_whisper_url reuses CPU transducer socket even when idle_unload_s > 0
+        cfg_wake = {"speech": {"idle_unload_s": 300}, "subtitles": {"backend": "transducer"}}
+        with mock.patch.object(fogg, "_tcp_open", return_value=False), \
+             mock.patch.object(fogg, "_stt_transducer_healthy", return_value=True):
+            self.assertEqual(fogg.wake_whisper_url(cfg_wake, {"reuse_stt": True}), fogg.stt_transducer_endpoint_url())
 
 
 if __name__ == "__main__":

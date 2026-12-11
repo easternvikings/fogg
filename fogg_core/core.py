@@ -170,7 +170,7 @@ SETTING_RULES = {
     **{k: ("bool", None, None, None) for k in (
         ("voice", "enabled"), ("voice", "trim_silence"),
         ("subtitles", "enabled"), ("subtitles", "gpu"),
-        ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"),
+        ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"), ("sounds", "dictation"),
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
@@ -1006,11 +1006,85 @@ def _window_label(win, empty="none"):
     return " | ".join(filter(None, (w.get("class"), w.get("title")))) or empty
 
 
+def _hypr_socket_path():
+    if os.environ.get("FOGG_NO_HYPR_SOCKET"):
+        return ""
+    sig = (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip()
+    if not sig:
+        return ""
+    return os.path.join(RUNTIME, "hypr", sig, ".socket.sock")
+
+
+def _hypr_ipc(cmd, timeout=1.5):
+    """Send a command directly over Hyprland's AF_UNIX IPC socket (~0.06 ms vs ~4.5 ms CLI).
+
+    Returns the decoded response string on success, or None if the socket is
+    unavailable so callers can transparently fall back to `hyprctl`.
+    """
+    import socket
+    sock_path = _hypr_socket_path()
+    if not sock_path or not os.path.exists(sock_path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(max(0.1, float(timeout)))
+        s.connect(sock_path)
+        s.sendall(str(cmd).encode("utf-8"))
+        chunks = []
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _hypr_eval(lua_code, timeout=1.5):
+    """Evaluate Hyprland Lua via direct IPC socket with `hyprctl eval` fallback."""
+    import subprocess
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    out = _hypr_ipc(f"eval {lua_code}", timeout=timeout)
+    if out is not None:
+        return out.strip().lower().startswith("ok")
+    try:
+        r = subprocess.run(["hyprctl", "eval", lua_code],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _hypr_dispatch_cmd(arg, timeout=1.5):
+    """Run a Hyprland dispatcher via direct IPC socket with `hyprctl dispatch` fallback."""
+    import subprocess
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    out = _hypr_ipc(f"dispatch {arg}", timeout=timeout)
+    if out is not None:
+        return out.strip().lower().startswith("ok")
+    try:
+        r = subprocess.run(["hyprctl", "dispatch", arg],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _hypr_json(subcmd, default):
     import json
     import subprocess
     try:
-        out = subprocess.run(["hyprctl", subcmd, "-j"], capture_output=True, text=True, timeout=2).stdout
+        out = _hypr_ipc(f"j/{subcmd}", timeout=2.0)
+        if out is None:
+            out = subprocess.run(["hyprctl", subcmd, "-j"], capture_output=True, text=True, timeout=2).stdout
         data = json.loads(out or ("[]" if isinstance(default, list) else "{}"))
         return data if isinstance(data, type(default)) else default
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -1370,7 +1444,7 @@ def _iter_stream_json(proc, timeout, stop=None, timeout_msg=None, poll_s=0.25,
 
 # ---------------------------------------------------------------- overlay --
 
-def overlay_send(msg):
+def overlay_send(msg, *, wait=True):
     import json
     import socket
     s = None
@@ -1379,11 +1453,17 @@ def overlay_send(msg):
         s.settimeout(0.3)
         s.connect(SOCK)
         s.sendall((json.dumps({**msg, "close": True}) + "\n").encode())
-        # Let the overlay close its end first so QLocalSocket does not log PeerClosedError.
-        try:
-            s.recv(1)
-        except OSError:
-            pass
+        if wait:
+            # Let the overlay close its end first so QLocalSocket does not log PeerClosedError.
+            try:
+                s.recv(1)
+            except OSError:
+                pass
+        else:
+            try:
+                s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
         return True
     except OSError:
         return False
@@ -1392,10 +1472,64 @@ def overlay_send(msg):
             s.close()
 
 
-def overlay(state, **fields):
+def overlay(state, *, wait=True, **fields):
     """Tell the spark what is going on. Never fails: the spark is decoration.
     A field given as None is left out."""
-    return overlay_send({"state": state, **{k: v for k, v in fields.items() if v is not None}})
+    return overlay_send(
+        {"state": state, **{k: v for k, v in fields.items() if v is not None}},
+        wait=wait,
+    )
+
+
+_ORIG_OVERLAY = overlay
+
+
+class Spark:
+    """A persistent, thread-safe line to the overlay for low-latency ordered messages."""
+
+    def __init__(self):
+        import threading
+        self.sock = None
+        self._lock = threading.Lock()
+
+    def send(self, msg):
+        import json
+        import socket
+        payload = (json.dumps(msg) + "\n").encode()
+        with self._lock:
+            for _ in (1, 2):
+                try:
+                    if self.sock is None:
+                        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        self.sock.settimeout(0.3)
+                        self.sock.connect(SOCK)
+                    self.sock.sendall(payload)
+                    return True
+                except OSError:
+                    if self.sock is not None:
+                        try:
+                            self.sock.close()
+                        except OSError:
+                            pass
+                    self.sock = None
+            return False
+
+    def close(self):
+        """Ask the overlay to close this connection cleanly."""
+        with self._lock:
+            sock, self.sock = self.sock, None
+        if sock is None:
+            return
+        try:
+            sock.sendall(b'{"state": "ping", "close": true}\n')
+            sock.recv(1)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 OVERLAY_BOOT_S = 10.0  # how long a starting overlay may take to answer on its socket
@@ -1630,17 +1764,24 @@ def speech_settings(cfg):
     }
 
 
-def key_released():
+def key_released(*, key_is_modifier=True, grace_ms=20):
     """Wait until the talk or dictation key is up, so typed text is not mixed with its chord."""
+    if not key_is_modifier:
+        return
     deadline = time.monotonic() + 1.5
     while (read_ms("down_at") > read_ms("up_at")
            or read_ms("dictate_down_at") > read_ms("dictate_up_at")) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    # Give the keyboard a moment to report the modifiers as released.
+        time.sleep(0.01)
+    # Give the compositor a brief moment to deliver the modifier release to the focused client.
+    grace = max(0, int(grace_ms))
+    if grace <= 0:
+        return
     last_ev = max(read_ms("down_at"), read_ms("up_at"), read_ms("dictate_down_at"), read_ms("dictate_up_at"))
+    if last_ev <= 0:
+        return
     since = now_ms() - last_ev
-    if since < 120:
-        time.sleep((120 - since) / 1000)
+    if 0 <= since < grace:
+        time.sleep((grace - since) / 1000.0)
 
 
 # ------------------------------------------------------------------ model --
@@ -1799,6 +1940,7 @@ def focused_window():
         "title": w.get("title", ""),
         "address": w.get("address", ""),
         "xwayland": bool(w.get("xwayland", False)),
+        "tags": list(w.get("tags") or []),
     }
 
 
@@ -1847,7 +1989,8 @@ def _vocab_app_names(cfg, limit=20):
 def build_stt_hotwords(cfg, *, limit=40):
     """Return deduplicated custom vocabulary & app phrases for streaming transducer hotword biasing."""
     vs = vocabulary_settings(cfg)
-    tour_terms = active_orb_tour_stt_terms()
+    _tour_fn = globals().get("active_orb_tour_stt_terms")
+    tour_terms = _tour_fn() if callable(_tour_fn) else []
     if not vs["enabled"] and not tour_terms:
         return []
     raw_terms = list(tour_terms)
@@ -1871,7 +2014,8 @@ def build_stt_hint(cfg, base_hint="", max_chars=None):
     """Compose a concise Whisper initial_prompt combining `base_hint` with custom vocabulary and app names."""
     vs = vocabulary_settings(cfg)
     base = " ".join(str(base_hint or "").split())
-    tour_terms = active_orb_tour_stt_terms()
+    _tour_fn = globals().get("active_orb_tour_stt_terms")
+    tour_terms = _tour_fn() if callable(_tour_fn) else []
     if not vs["enabled"] and not tour_terms:
         return base
     limit = vs["max_hint_chars"] if max_chars is None else max(40, int(max_chars))
@@ -3110,172 +3254,7 @@ def fill(template, values, heard):
     return re.sub(r"\{(\w+)(?:\|(\w+))?\}", sub, template)
 
 
-def return_to(target):
-    """Dictated text belongs in the window the user was speaking into. If
-    something else took the keyboard while the words were being recognized,
-    go back there; if that window is gone, say so instead of typing blind."""
-    import subprocess
-    if not target or not target.get("address"):
-        return target if isinstance(target, dict) else None
-    for _ in range(3):
-        now = focused_window()
-        if now["address"] == target["address"]:
-            return now
-        subprocess.run(["hyprctl", "dispatch",
-                        f'hl.dsp.focus({{ window = "address:{target["address"]}" }})'],
-                       capture_output=True, timeout=2)
-        time.sleep(0.06)
-    now = focused_window()
-    if now["address"] != target["address"]:
-        raise Problem("The window you spoke into is gone")
-    return now
-
-
-_ESCAPE_PAUSE_LUA = (
-    "_G.__fogg_esc = _G.__fogg_esc or { kbs = {}, closed = {} }; "
-    "local st = _G.__fogg_esc; "
-    "st.typing = (st.typing or 0) + 1; "
-    "for _, kb in pairs(st.kbs or {}) do "
-    "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(false) end "
-    "end"
-)
-
-_ESCAPE_RESUME_LUA = (
-    "local st = _G.__fogg_esc; "
-    "if not st then return end; "
-    "st.typing = math.max(0, (st.typing or 0) - 1); "
-    "if st.typing == 0 and st.armed then "
-    "for _, kb in pairs(st.kbs or {}) do "
-    "if kb ~= nil and tostring(kb) ~= 'HL.Keybind(expired)' then kb:set_enabled(true) end "
-    "end end"
-)
-
-
-def _pause_escape_bind():
-    """Temporarily disable Fogg's dynamic Hyprland Escape bind while `wtype` runs.
-
-    `wtype` assigns its temporary virtual keymap starting at XKB keycode 9
-    (evdev 1 = KEY_ESC), so Hyprland's Escape bind would otherwise intercept
-    the first typed character and cancel Fogg / the orb tour.
-    """
-    import subprocess
-    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        return False
-    try:
-        r = subprocess.run(["hyprctl", "eval", _ESCAPE_PAUSE_LUA],
-                           capture_output=True, text=True, timeout=2)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _resume_escape_bind(paused):
-    import subprocess
-    if not paused:
-        return
-    try:
-        subprocess.run(["hyprctl", "eval", _ESCAPE_RESUME_LUA],
-                       capture_output=True, text=True, timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-def _preserve_clipboard(text):
-    import subprocess
-    try:
-        r = subprocess.run(["wl-copy", "--", text], timeout=2)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _wtype_run(cfg, text="", *, backspaces=0, timeout=120, clear_mods=False):
-    """Send optional BackSpace presses followed by `text` via Wayland virtual keyboard or `wtype`.
-
-    Prefers Fogg's collision-free `zwp_virtual_keyboard_v1` client (defined in `dictation.py`,
-    evdev keycodes >= 84, never triggering KEY_ESC binds and never leaking held physical
-    modifiers), falling back to `wtype` wrapped in `_pause_escape_bind()` when needed.
-    """
-    import subprocess
-    bs = max(0, int(backspaces or 0))
-    txt = str(text or "")
-    if bs <= 0 and not txt:
-        return
-    t = cfg.get("typing", {}) if isinstance(cfg, dict) else {}
-    delay_ms = max(0, int(t.get("delay_ms", 1)))
-    vk_fn = globals().get("_wayland_virtual_type")
-    if callable(vk_fn) and vk_fn(txt, backspaces=bs, delay_ms=delay_ms, clear_mods=clear_mods, timeout=timeout):
-        return
-    argv = ["wtype", "-d", str(delay_ms)]
-    if bs > 0:
-        # Use 0 ms delay for rapid backspace corrections, then configured delay for text.
-        if delay_ms > 0:
-            argv = ["wtype", "-d", "0"]
-        for _ in range(bs):
-            argv.extend(["-k", "BackSpace"])
-        if txt and delay_ms > 0:
-            argv.extend(["-d", str(delay_ms)])
-    if txt:
-        argv.extend(["--", txt])
-    paused_esc = _pause_escape_bind()
-    wtype_err = ""
-    wtype_missing = False
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-        if r.returncode != 0:
-            wtype_err = (r.stderr or "").strip() or "wtype failed"
-    except FileNotFoundError:
-        wtype_missing = True
-    except subprocess.TimeoutExpired:
-        wtype_err = "wtype timed out"
-    finally:
-        _resume_escape_bind(paused_esc)
-    if wtype_missing:
-        raise Problem("wtype is not installed") from None
-    if wtype_err:
-        raise Problem("Could not type: " + wtype_err)
-
-
-def type_text_delta(cfg, text="", *, backspaces=0, target=None, clear_mods=False):
-    """Type an incremental live-dictation delta (optional BackSpaces + suffix) directly into `target`.
-
-    Strictly verifies that the original target Wayland window is still focused before
-    injecting any keystrokes so live typing never spills into another app.
-    """
-    if not isinstance(target, dict) or target.get("xwayland"):
-        raise Problem("Target window does not accept live Wayland typing")
-    target_addr = str(target.get("address") or "")
-    if target_addr:
-        cur = focused_window()
-        cur_addr = str((cur or {}).get("address") or "")
-        if cur_addr and cur_addr != target_addr:
-            raise Problem("Focus moved away from dictation target")
-        if cur and cur.get("xwayland"):
-            raise Problem("XWayland window does not accept Wayland typing")
-    _wtype_run(cfg, text, backspaces=backspaces, timeout=15, clear_mods=clear_mods)
-
-
-def type_text(cfg, text, target=None):
-    import subprocess
-    t = cfg.get("typing", {})
-    key_released()
-    try:
-        live_win = return_to(target)
-    except Problem:
-        if _preserve_clipboard(text):
-            raise Problem("Window gone · copied to clipboard · Ctrl+V") from None
-        raise Problem("The window you spoke into is gone") from None
-    active_win = live_win if isinstance(live_win, dict) else (target if isinstance(target, dict) else {})
-    if active_win.get("xwayland"):
-        if _preserve_clipboard(text):
-            raise Problem("Copied to clipboard · Ctrl+V")
-        raise Problem("XWayland window does not accept Wayland typing")
-    try:
-        _wtype_run(cfg, text, backspaces=0, timeout=120)
-    except Problem as exc:
-        if _preserve_clipboard(text):
-            raise Problem("Copied to clipboard · Ctrl+V") from None
-        raise exc
+# Typing, focus-return, and universal clipboard-paste helpers live in fogg_core/dictation.py.
 
 
 def run_command(argv):
@@ -4472,7 +4451,8 @@ def pressed_again(session):
     return taken_back
 
 
-def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
+           stream_confirmed_empty=False, finalize_ms=None):
     """The recording is over: route the transcript and act.
 
     `preheard` is the finalized transcript from Fogg's local streaming STT.
@@ -4525,7 +4505,8 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
             heard = (preheard or "").strip()
             if heard:
                 heard = apply_vocabulary(cfg, heard)
-            took = {"heard_ms": int((time.monotonic() - t0) * 1000), "via": "key", "stream_stt": True}
+            heard_ms = int(finalize_ms) if finalize_ms is not None else int((time.monotonic() - t0) * 1000)
+            took = {"heard_ms": heard_ms, "via": "key", "stream_stt": True}
             if from_latch:
                 took["latched"] = True
             if before and not heard:
@@ -5917,6 +5898,7 @@ def cmd_toggle(cfg):
     with locked("lock"):
         now = now_ms()
         write("down_at", now)
+        write("up_at", now)
         last_tap = read_ms("last_tap")
         remove("last_tap")
         cur_rec = read("recording")
@@ -5994,6 +5976,10 @@ def cmd_toggle(cfg):
 
 
 def cmd_cancel(cfg):
+    if read("rec_kind") == "dictate" and read("recording"):
+        fn = globals().get("cmd_dictate_cancel")
+        if callable(fn):
+            return fn(cfg)
     with locked("lock"):
         now = now_ms()
         ours = bool(read("recording"))
@@ -6107,6 +6093,7 @@ def cmd_worker(cfg, session):
                 write("claimed", session)
                 preheard = ""
                 stream_confirmed_empty = False
+                finalize_ms = None
                 if live is not None:
                     draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
                     if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
@@ -6114,7 +6101,9 @@ def cmd_worker(cfg, session):
                         if tap_send:
                             think_kw["tap_send"] = True
                         overlay("thinking", **think_kw)
+                    t_fin = time.monotonic()
                     preheard = live.finalize()
+                    finalize_ms = int((time.monotonic() - t_fin) * 1000)
                     draft = preheard
                     stream_confirmed_empty = bool(not preheard and getattr(live, "final_ok", False))
                     live = None
@@ -6125,6 +6114,7 @@ def cmd_worker(cfg, session):
                     draft=draft, preheard=preheard,
                     from_latch=from_latch,
                     stream_confirmed_empty=stream_confirmed_empty,
+                    finalize_ms=finalize_ms,
                 )
                 break
             time.sleep(0.01)

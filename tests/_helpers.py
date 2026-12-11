@@ -37,6 +37,7 @@ os.environ["FOGG_DATA_DIR"] = os.path.join(_TEST_SANDBOX.name, "data")
 # Never spawn a real GTK4 approval card or inject real Wayland keystrokes during unit tests.
 os.environ["FOGG_APPROVAL_UI"] = "0"
 os.environ["FOGG_NO_WAYLAND_VK"] = "1"
+os.environ["FOGG_NO_HYPR_SOCKET"] = "1"
 # Isolate unit tests from the host's live Omarchy Agents widget usage directory.
 os.environ["FOGG_OMARCHY_AGENTS_DIR"] = os.path.join(_TEST_SANDBOX.name, "omarchy-agents-usage")
 

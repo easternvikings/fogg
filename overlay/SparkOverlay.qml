@@ -64,14 +64,18 @@
 // When the words go straight into the focused text box as they are spoken,
 // there is nothing to read here, and the bead alone says where the turn is:
 //
+//   {"state": "listening", "mode": "dictate", "warming": true}
+//       cold STT model reloading: ice gently shimmers; surfaces "Warming up…" after 700ms
 //   {"state": "latched", "mode": "dictate", "latched": true}
 //       tapped, hands-free: the ice opens into the calm bloom of a latched turn
-//   {"state": "typed", "mode": "dictate"}
+//   {"state": "typed", "mode": "dictate"}  (or {"state": "listening", "mode": "dictate", "typed": true})
 //       words have just landed at the cursor: the bead ticks, a ring runs out
 //   {"state": "thinking", "mode": "dictate", "kind": "polish"}
 //       the key is up and the last pass is running: the light winds in tight
-//   {"state": "done", "mode": "dictate", "text": "", "hold": 260}
-//       the words are set: a short burst, and the bead dissolves
+//   {"state": "done", "mode": "dictate", "kind": "lock", "hold": 280}
+//       the words are set in the textbox: a crisp burst, and the bead dissolves
+//   {"state": "done", "mode": "dictate", "kind": "clipboard", "text": "Copied · Ctrl+V", "full_text": "...", "hold": 1400}
+//       text was placed on the clipboard instead of the textbox: tactile copy pop
 //
 // Voice levels are streamed straight from fogg's native recorder over the socket.
 //
@@ -184,6 +188,9 @@ Item {
     property bool followup: false   // follow-up listening window active (no wake word needed)
     property bool confirm: false    // awaiting spoken "yes" confirmation for a risky action
     property bool latched: false    // tap-latched hands-free recording active
+    property bool warming: false    // cold STT model warming up during dictation
+    property bool warmingCaptionShown: false
+    readonly property bool dictateWarming: isDictate && phase === "listening" && warming
     // Dictation's last pass over the words, between the key coming up and the
     // text being set: nothing to read, the bead gathers.
     property bool polish: false
@@ -227,7 +234,7 @@ Item {
 
     property real presence: (phase === "idle" && !fadingOut) ? 0 : 1
     Behavior on presence {
-        NumberAnimation { duration: root.reduceMotion ? 0 : 180; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: root.reduceMotion ? 0 : (root.isDictate ? 110 : 180); easing.type: Easing.OutCubic }
     }
 
     property bool copiedFeedback: false
@@ -538,6 +545,28 @@ Item {
     function dictateTick() {
         if (!reduceMotion)
             spark.tick = 1;
+    }
+
+    function clearWarming() {
+        warming = false;
+        warmingCaptionTimer.stop();
+        if (warmingCaptionShown) {
+            warmingCaptionShown = false;
+            if (kind === "notice" && caption === "Warming up…") {
+                caption = "";
+                kind = "";
+            }
+        }
+    }
+
+    function caretHex(a) {
+        const t = Math.max(0, Math.min(1, a));
+        const c = ui.caret, bg = ui.surface;
+        return rgbHex([
+            bg.r + (c.r - bg.r) * t,
+            bg.g + (c.g - bg.g) * t,
+            bg.b + (c.b - bg.b) * t
+        ]);
     }
 
     // Round click target over a side lobe. It says where the cursor is, in
@@ -1053,6 +1082,8 @@ Item {
         hideTimer.stop();
         clearTimer.stop();
         orphanTimer.stop();
+        openTickTimer.stop();
+        warmingCaptionTimer.stop();
         hideDeferred = false;
         clearDeferred = false;
         followup = false;
@@ -1061,6 +1092,8 @@ Item {
         followupRemainingMs = 0;
         followupEndAt = 0;
         latched = false;
+        warming = false;
+        warmingCaptionShown = false;
         gatherActive = false;
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
@@ -1736,6 +1769,8 @@ Item {
         stuckTimer.stop();
         clearTimer.stop();
         orphanTimer.stop();
+        openTickTimer.stop();
+        warmingCaptionTimer.stop();
         hideDeferred = false;
         clearDeferred = false;
         followup = false;
@@ -1745,6 +1780,8 @@ Item {
         followupEndAt = 0;
         confirm = false;
         latched = false;
+        warming = false;
+        warmingCaptionShown = false;
         gatherActive = false;
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
@@ -1815,6 +1852,8 @@ Item {
         if (m.state === "partial") {
             if (phase === "listening" && typeof m.text === "string") {
                 if (m.text.length > 0) {
+                    if (warming)
+                        clearWarming();
                     clearTimer.stop();
                     if (kind === "answer" && caption.length > 0)
                         said = caption;
@@ -1832,8 +1871,11 @@ Item {
             return close;
         }
         if (m.state === "typed") {
-            if (isDictate && phase === "listening")
+            if (isDictate && phase === "listening") {
+                if (warming)
+                    clearWarming();
                 dictateTick();
+            }
             return close;
         }
         if (m.state === "latched") {
@@ -1863,6 +1905,33 @@ Item {
                     gatherEndAt = 0;
                 }
                 adopt(m, false);
+            }
+            return close;
+        }
+        // Incremental dictation updates (typed pulse, latch toggle, warming shimmer) while already listening
+        // must never wipe active captions, latch state, or restart opening animations.
+        if (m.state === "listening" && m.mode === "dictate" && phase === "listening" && isDictate
+                && !m.style && m.text === undefined && m.followup === undefined
+                && m.tour === undefined && m.progress === undefined) {
+            if (m.typed === true) {
+                if (warming)
+                    clearWarming();
+                dictateTick();
+            }
+            if (typeof m.latched === "boolean") {
+                const wasLatched = latched;
+                latched = m.latched;
+                if (latched && !wasLatched)
+                    dictateTick();
+            }
+            if (typeof m.warming === "boolean") {
+                if (m.warming) {
+                    warming = true;
+                    if (!warmingCaptionShown && caption.length === 0)
+                        warmingCaptionTimer.restart();
+                } else {
+                    clearWarming();
+                }
             }
             return close;
         }
@@ -1943,6 +2012,8 @@ Item {
             voiceStateKnown = true;
         }
         const prevCaption = caption;
+        const prevKind = kind;
+        const prevWarmingCaption = warmingCaptionShown;
         const wasIdle = phase === "idle";
         const wasHidden = !win.visible;
         const wasPhase = phase;
@@ -1950,11 +2021,15 @@ Item {
         hideTimer.stop();
         stuckTimer.stop();
         clearTimer.stop();
+        openTickTimer.stop();
+        warmingCaptionTimer.stop();
         hideDeferred = false;
         clearDeferred = false;
         followup = false;
         confirm = Boolean(m.confirm);
         latched = false;
+        warming = false;
+        warmingCaptionShown = false;
         polish = m.state === "thinking" && m.kind === "polish";
         gatherActive = false;
         gatherTotalMs = 0;
@@ -2010,10 +2085,23 @@ Item {
                 followupEndAt = Date.now() + m.followup_ms;
             }
             phase = "listening";
-            // The dictation key is down: the bead is there at once, and says so.
-            if (isDictate && wasIdle)
-                dictateTick();
-            stuckTimer.interval = m.hold > 0 ? m.hold : 15 * 60 * 1000;
+            if (isDictate) {
+                if (m.warming === true) {
+                    warming = true;
+                    if (caption.length === 0)
+                        warmingCaptionTimer.restart();
+                }
+                // Fire the opening tick once presence has faded in (~45 ms) so the ring is visible.
+                if (m.typed === true) {
+                    dictateTick();
+                } else if (wasIdle) {
+                    if (reduceMotion)
+                        dictateTick();
+                    else
+                        openTickTimer.restart();
+                }
+            }
+            stuckTimer.interval = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 15 * 60 * 1000);
             stuckTimer.restart();
             if (m.text && m.clear > 0) {
                 clearTimer.interval = m.clear;
@@ -2027,7 +2115,7 @@ Item {
             kind = m.text ? (m.kind || "answer") : "";
             heard = 0;
             phase = "speaking";
-            stuckTimer.interval = m.hold > 0 ? m.hold : 60 * 1000;
+            stuckTimer.interval = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 60 * 1000);
             stuckTimer.restart();
             break;
         case "thinking":
@@ -2036,6 +2124,9 @@ Item {
             if (!polish) {
                 caption = m.text || "";
                 kind = m.kind || "heard";
+            } else if (prevWarmingCaption) {
+                caption = "";
+                kind = "";
             }
             if (wasPhase !== "thinking" || thinkingStartedAt <= 0) {
                 thinkingStartedAt = Date.now();
@@ -2048,23 +2139,45 @@ Item {
             stuckTimer.restart();
             break;
         case "done":
-        case "error":
-            caption = m.text || "";
-            kind = m.kind || (m.state === "error" ? "error" : "action");
+        case "error": {
+            const holdMs = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 1300);
+            const isLock = m.state === "done" && isDictate
+                           && (m.kind === "lock" || (!m.quiet && !(m.text && m.text.length > 0)));
+            const isClipboard = m.state === "done" && m.kind === "clipboard";
+            const isDictateQuiet = m.state === "done" && isDictate && !isLock && !isClipboard
+                                   && (Boolean(m.quiet) || m.text === "Heard nothing"
+                                       || (typeof m.text === "string"
+                                           && (m.text.startsWith("Focus a window")
+                                               || m.text.startsWith("Mic is muted")
+                                               || m.text.startsWith("No microphone"))));
+            if (isLock && !(m.text && m.text.length > 0) && prevCaption.length > 0 && !prevWarmingCaption
+                    && wasPhase !== "idle" && prevKind === "heard") {
+                // Bubble-mode delivery: keep the bubble for the brief lock-in flash as text lands.
+                caption = prevCaption;
+                kind = "lock";
+            } else {
+                caption = m.text || "";
+                kind = m.kind || (m.state === "error" ? "error" : "action");
+            }
+            if (isDictateQuiet)
+                quietNotice = true;
             phase = m.state;
-            if (m.state === "done" && !m.quiet) {
-                if (isDictate && caption.length === 0) {
-                    // Dictated straight into the text box: the words are set.
+            if (m.state === "done" && !quietNotice) {
+                if (isLock) {
                     flashAnim.stop();
                     lockFlashAnim.restart();
                     dictateTick();
+                } else if (isClipboard) {
+                    flashAnim.stop();
+                    tapFlashAnim.restart();
                 } else {
                     flashAnim.restart();
                 }
             }
-            hideTimer.interval = m.hold > 0 ? m.hold : 1300;
+            hideTimer.interval = holdMs;
             hideTimer.restart();
             break;
+        }
         default:
             if (m.reason === "cancel") {
                 fadingOut = false;
@@ -2106,6 +2219,14 @@ Item {
             copyFlashAnim.stop();
             bubble.scale = 1.0;
             copyFlash.opacity = 0;
+        }
+        if (phase === "done" && kind === "clipboard") {
+            copiedFeedback = true;
+            copiedTimer.restart();
+            copyPulseAnim.restart();
+            copyFlashAnim.restart();
+        } else if (phase === "done" && kind === "lock" && caption.length > 0) {
+            copyFlashAnim.restart();
         }
         return close;
     }
@@ -2372,6 +2493,29 @@ Item {
         onTriggered: root.copiedFeedback = false
     }
 
+    // Fire the dictation opening tick once presence has faded in so the ring is clearly perceived.
+    Timer {
+        id: openTickTimer
+        interval: 45
+        onTriggered: {
+            if (root.isDictate && root.phase === "listening")
+                root.dictateTick();
+        }
+    }
+
+    // Surface a quiet caption only when a cold STT reload takes longer than ~700 ms.
+    Timer {
+        id: warmingCaptionTimer
+        interval: 700
+        onTriggered: {
+            if (root.dictateWarming && root.caption.length === 0) {
+                root.warmingCaptionShown = true;
+                root.caption = "Warming up…";
+                root.kind = "notice";
+            }
+        }
+    }
+
     Timer {
         id: thinkingTimer
         interval: 1000
@@ -2443,6 +2587,8 @@ Item {
 
         visible: root.fadingOut || root.presence > 0.004 || root.phase !== "idle"
         onVisibleChanged: if (!visible) {
+            openTickTimer.stop();
+            warmingCaptionTimer.stop();
             spark.wane = 0;
             spark.dusk = 0;
             spark.countdownFade = 0;
@@ -2450,6 +2596,8 @@ Item {
             spark.spin = 0;
             spark.tick = 0;
             matrixRain.mix = 0;
+            root.warming = false;
+            root.warmingCaptionShown = false;
             root.gatherActive = false;
             root.gatherTotalMs = 0;
             root.gatherRemainingMs = 0;
@@ -2499,6 +2647,8 @@ Item {
             id: animLoop
             property real visualAccum: 0
             property real rainAccum: 0
+            property real caretAccum: 0
+            property real caretPhase: 0
             running: win.visible
             onTriggered: {
                 const dt = Math.min(frameTime, 0.05);
@@ -2521,9 +2671,24 @@ Item {
                         spark.spin += vdt * (0.22 * spark.poise * (1.0 - spark.gather) + gSpin);
                     }
                     if (spark.tick > 0)
-                        spark.tick = reduced ? 0 : Math.max(0, spark.tick - vdt / 0.30);
+                        spark.tick = reduced ? 0 : Math.max(0, spark.tick - vdt / 0.26);
                     // The lobes: dividing, pouring, melting back, and whatever each one's work looks like.
                     root.lobesStep(vdt);
+                }
+
+                // Breathing live-dictation caret (0.35..0.95 over 900 ms; throttled to ~16 Hz to avoid relayout churn).
+                if (!reduced && bubble.writing && !root.polishing && win.visible) {
+                    caretAccum += dt;
+                    if (caretAccum >= 0.06) {
+                        caretPhase = (caretPhase + caretAccum * (Math.PI * 2 / 0.90)) % (Math.PI * 2);
+                        caretAccum = 0;
+                        bubble.caretAlpha = 0.65 + 0.30 * Math.sin(caretPhase);
+                    }
+                } else {
+                    caretAccum = 0;
+                    caretPhase = 0;
+                    if (bubble.caretAlpha !== 0.85)
+                        bubble.caretAlpha = 0.85;
                 }
 
                 // Matrix-style falling green command characters around the orb while a command executes.
@@ -2552,8 +2717,8 @@ Item {
                 }
                 // Quiet fade-out after a response display timeout.
                 if (root.fadingOut) {
-                    // A dictation is over when its words are down: it leaves sooner.
-                    root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.25 : (root.isDictate ? 0.45 : 0.70)));
+                    // A dictation is over when its words are down: crisp vanish right after lock-in.
+                    root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.20 : (root.isDictate ? 0.26 : 0.70)));
                     if (root.fadeOut >= 1)
                         root.fadingOut = false;
                     return;
@@ -2593,6 +2758,10 @@ Item {
                     // Dictation's last pass: the light winds in tight at once, and
                     // holds there, turning, until the words are set.
                     spark.gather = Math.min(1, spark.gather + dt / 0.14);
+                } else if (root.dictateWarming) {
+                    // Cold STT warmup: subtle gentle inward shimmer until streaming is ready.
+                    const wGoal = reduced ? 0.25 : (0.24 + 0.10 * (0.5 + 0.5 * Math.sin(spark.time * 2.2)));
+                    spark.gather += (wGoal - spark.gather) * Math.min(1, dt * 6);
                 } else if (root.phase === "thinking") {
                     if (spark.gather > 0)
                         spark.gather = Math.max(0, spark.gather - dt / 0.42);
@@ -2736,7 +2905,7 @@ Item {
             x: (parent.width - width) / 2
             y: win.orbCenterY - height / 2
             opacity: root.presence * root.fadeAlpha * countdownAlpha
-            scale: 0.7 + 0.3 * root.presence
+            scale: root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)
 
             property real countdownFade: 0 // 0 solid -> 1 faded (75%..100% of follow-up countdown)
             readonly property real countdownAlpha: {
@@ -2833,9 +3002,9 @@ Item {
                 id: lockFlashAnim
                 target: spark
                 property: "flash"
-                from: 0.75
+                from: 0.80
                 to: 0
-                duration: 420
+                duration: 280
                 easing.type: Easing.OutCubic
             }
             NumberAnimation {
@@ -2998,7 +3167,8 @@ Item {
             id: bubble
 
             // Dictated words on their way to the cursor: upright and bright, with a
-            // caret after them, where fogg's own hearing is dim and slanted.
+            // breathing caret after them, where fogg's own hearing is dim and slanted.
+            property real caretAlpha: 0.85
             readonly property bool writing: root.isDictate && (root.phase === "listening" || root.polishing)
                                             && root.kind === "heard"
             readonly property string displayCaption: root.isCommand ? root.commandDisplayText : root.caption
@@ -3009,10 +3179,11 @@ Item {
             readonly property bool fadeShowing: root.fadingOut
                                                 && hasSpeech
                                                 && root.fadeAlpha > 0.004
-            // The reply, command, heard words, or error on screen is what a click copies;
+            // The reply, command, heard words, clipboard fallback, or error on screen is what a click copies;
             // otherwise fall back to the user's words shown above it.
             readonly property bool captionCopyable: displayCaption.length > 0
-                && (root.kind === "answer" || root.kind === "heard" || root.isCommand || root.phase === "error")
+                && (root.kind === "answer" || root.kind === "heard" || root.kind === "clipboard"
+                    || root.isCommand || root.phase === "error")
             readonly property string copyTarget: captionCopyable
                 ? (root.fullCaption.length > 0 ? root.fullCaption : displayCaption)
                 : root.said
@@ -3040,18 +3211,24 @@ Item {
                    ? (bubble.holdOpen ? ui.cmdSurfaceHover : ui.cmdSurface)
                    : (bubble.canCopy && bubble.holdOpen ? ui.surfaceHover : ui.surface)
             border.width: 1
-            border.color: root.copiedFeedback ? (root.scanCommand ? ui.scanCopiedLine
+            border.color: root.copiedFeedback ? (root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.85)
+                                                 : root.scanCommand ? ui.scanCopiedLine
                                                  : root.runningCommand ? ui.cmdCopiedLine : ui.copiedLine)
                         : root.phase === "error" ? ui.errorLine
                         : root.confirm ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.55)
                         : root.scanCommand ? (bubble.holdOpen ? ui.scanLineHover : ui.scanLine)
                         : root.runningCommand ? (bubble.holdOpen ? ui.cmdLineHover : ui.cmdLine)
+                        : root.kind === "clipboard" ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.78)
                         : root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
                         : bubble.holdOpen ? ui.lineHover
                         : root.followupEnding ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.30)
                         : ui.line
             opacity: wanted ? 1 : (fadeShowing ? root.fadeAlpha : 0)
             visible: opacity > 0.004
+            Behavior on width {
+                enabled: !root.reduceMotion && bubble.writing && bubble.opacity > 0.5 && win.visible
+                NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+            }
             Behavior on opacity {
                 enabled: !root.fadingOut
                 NumberAnimation { duration: 100 }
@@ -3223,8 +3400,11 @@ Item {
                             - (commandPrefix.visible ? Math.ceil(commandPrefix.implicitWidth) + captionRow.spacing : 0)
                             - (commandElapsedLbl.visible ? Math.ceil(commandElapsedLbl.implicitWidth) + captionRow.spacing : 0)
                             - (reportBtn.visible ? reportBtn.width + captionRow.spacing : 0)
+                        readonly property real maxWritingHeight: 120
                         width: Math.min(Math.ceil(label.implicitWidth) + (label.useEdit ? 6 : 0), maxWidth)
-                        height: label.useEdit ? captionFlick.height : label.height
+                        height: label.useEdit ? captionFlick.height
+                              : (bubble.writing ? Math.min(label.height, maxWritingHeight) : label.height)
+                        clip: bubble.writing && !label.useEdit
                         readonly property real actionBtnH: reportBtn.visible ? reportBtn.height : 0
                         y: actionBtnH > 0 && height < actionBtnH ? Math.round((actionBtnH - height) / 2) : 0
 
@@ -3234,25 +3414,30 @@ Item {
                             readonly property bool lighting: root.phase === "speaking" && root.spoken >= 0
                             readonly property bool useEdit: bubble.canCopy
                                                             && ((!lighting && root.kind !== "heard" && !root.runningCommand) || bubble.holdOpen)
+                            readonly property bool multiLineWriting: bubble.writing
+                                && (lineCount > 1 || bubble.displayCaption.length > 48 || bubble.displayCaption.indexOf("\n") >= 0)
 
                             width: Math.min(implicitWidth, captionBox.maxWidth)
+                            y: (!useEdit && bubble.writing && height > captionBox.height) ? (captionBox.height - height) : 0
                             opacity: useEdit ? 0 : 1
-                            textFormat: lighting || bubble.writing ? Text.StyledText : Text.PlainText
+                            textFormat: lighting || (bubble.writing && !root.polishing) ? Text.StyledText : Text.PlainText
                             text: lighting ? root.lit(bubble.displayCaption, root.spoken)
-                                : bubble.writing ? root.plain(bubble.displayCaption) + '<font color="' + ui.caret + '">▏</font>'
+                                : (bubble.writing && !root.polishing)
+                                    ? root.plain(bubble.displayCaption) + '<font color="' + root.caretHex(root.reduceMotion ? 0.85 : bubble.caretAlpha) + '">▏</font>'
                                 : bubble.displayCaption
                             color: root.phase === "error" ? ui.errorText
                                  : root.scanCommand ? ui.scanText
                                  : root.runningCommand ? ui.cmdText
-                                 : bubble.writing ? ui.writingText
+                                 : (root.kind === "clipboard" || root.kind === "lock" || bubble.writing) ? ui.writingText
                                  : root.kind === "heard" ? ui.heardText : ui.text
                             font.family: "monospace"
-                            font.pixelSize: root.kind === "answer" ? 16 : bubble.writing ? 15 : 14
+                            font.pixelSize: root.kind === "answer" ? 16
+                                          : (bubble.writing || root.kind === "clipboard" || root.kind === "lock") ? 15 : 14
                             font.italic: root.kind === "heard" && !bubble.writing
-                            horizontalAlignment: root.runningCommand ? Text.AlignLeft : Text.AlignHCenter
+                            horizontalAlignment: (root.runningCommand || multiLineWriting) ? Text.AlignLeft : Text.AlignHCenter
                             wrapMode: Text.Wrap
-                            maximumLineCount: root.kind === "answer" ? 9 : root.kind === "heard" ? 5 : 2
-                            elide: Text.ElideRight
+                            maximumLineCount: root.kind === "answer" ? 9 : bubble.writing ? 100 : root.kind === "heard" ? 5 : 2
+                            elide: bubble.writing ? Text.ElideNone : Text.ElideRight
                             lineHeight: 1.25
                         }
 
@@ -3293,14 +3478,15 @@ Item {
                                 color: root.phase === "error" ? ui.errorText
                                      : root.scanCommand ? ui.scanText
                                      : root.runningCommand ? ui.cmdText
-                                     : bubble.writing ? ui.writingText
+                                     : (root.kind === "clipboard" || root.kind === "lock" || bubble.writing) ? ui.writingText
                                      : root.kind === "heard" ? ui.heardText : ui.text
                                 selectionColor: ui.selection
                                 selectedTextColor: ui.selectedText
                                 font.family: "monospace"
-                                font.pixelSize: root.kind === "answer" ? 16 : bubble.writing ? 15 : 14
+                                font.pixelSize: root.kind === "answer" ? 16
+                                              : (bubble.writing || root.kind === "clipboard" || root.kind === "lock") ? 15 : 14
                                 font.italic: root.kind === "heard" && !bubble.writing
-                                horizontalAlignment: root.runningCommand ? TextEdit.AlignLeft : TextEdit.AlignHCenter
+                                horizontalAlignment: (root.runningCommand || label.multiLineWriting) ? TextEdit.AlignLeft : TextEdit.AlignHCenter
                                 wrapMode: TextEdit.Wrap
 
                                 HoverHandler {
@@ -3480,12 +3666,12 @@ Item {
                     onTest: what => root.tourCommand("test_" + what)
                 }
 
-                // Live inline progress bar (e.g. background Kokoro voice installation).
+                // Live inline progress bar (e.g. background Kokoro voice or STT installation).
                 Column {
                     id: progressBox
 
                     anchors.horizontalCenter: parent.horizontalCenter
-                    visible: root.progressVisible && root.phase !== "idle" && !root.isDictate
+                    visible: root.progressVisible && root.phase !== "idle"
                     width: Math.min(win.textWidth - 16, Math.max(320, captionRow.visible ? captionRow.width : 360))
                     spacing: 5
                     topPadding: captionRow.visible ? 4 : 0
@@ -3543,13 +3729,13 @@ Item {
                 }
             }
 
-            // Brief accent flash overlay inside the bubble on click-to-copy.
+            // Brief accent flash overlay inside the bubble on click-to-copy or dictation transfer.
             Rectangle {
                 id: copyFlash
 
                 anchors.fill: parent
                 radius: bubble.radius
-                color: root.scanCommand ? ui.scanDot : root.runningCommand ? ui.cmdDot : spark.c1
+                color: root.isDictate ? root.ice : root.scanCommand ? ui.scanDot : root.runningCommand ? ui.cmdDot : spark.c1
                 opacity: 0
                 z: 10
 

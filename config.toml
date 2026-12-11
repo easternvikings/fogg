@@ -142,12 +142,12 @@ extra_patterns = []
 
 [subtitles]
 enabled = true
-backend = "transducer"      # "transducer" (2-pass Kroko -> Parakeet-TDT-0.6B INT8), "whisper", or "auto"
+backend = "transducer"      # "transducer" (streaming Kroko Zipformer + OnlinePunct; opt-in 2-pass Parakeet-TDT), "whisper", or "auto"
 url = "http://127.0.0.1:8179/inference"
 model = "auto"              # auto picks best installed Whisper model (used when backend = "whisper" or fallback)
 transducer_model = "auto"   # auto-discovers Kroko Zipformer-EN INT8 (live streaming partials + hotwords)
 transducer_punct_model = "auto"  # lightweight 7 MB OnlinePunctuation fallback when 2-pass is disabled
-transducer_final_model = "auto"  # auto-discovers Parakeet-TDT-0.6B-v2 INT8 (2-pass final polish on key-up; "off" for single-pass)
+transducer_final_model = "off"   # single-pass Kroko + OnlinePunct by default (~35ms finalize); set "auto" for opt-in 2-pass Parakeet-TDT-0.6B
 transducer_chunk_ms = 160   # incremental PCM frame size for streaming transducer (80-320 ms)
 hotwords_score = 2.0        # [vocabulary] biasing weight for streaming transducer
 gpu = true                  # false = force CPU-only (0 MB VRAM)
@@ -279,7 +279,8 @@ timeout_s = 20
 
 [sounds]
 enabled = true
-volume = 0.5               # of the system volume, 0 to 1
+dictation = true            # subtle tactile earcons for dictation latch, delivery, and clipboard fallback
+volume = 0.5                # of the system volume, 0 to 1
 
 [audio]
 pause_other = true          # pause MPRIS media players (Spotify, YouTube, mpv, ...) while talking and speaking
@@ -304,7 +305,7 @@ archive_max_entries = 500   # Tier 3 SQLite FTS5 archive cap
 archive_retention_days = 90 # Tier 3 archive retention window
 
 [typing]
-delay_ms = 1
+delay_ms = 0                # 0 = instant burst over native Wayland virtual keyboard (safe fallback for wtype)
 
 [fallback]
 route = ""

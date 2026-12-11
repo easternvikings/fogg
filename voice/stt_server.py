@@ -870,37 +870,47 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
         def log_message(self, fmt, *args):
             return
 
-        def _send_json(self, status: int, payload: dict):
+        def _want_keep_alive(self) -> bool:
+            conn_hdr = (self.headers.get("Connection") or "").strip().lower()
+            if conn_hdr == "close":
+                return False
+            return True
+
+        def _send_json(self, status: int, payload: dict, *, keep_alive: bool = False):
             raw = json.dumps(payload).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Connection", "close")
+                self.send_header("Connection", "keep-alive" if keep_alive else "close")
                 self.end_headers()
                 self.wfile.write(raw)
+                if not keep_alive:
+                    self.close_connection = True
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
 
         def do_GET(self):
+            keep_alive = self._want_keep_alive()
             route = self.path.split("?", 1)[0].rstrip("/")
             if route in ("", "/health"):
                 info = supervisor.health()
-                self._send_json(200 if info["ready"] else 503, info)
+                self._send_json(200 if info["ready"] else 503, info, keep_alive=keep_alive)
                 return
-            self._send_json(404, {"error": "not found"})
+            self._send_json(404, {"error": "not found"}, keep_alive=keep_alive)
 
         def do_POST(self):
+            keep_alive = self._want_keep_alive()
             route = self.path.split("?", 1)[0]
             if route == "/shutdown":
                 self._send_json(200, {"status": "stopping"})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
             if route == "/warmup":
-                self._send_json(200, supervisor.trigger_warmup(reason="warmup"))
+                self._send_json(200, supervisor.trigger_warmup(reason="warmup"), keep_alive=keep_alive)
                 return
             if route == "/unload":
-                self._send_json(200, supervisor.unload_now(reason="manual"))
+                self._send_json(200, supervisor.unload_now(reason="manual"), keep_alive=keep_alive)
                 return
             if route == "/config":
                 try:
@@ -908,16 +918,16 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
                     raw = self.rfile.read(length) if length > 0 else b"{}"
                     data = json.loads(raw.decode("utf-8") or "{}")
                     if not isinstance(data, dict) or "idle_unload_s" not in data:
-                        self._send_json(400, {"error": "missing idle_unload_s"})
+                        self._send_json(400, {"error": "missing idle_unload_s"}, keep_alive=keep_alive)
                         return
                     val = supervisor.set_idle_unload_s(float(data["idle_unload_s"]), source="api")
                 except Exception as exc:
-                    self._send_json(400, {"error": f"bad config: {exc}"})
+                    self._send_json(400, {"error": f"bad config: {exc}"}, keep_alive=keep_alive)
                     return
-                self._send_json(200, {"idle_unload_s": val})
+                self._send_json(200, {"idle_unload_s": val}, keep_alive=keep_alive)
                 return
             if route not in ("/inference", "/v1/audio/transcriptions"):
-                self._send_json(404, {"error": "not found"})
+                self._send_json(404, {"error": "not found"}, keep_alive=keep_alive)
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -937,7 +947,7 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
                 try:
                     worker_port, gen = supervisor.acquire_worker(reason="request")
                 except Exception as exc:
-                    self._send_json(503, {"error": str(exc)})
+                    self._send_json(503, {"error": str(exc)}, keep_alive=keep_alive)
                     return
                 conn = None
                 try:
@@ -949,12 +959,14 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
                     self.send_response(resp.status)
                     self.send_header("Content-Type", resp_ctype)
                     self.send_header("Content-Length", str(len(resp_body)))
-                    self.send_header("Connection", "close")
+                    self.send_header("Connection", "keep-alive" if keep_alive else "close")
                     self.end_headers()
+                    if not keep_alive:
+                        self.close_connection = True
                     try:
                         self.wfile.write(resp_body)
                     except (BrokenPipeError, ConnectionResetError):
-                        pass
+                        self.close_connection = True
                     return
                 except (OSError, http.client.HTTPException) as exc:
                     if attempt == 0:
@@ -987,6 +999,10 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
 # automatic idle memory unloading.
 
 DEFAULT_TRANSDUCER_TAIL_PAD_S = 0.90
+DEFAULT_TRANSDUCER_TAIL_PAD_MIN_S = 0.32
+DEFAULT_TRANSDUCER_TAIL_PAD_STEP_S = 0.16
+DEFAULT_TRANSDUCER_TAIL_PAD_MAX_S = 1.45
+DEFAULT_SILENCE_RMS_THRESHOLD = 0.0008
 DEFAULT_TRANSDUCER_STREAM_TTL_S = 60.0
 DEFAULT_HOTWORDS_SCORE = 2.0
 
@@ -1003,6 +1019,16 @@ def _pcm16_to_float32(raw_bytes: bytes):
     arr = array.array("h")
     arr.frombytes(clipped)
     return [x / 32768.0 for x in arr]
+
+
+def _samples_rms(samples) -> float:
+    """Compute normalized RMS amplitude of float32 samples."""
+    n = len(samples)
+    if n <= 0:
+        return 0.0
+    if np is not None and isinstance(samples, np.ndarray):
+        return float(np.sqrt(np.mean(samples * samples)))
+    return float((sum(float(x) * float(x) for x in samples) / n) ** 0.5)
 
 
 def _pick_onnx_file(model_dir: str, stem: str) -> str:
@@ -1170,7 +1196,7 @@ def _apply_terminal_punctuation(raw_text: str, punct_fn) -> str:
 
 
 class _ActiveTransducerStream:
-    __slots__ = ("stream_id", "stream", "sample_rate", "hotwords_active", "last_text", "created_at", "updated_at", "pcm_chunks")
+    __slots__ = ("stream_id", "stream", "sample_rate", "hotwords_active", "last_text", "max_rms", "created_at", "updated_at", "pcm_chunks")
 
     def __init__(self, stream_id: str, stream, sample_rate: int, hotwords_active: bool, collect_pcm: bool):
         now = time.monotonic()
@@ -1179,6 +1205,7 @@ class _ActiveTransducerStream:
         self.sample_rate = sample_rate
         self.hotwords_active = hotwords_active
         self.last_text = ""
+        self.max_rms = 0.0
         self.created_at = now
         self.updated_at = now
         self.pcm_chunks: list[bytes] | None = [] if collect_pcm else None
@@ -1206,6 +1233,7 @@ class _TransducerState:
         lazy: bool = False,
         poll_interval_s: float = 0.5,
         stream_ttl_s: float = DEFAULT_TRANSDUCER_STREAM_TTL_S,
+        keep_primary_resident: bool | None = None,
         recognizer_factory=None,
         punct_factory=None,
         final_recognizer_factory=None,
@@ -1221,6 +1249,12 @@ class _TransducerState:
         self.auth_token = auth_token
         self._idle_unload_s = max(0.0, float(idle_unload_s))
         self._explicit_idle_override = bool(explicit_idle_override)
+        # Keep lightweight CPU streaming model (~75 MB Kroko) resident across idle periods
+        # so users never suffer multi-second cold-reload stalls; on GPU or when 2-pass is
+        # enabled, idle unload still frees VRAM or the heavy 2-pass finalizer.
+        self._keep_primary_resident = (
+            (self.provider == "cpu") if keep_primary_resident is None else bool(keep_primary_resident)
+        )
         self._config_path = str(config_path or "")
         self._config_mtime_ns = self._stat_config_mtime()
         self._log_file = str(log_file or "")
@@ -1229,6 +1263,7 @@ class _TransducerState:
         self._recognizer_factory = recognizer_factory
         self._punct_factory = punct_factory
         self._final_recognizer_factory = final_recognizer_factory
+        self._two_pass_configured = bool(self._final_recognizer_factory is not None or self.final_model_dir)
 
         self._cond = threading.Condition()
         self._infer_lock = threading.Lock()
@@ -1236,13 +1271,19 @@ class _TransducerState:
         self._ever_ready = bool(lazy)
         self._error = ""
         self._model_name = os.path.basename(os.path.abspath(os.path.expanduser(self.model_dir))) if self.model_dir else "transducer"
-        self._final_model_name = os.path.basename(os.path.abspath(os.path.expanduser(self.final_model_dir))) if self.final_model_dir else ""
+        self._final_model_name = (
+            os.path.basename(os.path.abspath(os.path.expanduser(self.final_model_dir)))
+            if self.final_model_dir
+            else ("2-pass-final" if self._final_recognizer_factory is not None else "")
+        )
         self._supports_hotwords = False
         self._token_set: set[str] = set()
         self._tokens_has_lower = False
         self._recognizer = None
         self._punct = None
         self._final_recognizer = None
+        self._final_loading = False
+        self._final_generation = 0
         self._streams: dict[str, _ActiveTransducerStream] = {}
         self._active_requests = 0
         self._last_activity = time.monotonic()
@@ -1320,12 +1361,80 @@ class _TransducerState:
             provider=self.provider,
         )
 
+    def _start_final_loader_locked(self, reason: str) -> bool:
+        """Lazy-load the optional 2-pass finalizer in a background thread after Pass 1 is ready."""
+        if (
+            not self._two_pass_configured
+            or self._stop_requested
+            or self._final_recognizer is not None
+            or self._final_loading
+        ):
+            return False
+        self._final_loading = True
+        self._final_generation += 1
+        gen = self._final_generation
+        threading.Thread(
+            target=self._load_final_worker,
+            args=(gen, reason),
+            name=f"fogg-transducer-final-load-{gen}",
+            daemon=True,
+        ).start()
+        return True
+
+    def _load_final_worker(self, gen: int, reason: str) -> None:
+        t0 = time.monotonic()
+        try:
+            final_rec = None
+            final_name = self._final_model_name
+            if self._final_recognizer_factory is not None:
+                final_rec = self._final_recognizer_factory(self)
+                final_name = final_name or "2-pass-final"
+            elif self.final_model_dir:
+                fspec = _discover_transducer_files(self.final_model_dir)
+                final_rec = self._build_default_final_recognizer(fspec)
+                final_name = fspec["name"]
+            elapsed = time.monotonic() - t0
+            with self._cond:
+                if self._stop_requested or self._final_generation != gen:
+                    self._final_loading = False
+                    self._cond.notify_all()
+                    return
+                self._final_recognizer = final_rec
+                if final_name:
+                    self._final_model_name = final_name
+                self._final_loading = False
+                self._cond.notify_all()
+            if final_rec is not None:
+                _append_model_log(
+                    self._log_file,
+                    f"2-pass finalizer ready in {elapsed:.2f}s (model={final_name}, provider={self.provider}, reason={reason})",
+                )
+        except Exception as exc:
+            with self._cond:
+                if self._final_generation == gen:
+                    self._final_loading = False
+                    self._cond.notify_all()
+            _append_model_log(self._log_file, f"2-pass finalizer failed to load (falling back to single-pass): {exc}")
+
+    def _wait_final_ready(self, timeout_s: float = 15.0):
+        """Return loaded 2-pass finalizer, waiting briefly if a background load is already in flight."""
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        with self._cond:
+            while self._final_loading and not self._stop_requested:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=min(0.15, rem))
+            return self._final_recognizer
+
     def load(self, reason: str = "startup") -> None:
         with self._cond:
             if self._stop_requested:
                 raise RuntimeError("Transducer server stopping")
             if self._state == "ready" and self._recognizer is not None:
                 self._last_activity = time.monotonic()
+                if self._two_pass_configured and self._final_recognizer is None:
+                    self._start_final_loader_locked(reason)
                 return
             if self._state == "loading":
                 while self._state == "loading" and not self._stop_requested:
@@ -1368,16 +1477,6 @@ class _TransducerState:
                 if pspec is not None:
                     punct = self._build_default_punct(pspec)
 
-            final_rec = None
-            final_name = ""
-            if self._final_recognizer_factory is not None:
-                final_rec = self._final_recognizer_factory(self)
-                final_name = self._final_model_name or "2-pass-final"
-            elif self.final_model_dir:
-                fspec = _discover_transducer_files(self.final_model_dir)
-                final_rec = self._build_default_final_recognizer(fspec)
-                final_name = fspec["name"]
-
             elapsed = time.monotonic() - t0
             with self._cond:
                 if self._stop_requested:
@@ -1386,9 +1485,7 @@ class _TransducerState:
                     return
                 self._recognizer = rec
                 self._punct = punct
-                self._final_recognizer = final_rec
                 self._model_name = spec["name"]
-                self._final_model_name = final_name
                 self._supports_hotwords = bool(spec["supports_hotwords"] and self.decoding_method != "greedy_search")
                 self._token_set = token_set
                 self._tokens_has_lower = has_lower
@@ -1396,11 +1493,13 @@ class _TransducerState:
                 self._ever_ready = True
                 self._error = ""
                 self._last_activity = time.monotonic()
+                if self._two_pass_configured and self._final_recognizer is None:
+                    self._start_final_loader_locked(reason)
                 self._cond.notify_all()
             _append_model_log(
                 self._log_file,
                 f"Streaming transducer ready in {elapsed:.2f}s (model={self._model_name}, provider={self.provider}, "
-                f"hotwords={self._supports_hotwords}, punct={punct is not None}, two_pass={final_rec is not None})",
+                f"hotwords={self._supports_hotwords}, punct={punct is not None}, two_pass={self._two_pass_configured})",
             )
         except Exception as exc:
             err = str(exc)
@@ -1408,6 +1507,7 @@ class _TransducerState:
                 self._recognizer = None
                 self._punct = None
                 self._final_recognizer = None
+                self._final_loading = False
                 self._state = "error"
                 self._error = err
                 self._cond.notify_all()
@@ -1428,6 +1528,8 @@ class _TransducerState:
             self._recognizer = None
             self._punct = None
             self._final_recognizer = None
+            self._final_loading = False
+            self._final_generation += 1
             self._cond.notify_all()
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
             self._reaper_thread.join(timeout=2.0)
@@ -1440,6 +1542,8 @@ class _TransducerState:
             self._last_activity = time.monotonic()
             if self._state in ("standby", "error"):
                 need_load = True
+            elif self._state == "ready" and self._two_pass_configured and self._final_recognizer is None:
+                self._start_final_loader_locked(reason)
             info = self._health_locked()
         if need_load:
             def _bg():
@@ -1472,6 +1576,8 @@ class _TransducerState:
             self._recognizer = None
             self._punct = None
             self._final_recognizer = None
+            self._final_loading = False
+            self._final_generation += 1
             self._cond.notify_all()
         gc.collect()
         _append_model_log(self._log_file, f"Unloaded streaming transducer ({self._model_name}, reason={reason})")
@@ -1484,7 +1590,7 @@ class _TransducerState:
     def _reaper_loop(self) -> None:
         while True:
             self._sync_config_if_changed()
-            do_unload = False
+            do_unload = ""
             idle_elapsed = 0.0
             with self._cond:
                 if self._stop_requested:
@@ -1505,27 +1611,48 @@ class _TransducerState:
                 ):
                     idle_elapsed = now - self._last_activity
                     remaining = self._idle_unload_s - idle_elapsed
-                    if remaining <= 0:
-                        do_unload = True
-                        self._state = "unloading"
-                        self._recognizer = None
-                        self._punct = None
-                        self._final_recognizer = None
-                        self._cond.notify_all()
+                    if self._keep_primary_resident:
+                        # Keep lightweight CPU streaming recognizer resident forever;
+                        # idle-unload only the heavy optional 2-pass finalizer.
+                        if self._final_recognizer is not None:
+                            if remaining <= 0:
+                                do_unload = "final_only"
+                                self._final_recognizer = None
+                                self._final_loading = False
+                                self._final_generation += 1
+                                self._cond.notify_all()
+                            else:
+                                wait_s = min(self._poll_interval_s, max(0.02, remaining))
                     else:
-                        wait_s = min(self._poll_interval_s, max(0.02, remaining))
+                        if remaining <= 0:
+                            do_unload = "full"
+                            self._state = "unloading"
+                            self._recognizer = None
+                            self._punct = None
+                            self._final_recognizer = None
+                            self._final_loading = False
+                            self._final_generation += 1
+                            self._cond.notify_all()
+                        else:
+                            wait_s = min(self._poll_interval_s, max(0.02, remaining))
                 if not do_unload:
                     self._cond.wait(timeout=wait_s)
                     continue
             gc.collect()
-            _append_model_log(
-                self._log_file,
-                f"Unloaded streaming transducer after {idle_elapsed:.0f}s idle ({self._model_name})",
-            )
-            with self._cond:
-                if not self._stop_requested:
-                    self._state = "standby"
-                self._cond.notify_all()
+            if do_unload == "final_only":
+                _append_model_log(
+                    self._log_file,
+                    f"Unloaded 2-pass finalizer after {idle_elapsed:.0f}s idle ({self._final_model_name}; keeping {self._model_name} resident)",
+                )
+            else:
+                _append_model_log(
+                    self._log_file,
+                    f"Unloaded streaming transducer after {idle_elapsed:.0f}s idle ({self._model_name})",
+                )
+                with self._cond:
+                    if not self._stop_requested:
+                        self._state = "standby"
+                    self._cond.notify_all()
 
     def _ensure_ready(self, reason: str = "request") -> None:
         with self._cond:
@@ -1574,16 +1701,19 @@ class _TransducerState:
             sid = uuid.uuid4().hex
             entry = _ActiveTransducerStream(
                 sid, stream, sr, bool(hw_encoded),
-                collect_pcm=(self._final_recognizer is not None),
+                collect_pcm=self._two_pass_configured,
             )
             with self._cond:
                 self._streams[sid] = entry
                 self._last_activity = time.monotonic()
+                if self._two_pass_configured and self._final_recognizer is None:
+                    # Reload 2-pass finalizer asynchronously while the user speaks.
+                    self._start_final_loader_locked("stream")
             return {
                 "stream_id": sid,
                 "sample_rate": sr,
                 "hotwords_active": bool(hw_encoded),
-                "two_pass": self._final_recognizer is not None,
+                "two_pass": self._two_pass_configured,
             }
         finally:
             self._end_request()
@@ -1601,6 +1731,10 @@ class _TransducerState:
             if entry.pcm_chunks is not None and pcm_bytes:
                 entry.pcm_chunks.append(pcm_bytes)
             samples = _pcm16_to_float32(pcm_bytes)
+            if len(samples) > 0:
+                rms = _samples_rms(samples)
+                if rms > entry.max_rms:
+                    entry.max_rms = rms
             with self._infer_lock:
                 if len(samples) > 0:
                     entry.stream.accept_waveform(entry.sample_rate, samples)
@@ -1614,6 +1748,38 @@ class _TransducerState:
         finally:
             self._end_request()
 
+    def _flush_online_stream_locked(self, rec, entry: _ActiveTransducerStream, pcm_bytes: bytes = b"") -> str:
+        """Flush trailing PCM and dynamic tail silence so the streaming transducer runs one final decode."""
+        if pcm_bytes:
+            samples = _pcm16_to_float32(pcm_bytes)
+            if len(samples) > 0:
+                entry.stream.accept_waveform(entry.sample_rate, samples)
+        while rec.is_ready(entry.stream):
+            rec.decode_stream(entry.stream)
+
+        if self.tail_pad_s > 0.0:
+            min_pad_s = min(DEFAULT_TRANSDUCER_TAIL_PAD_MIN_S, self.tail_pad_s)
+            max_pad_s = max(DEFAULT_TRANSDUCER_TAIL_PAD_MAX_S, self.tail_pad_s)
+            step_s = DEFAULT_TRANSDUCER_TAIL_PAD_STEP_S
+            min_n = int(round(entry.sample_rate * min_pad_s))
+            if min_n > 0:
+                zeros = np.zeros(min_n, dtype=np.float32) if np is not None else [0.0] * min_n
+                entry.stream.accept_waveform(entry.sample_rate, zeros)
+            padded_s = min_pad_s
+            while not rec.is_ready(entry.stream) and padded_s < max_pad_s - 1e-6:
+                inc_s = min(step_s, max_pad_s - padded_s)
+                inc_n = int(round(entry.sample_rate * inc_s))
+                if inc_n <= 0:
+                    break
+                zeros = np.zeros(inc_n, dtype=np.float32) if np is not None else [0.0] * inc_n
+                entry.stream.accept_waveform(entry.sample_rate, zeros)
+                padded_s += inc_s
+
+        entry.stream.input_finished()
+        while rec.is_ready(entry.stream):
+            rec.decode_stream(entry.stream)
+        return str(rec.get_result(entry.stream) or "").strip()
+
     def finish_stream(self, stream_id: str, pcm_bytes: bytes = b"") -> dict:
         self._begin_request()
         try:
@@ -1622,44 +1788,52 @@ class _TransducerState:
                 if entry is None:
                     raise KeyError(f"Unknown stream id: {stream_id}")
                 rec = self._recognizer
-                final_rec = self._final_recognizer
                 punct_fn = self._punct_callable()
+                two_pass_cfg = self._two_pass_configured
                 if rec is None:
                     raise RuntimeError("Transducer model unloaded")
 
             if entry.pcm_chunks is not None and pcm_bytes:
                 entry.pcm_chunks.append(pcm_bytes)
+            trailing_samples = _pcm16_to_float32(pcm_bytes) if pcm_bytes else None
+            if trailing_samples is not None and len(trailing_samples) > 0:
+                t_rms = _samples_rms(trailing_samples)
+                if t_rms > entry.max_rms:
+                    entry.max_rms = t_rms
 
-            tail_samples = int(entry.sample_rate * self.tail_pad_s)
-            tail_pad = np.zeros(tail_samples, dtype=np.float32) if np is not None else [0.0] * tail_samples
+            # Fast-path pure silence (muted/dead mic or silent tap): skip both 2-pass and Kroko tail flush.
+            if not entry.last_text and entry.max_rms < DEFAULT_SILENCE_RMS_THRESHOLD:
+                return {"text": "", "raw_text": "", "two_pass": False}
 
-            with self._infer_lock:
-                if pcm_bytes:
-                    samples = _pcm16_to_float32(pcm_bytes)
-                    if len(samples) > 0:
-                        entry.stream.accept_waveform(entry.sample_rate, samples)
-                if tail_samples > 0:
-                    entry.stream.accept_waveform(entry.sample_rate, tail_pad)
-                entry.stream.input_finished()
-                while rec.is_ready(entry.stream):
-                    rec.decode_stream(entry.stream)
-                raw_text = str(rec.get_result(entry.stream) or "").strip()
+            final_rec = self._wait_final_ready(timeout_s=15.0) if two_pass_cfg else None
+            two_pass_used = False
+            raw_text = entry.last_text
+            final_text = ""
 
-                two_pass_used = False
-                final_text = raw_text
-                if final_rec is not None and entry.pcm_chunks:
-                    full_pcm = b"".join(entry.pcm_chunks)
-                    full_samples = _pcm16_to_float32(full_pcm)
-                    if len(full_samples) > 0:
+            # In 2-pass mode, run the offline finalizer FIRST so we don't waste 30-40ms
+            # on a Pass-1 tail flush whose text would immediately be discarded.
+            # Skip the offline finalizer completely on pure silence (low RMS & no Pass-1 speech).
+            if final_rec is not None and entry.pcm_chunks:
+                full_pcm = b"".join(entry.pcm_chunks)
+                full_samples = _pcm16_to_float32(full_pcm)
+                if len(full_samples) > 0:
+                    if not entry.last_text and _samples_rms(full_samples) < DEFAULT_SILENCE_RMS_THRESHOLD:
+                        return {"text": "", "raw_text": "", "two_pass": False}
+                    with self._infer_lock:
                         f_stream = final_rec.create_stream()
                         f_stream.accept_waveform(entry.sample_rate, full_samples)
                         final_rec.decode_stream(f_stream)
                         cand = str(getattr(getattr(f_stream, "result", None), "text", "") or "").strip()
-                        if cand:
-                            final_text = cand
-                            two_pass_used = True
-                if not two_pass_used and final_text and punct_fn is not None:
-                    final_text = _apply_terminal_punctuation(final_text, punct_fn)
+                    if cand:
+                        final_text = cand
+                        two_pass_used = True
+
+            if not two_pass_used:
+                with self._infer_lock:
+                    raw_text = self._flush_online_stream_locked(rec, entry, pcm_bytes)
+                    final_text = raw_text
+                    if final_text and punct_fn is not None:
+                        final_text = _apply_terminal_punctuation(final_text, punct_fn)
 
             return {"text": final_text, "raw_text": raw_text, "two_pass": two_pass_used}
         finally:
@@ -1715,7 +1889,9 @@ class _TransducerState:
             "backend": "sherpa-onnx",
             "streaming": True,
             "hotwords": self._supports_hotwords,
-            "two_pass": self._final_recognizer is not None,
+            "two_pass": self._two_pass_configured,
+            "final_loaded": self._final_recognizer is not None,
+            "final_warming": self._final_loading,
             "model": self._model_name,
             "final_model": self._final_model_name,
             "provider": self.provider,

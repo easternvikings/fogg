@@ -38,6 +38,10 @@ Item {
   }
 
   readonly property alias phase: sparkOverlay.phase
+  readonly property alias mode: sparkOverlay.mode
+  readonly property alias isDictate: sparkOverlay.isDictate
+  readonly property alias latched: sparkOverlay.latched
+  readonly property alias polishing: sparkOverlay.polishing
   readonly property alias caption: sparkOverlay.caption
   readonly property alias kind: sparkOverlay.kind
   readonly property alias thinkingElapsedSec: sparkOverlay.thinkingElapsedSec
@@ -435,6 +439,10 @@ Item {
     reduceMotion: Style.reduceMotion
     onPhaseChanged: {
       if (phase === "done" || phase === "idle" || phase === "error") {
+        // Dictation never changes service toggles or chat history; avoid spawning
+        // `fogg status --json` / `fogg history --json` on every dictation turn.
+        if (sparkOverlay.isDictate && phase !== "error")
+          return
         delayedRefresh.restart()
         if (root.historyLoaded) root.refreshHistory()
       }

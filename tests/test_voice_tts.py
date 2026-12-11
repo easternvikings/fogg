@@ -1270,7 +1270,7 @@ class TestGPUIdleUnload(unittest.TestCase):
 
             # Wait for idle unload -> standby still passes _stt_http_healthy / subtitles_endpoint!
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and sup.health()["loaded"]:
+            while time.monotonic() < deadline and sup.health()["state"] != "standby":
                 time.sleep(0.05)
             self.assertEqual(sup.health()["state"], "standby")
             self.assertEqual(terminate_count, 1)

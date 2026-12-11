@@ -1677,44 +1677,117 @@ def speak_wav(cfg, file, text="", dry=False, heard=None, lit=None, last=True, to
             remove("hush")
 
 
-# Short soft sounds for moments the eyes may miss, when fogg was spoken to
-# without the key: (frequency in Hz, seconds) one after another.
+# Short warm harmonic earcons for dictation, wake word, and errors.
+# Each entry is a tuple of segments: (freqs_hz_tuple, duration_s, decay_tau_s, harmonic2_gain).
+# Empty freqs_hz_tuple produces a clean silent gap.
+FOGG_CUE_PW_PROPS = "application.id=fogg application.name=Fogg media.role=Notification"
+CUE_CACHE_VERSION = "v2"
+DICTATE_CUE_VOLUME_SCALE = 0.65
+
 CUES = {
-    "awake": ((660, 0.07), (880, 0.09)),                            # it heard its name
-    "done": ((784, 0.08),),                                         # done, or an answer is on screen
-    "error": ((330, 0.10), (262, 0.14)),                            # it could not
+    "awake": (
+        ((660.0,), 0.070, 0.028, 0.20),
+        ((880.0,), 0.090, 0.036, 0.20),
+    ),
+    "done": (
+        ((784.0,), 0.080, 0.030, 0.20),
+    ),
+    "error": (
+        ((311.0,), 0.035, 0.016, 0.08),
+        ((233.0,), 0.055, 0.024, 0.08),
+    ),
+    "dictate_start": (
+        ((1320.0,), 0.028, 0.008, 0.20),
+    ),
+    "dictate_latch": (
+        ((1175.0,), 0.016, 0.006, 0.20),
+        ((1568.0,), 0.026, 0.009, 0.20),
+    ),
+    "dictate_done": (
+        ((988.0, 1480.0), 0.038, 0.012, 0.20),
+    ),
+    "dictate_clipboard": (
+        ((1047.0,), 0.018, 0.006, 0.20),
+        ((), 0.012, 0.001, 0.0),
+        ((1319.0,), 0.025, 0.009, 0.20),
+    ),
 }
 
 
-def cue(cfg, name):
-    """Play one of CUES, unless [sounds] says not to. Never fails."""
+def _synthesize_cue_pcm(segments, rate=48000):
+    """Synthesize warm exponential-decay harmonic earcon PCM (16-bit signed mono)."""
     import array
     import math
+
+    out = array.array("h")
+    attack_n = max(1, int(rate * 0.002))
+    tail_n = max(1, int(rate * 0.003))
+    two_pi = 2.0 * math.pi
+    for freqs, seconds, tau, h2 in segments:
+        count = max(1, int(round(rate * seconds)))
+        if not freqs:
+            out.extend([0] * count)
+            continue
+        inv_tau = 1.0 / max(1e-4, float(tau))
+        # Blend layered chord tones with primary fundamental weight, normalized to unity.
+        weights = (0.65, 0.35) if len(freqs) == 2 else tuple(1.0 / len(freqs) for _ in freqs)
+        norm = 1.0 / (1.0 + max(0.0, float(h2)))
+        for i in range(count):
+            t = i / rate
+            att = 0.5 * (1.0 - math.cos(math.pi * i / attack_n)) if i < attack_n else 1.0
+            rem = count - 1 - i
+            tail = (rem / tail_n) if rem < tail_n else 1.0
+            env = att * tail * math.exp(-t * inv_tau)
+            sig = 0.0
+            for hz, wt in zip(freqs, weights):
+                ph = two_pi * hz * t
+                sig += wt * (math.sin(ph) + h2 * math.sin(2.0 * ph))
+            sample = int(round(32767.0 * 0.26 * env * sig * norm))
+            out.append(max(-32767, min(32767, sample)))
+    return out
+
+
+def cue(cfg, name):
+    """Play one of CUES with low latency, unless [sounds] says not to. Never fails."""
     import shutil
     import wave
-    c = cfg.get("sounds", {})
+
+    c = cfg.get("sounds", {}) if isinstance(cfg, dict) else {}
     if not c.get("enabled", True) or name not in CUES:
         return
+    is_dictate = name.startswith("dictate_")
+    if is_dictate and not c.get("dictation", True):
+        return
     try:
-        file, rate = path(f"cue-{name}.wav"), 48000
+        vol = max(0.0, min(1.0, float(c.get("volume", 0.5))))
+        if is_dictate:
+            vol *= DICTATE_CUE_VOLUME_SCALE
+        if vol <= 0.0:
+            return
+        file, rate = path(f"cue-{CUE_CACHE_VERSION}-{name}.wav"), 48000
         if not os.path.exists(file):
-            out = array.array("h")
-            for hz, seconds in CUES[name]:
-                count = int(rate * seconds)
-                for i in range(count):
-                    # Eased in and out, so that there is no click.
-                    edge = min(1.0, i / (rate * 0.012), (count - i) / (rate * 0.03))
-                    out.append(int(32767 * 0.22 * edge * math.sin(2 * math.pi * hz * i / rate)))
-            with wave.open(file + ".part", "wb") as w:
+            out = _synthesize_cue_pcm(CUES[name], rate=rate)
+            tmp = f"{file}.{os.getpid()}.part"
+            with wave.open(tmp, "wb") as w:
                 w.setnchannels(1)
                 w.setsampwidth(2)
                 w.setframerate(rate)
                 w.writeframes(out.tobytes())
-            os.replace(file + ".part", file)
+            os.replace(tmp, file)
         if shutil.which("pw-play"):
-            spawn(["pw-play", "--volume", str(float(c.get("volume", 0.5))), "-P", FOGG_PW_PROPS, file])
+            vol_str = f"{round(vol, 3):g}"
+            spawn(["pw-play", "--latency", "15ms", "--volume", vol_str, "-P", FOGG_CUE_PW_PROPS, file])
         elif shutil.which("paplay"):
-            spawn(["paplay", "--property=application.id=fogg", "--property=application.name=Fogg", file])
+            pa_vol = int(round(65536 * vol))
+            spawn([
+                "paplay",
+                "--latency-msec=20",
+                f"--volume={pa_vol}",
+                "--property=application.id=fogg",
+                "--property=application.name=Fogg",
+                "--property=media.role=notification",
+                file,
+            ])
     except (OSError, ValueError):
         pass
 

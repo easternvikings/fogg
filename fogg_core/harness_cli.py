@@ -1899,6 +1899,8 @@ def setup_wizard_ipc():
 
 def _active_orb_tour_state():
     """Return live orb-tour state dict from setup_wizard.json, or None when inactive."""
+    if not os.path.exists(os.path.join(RUN, "setup_wizard.json")):
+        return None
     try:
         ipc = setup_wizard_ipc()
         if not ipc.is_alive():

@@ -15,12 +15,18 @@ BarWidget {
   // When loaded from a content-hashed ui-<hash>/ bundle dir, resolve plugin assets from parent root.
   readonly property string pluginAssetPrefix: /\/ui-[0-9a-f]{6,}\/?$/.test(String(Qt.resolvedUrl(".") || "")) ? "../" : ""
   readonly property string phase: foggService ? foggService.phase : "idle"
+  readonly property string overlayMode: foggService && foggService.mode ? String(foggService.mode) : "fogg"
+  readonly property bool isDictate: foggService ? Boolean(foggService.isDictate) : false
+  readonly property bool isLatched: foggService ? Boolean(foggService.latched) : false
+  readonly property bool isPolishing: foggService ? Boolean(foggService.polishing) : false
   readonly property string overlayCaption: foggService && foggService.caption ? String(foggService.caption) : ""
   readonly property string overlayKind: foggService && foggService.kind ? String(foggService.kind) : ""
   readonly property int thinkingElapsedSec: foggService ? Number(foggService.thinkingElapsedSec) || 0 : 0
   readonly property bool isActivePhase: phase === "listening" || phase === "thinking" || phase === "speaking"
+  readonly property bool isDictatingActive: isDictate && (phase === "listening" || phase === "thinking")
+  readonly property bool isAgentActive: isActivePhase && !isDictate
   readonly property bool isListening: phase === "listening"
-  readonly property bool isWorking: phase === "thinking" || runningTaskCount > 0
+  readonly property bool isWorking: (phase === "thinking" && !isPolishing) || runningTaskCount > 0
   readonly property bool isError: phase === "error"
   readonly property bool wakeActive: foggService ? foggService.wakeActive : false
   readonly property string wakeWord: foggService && foggService.wakeWord ? foggService.wakeWord : "Fogg"
@@ -158,6 +164,8 @@ BarWidget {
   }
 
   readonly property string statusText: {
+    if (isDictate && phase === "listening") return isLatched ? "Dictating · hands-free" : "Dictating"
+    if (isPolishing || (isDictate && phase === "thinking")) return "Finalizing…"
     if (phase === "listening") return "Listening"
     if (phase === "thinking") {
       if (liveWorkStep !== "") return liveWorkStep.length > 44 ? liveWorkStep.slice(0, 43) + "…" : liveWorkStep
@@ -179,9 +187,9 @@ BarWidget {
   readonly property string tooltipText: {
     var tip = "Fogg · " + statusText
     var el = phase === "thinking" ? thinkingElapsedSec : activeTaskElapsedSec
-    if ((phase === "thinking" || runningTaskCount > 0) && el > 0)
+    if (((phase === "thinking" && !isDictate) || runningTaskCount > 0) && el > 0)
       tip += " (" + el + "s)"
-    else if (modelLabel !== "")
+    else if (!isDictatingActive && modelLabel !== "")
       tip += " (" + modelLabel + ")"
     if (runningTaskCount > 0 && activeTaskLabel !== "")
       tip += "\n" + activeTaskLabel
@@ -783,7 +791,7 @@ BarWidget {
           }
 
           SequentialAnimation on opacity {
-            running: (root.isListening || root.isWorking) && !Style.reduceMotion
+            running: (root.isListening || root.isWorking || root.isPolishing) && !Style.reduceMotion
             loops: Animation.Infinite
             onRunningChanged: if (!running) logoTint.opacity = 1.0
             NumberAnimation { from: 1.0; to: 0.45; duration: Style.duration(root.isListening ? 550 : 900); easing.type: Easing.InOutQuad }
@@ -962,32 +970,34 @@ BarWidget {
             spacing: Style.space(6)
 
             HeroActionButton {
-              glyph: "󰌌"
+              glyph: root.isDictatingActive ? "󰓛" : "󰌌"
               tooltip: {
                 var dictSuffix = root.dictationKey !== "" ? (" · " + root.dictationKey) : ""
+                if (root.isDictatingActive)
+                  return "Finish dictation (D" + dictSuffix + ")"
                 return "Dictate at cursor (D" + dictSuffix + ")"
               }
-              emphasized: false
-              active: false
+              emphasized: root.isDictatingActive
+              active: root.isDictatingActive
               hasCursor: root.hasKey("hero", "dictate")
               onHovered: root.pointAt("hero", "dictate")
               onClicked: root.triggerDictate()
             }
 
             HeroActionButton {
-              glyph: root.isActivePhase ? "󰓛" : "󰍬"
+              glyph: root.isAgentActive ? "󰓛" : "󰍬"
               tooltip: {
                 var keySuffix = root.activationKey !== "" ? (" · " + root.activationKey) : ""
-                if (root.isListening) {
+                if (root.isAgentActive && root.isListening) {
                   return "Send / stop listening (S" + keySuffix + ")"
                 }
-                if (root.isActivePhase) {
+                if (root.isAgentActive) {
                   return (root.activePress === "deactivate" ? "Deactivate Fogg" : "Stop listening") + " (S" + keySuffix + ")"
                 }
                 return "Speak now (S" + keySuffix + ")"
               }
-              emphasized: true
-              active: root.isActivePhase
+              emphasized: !root.isDictatingActive
+              active: root.isAgentActive
               hasCursor: root.hasKey("hero", "speak")
               onHovered: root.pointAt("hero", "speak")
               onClicked: root.triggerSpeak()

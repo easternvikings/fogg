@@ -345,6 +345,7 @@ def _clean_test_env():
     ):
         env.pop(k, None)
     env["FOGG_NO_WAYLAND_VK"] = "1"
+    env["FOGG_NO_HYPR_SOCKET"] = "1"
     return env
 
 

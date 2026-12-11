@@ -1925,5 +1925,44 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertNotIn("0.80 * code", frag)
         self.assertIn('v !== "scan" ? 1 : 0', qml)
 
+    def test_dictation_overlay_lock_clipboard_warming_and_bubble_ux(self):
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+
+        # Snappy dictation entrance (110ms presence, 0.84->1.0 scale, 45ms delayed opening tick)
+        # and aligned lock-in burst (280ms lockFlashAnim, 260ms tick, 260ms dictation fadeOut).
+        self.assertIn("root.isDictate ? 110 : 180", qml)
+        self.assertIn("0.84 + 0.16 * root.presence", qml)
+        self.assertIn("id: openTickTimer", qml)
+        self.assertIn("interval: 45", qml)
+        self.assertIn("vdt / 0.26", qml)
+        self.assertIn("root.isDictate ? 0.26 : 0.70", qml)
+        lock_block = qml[qml.index("id: lockFlashAnim"):qml.index("id: tapFlashAnim")]
+        self.assertIn("duration: 280", lock_block)
+
+        # Accepts both hold & ms, both typed forms, lock & clipboard kinds, and warming shimmer.
+        self.assertIn("m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 1300)", qml)
+        self.assertIn('m.state === "typed"', qml)
+        self.assertIn("m.typed === true", qml)
+        self.assertIn('m.kind === "lock"', qml)
+        self.assertIn('m.kind === "clipboard"', qml)
+        self.assertIn('root.kind === "clipboard"', qml)
+        self.assertIn("id: warmingCaptionTimer", qml)
+        self.assertIn('root.caption = "Warming up…"', qml)
+        self.assertIn("else if (root.dictateWarming)", qml)
+        # STT install progress bar is allowed during dictation too.
+        prog_block = qml[qml.index("id: progressBox"):qml.index("id: progressLabelTxt")]
+        self.assertNotIn("!root.isDictate", prog_block)
+
+        # Bubble-mode streaming polish: smooth width growth, left-align on multi-line,
+        # breathing caret hidden during polishing, and tail-scrolling without ElideRight.
+        self.assertIn("Behavior on width {", qml)
+        self.assertIn("duration: 90", qml)
+        self.assertIn("readonly property bool multiLineWriting:", qml)
+        self.assertIn("property real caretAlpha:", qml)
+        self.assertIn("bubble.writing && !root.polishing", qml)
+        self.assertIn("bubble.writing ? Text.ElideNone : Text.ElideRight", qml)
+        self.assertIn("clip: bubble.writing && !label.useEdit", qml)
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ _FOGG_PARTS = (
     "harness_cli.py",
 )
 
-# Minimal module set needed for hot keypress subcommands (`down`, `up`, `toggle`, `cancel`, `dictate down|up|toggle`).
+# Minimal module set needed for hot keypress subcommands (`down`, `up`, `toggle`, `cancel`, `dictate down|up|toggle`, `_dictate_worker`).
 _FOGG_HOT_PARTS = (
     "core.py",
     "voice.py",
@@ -41,6 +41,8 @@ def _fogg_is_hot_keypress(argv):
         return len(argv) == 1
     if cmd == "dictate":
         return len(argv) == 2 and argv[1] in ("down", "up", "toggle")
+    if cmd == "_dictate_worker":
+        return len(argv) == 2
     return False
 
 
@@ -144,6 +146,8 @@ def _fogg_hot_main(argv):
             return cmd_cancel(cfg)
         if cmd == "dictate":
             return cmd_dictate(cfg, rest)
+        if cmd == "_dictate_worker":
+            return cmd_dictate_worker(cfg, rest[0] if rest else "")
     except Problem as e:
         print(e, file=sys.stderr)
         return 1

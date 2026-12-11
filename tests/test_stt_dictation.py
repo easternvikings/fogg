@@ -339,8 +339,9 @@ class TestDictationMode(unittest.TestCase):
         done = [m for m in self.server.messages if m.get("state") == "done"]
         self.assertTrue(done)
         self.assertEqual(done[-1].get("mode"), "dictate")
-        self.assertEqual(done[-1].get("kind"), "heard")
-        self.assertEqual(done[-1].get("full_text"), "secret password one two")
+        self.assertEqual(done[-1].get("kind"), "lock")
+        self.assertEqual(done[-1].get("text"), "")
+        self.assertEqual(done[-1].get("hold"), fogg.DICTATE_LOCK_IN_MS)
         self.assertNotIn("lang", done[-1])
 
         # Verify privacy: raw dictated words must not appear anywhere in log.jsonl.
@@ -1487,6 +1488,422 @@ with tempfile.TemporaryDirectory() as td:
             final = live.finalize()
         self.assertEqual(final, "Sometimes there is a weird bug when dictating")
         self.assertEqual(calls, [(0.0, 0.2), (0.4, 0.2)])
+
+
+class TestTextboxInjectionAndOmarchyCompat(unittest.TestCase):
+    """Offline tests for Phase 2 textbox-injection latency & Omarchy compatibility optimizations."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.chmod(self.tmp.name, 0o700)
+        self.runtime_dir = os.path.join(self.tmp.name, "runtime")
+        self.run_dir = os.path.join(self.runtime_dir, "fogg")
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.cfg_dir = os.path.join(self.tmp.name, "cfg")
+        for d in (self.run_dir, self.state_dir, self.cfg_dir):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        self.sock_path = os.path.join(self.run_dir, "overlay.sock")
+        self.server = FakeOverlayServer(self.sock_path)
+        self.log_path = os.path.join(self.state_dir, "log.jsonl")
+        self.patcher = mock.patch.multiple(
+            fogg,
+            RUNTIME=self.runtime_dir,
+            RUN=self.run_dir,
+            STATE_DIR=self.state_dir,
+            CONFIG_DIR=self.cfg_dir,
+            SOCK=self.sock_path,
+            LOG=self.log_path,
+        )
+        self.patcher.start()
+        fogg._DICTATION_MOD_CACHE.update(sig=None, ts=0.0, val=None)
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.server.close()
+        self.tmp.cleanup()
+
+    def test_key_released_toggle_fix_non_modifier_skip_and_short_grace(self):
+        cfg = {"dictation": {"enabled": True, "output": "type", "trailing": ""},
+               "keys": {"tap_ms": 250, "double_ms": 400}}
+        # 1. cmd_dictate_toggle pairs dictate_up_at = dictate_down_at so key_released() never stalls 1.5s.
+        with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "focused_window", return_value={"address": "0x1", "class": "foot"}), \
+             mock.patch.object(fogg, "spawn"), \
+             mock.patch.object(fogg, "cue"):
+            self.assertEqual(fogg.cmd_dictate_toggle(cfg), 0)
+        self.assertGreater(fogg.read_ms("dictate_down_at"), 0)
+        self.assertEqual(fogg.read_ms("dictate_up_at"), fogg.read_ms("dictate_down_at"))
+
+        t0 = time.monotonic()
+        fogg.key_released()
+        self.assertLess(time.monotonic() - t0, 0.15)
+
+        # 2. cmd_toggle also pairs up_at = down_at (zero 1.5s hang on toggle).
+        fogg.remove("recording")
+        fogg.remove("rec_kind")
+        with mock.patch.object(fogg, "start_recording"), \
+             mock.patch.object(fogg, "after_start"), \
+             mock.patch.object(fogg, "audio_hold"):
+            self.assertEqual(fogg.cmd_toggle(cfg), 0)
+        self.assertEqual(fogg.read_ms("up_at"), fogg.read_ms("down_at"))
+
+        # 3. Non-modifier key skips key_released() sleep even if a timestamp looks held.
+        now = fogg.now_ms()
+        fogg.write("dictate_down_at", now)
+        fogg.write("dictate_up_at", now - 500)
+        t1 = time.monotonic()
+        fogg.key_released(key_is_modifier=False)
+        self.assertLess(time.monotonic() - t1, 0.02)
+
+    def test_direct_hyprland_unix_socket_ipc_and_cli_fallback(self):
+        short_tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="fg-")
+        self.addCleanup(short_tmp.cleanup)
+        sig = "s1"
+        hdir = os.path.join(short_tmp.name, "hypr", sig)
+        os.makedirs(hdir, mode=0o700, exist_ok=True)
+        hsock = os.path.join(hdir, ".socket.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(hsock)
+        srv.listen(8)
+        seen = []
+        stop = threading.Event()
+
+        def _serve():
+            srv.settimeout(0.05)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    req = conn.recv(4096).decode("utf-8", "replace")
+                    seen.append(req)
+                    if req == "j/activewindow":
+                        conn.sendall(json.dumps({
+                            "address": "0x777",
+                            "class": "com.mitchellh.ghostty",
+                            "title": "zsh",
+                            "xwayland": False,
+                            "tags": ["terminal*"],
+                        }).encode("utf-8"))
+                    else:
+                        conn.sendall(b"ok")
+                finally:
+                    conn.close()
+
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        env_sock = dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=sig)
+        env_sock.pop("FOGG_NO_HYPR_SOCKET", None)
+        try:
+            with mock.patch.object(fogg, "RUNTIME", short_tmp.name), \
+                 mock.patch.dict(os.environ, env_sock, clear=True), \
+                 mock.patch("subprocess.run", side_effect=AssertionError("hyprctl CLI must not run when socket exists")):
+                win = fogg.focused_window()
+                self.assertEqual(win["address"], "0x777")
+                self.assertEqual(win["tags"], ["terminal*"])
+                self.assertTrue(fogg._is_terminal_window(win))
+                self.assertTrue(fogg._hypr_eval("return 1"))
+                self.assertTrue(fogg._hypr_dispatch_cmd("o.universal_paste"))
+            self.assertEqual(seen, ["j/activewindow", "eval return 1", "dispatch o.universal_paste"])
+        finally:
+            stop.set()
+            srv.close()
+            th.join(timeout=1.0)
+
+        # When socket does not exist, transparently falls back to hyprctl CLI.
+        cli_calls = []
+        def _fake_cli(argv, **_kw):
+            cli_calls.append(list(argv))
+            return mock.MagicMock(returncode=0, stdout='{"address":"0x888"}', stderr="")
+
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "missing-sig"}, clear=False), \
+             mock.patch("subprocess.run", side_effect=_fake_cli):
+            self.assertEqual(fogg._hypr_json("activewindow", {})["address"], "0x888")
+        self.assertEqual(cli_calls, [["hyprctl", "activewindow", "-j"]])
+
+    def test_persistent_wayland_vk_reuses_keymap_orders_letters_first_and_uses_f24(self):
+        import struct
+        # 1. Letters precede digits (2..11) in _SAFE_EVDEV_KEYCODES and clear-mods uses neutral F24 (not Shift_L).
+        self.assertNotIn("Shift_L", fogg._CLEAR_CLIENT_MODS_LUA)
+        self.assertIn("F24", fogg._CLEAR_CLIENT_MODS_LUA)
+        digit_codes = set(range(2, 12))
+        self.assertTrue(digit_codes.isdisjoint(set(fogg._SAFE_EVDEV_KEYCODES[:26])))
+
+        # 2. Terminal windows cap max_backspaces conservatively (<=32), browsers allow 160.
+        self.assertLessEqual(fogg.LiveCursorTyper({}, {"class": "foot", "tags": ["terminal*"]}, key_is_modifier=False).max_backspaces, 32)
+        self.assertEqual(fogg.LiveCursorTyper({}, {"class": "chromium"}, key_is_modifier=False).max_backspaces, 160)
+
+        # 3. Persistent _WaylandVirtualKeyboard uses 1 socket + 1 preloaded ASCII keymap across 3 deltas.
+        wl_path = os.path.join(self.run_dir, "wayland-persist")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(wl_path)
+        srv.listen(4)
+        stats = {"conns": 0, "keymaps": 0, "keys": 0, "destroyed": 0, "modifiers": 0}
+
+        def _pack_str(s):
+            b = s.encode("utf-8") + b"\x00"
+            return struct.pack("<I", len(b)) + b + (b"\x00" * ((-len(b)) % 4))
+
+        def _wl_msg(obj, op, payload=b""):
+            return struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload
+
+        def _serve():
+            conn, _ = srv.accept()
+            stats["conns"] += 1
+            conn.settimeout(2.0)
+            buf = bytearray()
+            reg_id = vkm_id = vk_id = None
+            try:
+                while True:
+                    data, anc, _flags, _addr = conn.recvmsg(4096, socket.CMSG_SPACE(16))
+                    for c_lvl, c_type, c_data in anc:
+                        if c_lvl == socket.SOL_SOCKET and c_type == socket.SCM_RIGHTS:
+                            fds = array.array("i")
+                            fds.frombytes(c_data[: (len(c_data) // fds.itemsize) * fds.itemsize])
+                            for fd in fds:
+                                os.close(fd)
+                            stats["keymaps"] += 1
+                    if not data:
+                        break
+                    buf.extend(data)
+                    while len(buf) >= 8:
+                        obj, size_op = struct.unpack_from("<II", buf, 0)
+                        size, op = size_op >> 16, size_op & 0xFFFF
+                        if len(buf) < size:
+                            break
+                        body = bytes(buf[8:size])
+                        del buf[:size]
+                        if obj == 1 and op == 1:
+                            reg_id = struct.unpack_from("<I", body, 0)[0]
+                            conn.sendall(
+                                _wl_msg(reg_id, 0, struct.pack("<I", 1) + _pack_str("wl_seat") + struct.pack("<I", 5))
+                                + _wl_msg(reg_id, 0, struct.pack("<I", 2) + _pack_str("zwp_virtual_keyboard_manager_v1") + struct.pack("<I", 1))
+                            )
+                        elif obj == 1 and op == 0:
+                            cb_id = struct.unpack_from("<I", body, 0)[0]
+                            conn.sendall(_wl_msg(cb_id, 0, struct.pack("<I", 1)))
+                        elif obj == reg_id and op == 0:
+                            _gn, slen = struct.unpack_from("<II", body, 0)
+                            iface = body[8:8 + slen - 1].decode("utf-8")
+                            off = 8 + slen + ((-slen) % 4)
+                            _ver, new_id = struct.unpack_from("<II", body, off)
+                            if iface == "zwp_virtual_keyboard_manager_v1":
+                                vkm_id = new_id
+                        elif obj == vkm_id and op == 0:
+                            _sid, vk_id = struct.unpack_from("<II", body, 0)
+                        elif obj == vk_id and op == 1:
+                            stats["keys"] += 1
+                        elif obj == vk_id and op == 2:
+                            stats["modifiers"] += 1
+                        elif obj == vk_id and op == 3:
+                            stats["destroyed"] += 1
+            finally:
+                conn.close()
+                srv.close()
+
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        env = dict(os.environ)
+        env.pop("FOGG_NO_WAYLAND_VK", None)
+        env["WAYLAND_DISPLAY"] = wl_path
+        now = fogg.now_ms()
+        fogg.write("dictate_down_at", now)
+        fogg.write("dictate_up_at", now - 500)
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(fogg, "_clear_client_modifiers", return_value=True) as m_clear, \
+             mock.patch.object(fogg, "focused_window", return_value={"address": "0xabc", "xwayland": False}):
+            typer = fogg.LiveCursorTyper({"typing": {"delay_ms": 0}}, {"address": "0xabc", "xwayland": False}, key_is_modifier=True)
+            self.assertTrue(typer.feed("hello world"))
+            self.assertTrue(typer.feed("hello world from"))
+            self.assertTrue(typer.feed("hello world from omarchy", settled=True))
+            # Short-circuit finalize when already identical: 0 key_released / 0 extra keystrokes!
+            with mock.patch.object(fogg, "key_released", side_effect=AssertionError("must short-circuit")):
+                self.assertEqual(typer.finalize("hello world from omarchy"), "hello world from omarchy")
+            typer.close()
+        th.join(timeout=2.0)
+
+        self.assertEqual(stats["conns"], 1)
+        self.assertEqual(stats["keymaps"], 1, "All 3 ASCII deltas must reuse the single preloaded keymap")
+        self.assertEqual(stats["keys"], len("hello world from omarchy") * 2)
+        self.assertEqual(stats["modifiers"], 0)
+        self.assertEqual(stats["destroyed"], 1)
+        # Client modifiers cleared ONCE per held session, not on every delta.
+        m_clear.assert_called_once()
+
+    def test_wl_copy_stdin_sensitive_universal_paste_and_async_restore_race_guard(self):
+        # 1. _wl_copy_stdin pipes via stdin (never argv) and retries without --sensitive if rejected.
+        seen = []
+        def _fake_copy_retry(argv, **kw):
+            seen.append((list(argv), kw.get("input")))
+            if "--sensitive" in argv:
+                return mock.MagicMock(returncode=1, stdout=b"", stderr=b"")
+            return mock.MagicMock(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch("subprocess.run", side_effect=_fake_copy_retry):
+            self.assertTrue(fogg._wl_copy_stdin("top secret", sensitive=True))
+        self.assertEqual(seen[0], (["wl-copy", "--sensitive"], b"top secret"))
+        self.assertEqual(seen[1], (["wl-copy"], b"top secret"))
+        for argv, _ in seen:
+            self.assertNotIn("top secret", " ".join(argv))
+
+        # 2. Universal paste snapshots clipboard, sets --sensitive, dispatches o.universal_paste,
+        #    and restores previous clipboard asynchronously when still untouched.
+        clip_state = {"mime": "text/plain;charset=utf-8", "data": b"old clipboard", "sensitive": False}
+        restored = threading.Event()
+        dispatched = []
+
+        def _fake_sub(argv, **kw):
+            if argv[:2] == ["wl-paste", "--list-types"]:
+                types = clip_state["mime"] + ("\nx-kde-passwordManagerHint" if clip_state["sensitive"] else "")
+                return mock.MagicMock(returncode=0, stdout=types + "\n", stderr="")
+            if argv[:2] == ["wl-paste", "--no-newline"]:
+                return mock.MagicMock(returncode=0, stdout=clip_state["data"], stderr=b"")
+            if argv[0] == "wl-copy":
+                clip_state["data"] = kw.get("input", b"")
+                clip_state["sensitive"] = "--sensitive" in argv
+                if clip_state["data"] == b"old clipboard":
+                    restored.set()
+                return mock.MagicMock(returncode=0, stdout=b"", stderr=b"")
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}, clear=False), \
+             mock.patch("subprocess.run", side_effect=_fake_sub), \
+             mock.patch.object(fogg, "_hypr_dispatch_cmd", side_effect=lambda cmd, **kw: (dispatched.append(cmd), True)[1]):
+            ok = fogg._paste_text_universal("dictated paragraph", {"class": "foot", "xwayland": True}, restore_grace_s=0.02)
+            self.assertTrue(ok)
+            self.assertEqual(dispatched, ["o.universal_paste"])
+            self.assertTrue(restored.wait(timeout=2.0), "Previous clipboard should be restored asynchronously")
+        self.assertEqual(clip_state["data"], b"old clipboard")
+
+        # 3. Race guard: if user copied something else before restore runs, restore MUST abort.
+        clip_state.update(data=b"user manual copy", sensitive=False)
+        restore_writes = []
+        def _fake_race(argv, **kw):
+            if argv[:2] == ["wl-paste", "--no-newline"]:
+                return mock.MagicMock(returncode=0, stdout=b"user manual copy", stderr=b"")
+            if argv[0] == "wl-copy":
+                restore_writes.append((list(argv), kw.get("input")))
+            return mock.MagicMock(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch("subprocess.run", side_effect=_fake_race):
+            th = fogg._schedule_clipboard_restore("dictated text", {"empty": False, "mime": "text/plain", "data": b"ancient"}, grace_s=0.01)
+            th.join(timeout=2.0)
+        self.assertEqual(restore_writes, [], "Must never clobber a manual user copy")
+
+    def test_layer_shell_empty_address_and_quick_hold_sigusr1_wakeup(self):
+        cfg = {"dictation": {"enabled": True, "output": "type", "live_type": True, "trailing": ""},
+               "keys": {"tap_ms": 250, "double_ms": 400}}
+        # 1. Empty activewindow address (layer-shell launcher on empty workspace) is NOT rejected.
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}, clear=False), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "focused_window", return_value={"address": "", "class": "", "title": "", "xwayland": False, "tags": []}), \
+             mock.patch.object(fogg, "_dictation_key_uses_modifier", return_value=True), \
+             mock.patch.object(fogg, "spawn") as m_spawn, \
+             mock.patch.object(fogg, "cue") as m_cue:
+            self.assertEqual(fogg.cmd_dictate_down(cfg), 0)
+        self.assertTrue(fogg.read("recording"))
+        m_spawn.assert_called_once()
+        # Bare modifier press (Left Alt) must NOT emit dictate_start earcon.
+        m_cue.assert_not_called()
+
+        # 2. LiveCursorTyper + type_text_delta accept empty layer-shell target cleanly
+        #    and close() leaves a borrowed Spark open.
+        typed = []
+        borrowed_spark = mock.MagicMock()
+        with mock.patch.object(fogg, "_wtype_run", side_effect=lambda c, t, **kw: typed.append(t)):
+            typer = fogg.LiveCursorTyper(cfg, {}, key_is_modifier=False, spark=borrowed_spark)
+            self.assertTrue(typer.feed("search query"))
+            typer.close()
+        self.assertEqual(typed, ["search"])
+        borrowed_spark.send.assert_called_once_with({"state": "typed", "mode": "dictate"})
+        borrowed_spark.close.assert_not_called()
+
+        # 3. _release_dictation waits for quick-hold worker boot and signals SIGUSR1 immediately.
+        import signal
+        sess = str(fogg.now_ms())
+        fogg.write("recording", sess)
+        fogg.write("rec_kind", "dictate")
+        alive_checks = [0]
+        killed = []
+
+        def _become_alive(s):
+            alive_checks[0] += 1
+            if alive_checks[0] >= 3:
+                fogg.write("worker", f"99999 {s}")
+                return True
+            return False
+
+        def _fake_kill(pid, sig):
+            killed.append((pid, sig))
+            fogg.write("claimed", sess)
+
+        with mock.patch.object(fogg, "_dictation_worker_alive", side_effect=_become_alive), \
+             mock.patch("os.kill", side_effect=_fake_kill):
+            fogg._release_dictation(cfg, latched=False)
+        self.assertEqual(killed, [(99999, signal.SIGUSR1)])
+
+    def test_midstream_fallback_no_duplication_clipboard_kind_earcons_and_escape_cancel(self):
+        cfg = {"dictation": {"enabled": True, "output": "type", "live_type": True, "trailing": ""},
+               "keys": {"tap_ms": 250, "double_ms": 400}}
+
+        # 1. Mid-stream live-type disabled after emitting prefix: when focus returns to target,
+        #    only the unsent tail is typed (zero duplication!).
+        sess1 = "555001"
+        target = {"address": "0xabc", "class": "chromium", "xwayland": False}
+        fogg.write("recording", sess1)
+        fogg.write("rec_kind", "dictate")
+        fogg.write("dictate_target", json.dumps(target))
+        lt = fogg.LiveCursorTyper(cfg, target, key_is_modifier=False)
+        lt.emitted = "hello world"
+        lt.disabled = True
+        typed = []
+        cues = []
+        with mock.patch.object(fogg, "focused_window", return_value=target), \
+             mock.patch.object(fogg, "type_text", side_effect=lambda c, t, target=None: typed.append(t)), \
+             mock.patch.object(fogg, "cue", side_effect=lambda c, n: cues.append(n)):
+            fogg._finish_dictation(cfg, session=sess1, text="hello world again.", live_typer=lt, finalize_ms=37)
+        self.assertEqual(typed, [" again."])
+        self.assertEqual(cues, ["dictate_done"])
+        done_msg = [m for m in self.server.messages if m.get("state") == "done"][-1]
+        self.assertEqual(done_msg.get("kind"), "lock")
+        self.assertEqual(done_msg.get("hold"), fogg.DICTATE_LOCK_IN_MS)
+        with open(self.log_path, encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read().splitlines()[-1])["heard_ms"], 37)
+
+        # 2. Mid-stream disabled and focus stayed away -> copies full text to clipboard with kind="clipboard" + dictate_clipboard cue.
+        sess2 = "555002"
+        fogg.write("recording", sess2)
+        fogg.write("rec_kind", "dictate")
+        fogg.write("dictate_target", json.dumps(target))
+        lt2 = fogg.LiveCursorTyper(cfg, target, key_is_modifier=False)
+        lt2.emitted = "hello"
+        lt2.disabled = True
+        copied = []
+        cues.clear()
+        with mock.patch.object(fogg, "focused_window", return_value={"address": "0xOTHER", "xwayland": False}), \
+             mock.patch.object(fogg, "_preserve_clipboard", side_effect=lambda t, **kw: (copied.append(t), True)[1]), \
+             mock.patch.object(fogg, "cue", side_effect=lambda c, n: cues.append(n)):
+            fogg._finish_dictation(cfg, session=sess2, text="hello world again.", live_typer=lt2)
+        self.assertEqual(copied, ["hello world again."])
+        self.assertEqual(cues, ["dictate_clipboard"])
+        clip_msg = [m for m in self.server.messages if m.get("state") == "done"][-1]
+        self.assertEqual(clip_msg.get("kind"), "clipboard")
+        self.assertEqual(clip_msg.get("text"), "Copied · Ctrl+V")
+        self.assertEqual(clip_msg.get("full_text"), "hello world again.")
+
+        # 3. Escape (`cmd_cancel`) during active dictation routes to `cmd_dictate_cancel`
+        #    so running background agent tasks are restored instead of wiped.
+        fogg.write("recording", "555003")
+        fogg.write("rec_kind", "dictate")
+        with mock.patch.object(fogg, "cmd_dictate_cancel", return_value=0) as m_dc, \
+             mock.patch.object(fogg, "_deactivate_post", side_effect=AssertionError("must not wipe agent overlay")):
+            self.assertEqual(fogg.cmd_cancel(cfg), 0)
+        m_dc.assert_called_once_with(cfg)
 
 
 if __name__ == "__main__":

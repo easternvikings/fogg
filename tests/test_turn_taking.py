@@ -310,16 +310,71 @@ class TestTurnTaking(unittest.TestCase):
 
     def test_cue_is_made_once_and_can_be_switched_off(self):
         with mock.patch.object(fogg, "spawn") as m_spawn, \
-             mock.patch("shutil.which", return_value="/usr/bin/pw-play"):
+             mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/pw-play" if b == "pw-play" else None):
             fogg.cue({}, "awake")
             fogg.cue({"sounds": {"volume": 0.2}}, "awake")
             fogg.cue({"sounds": {"enabled": False}}, "awake")
+            fogg.cue({"sounds": {"volume": 0.0}}, "awake")
             fogg.cue({}, "no-such-cue")
         self.assertEqual(m_spawn.call_count, 2)
-        self.assertEqual(m_spawn.call_args[0][0][:3], ["pw-play", "--volume", "0.2"])
-        with wave.open(os.path.join(self.run_dir, "cue-awake.wav"), "rb") as w:
-            self.assertEqual((w.getsampwidth(), w.getnchannels()), (2, 1))
-            self.assertAlmostEqual(w.getnframes() / w.getframerate(), 0.16, delta=0.01)
+        argv = m_spawn.call_args[0][0]
+        self.assertEqual(argv[:5], ["pw-play", "--latency", "15ms", "--volume", "0.2"])
+        self.assertIn("media.role=Notification", argv[argv.index("-P") + 1])
+        wav_path = os.path.join(self.run_dir, "cue-v2-awake.wav")
+        self.assertEqual(argv[-1], wav_path)
+        with wave.open(wav_path, "rb") as w:
+            self.assertEqual((w.getsampwidth(), w.getnchannels(), w.getframerate()), (2, 1, 48000))
+            self.assertAlmostEqual(w.getnframes() / w.getframerate(), 0.16, delta=0.005)
+            samples = array.array("h")
+            samples.frombytes(w.readframes(w.getnframes()))
+            self.assertGreater(max(abs(s) for s in samples), 1000)
+            self.assertEqual(samples[-1], 0)
+
+    def test_dictation_earcons_synthesis_volume_scale_toggle_and_paplay_fallback(self):
+        expected_durations = {
+            "dictate_start": 0.028,
+            "dictate_latch": 0.042,
+            "dictate_done": 0.038,
+            "dictate_clipboard": 0.055,
+            "done": 0.080,
+            "error": 0.090,
+        }
+        with mock.patch.object(fogg, "spawn") as m_spawn, \
+             mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/pw-play" if b == "pw-play" else None):
+            for name in expected_durations:
+                fogg.cue({"sounds": {"enabled": True, "dictation": True, "volume": 0.5}}, name)
+            # Dictation toggle disables only dictate_* cues while keeping error/awake active.
+            fogg.cue({"sounds": {"enabled": True, "dictation": False, "volume": 0.5}}, "dictate_done")
+            fogg.cue({"sounds": {"enabled": True, "dictation": False, "volume": 0.5}}, "error")
+
+        self.assertEqual(m_spawn.call_count, len(expected_durations) + 1)
+        by_wav = {os.path.basename(c.args[0][-1]): c.args[0] for c in m_spawn.call_args_list}
+        # Dictation cues scale volume by 0.65x (0.5 * 0.65 = 0.325) with 15 ms latency.
+        for name, dur in expected_durations.items():
+            wav_name = f"cue-v2-{name}.wav"
+            self.assertIn(wav_name, by_wav)
+            argv = by_wav[wav_name]
+            self.assertEqual(argv[:3], ["pw-play", "--latency", "15ms"])
+            want_vol = "0.325" if name.startswith("dictate_") else "0.5"
+            self.assertEqual(argv[argv.index("--volume") + 1], want_vol)
+            with wave.open(os.path.join(self.run_dir, wav_name), "rb") as w:
+                self.assertEqual((w.getsampwidth(), w.getnchannels(), w.getframerate()), (2, 1, 48000))
+                self.assertAlmostEqual(w.getnframes() / w.getframerate(), dur, delta=0.002)
+                samples = array.array("h")
+                samples.frombytes(w.readframes(w.getnframes()))
+                self.assertGreater(max(abs(s) for s in samples), 500)
+                self.assertEqual(samples[-1], 0)
+
+        # paplay fallback honors volume scaling and low latency when pw-play is absent.
+        with mock.patch.object(fogg, "spawn") as m_pa, \
+             mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/paplay" if b == "paplay" else None):
+            fogg.cue({"sounds": {"enabled": True, "volume": 0.5}}, "dictate_clipboard")
+        m_pa.assert_called_once()
+        pa_argv = m_pa.call_args[0][0]
+        self.assertEqual(pa_argv[0], "paplay")
+        self.assertIn("--latency-msec=20", pa_argv)
+        self.assertIn(f"--volume={int(round(65536 * 0.5 * 0.65))}", pa_argv)
+        self.assertTrue(pa_argv[-1].endswith("cue-v2-dictate_clipboard.wav"))
 
     def test_key_down_interrupts_in_flight_acting_turn_and_new_turn_answers(self):
         import sys
@@ -1585,7 +1640,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         fin_calls = []
 
-        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False, **_kw):
             fin_calls.append({
                 "session": s, "draft": draft, "preheard": preheard,
                 "from_latch": from_latch, "stream_confirmed_empty": stream_confirmed_empty,
@@ -1800,7 +1855,7 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
 
         fin_calls = []
 
-        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False, **_kw):
             fin_calls.append({"session": s, "preheard": preheard, "from_latch": from_latch})
             fogg.remove("recording")
 
@@ -1885,7 +1940,7 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
 
         fin_calls = []
 
-        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False):
+        def fake_finish(c, brain, s, draft="", preheard="", from_latch=False, stream_confirmed_empty=False, **_kw):
             fin_calls.append({"session": s, "from_latch": from_latch})
             fogg.remove("recording")
 
@@ -2051,14 +2106,15 @@ class TestMultiTaskFocusAndNonInterruptingDictation(unittest.TestCase):
             self.assertEqual(fogg.read("interrupt"), "")
             self.assertEqual(fogg.read("rec_kind"), "dictate")
 
-        # Finishing dictation while a task is alive uses snappier 450ms hold so Spark melts right back to Task A.
+        # Finishing dictation while a task is alive uses the snappy lock-in beat so Spark melts right back to Task A.
         sess = fogg.read("recording")
         self.overlay_calls.clear()
         with mock.patch.object(fogg, "type_text"):
             fogg._finish_dictation(cfg, session=sess, text="hello world")
         self.assertEqual(self.overlay_calls[-1][0], "done")
         self.assertEqual(self.overlay_calls[-1][1].get("mode"), "dictate")
-        self.assertEqual(self.overlay_calls[-1][1].get("hold"), 450)
+        self.assertEqual(self.overlay_calls[-1][1].get("kind"), "lock")
+        self.assertEqual(self.overlay_calls[-1][1].get("hold"), fogg.DICTATE_LOCK_IN_MS)
 
         # Cancelling dictation immediately restores Task A on the Spark instead of going idle.
         fogg.write("recording", "12345")

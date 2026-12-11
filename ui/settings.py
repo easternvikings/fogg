@@ -1490,7 +1490,7 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+Q",
             )
             g_audio.add(self._switch_row(
-                "Sound Cues", "Soft chimes for wake word and errors",
+                "Sound Cues", "Subtle cues for dictation, wake word, and errors",
                 "sounds", "enabled", True, extra_cb=lambda on: cue_vol_row.set_visible(bool(on)), initial=cues_on,
                 shortcut="Alt+C",
             ))
@@ -1652,7 +1652,7 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+L",
             ))
             g_speech.add(self._switch_row(
-                "Live Type into Text Box", "Stream dictated words straight into the focused text box (tap-to-latch / toggle)",
+                "Live Type into Text Box", "Stream dictated words straight into the focused text box as you speak",
                 "dictation", "live_type", True,
                 initial=self.fogg.dictation_settings(self.cfg)["live_type"],
             ))

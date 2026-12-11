@@ -5,22 +5,8 @@
 # server then writes down the first moment of it, and only speech that begins
 # with the wake word goes any further. Everything else is dropped unsaved.
 
-# Shared wake/audio constants (`WAKE_UNIT`, `RATE`, `FRAME`, `FRAME_S`, `AEC_SOURCE`) live in core.py.
-
-
-def aec_device():
-    """Return PipeWire's echo-cancelled source when present, else @DEFAULT_SOURCE@."""
-    import subprocess
-    try:
-        out = subprocess.run(["pactl", "list", "sources", "short"],
-                             capture_output=True, text=True, timeout=2).stdout
-        for line in out.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 2 and parts[1] == AEC_SOURCE:
-                return AEC_SOURCE
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return "@DEFAULT_SOURCE@"
+# Shared wake/audio constants (`WAKE_UNIT`, `RATE`, `FRAME`, `FRAME_S`, `AEC_SOURCE`) live in core.py;
+# `aec_device` and `normalize_pcm` live in audio.py so hot keypress/dictation workers load them cleanly.
 
 
 def default_wake_hint(words):
@@ -37,33 +23,10 @@ def default_wake_hint(words):
     return f"Assistant name: {primary}. Commands start with {primary} or Hey {primary}."
 
 
-def normalize_pcm(pcm, target=0.35, max_gain=32.0, min_peak=0.0002):
-    """Boost quiet 16-bit mono PCM (e.g. WebRTC AEC attenuated mic) so Whisper
-    and Silero VAD hear soft speech reliably instead of dropping it."""
-    import array
-    if not pcm:
-        return pcm
-    usable = len(pcm) - (len(pcm) % 2)
-    if usable <= 0:
-        return pcm
-    a = array.array("h")
-    a.frombytes(pcm[:usable])
-    peak = max(abs(min(a)), abs(max(a)))
-    peak_norm = peak / 32768.0
-    target = min(float(target), 0.95)
-    if peak_norm < min_peak or peak_norm >= target:
-        return pcm
-    gain = min(float(max_gain), target / peak_norm)
-    if gain <= 1.05:
-        return pcm
-    scaled = array.array("h", (int(x * gain) for x in a))
-    return scaled.tobytes()
-
-
 def wake_whisper_url(cfg, w):
     """Return a reachable STT /inference URL (HTTP or private unix://) for wake-word STT,
-    reusing the warm local subtitles server (or CPU user-space faster-whisper socket) when
-    compatible, or None to spawn a dedicated CPU local whisper-server."""
+    reusing the warm local subtitles server (or CPU streaming transducer / faster-whisper socket)
+    when compatible, or None to spawn a dedicated CPU local whisper-server."""
     import urllib.parse
     raw_wake = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
     explicit_url = str(w.get("url") or "").strip()
@@ -82,19 +45,26 @@ def wake_whisper_url(cfg, w):
     # Honor explicit local-server overrides in [wake].
     if any(k in raw_wake for k in ("model", "port", "threads")):
         return None
-    # Check native HTTP whisper-server only when GPU reuse is permitted (idle unload disabled
-    # or explicitly opted in, and wake.gpu not forced false).
+    ss_backend, sub_url = _subtitles_backend_and_url(cfg)
+    # Check native HTTP STT server when GPU reuse is permitted, OR when it is a CPU-only
+    # streaming transducer (0 MiB VRAM, never wakes a GPU even when idle_unload_s > 0).
     allow_http_reuse = raw_wake.get("gpu") is not False and not (
         speech_settings(cfg)["idle_unload_s"] > 0
         and raw_wake.get("reuse_stt") is not True
         and raw_wake.get("gpu") is not True
     )
-    if allow_http_reuse:
-        ss = subtitles_settings(cfg)
-        if ss["url"]:
-            p = urllib.parse.urlsplit(ss["url"])
-            if p.scheme in ("http", "https") and p.hostname and p.port and _tcp_open(p.hostname, p.port):
-                return ss["url"]
+    if sub_url:
+        p = urllib.parse.urlsplit(sub_url)
+        if p.scheme in ("http", "https") and p.hostname and p.port and _tcp_open(p.hostname, p.port):
+            if allow_http_reuse:
+                return sub_url
+            if ss_backend == "transducer":
+                info = _stt_http_health_info(sub_url, timeout=0.25)
+                if info and info.get("streaming") and str(info.get("provider") or "cpu").lower() == "cpu":
+                    return sub_url
+    # Private CPU streaming transducer socket (0 MiB VRAM).
+    if ss_backend in ("transducer", "auto") and _stt_transducer_healthy():
+        return stt_transducer_endpoint_url()
     # User-space faster-whisper on unix://.../stt.sock runs strictly on CPU (0 MiB VRAM),
     # so it never wakes a GPU even when idle_unload_s > 0 or wake.gpu = false.
     if _stt_unix_healthy():
@@ -455,48 +425,7 @@ def start_whisper(w):
     raise Problem("The whisper server did not come up")
 
 
-class Spark:
-    """A line to the overlay that stays open, for the many small messages
-    that make the spark move with a voice."""
-
-    def __init__(self):
-        self.sock = None
-
-    def send(self, msg):
-        import json
-        import socket
-        for _ in (1, 2):
-            try:
-                if self.sock is None:
-                    self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    self.sock.settimeout(0.3)
-                    self.sock.connect(SOCK)
-                self.sock.sendall((json.dumps(msg) + "\n").encode())
-                return True
-            except OSError:
-                if self.sock is not None:
-                    try:
-                        self.sock.close()
-                    except OSError:
-                        pass
-                self.sock = None
-        return False
-
-    def close(self):
-        """Ask the overlay to close this connection cleanly."""
-        if self.sock is None:
-            return
-        try:
-            self.sock.sendall(b'{"state": "ping", "close": true}\n')
-            self.sock.recv(1)
-        except OSError:
-            pass
-        finally:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
+# Thread-safe `Spark` overlay socket client lives in core.py (with hot fallback in audio.py).
 
 
 FOLLOWUP_ANSWER_ACTIONS = (
