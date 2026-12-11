@@ -61,6 +61,18 @@
 // The spark is then fogg's own with the colour taken out of it, so the two keys
 // are told apart at a glance. A message without the mode is fogg's.
 //
+// When the words go straight into the focused text box as they are spoken,
+// there is nothing to read here, and the bead alone says where the turn is:
+//
+//   {"state": "latched", "mode": "dictate", "latched": true}
+//       tapped, hands-free: the ice opens into the calm bloom of a latched turn
+//   {"state": "typed", "mode": "dictate"}
+//       words have just landed at the cursor: the bead ticks, a ring runs out
+//   {"state": "thinking", "mode": "dictate", "kind": "polish"}
+//       the key is up and the last pass is running: the light winds in tight
+//   {"state": "done", "mode": "dictate", "text": "", "hold": 260}
+//       the words are set: a short burst, and the bead dissolves
+//
 // Voice levels are streamed straight from fogg's native recorder over the socket.
 //
 // Running tasks are lobes of the one spark: the task in focus is the bead in
@@ -172,6 +184,10 @@ Item {
     property bool followup: false   // follow-up listening window active (no wake word needed)
     property bool confirm: false    // awaiting spoken "yes" confirmation for a risky action
     property bool latched: false    // tap-latched hands-free recording active
+    // Dictation's last pass over the words, between the key coming up and the
+    // text being set: nothing to read, the bead gathers.
+    property bool polish: false
+    readonly property bool polishing: polish && isDictate && phase === "thinking"
     property bool gatherActive: false
     property real gatherTotalMs: 0
     property real gatherRemainingMs: 0
@@ -515,6 +531,13 @@ Item {
     function adopt(m, turn) {
         if (turn)
             mode = m.mode === "dictate" ? "dictate" : "fogg";
+    }
+
+    // The dictation bead ticks: a ring of light runs out through it (`tick` in
+    // spark.frag). With motion reduced the bead keeps still.
+    function dictateTick() {
+        if (!reduceMotion)
+            spark.tick = 1;
     }
 
     // Round click target over a side lobe. It says where the cursor is, in
@@ -1405,7 +1428,7 @@ Item {
         // Dictation is the turn's, so the lens is the middle lobe's; a plain
         // task running beneath it keeps its ring going under the ice.
         b.aLens = i === 0 && isDictate ? 1 : 0;
-        b.aUnder = i === 0 && isDictate && has && b.state === "running" && v !== "code" && v !== "scan" ? 1 : 0;
+        b.aUnder = i === 0 && isDictate && has && b.state === "running" && v !== "scan" ? 1 : 0;
     }
 
     // Everything at rest where it belongs: for a spark that is off the screen,
@@ -1808,9 +1831,18 @@ Item {
             }
             return close;
         }
+        if (m.state === "typed") {
+            if (isDictate && phase === "listening")
+                dictateTick();
+            return close;
+        }
         if (m.state === "latched") {
             if (phase === "listening") {
+                const wasLatched = latched;
                 latched = Boolean(m.latched);
+                // Locked on: one tick as the ice opens, so the hand can let go.
+                if (isDictate && latched && !wasLatched)
+                    dictateTick();
                 if (typeof m.gather_ms === "number") {
                     if (m.gather_ms > 0 && latched && !isDictate) {
                         gatherTotalMs = (typeof m.gather_total_ms === "number" && m.gather_total_ms > 0)
@@ -1923,6 +1955,7 @@ Item {
         followup = false;
         confirm = Boolean(m.confirm);
         latched = false;
+        polish = m.state === "thinking" && m.kind === "polish";
         gatherActive = false;
         gatherTotalMs = 0;
         gatherRemainingMs = 0;
@@ -1977,6 +2010,9 @@ Item {
                 followupEndAt = Date.now() + m.followup_ms;
             }
             phase = "listening";
+            // The dictation key is down: the bead is there at once, and says so.
+            if (isDictate && wasIdle)
+                dictateTick();
             stuckTimer.interval = m.hold > 0 ? m.hold : 15 * 60 * 1000;
             stuckTimer.restart();
             if (m.text && m.clear > 0) {
@@ -1995,8 +2031,12 @@ Item {
             stuckTimer.restart();
             break;
         case "thinking":
-            caption = m.text || "";
-            kind = m.kind || "heard";
+            // Dictation's last pass has nothing to say: words still in the
+            // bubble stay as they are until the final ones replace them.
+            if (!polish) {
+                caption = m.text || "";
+                kind = m.kind || "heard";
+            }
             if (wasPhase !== "thinking" || thinkingStartedAt <= 0) {
                 thinkingStartedAt = Date.now();
                 thinkingElapsedSec = 0;
@@ -2004,7 +2044,7 @@ Item {
             if (m.tap_send && wasPhase === "listening")
                 tapFlashAnim.restart();
             phase = "thinking";
-            stuckTimer.interval = 10 * 60 * 1000;
+            stuckTimer.interval = polish ? 30 * 1000 : 10 * 60 * 1000;
             stuckTimer.restart();
             break;
         case "done":
@@ -2012,8 +2052,16 @@ Item {
             caption = m.text || "";
             kind = m.kind || (m.state === "error" ? "error" : "action");
             phase = m.state;
-            if (m.state === "done" && !m.quiet)
-                flashAnim.restart();
+            if (m.state === "done" && !m.quiet) {
+                if (isDictate && caption.length === 0) {
+                    // Dictated straight into the text box: the words are set.
+                    flashAnim.stop();
+                    lockFlashAnim.restart();
+                    dictateTick();
+                } else {
+                    flashAnim.restart();
+                }
+            }
             hideTimer.interval = m.hold > 0 ? m.hold : 1300;
             hideTimer.restart();
             break;
@@ -2400,6 +2448,7 @@ Item {
             spark.countdownFade = 0;
             spark.gather = 0;
             spark.spin = 0;
+            spark.tick = 0;
             matrixRain.mix = 0;
             root.gatherActive = false;
             root.gatherTotalMs = 0;
@@ -2471,6 +2520,8 @@ Item {
                         const gSpin = 1.0 * spark.gather + 4.2 * spark.gather * spark.gather;
                         spark.spin += vdt * (0.22 * spark.poise * (1.0 - spark.gather) + gSpin);
                     }
+                    if (spark.tick > 0)
+                        spark.tick = reduced ? 0 : Math.max(0, spark.tick - vdt / 0.30);
                     // The lobes: dividing, pouring, melting back, and whatever each one's work looks like.
                     root.lobesStep(vdt);
                 }
@@ -2501,7 +2552,8 @@ Item {
                 }
                 // Quiet fade-out after a response display timeout.
                 if (root.fadingOut) {
-                    root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.25 : 0.70));
+                    // A dictation is over when its words are down: it leaves sooner.
+                    root.fadeOut = Math.min(1, root.fadeOut + dt / (reduced ? 0.25 : (root.isDictate ? 0.45 : 0.70)));
                     if (root.fadeOut >= 1)
                         root.fadingOut = false;
                     return;
@@ -2537,6 +2589,10 @@ Item {
                     const gGap = gWant - spark.gather;
                     const gRate = Math.max(Math.abs(gGap) * (gGap < 0 ? 16 : 6), 1.2);
                     spark.gather += Math.sign(gGap) * Math.min(Math.abs(gGap), gRate * dt);
+                } else if (root.polishing) {
+                    // Dictation's last pass: the light winds in tight at once, and
+                    // holds there, turning, until the words are set.
+                    spark.gather = Math.min(1, spark.gather + dt / 0.14);
                 } else if (root.phase === "thinking") {
                     if (spark.gather > 0)
                         spark.gather = Math.max(0, spark.gather - dt / 0.42);
@@ -2693,7 +2749,8 @@ Item {
             // Thinking and waiting for a yes belong to the turn, and so to the
             // lobe in the middle. When another lobe takes the middle it goes on
             // from what it was showing (`thinkBias`, `askGate`: see lobeSwap()).
-            property real thinkPhase: root.phase === "thinking" ? 1 : 0
+            // Dictation's polish is the pinwheel alone (`gather`), not the thinking ring.
+            property real thinkPhase: root.phase === "thinking" && !root.polishing ? 1 : 0
             property real thinkBias: 0
             property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias))
             property real flash: 0
@@ -2721,9 +2778,10 @@ Item {
             property vector4d vibeC: Qt.vector4d(0, 0, 0, 0)
             property vector4d flowC: Qt.vector4d(0, 1, 0, 0)
             property vector4d poseC: Qt.vector4d(0, 0, 0, 0)
-            property real poise: (root.phase === "listening" && root.latched && !root.isDictate) ? 1 : 0
+            property real poise: (root.phase === "listening" && root.latched) ? 1 : 0
             property real gather: 0  // driven each frame above
             property real spin: 0    // driven each frame above
+            property real tick: 0    // set to 1 by root.dictateTick(), run down each frame above
             property color c1: root.palette[0]
             property color c2: root.palette[1]
             property color c3: root.palette[2]
@@ -2769,6 +2827,15 @@ Item {
                 from: 1
                 to: 0
                 duration: 750
+                easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                id: lockFlashAnim
+                target: spark
+                property: "flash"
+                from: 0.75
+                to: 0
+                duration: 420
                 easing.type: Easing.OutCubic
             }
             NumberAnimation {
@@ -2932,7 +2999,8 @@ Item {
 
             // Dictated words on their way to the cursor: upright and bright, with a
             // caret after them, where fogg's own hearing is dim and slanted.
-            readonly property bool writing: root.isDictate && root.phase === "listening" && root.kind === "heard"
+            readonly property bool writing: root.isDictate && (root.phase === "listening" || root.polishing)
+                                            && root.kind === "heard"
             readonly property string displayCaption: root.isCommand ? root.commandDisplayText : root.caption
             readonly property bool hasSpeech: root.isCommand
                                               ? root.commandDisplayText.length > 0

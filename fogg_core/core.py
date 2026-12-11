@@ -181,7 +181,7 @@ SETTING_RULES = {
         ("wake", "enabled"), ("wake", "gpu"),
         ("harness", "enabled"), ("harness", "confirm_destructive"), ("harness", "allow_bypass_permissions"),
         ("vision", "enabled"), ("vision", "include_cursor"),
-        ("dictation", "enabled"),
+        ("dictation", "enabled"), ("dictation", "live_type"),
     )},
     **{k: ("list_str", None, None, None) for k in (
         ("audio", "ignore"), ("vocabulary", "words"), ("keys", "double_tap"),
@@ -197,6 +197,9 @@ SETTING_RULES = {
     ("voice", "max_pause_ms"): ("int", 0, 1000, None),
     ("voice", "timeout_s"): ("int", 1, 300, None),
     ("voice", "idle_unload_s"): ("int", 0, 86400, None),
+    ("subtitles", "backend"): ("subtitles_backend", None, None, None),
+    ("subtitles", "transducer_chunk_ms"): ("int", 60, 400, None),
+    ("subtitles", "hotwords_score"): ("float", 0.5, 6.0, 2),
     ("subtitles", "interval_ms"): ("int", 50, 2000, None),
     ("subtitles", "min_audio_ms"): ("int", 120, 3000, None),
     ("subtitles", "vad_threshold"): ("float", 0.0, 1.0, 2),
@@ -376,6 +379,8 @@ def normalize_setting(section, key, value):
         return _parse_dictation_trailing(value)
     if kind == "voice_backend":
         return _parse_voice_backend(value)
+    if kind == "subtitles_backend":
+        return _parse_subtitles_backend(value)
     if kind == "model_fallback":
         p = _providers()
         if isinstance(value, bool):
@@ -1548,9 +1553,9 @@ def start_recording(session, cfg=None):
         prog = read_stt_install_progress()
         if prog.get("active"):
             pct = int(prog.get("percent") or 0)
-            label = prog.get("label") or "Preparing local Whisper…"
+            label = prog.get("label") or "Preparing local speech recognition…"
             raise Problem(f"{label} ({pct}%)" if pct > 0 else label)
-        raise Problem("Starting local Whisper — try again in a moment")
+        raise Problem("Starting local speech recognition — try again in a moment")
     write("recording", session)
 
 
@@ -1837,6 +1842,29 @@ def _vocab_app_names(cfg, limit=20):
                 if len(names) >= limit:
                     break
     return names
+
+
+def build_stt_hotwords(cfg, *, limit=40):
+    """Return deduplicated custom vocabulary & app phrases for streaming transducer hotword biasing."""
+    vs = vocabulary_settings(cfg)
+    tour_terms = active_orb_tour_stt_terms()
+    if not vs["enabled"] and not tour_terms:
+        return []
+    raw_terms = list(tour_terms)
+    if vs["enabled"]:
+        raw_terms += list(vs["words"]) + list(vs["replacements"].values()) + (
+            _vocab_app_names(cfg) if vs["include_apps"] else []
+        )
+    out, seen = [], set()
+    for t in raw_terms:
+        s = " ".join(str(t or "").split()).strip()
+        low = s.lower()
+        if s and len(s) <= 48 and low not in seen:
+            seen.add(low)
+            out.append(s)
+            if len(out) >= max(1, int(limit)):
+                break
+    return out
 
 
 def build_stt_hint(cfg, base_hint="", max_chars=None):
@@ -3161,6 +3189,72 @@ def _preserve_clipboard(text):
         return False
 
 
+def _wtype_run(cfg, text="", *, backspaces=0, timeout=120, clear_mods=False):
+    """Send optional BackSpace presses followed by `text` via Wayland virtual keyboard or `wtype`.
+
+    Prefers Fogg's collision-free `zwp_virtual_keyboard_v1` client (defined in `dictation.py`,
+    evdev keycodes >= 84, never triggering KEY_ESC binds and never leaking held physical
+    modifiers), falling back to `wtype` wrapped in `_pause_escape_bind()` when needed.
+    """
+    import subprocess
+    bs = max(0, int(backspaces or 0))
+    txt = str(text or "")
+    if bs <= 0 and not txt:
+        return
+    t = cfg.get("typing", {}) if isinstance(cfg, dict) else {}
+    delay_ms = max(0, int(t.get("delay_ms", 1)))
+    vk_fn = globals().get("_wayland_virtual_type")
+    if callable(vk_fn) and vk_fn(txt, backspaces=bs, delay_ms=delay_ms, clear_mods=clear_mods, timeout=timeout):
+        return
+    argv = ["wtype", "-d", str(delay_ms)]
+    if bs > 0:
+        # Use 0 ms delay for rapid backspace corrections, then configured delay for text.
+        if delay_ms > 0:
+            argv = ["wtype", "-d", "0"]
+        for _ in range(bs):
+            argv.extend(["-k", "BackSpace"])
+        if txt and delay_ms > 0:
+            argv.extend(["-d", str(delay_ms)])
+    if txt:
+        argv.extend(["--", txt])
+    paused_esc = _pause_escape_bind()
+    wtype_err = ""
+    wtype_missing = False
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            wtype_err = (r.stderr or "").strip() or "wtype failed"
+    except FileNotFoundError:
+        wtype_missing = True
+    except subprocess.TimeoutExpired:
+        wtype_err = "wtype timed out"
+    finally:
+        _resume_escape_bind(paused_esc)
+    if wtype_missing:
+        raise Problem("wtype is not installed") from None
+    if wtype_err:
+        raise Problem("Could not type: " + wtype_err)
+
+
+def type_text_delta(cfg, text="", *, backspaces=0, target=None, clear_mods=False):
+    """Type an incremental live-dictation delta (optional BackSpaces + suffix) directly into `target`.
+
+    Strictly verifies that the original target Wayland window is still focused before
+    injecting any keystrokes so live typing never spills into another app.
+    """
+    if not isinstance(target, dict) or target.get("xwayland"):
+        raise Problem("Target window does not accept live Wayland typing")
+    target_addr = str(target.get("address") or "")
+    if target_addr:
+        cur = focused_window()
+        cur_addr = str((cur or {}).get("address") or "")
+        if cur_addr and cur_addr != target_addr:
+            raise Problem("Focus moved away from dictation target")
+        if cur and cur.get("xwayland"):
+            raise Problem("XWayland window does not accept Wayland typing")
+    _wtype_run(cfg, text, backspaces=backspaces, timeout=15, clear_mods=clear_mods)
+
+
 def type_text(cfg, text, target=None):
     import subprocess
     t = cfg.get("typing", {})
@@ -3176,28 +3270,12 @@ def type_text(cfg, text, target=None):
         if _preserve_clipboard(text):
             raise Problem("Copied to clipboard · Ctrl+V")
         raise Problem("XWayland window does not accept Wayland typing")
-    paused_esc = _pause_escape_bind()
-    wtype_err = ""
-    wtype_missing = False
     try:
-        r = subprocess.run(["wtype", "-d", str(int(t.get("delay_ms", 1))), "--", text],
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            wtype_err = (r.stderr or "").strip() or "wtype failed"
-    except FileNotFoundError:
-        wtype_missing = True
-    except subprocess.TimeoutExpired:
-        wtype_err = "wtype timed out"
-    finally:
-        _resume_escape_bind(paused_esc)
-    if wtype_missing:
+        _wtype_run(cfg, text, backspaces=0, timeout=120)
+    except Problem as exc:
         if _preserve_clipboard(text):
             raise Problem("Copied to clipboard · Ctrl+V") from None
-        raise Problem("wtype is not installed") from None
-    if wtype_err:
-        if _preserve_clipboard(text):
-            raise Problem("Copied to clipboard · Ctrl+V")
-        raise Problem("Could not type: " + wtype_err)
+        raise exc
 
 
 def run_command(argv):

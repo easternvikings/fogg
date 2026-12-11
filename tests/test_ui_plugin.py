@@ -866,6 +866,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             "model": {"provider": "claude", "claude": {"model": "haiku"}},
         }
         with mock.patch.object(fogg, "_svc_active", side_effect=lambda u: u == fogg.WAKE_UNIT), \
+             mock.patch.object(fogg, "ensure_stt_ready_background", return_value=False), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
              mock.patch.object(fogg, "onboarding_completed", return_value=True), \
              mock.patch.object(fogg, "recent_replies", return_value=[{"text": "Hello from fogg"}, {"text": "Second reply"}]), \

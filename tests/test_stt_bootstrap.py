@@ -20,6 +20,16 @@ def _load_fogg_module():
     """Load the `fogg` script as a module (cached) in isolated dev sandbox."""
     if "fogg_test_mod" in sys.modules:
         return sys.modules["fogg_test_mod"]
+    for k in (
+        "FOGG_ENV",
+        "FOGG_DEV_PROFILE",
+        "FOGG_CONFIG",
+        "FOGG_CONFIG_DIR",
+        "FOGG_STATE_DIR",
+        "FOGG_DATA_DIR",
+        "FOGG_RUNTIME_DIR",
+    ):
+        os.environ.pop(k, None)
     mod = types.ModuleType("fogg_test_mod")
     mod.__file__ = os.path.join(ROOT, "fogg")
     with open(mod.__file__, encoding="utf-8") as fh:
@@ -395,10 +405,60 @@ class TestUserspaceSTTBootstrap(unittest.TestCase):
                 self.assertEqual(text, "hello world")
                 self.assertEqual(seen_fields.get("language"), "en")
                 self.assertEqual(seen_fields.get("prompt"), "Fogg.")
+                self.assertEqual(seen_fields.get("temperature"), "0")
+                self.assertEqual(seen_fields.get("temperature_inc"), "0.2")
                 self.assertTrue(seen_fields.get("_has_file"))
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_faster_whisper_uses_temperature_fallback_schedule_by_default(self):
+        srv_mod = _load_stt_server_module()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x01" * 1600)
+        wav_bytes = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            state = srv_mod._STTState("base.en", "cpu", "int8", td, 2)
+            state.load()
+            state.transcribe(wav_bytes)
+            call = state.model.calls[-1]
+            self.assertEqual(call["temperature"], (0.0, 0.2, 0.4, 0.6, 0.8, 1.0))
+            self.assertEqual(call["compression_ratio_threshold"], 2.4)
+            self.assertEqual(call["log_prob_threshold"], -1.0)
+            self.assertEqual(call["no_speech_threshold"], 0.6)
+
+            # Disabling temperature_inc keeps scalar temperature.
+            state.transcribe(wav_bytes, temperature=0.0, temperature_inc=0.0)
+            self.assertEqual(state.model.calls[-1]["temperature"], 0.0)
+
+    def test_native_http_stt_takes_precedence_over_userspace_unix_socket(self):
+        fogg = _load_fogg_module()
+        cfg = {"subtitles": {"url": "http://127.0.0.1:18179/inference"}}
+        with mock.patch.object(fogg, "_svc_active", side_effect=lambda u: u == fogg.STT_UNIT), \
+             mock.patch.object(fogg, "_stt_http_healthy", return_value=True), \
+             mock.patch.object(
+                 fogg,
+                 "_stt_http_health_info",
+                 return_value={"status": "ok", "state": "ready", "backend": "whisper-server", "_http_status": 200},
+             ), \
+             mock.patch.object(fogg, "_stt_unix_healthy", return_value=True), \
+             mock.patch.object(
+                 fogg,
+                 "_stt_unix_health_info",
+                 return_value={"status": "ok", "ready": True, "backend": "faster-whisper", "model": "base.en"},
+             ):
+            self.assertEqual(fogg.subtitles_endpoint(cfg), "http://127.0.0.1:18179/inference")
+            self.assertEqual(fogg.stt_health(cfg)["backend"], "whisper-server")
+            # Active native systemd STT unit must not trigger duplicate CPU faster-whisper provisioning.
+            with mock.patch.object(fogg, "subtitles_endpoint", return_value=None), \
+                 mock.patch("subprocess.Popen") as m_popen:
+                self.assertFalse(fogg.ensure_stt_ready_background(cfg, allow_dev=True, force=True))
+                m_popen.assert_not_called()
 
 
 if __name__ == "__main__":

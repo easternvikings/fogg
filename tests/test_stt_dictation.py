@@ -92,6 +92,7 @@ class TestLiveSubtitles(unittest.TestCase):
             argv_gpu, _ = fogg._stt_server_argv({"subtitles": {"model": model, "vad_model": vad, "gpu": True}})
             argv_cpu, _ = fogg._stt_server_argv({"subtitles": {"model": model, "vad_model": vad, "gpu": False, "threads": 6}})
         self.assertNotIn("--no-gpu", argv_gpu)
+        self.assertNotIn("-nf", argv_gpu)
         self.assertIn("-bs", argv_gpu)
         self.assertIn("--vad", argv_gpu)
         self.assertIn("--no-gpu", argv_cpu)
@@ -238,7 +239,8 @@ class TestDictationMode(unittest.TestCase):
     def test_dictation_settings_and_normalization(self):
         ds = fogg.dictation_settings({})
         self.assertTrue(ds["enabled"])
-        self.assertEqual(set(ds.keys()), {"enabled", "output", "trailing", "max_seconds"})
+        self.assertTrue(ds["live_type"])
+        self.assertEqual(set(ds.keys()), {"enabled", "output", "live_type", "trailing", "max_seconds"})
         self.assertEqual(ds["output"], "type")
         self.assertEqual(ds["trailing"], "")
         self.assertEqual(ds["max_seconds"], 300)
@@ -805,7 +807,7 @@ class NativeRecordingTests(unittest.TestCase):
             with self.assertRaises(fogg.Problem) as ctx:
                 fogg.start_recording("820001", cfg=cfg)
         m_ensure.assert_called_once_with(cfg, force=True)
-        self.assertIn("Starting local Whisper", str(ctx.exception))
+        self.assertIn("Starting local speech recognition", str(ctx.exception))
         # The one cheap win: pre-downloaded GGML models in ~/.local/share/voxtype/models are still reused.
         model_dirs = fogg._stt_model_dirs()
         self.assertIn(os.path.expanduser("~/.local/share/voxtype/models"), model_dirs)
@@ -1329,6 +1331,7 @@ with tempfile.TemporaryDirectory() as td:
         silent_pcm = b"\x00\x00" * (fogg.RATE // 2)  # 500ms pure silence
         infer_calls = []
         with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "_endpoint_supports_streaming", return_value=False), \
              mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
              mock.patch("shutil.which", return_value="/usr/bin/parec"), \
              mock.patch("subprocess.Popen", return_value=_ChunkedPipeProc([silent_pcm])), \
@@ -1432,6 +1435,59 @@ with tempfile.TemporaryDirectory() as td:
             self.assertEqual(p2.returncode, 0, p2.stderr or p2.stdout)
         finally:
             sock.close()
+
+    def test_repetition_loop_detection_sanitization_and_live_guard(self):
+        # Pure single-word and multi-word Whisper repetition loops are detected & wiped.
+        bit_loop = " ".join(["bit"] * 40)
+        as_loop = ", ".join(["as"] * 40)
+        phrase_loop = " ".join(["I'm not sure."] * 40)
+        for bad in (bit_loop, as_loop, phrase_loop):
+            self.assertTrue(fogg.has_stt_repetition_loop(bad))
+            self.assertEqual(fogg.sanitize_stt_repetition(bad), "")
+            self.assertTrue(fogg.is_whisper_hallucination(bad))
+
+        # Legitimate repeated words in normal speech stay untouched.
+        for ok in ("no no no", "wait wait wait", "really really good", "test test 1 2 3"):
+            self.assertFalse(fogg.has_stt_repetition_loop(ok))
+            self.assertEqual(fogg.sanitize_stt_repetition(ok), ok)
+
+        # Valid prefix followed by a runaway tail loop preserves the real prefix.
+        self.assertEqual(
+            fogg.sanitize_stt_repetition(
+                "What is happening now I'm not sure I'm not sure I'm not sure I'm not sure"
+            ),
+            "What is happening now",
+        )
+        self.assertEqual(
+            fogg.sanitize_stt_repetition("I need a little bit bit bit bit bit bit"),
+            "I need a little bit",
+        )
+
+        # LiveSubtitles._infer_loop never overwrites good partials with a repetition loop,
+        # and finalize() retries a looping chunk at higher temperature.
+        cfg = {"subtitles": {"enabled": True, "min_audio_ms": 100, "interval_ms": 50}}
+        live = fogg.LiveSubtitles(cfg, "rep-sess", emit_partials=False)
+        live._endpoint = "http://127.0.0.1:8179/inference"
+        live._pcm.extend(b"\x01\x20" * 16000)
+        live._total_bytes = len(live._pcm)
+        live._last_speech_total = live._total_bytes
+        live._last_inferred_total = live._total_bytes
+        live.last_text = "I'm not sure I'm not sure I'm not sure I'm not sure"
+
+        calls = []
+
+        def fake_infer(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en",
+                       temperature=0.0, temperature_inc=0.2):
+            calls.append((temperature, temperature_inc))
+            if temperature == 0.0:
+                return bit_loop
+            return "Sometimes there is a weird bug when dictating"
+
+        with mock.patch.object(fogg, "whisper_infer_url", side_effect=fake_infer):
+            final = live.finalize()
+        self.assertEqual(final, "Sometimes there is a weird bug when dictating")
+        self.assertEqual(calls, [(0.0, 0.2), (0.4, 0.2)])
+
 
 if __name__ == "__main__":
     unittest.main()

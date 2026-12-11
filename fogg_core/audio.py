@@ -355,6 +355,11 @@ def _is_stt_warmup_message(msg):
         "loading local whisper",
         "installing local whisper",
         "verifying local whisper",
+        "preparing local speech",
+        "starting local speech",
+        "loading local speech",
+        "preparing streaming transducer",
+        "installing sherpa-onnx",
     ))
 
 
@@ -2157,6 +2162,132 @@ def _effective_stt_interval_ms(ss, vram_mb=None, endpoint=None):
     return base
 
 
+_TRANSDUCER_MODEL_PREFS = (
+    "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
+    "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8",
+    "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8",
+    "sherpa-onnx-streaming-zipformer-en-2023-06-26",
+)
+_TRANSDUCER_PUNCT_PREFS = (
+    "sherpa-onnx-online-punct-en-2024-08-06",
+)
+_TRANSDUCER_FINAL_PREFS = (
+    "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+    "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+    "sherpa-onnx-nemo-parakeet-tdt-0.6b-redux-int8",
+)
+
+
+def _parse_subtitles_backend(raw):
+    """Normalize subtitles.backend to 'auto', 'transducer', or 'whisper'."""
+    s = str(raw if raw is not None else "auto").strip().lower().replace("_", "-")
+    if s in ("", "auto", "default"):
+        return "auto"
+    if s in ("transducer", "sherpa", "sherpa-onnx", "zipformer", "streaming", "onnx"):
+        return "transducer"
+    if s in ("whisper", "whisper-server", "faster-whisper", "http", "external"):
+        return "whisper"
+    raise Problem(f"Invalid subtitles backend: {raw!r} (expected 'auto', 'transducer', or 'whisper').")
+
+
+def _transducer_model_dirs():
+    return (
+        os.path.join(DATA_DIR, "models", "sherpa-onnx"),
+        os.path.join(DATA_DIR, "models"),
+        os.path.expanduser("~/.local/share/fogg/models/sherpa-onnx"),
+        os.path.expanduser("~/.local/share/fogg/models"),
+    )
+
+
+def _is_valid_transducer_dir(path):
+    if not path or not os.path.isdir(path):
+        return False
+    if not os.path.isfile(os.path.join(path, "tokens.txt")):
+        return False
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return False
+    has_enc = any(n.startswith("encoder") and n.endswith(".onnx") for n in names)
+    has_dec = any(n.startswith("decoder") and n.endswith(".onnx") for n in names)
+    has_joi = any(n.startswith("joiner") and n.endswith(".onnx") for n in names)
+    return bool(has_enc and has_dec and has_joi)
+
+
+def resolve_transducer_model_dir(raw_model, *, dirs=None):
+    """Resolve subtitles.transducer_model: explicit dir path, or 'auto' picks best installed INT8 streaming model."""
+    spec = str(raw_model or "").strip()
+    if spec and spec.lower() != "auto":
+        return os.path.expanduser(spec)
+    search_dirs = tuple(dirs) if dirs is not None else _transducer_model_dirs()
+    for pref in _TRANSDUCER_MODEL_PREFS:
+        for d in search_dirs:
+            cand = os.path.join(d, pref)
+            if _is_valid_transducer_dir(cand):
+                return cand
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for entry in sorted(os.listdir(d)):
+                low = entry.lower()
+                if "streaming" in low and "punct" not in low:
+                    cand = os.path.join(d, entry)
+                    if _is_valid_transducer_dir(cand):
+                        return cand
+        except OSError:
+            pass
+    return os.path.join(DATA_DIR, "models", "sherpa-onnx", _TRANSDUCER_MODEL_PREFS[0])
+
+
+def resolve_transducer_punct_dir(raw_punct, *, dirs=None):
+    """Resolve optional subtitles.transducer_punct_model (empty/off disables; 'auto' finds installed punct dir)."""
+    spec = str(raw_punct if raw_punct is not None else "auto").strip()
+    if spec.lower() in ("off", "none", "false", "disabled"):
+        return ""
+    if spec and spec.lower() != "auto":
+        return os.path.expanduser(spec)
+    search_dirs = tuple(dirs) if dirs is not None else _transducer_model_dirs()
+    for pref in _TRANSDUCER_PUNCT_PREFS:
+        for d in search_dirs:
+            cand = os.path.join(d, pref)
+            if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "bpe.vocab")):
+                return cand
+    return ""
+
+
+def resolve_transducer_final_dir(raw_final, *, dirs=None):
+    """Resolve optional 2-pass finalizer model dir (Parakeet-TDT-0.6B INT8).
+
+    - `'off'` / `'none'` / `'false'` / `'disabled'`: disables 2-pass (single-pass Kroko + OnlinePunct).
+    - Explicit directory path: returned verbatim (expanded).
+    - `'auto'` (or empty): auto-discovers an installed Parakeet-TDT INT8 dir if present, else `''`.
+    """
+    spec = str(raw_final if raw_final is not None else "auto").strip()
+    if spec.lower() in ("off", "none", "false", "disabled"):
+        return ""
+    if spec and spec.lower() != "auto":
+        return os.path.expanduser(spec)
+    search_dirs = tuple(dirs) if dirs is not None else _transducer_model_dirs()
+    for pref in _TRANSDUCER_FINAL_PREFS:
+        for d in search_dirs:
+            cand = os.path.join(d, pref)
+            if _is_valid_transducer_dir(cand):
+                return cand
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for entry in sorted(os.listdir(d)):
+                if "parakeet" in entry.lower():
+                    cand = os.path.join(d, entry)
+                    if _is_valid_transducer_dir(cand):
+                        return cand
+        except OSError:
+            pass
+    return ""
+
+
 def _sandbox_stt_url(raw_url, cfg=None):
     """Map default prod STT URL (:8179) onto the sandbox's own port in dev mode."""
     url = str(raw_url or DEFAULT_HTTP_STT_URL).strip()
@@ -2172,6 +2303,11 @@ def _sandbox_stt_url(raw_url, cfg=None):
 def subtitles_settings(cfg):
     import urllib.parse
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    raw_backend = str(s.get("backend") or "auto").strip().lower()
+    try:
+        backend = _parse_subtitles_backend(raw_backend)
+    except Problem:
+        backend = "auto"
     url = _sandbox_stt_url(s.get("url") or DEFAULT_HTTP_STT_URL, cfg)
     parsed = urllib.parse.urlsplit(url) if url else None
     host = (parsed.hostname if parsed and parsed.hostname else None) or str(s.get("host") or "127.0.0.1")
@@ -2186,6 +2322,17 @@ def subtitles_settings(cfg):
     default_threads = 0 if gpu_ready else cpu_threads
     device = str(s.get("device") or "auto").strip()
     raw_model = str(s.get("model") or "auto").strip()
+    raw_tmodel = str(s.get("transducer_model") or "auto").strip()
+    raw_tpunct = s.get("transducer_punct_model", "auto")
+    raw_tfinal = str(s.get("transducer_final_model") if "transducer_final_model" in s else "auto").strip()
+    try:
+        chunk_ms = max(60, min(400, int(s.get("transducer_chunk_ms", 160))))
+    except (TypeError, ValueError):
+        chunk_ms = 160
+    try:
+        hw_score = max(0.5, min(6.0, float(s.get("hotwords_score", 2.0))))
+    except (TypeError, ValueError):
+        hw_score = 2.0
     default_idle = speech_settings(cfg)["idle_unload_s"]
     try:
         idle_s = max(0, min(86400, int(round(float(s.get("idle_unload_s", default_idle))))))
@@ -2193,11 +2340,20 @@ def subtitles_settings(cfg):
         idle_s = default_idle
     return {
         "enabled": bool(s.get("enabled", True)),
+        "backend": backend,
+        "backend_raw": raw_backend,
         "url": url,
         "host": host,
         "port": port,
         "model": resolve_stt_model(raw_model, gpu=gpu_ready),
         "model_spec": raw_model,
+        "transducer_model": resolve_transducer_model_dir(raw_tmodel),
+        "transducer_model_spec": raw_tmodel,
+        "transducer_punct_model": resolve_transducer_punct_dir(raw_tpunct),
+        "transducer_final_model": resolve_transducer_final_dir(raw_tfinal),
+        "transducer_final_spec": raw_tfinal,
+        "transducer_chunk_ms": chunk_ms,
+        "hotwords_score": hw_score,
         "vad_model": resolve_vad_model(s.get("vad_model") or ""),
         "vad_threshold": float(s.get("vad_threshold", 0.35)),
         "hint": str(s.get("hint") if "hint" in s else "Fogg."),
@@ -2243,6 +2399,24 @@ def _stt_token_path():
 
 def stt_userspace_endpoint_url():
     return f"unix://{_stt_unix_socket_path()}"
+
+
+def _stt_transducer_socket_path():
+    return os.path.join(RUN, "stt-transducer.sock")
+
+
+def _stt_transducer_token_path():
+    return os.path.join(RUN, "stt-transducer.token")
+
+
+def stt_transducer_endpoint_url():
+    return f"unix://{_stt_transducer_socket_path()}"
+
+
+def _token_path_for_unix_socket(sock_path):
+    if sock_path and os.path.basename(str(sock_path)) == "stt-transducer.sock":
+        return _stt_transducer_token_path()
+    return _stt_token_path()
 
 
 def _read_stt_token(token_path=None):
@@ -2311,20 +2485,52 @@ def _unix_http_request(sock_path, method, path, *, body=None, headers=None, time
         conn.close()
 
 
-def _stt_unix_healthy(sock_path=None, *, timeout=0.35, token_path=None):
+def _stt_unix_health_info(sock_path=None, *, timeout=0.35, token_path=None):
     import json
     sock = sock_path or _stt_unix_socket_path()
-    tok = _read_stt_token(token_path)
+    tok = _read_stt_token(token_path or _token_path_for_unix_socket(sock))
     if not tok or not _unix_socket_private(sock):
-        return False
+        return None
     try:
         status, raw = _unix_http_request(sock, "GET", "/health", timeout=timeout, token=tok)
         if status != 200:
-            return False
+            return None
         data = json.loads(raw.decode("utf-8", errors="replace"))
-        return bool(isinstance(data, dict) and data.get("ready") is True and data.get("service") == "fogg-stt")
+        if isinstance(data, dict) and data.get("ready") is True and data.get("service") == "fogg-stt":
+            return {
+                "status": "ok",
+                "ready": True,
+                "loaded": bool(data.get("loaded", True)),
+                "state": str(data.get("state") or "ready"),
+                "service": "fogg-stt",
+                "backend": str(data.get("backend") or "faster-whisper"),
+                "streaming": bool(data.get("streaming", False)),
+                "hotwords": bool(data.get("hotwords", False)),
+                "two_pass": bool(data.get("two_pass", False)),
+                "model": str(data.get("model") or ""),
+                "final_model": str(data.get("final_model") or ""),
+                "provider": str(data.get("provider") or "cpu"),
+                "idle_unload_s": float(data.get("idle_unload_s") or 0.0),
+            }
+        return None
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def _stt_unix_healthy(sock_path=None, *, timeout=0.35, token_path=None):
+    return _stt_unix_health_info(sock_path, timeout=timeout, token_path=token_path) is not None
+
+
+def _stt_transducer_health_info(timeout=0.35):
+    return _stt_unix_health_info(
+        _stt_transducer_socket_path(),
+        timeout=timeout,
+        token_path=_stt_transducer_token_path(),
+    )
+
+
+def _stt_transducer_healthy(timeout=0.35):
+    return _stt_transducer_health_info(timeout=timeout) is not None
 
 
 def _http_get_local_health(host, port, *, timeout=0.35):
@@ -2452,22 +2658,72 @@ def _stt_http_health_info(url, timeout=0.35):
 
 
 def stt_health(cfg, timeout=0.6):
-    """Query health JSON for the active local STT server (including standby/loaded state), or None."""
-    if _stt_unix_healthy():
-        return {"status": "ok", "ready": True, "loaded": True, "state": "ready", "service": "fogg-stt", "backend": "faster-whisper"}
+    """Query health JSON for the active local STT server (including standby/loaded state), or None.
+
+    Respects `subtitles.backend` ('transducer', 'whisper', or 'auto') while keeping
+    clean fallback to whichever verified local STT endpoint is currently running.
+    """
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    ss_backend = subtitles_settings(cfg)["backend"]
     sub_url = _sandbox_stt_url(s.get("url") or DEFAULT_HTTP_STT_URL, cfg)
+    http_info = None
     if sub_url and _external_http_stt_allowed(cfg, sub_url):
-        info = _stt_http_health_info(sub_url, timeout=timeout)
-        if info is not None:
-            return info
-    return None
+        http_info = _stt_http_health_info(sub_url, timeout=timeout)
+
+    if ss_backend == "transducer":
+        if http_info is not None and http_info.get("streaming"):
+            return http_info
+        t_info = _stt_transducer_health_info(timeout=timeout)
+        if t_info is not None:
+            return t_info
+        u_info = _stt_unix_health_info(timeout=timeout)
+        if u_info is not None and u_info.get("streaming"):
+            return u_info
+        return http_info or u_info
+
+    if ss_backend == "whisper":
+        if http_info is not None and not http_info.get("streaming"):
+            return http_info
+        u_info = _stt_unix_health_info(timeout=timeout)
+        if u_info is not None and not u_info.get("streaming"):
+            return u_info
+        return http_info or u_info
+
+    if http_info is not None:
+        return http_info
+    t_info = _stt_transducer_health_info(timeout=timeout)
+    if t_info is not None:
+        return t_info
+    return _stt_unix_health_info(timeout=timeout)
 
 
 def _stt_http_healthy(url, timeout=0.25):
     """Verify an HTTP STT URL serves a real whisper.cpp / Fogg /health response (never a blind TCP open)."""
     info = _stt_http_health_info(url, timeout=timeout)
     return bool(info and info.get("_http_status") == 200 and info.get("status") == "ok")
+
+
+def _endpoint_health_info(url, timeout=0.35):
+    """Return parsed `/health` dict for an HTTP or `unix://` STT endpoint, or None."""
+    u = str(url or "").strip()
+    if not u:
+        return None
+    if u.startswith("unix://"):
+        sock_path = u[len("unix://"):]
+        return _stt_unix_health_info(sock_path, timeout=timeout)
+    return _stt_http_health_info(u, timeout=timeout)
+
+
+def _endpoint_supports_streaming(url, *, cfg=None, timeout=0.35):
+    """True when `url` is a healthy Fogg STT server advertising incremental `/stream/*` support."""
+    u = str(url or "").strip()
+    if IS_DEV_SANDBOX and not os.environ.get("FOGG_DEV_ALLOW_PROD_PORTS") and u == DEFAULT_HTTP_STT_URL:
+        s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+        raw_b = str(s.get("backend") or "").strip().lower()
+        if raw_b not in ("http", "whisper-server", "external"):
+            return False
+    info = _endpoint_health_info(u, timeout=timeout)
+    return bool(info and info.get("streaming") is True)
 
 
 DEFAULT_HTTP_VOICE_URL = "http://127.0.0.1:8177/stream"
@@ -2490,7 +2746,24 @@ def _post_service_control(base_url, endpoint, payload=None, *, timeout=0.6):
     import json
     import urllib.parse
     import urllib.request
-    p = urllib.parse.urlsplit(str(base_url or "").strip())
+    raw_url = str(base_url or "").strip()
+    if raw_url.startswith("unix://"):
+        sock_path = raw_url[len("unix://"):]
+        tok = _read_stt_token(_token_path_for_unix_socket(sock_path))
+        if not tok or not _unix_socket_private(sock_path):
+            return None
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        try:
+            status, raw = _unix_http_request(
+                sock_path, "POST", endpoint, body=body, headers=headers, timeout=timeout, token=tok,
+            )
+            if status != 200:
+                return None
+            return json.loads(raw.decode("utf-8", errors="replace")) if raw else {"ok": True}
+        except Exception:
+            return None
+    p = urllib.parse.urlsplit(raw_url)
     if p.scheme not in ("http", "https") or not p.hostname or not p.port:
         return None
     url = f"{p.scheme}://{p.netloc}{endpoint}"
@@ -2506,12 +2779,33 @@ def _post_service_control(base_url, endpoint, payload=None, *, timeout=0.6):
 
 
 def _fire_warmup_socket(url, *, timeout=0.05):
-    """Fire-and-forget loopback `POST /warmup` TCP write (<0.3ms, survives caller exit)."""
+    """Fire-and-forget loopback/Unix `POST /warmup` write (<0.3ms, survives caller exit)."""
     import socket
     import urllib.parse
     if not isinstance(url, str):
         return False
-    p = urllib.parse.urlsplit(url.strip())
+    raw = url.strip()
+    if raw.startswith("unix://"):
+        sock_path = raw[len("unix://"):]
+        tok = _read_stt_token(_token_path_for_unix_socket(sock_path))
+        if not tok or not _unix_socket_private(sock_path):
+            return False
+        payload = (
+            f"POST /warmup HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\n"
+            "Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            try:
+                sock.connect(sock_path)
+                sock.sendall(payload)
+            finally:
+                sock.close()
+            return True
+        except OSError:
+            return False
+    p = urllib.parse.urlsplit(raw)
     if p.scheme != "http" or p.hostname not in ("127.0.0.1", "localhost", "::1") or not p.port:
         return False
     payload = f"POST /warmup HTTP/1.1\r\nHost: {p.netloc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
@@ -2532,10 +2826,10 @@ def prewarm_endpoint_now(stt_url):
 
 
 def prewarm_voice_models(cfg, *, stt=True, tts=True, blocking=False):
-    """Trigger non-blocking GPU pre-warming on local STT and/or TTS supervisors.
+    """Trigger non-blocking pre-warming on local STT and/or TTS supervisors.
 
     Called as soon as push-to-talk, dictation, or wake word triggers so unloaded
-    GPU models reload in parallel while the user speaks or the LLM thinks.
+    GPU/RAM models reload in parallel while the user speaks or the LLM thinks.
     """
     import threading
     if not isinstance(cfg, dict):
@@ -2546,6 +2840,8 @@ def prewarm_voice_models(cfg, *, stt=True, tts=True, blocking=False):
         url = ss.get("url") or ""
         if url and _external_http_stt_allowed(cfg, url):
             targets.append(url)
+        if _unix_socket_private(_stt_transducer_socket_path()):
+            targets.append(stt_transducer_endpoint_url())
     if tts:
         vs = voice_settings(cfg)
         url = vs.get("url") or ""
@@ -2578,6 +2874,11 @@ def sync_idle_unload_timeout(cfg, timeout_s, *, stt=True, tts=True):
             res = _post_service_control(url, "/config", {"idle_unload_s": val}, timeout=0.8)
             if res is not None:
                 out["stt"] = res
+        if _unix_socket_private(_stt_transducer_socket_path()):
+            res = _post_service_control(stt_transducer_endpoint_url(), "/config", {"idle_unload_s": val}, timeout=0.8)
+            if res is not None:
+                out["stt_transducer"] = res
+                out.setdefault("stt", res)
     if tts:
         vs = voice_settings(cfg)
         url = vs.get("url") or ""
@@ -2589,7 +2890,7 @@ def sync_idle_unload_timeout(cfg, timeout_s, *, stt=True, tts=True):
 
 
 def unload_voice_models_now(cfg, *, stt=True, tts=True):
-    """Immediately unload idle GPU workers on running local STT and/or TTS supervisors."""
+    """Immediately unload idle workers on running local STT and/or TTS supervisors."""
     if not isinstance(cfg, dict):
         return {}
     out = {}
@@ -2600,6 +2901,11 @@ def unload_voice_models_now(cfg, *, stt=True, tts=True):
             res = _post_service_control(url, "/unload", timeout=5.0)
             if res is not None:
                 out["stt"] = res
+        if _unix_socket_private(_stt_transducer_socket_path()):
+            res = _post_service_control(stt_transducer_endpoint_url(), "/unload", timeout=5.0)
+            if res is not None:
+                out["stt_transducer"] = res
+                out.setdefault("stt", res)
     if tts:
         vs = voice_settings(cfg)
         url = vs.get("url") or ""
@@ -2627,31 +2933,243 @@ def _external_http_stt_allowed(cfg, url):
 def subtitles_endpoint(cfg):
     """Return the URL for the warmest verified local STT server, or None.
 
-    Automatic discovery uses the private authenticated Unix socket (`stt.sock`).
-    External HTTP listeners are only probed when explicitly selected in config
-    (`subtitles.backend = "http"` or a non-default `subtitles.url`) or when
-    Fogg's own `fogg-stt.service` / `fogg-listen.service` unit is active.
+    Honors `subtitles.backend`:
+    - `'transducer'`: prefers a healthy streaming Transducer server (HTTP with
+      `streaming: true`, or private Unix socket `stt-transducer.sock`), falling
+      back gracefully to Whisper if no streaming Transducer server is running.
+    - `'whisper'`: prefers `whisper-server` / `faster-whisper` and skips
+      transducer-only sockets so users can pin Whisper explicitly.
+    - `'auto'` (default): prefers configured/native HTTP STT when active, then
+      streaming Transducer (`stt-transducer.sock`), then wake whisper, then
+      user-space `faster-whisper` (`stt.sock`).
     """
     import urllib.parse
-    if _stt_unix_healthy():
-        return stt_userspace_endpoint_url()
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    ss_backend = subtitles_settings(cfg)["backend"]
     sub_url = _sandbox_stt_url(s.get("url") or DEFAULT_HTTP_STT_URL, cfg)
-    candidates = []
+    http_candidates = []
     if sub_url and _external_http_stt_allowed(cfg, sub_url):
-        candidates.append(sub_url)
+        http_candidates.append(sub_url)
     wake_port = read("whisper_port")
     if wake_port.isdigit() and _svc_active(WAKE_UNIT):
-        candidates.append(f"http://127.0.0.1:{wake_port}/inference")
-    for url in candidates:
+        http_candidates.append(f"http://127.0.0.1:{wake_port}/inference")
+
+    def _valid_http(url):
         p = urllib.parse.urlsplit(url)
-        if p.scheme in ("http", "https") and p.hostname and p.port:
-            if _stt_http_healthy(url):
+        return p.scheme in ("http", "https") and bool(p.hostname and p.port)
+
+    if ss_backend == "transducer":
+        # 1. Prefer an HTTP endpoint advertising streaming transducer support.
+        whisper_fallback = None
+        for url in http_candidates:
+            if not _valid_http(url):
+                continue
+            info = _stt_http_health_info(url, timeout=0.25)
+            if info and info.get("_http_status") == 200 and info.get("status") == "ok":
+                if info.get("streaming") is True:
+                    return url
+                if whisper_fallback is None:
+                    whisper_fallback = url
+        # 2. Private authenticated Unix socket for streaming Transducer.
+        if _stt_transducer_healthy():
+            return stt_transducer_endpoint_url()
+        # 3. Shared Unix socket if running in streaming mode.
+        u_info = _stt_unix_health_info()
+        if u_info and u_info.get("streaming") is True:
+            return stt_userspace_endpoint_url()
+        # 4. Graceful fallback to healthy Whisper backend so dictation stays working.
+        if whisper_fallback:
+            return whisper_fallback
+        if u_info is not None:
+            return stt_userspace_endpoint_url()
+        return None
+
+    if ss_backend == "whisper":
+        for url in http_candidates:
+            if _valid_http(url) and _stt_http_healthy(url):
                 return url
+        if _stt_unix_healthy():
+            return stt_userspace_endpoint_url()
+        return None
+
+    # Default 'auto': keep native/configured HTTP first, then streaming transducer, then faster-whisper.
+    if sub_url and _external_http_stt_allowed(cfg, sub_url) and _valid_http(sub_url):
+        if _stt_http_healthy(sub_url):
+            return sub_url
+    if _stt_transducer_healthy():
+        return stt_transducer_endpoint_url()
+    for url in http_candidates:
+        if url == sub_url:
+            continue
+        if _valid_http(url) and _stt_http_healthy(url):
+            return url
+    if _stt_unix_healthy():
+        return stt_userspace_endpoint_url()
     return None
 
 
-def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en"):
+class TransducerStreamClient:
+    """Persistent HTTP/1.1 keep-alive client for incremental PCM streaming to `stt_server.py`.
+
+    Sends only new 80-160 ms raw s16le PCM frames over a single TCP (`TCP_NODELAY`)
+    or owner-only `0600` Unix domain socket connection — zero audio re-encoding,
+    zero external dependencies.
+    """
+
+    def __init__(self, endpoint_url, *, timeout=4.0, token_path=None):
+        self.url = str(endpoint_url or "").strip()
+        self.timeout = max(0.5, float(timeout))
+        self._token_path = token_path
+        self._conn = None
+        self._token = ""
+        self.stream_id = ""
+        self.hotwords_active = False
+        self.two_pass = False
+
+    def _connect(self):
+        import http.client
+        import socket
+        import urllib.parse
+
+        if self._conn is not None:
+            return self._conn
+
+        if self.url.startswith("unix://"):
+            sock_path = self.url[len("unix://"):]
+            if not _unix_socket_private(sock_path):
+                raise OSError(f"Insecure or missing STT socket: {sock_path}")
+            self._token = _read_stt_token(self._token_path or _token_path_for_unix_socket(sock_path))
+            if not self._token:
+                raise Problem("Missing local STT authentication token")
+
+            class _UnixKeepAliveConn(http.client.HTTPConnection):
+                def connect(self_c):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(self_c.timeout)
+                    s.connect(sock_path)
+                    self_c.sock = s
+
+            self._conn = _UnixKeepAliveConn("localhost", timeout=self.timeout)
+            return self._conn
+
+        p = urllib.parse.urlsplit(self.url)
+        if p.scheme not in ("http", "https") or not p.hostname or not p.port:
+            raise Problem(f"Invalid streaming STT URL: {self.url}")
+
+        if p.scheme == "https":
+            self._conn = http.client.HTTPSConnection(p.hostname, p.port, timeout=self.timeout)
+        else:
+            class _NoDelayHTTPConn(http.client.HTTPConnection):
+                def connect(self_c):
+                    super().connect()
+                    try:
+                        self_c.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+
+            self._conn = _NoDelayHTTPConn(p.hostname, p.port, timeout=self.timeout)
+        return self._conn
+
+    def _request_json(self, path, *, body=b"", content_type="application/octet-stream", keep_alive=True, timeout=None):
+        import json
+        conn = self._connect()
+        if timeout is not None and conn.sock is not None:
+            try:
+                conn.sock.settimeout(float(timeout))
+            except OSError:
+                pass
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(body)),
+            "Connection": "keep-alive" if keep_alive else "close",
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except Exception:
+            self.close()
+            raise
+        if not keep_alive:
+            self.close()
+        if resp.status != 200:
+            raise Problem(f"Streaming STT request {path} failed (HTTP {resp.status})")
+        data = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+        return data if isinstance(data, dict) else {}
+
+    def start(self, *, sample_rate=RATE, hotwords=None):
+        import json
+        payload = {"sample_rate": int(sample_rate)}
+        if hotwords:
+            payload["hotwords"] = list(hotwords)
+        body = json.dumps(payload).encode("utf-8")
+        res = self._request_json(
+            "/stream/start", body=body, content_type="application/json", keep_alive=True,
+        )
+        sid = str(res.get("stream_id") or "").strip()
+        if not sid:
+            raise Problem("Streaming STT server did not return a stream_id")
+        self.stream_id = sid
+        self.hotwords_active = bool(res.get("hotwords_active", False))
+        self.two_pass = bool(res.get("two_pass", False))
+        return True
+
+    def send_chunk(self, pcm_bytes):
+        import urllib.parse
+        if not self.stream_id:
+            return ""
+        q = urllib.parse.urlencode({"id": self.stream_id})
+        res = self._request_json(
+            f"/stream/chunk?{q}", body=bytes(pcm_bytes), content_type="application/octet-stream", keep_alive=True,
+        )
+        return str(res.get("text") or "").strip()
+
+    def finish(self, pcm_bytes=b"", *, timeout=None):
+        import urllib.parse
+        if not self.stream_id:
+            return ""
+        sid = self.stream_id
+        self.stream_id = ""
+        q = urllib.parse.urlencode({"id": sid})
+        res = self._request_json(
+            f"/stream/finish?{q}",
+            body=bytes(pcm_bytes or b""),
+            content_type="application/octet-stream",
+            keep_alive=False,
+            timeout=timeout or max(self.timeout, 15.0),
+        )
+        return str(res.get("text") or "").strip()
+
+    def cancel(self):
+        import urllib.parse
+        sid = self.stream_id
+        self.stream_id = ""
+        if not sid:
+            self.close()
+            return
+        try:
+            q = urllib.parse.urlencode({"id": sid})
+            self._request_json(
+                f"/stream/cancel?{q}", body=b"", content_type="application/octet-stream", keep_alive=False, timeout=1.0,
+            )
+        except Exception:
+            pass
+        finally:
+            self.close()
+
+    def close(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en",
+                      temperature=0.0, temperature_inc=0.2):
     """POST 16 kHz mono s16le PCM to a verified whisper.cpp or private authenticated Unix STT endpoint."""
     import io
     import json
@@ -2667,7 +3185,9 @@ def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en")
         f.setframerate(RATE)
         f.writeframes(pcm)
     mark = uuid.uuid4().hex
-    fields = [("response_format", "json"), ("temperature", "0.0")]
+    fields = [("response_format", "json"), ("temperature", f"{float(temperature):.2f}".rstrip("0").rstrip(".") or "0.0")]
+    if temperature_inc is not None and float(temperature_inc) > 0:
+        fields.append(("temperature_inc", f"{float(temperature_inc):.2f}".rstrip("0").rstrip(".")))
     if language:
         fields.append(("language", str(language)))
     if hint:
@@ -2678,7 +3198,7 @@ def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en")
     headers = {"Content-Type": f"multipart/form-data; boundary={mark}"}
     if str(url or "").startswith("unix://"):
         sock_path = str(url)[len("unix://"):]
-        tok = _read_stt_token()
+        tok = _read_stt_token(_token_path_for_unix_socket(sock_path))
         if not tok:
             raise Problem("Missing local STT authentication token")
         status, raw = _unix_http_request(
@@ -2692,6 +3212,78 @@ def whisper_infer_url(url, pcm, hint="", timeout=4.0, pad_s=0.15, language="en")
         with urllib.request.urlopen(req, timeout=timeout) as r:
             text = json.load(r).get("text") or ""
     return " ".join(re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text).split())
+
+
+def _find_stt_repetition_loop(text):
+    """Detect Whisper autoregressive repetition loops (e.g. 'bit' x40 or 'I'm not sure' x40).
+
+    Returns a dict with loop metadata for the earliest runaway consecutive n-gram
+    loop (1-word repeated >=5 times, or 2..6-word phrase repeated >=4 times),
+    or None when no loop is detected.
+    """
+    import re
+    s = (text or "").strip()
+    if not s:
+        return None
+    matches = list(re.finditer(r"[^\W_]+(?:'[^\W_]+)?", s))
+    total = len(matches)
+    if total < 5:
+        return None
+    words = [m.group(0).lower() for m in matches]
+    i = 0
+    while i < total:
+        max_n = min(6, (total - i) // 4)
+        for n in range(1, max_n + 1):
+            min_reps = 5 if n == 1 else 4
+            if i + n * min_reps > total:
+                continue
+            unit = words[i:i + n]
+            reps = 1
+            pos = i + n
+            while pos + n <= total and words[pos:pos + n] == unit:
+                reps += 1
+                pos += n
+            if reps >= min_reps:
+                return {
+                    "start_idx": i,
+                    "end_idx": pos,
+                    "start_char": matches[i].start(),
+                    "end_char": matches[pos - 1].end(),
+                    "first_unit_end_char": matches[i + n - 1].end(),
+                    "unit_len": n,
+                    "repeats": reps,
+                    "total_words": total,
+                }
+        i += 1
+    return None
+
+
+def has_stt_repetition_loop(text):
+    """True when `text` contains a Whisper runaway n-gram repetition loop."""
+    return _find_stt_repetition_loop(text) is not None
+
+
+def sanitize_stt_repetition(text):
+    """Remove or collapse runaway Whisper repetition loops while preserving any real prefix."""
+    s = " ".join((text or "").split())
+    if not s:
+        return ""
+    for _ in range(4):
+        loop = _find_stt_repetition_loop(s)
+        if loop is None:
+            break
+        prefix_words = loop["start_idx"]
+        suffix_words = loop["total_words"] - loop["end_idx"]
+        if prefix_words < 2 and suffix_words < 2:
+            return ""
+        prefix = s[:loop["start_char"]].rstrip(" ,;:-")
+        suffix = s[loop["end_char"]:].lstrip(" ,;:.!?-")
+        # Keep a single copy only for a 1-word loop following real speech (e.g. "a little bit bit bit...");
+        # drop runaway multi-word phrase loops (e.g. "I'm not sure" x40).
+        kept = s[loop["start_char"]:loop["first_unit_end_char"]] if (loop["unit_len"] == 1 and prefix_words >= 2) else ""
+        parts = [p for p in (prefix, kept, suffix) if p]
+        s = " ".join(parts).strip()
+    return s
 
 
 def subtitles_display_text(text, max_chars=280):
@@ -2780,7 +3372,8 @@ class LiveSubtitles:
     _PREROLL_S = 0.32
 
     def __init__(self, cfg, session, emit_partials=True, defer_emit=False, *,
-                 mode="fogg", emit_levels=False, hint_override=None, max_seconds=58):
+                 mode="fogg", emit_levels=False, hint_override=None, max_seconds=58,
+                 on_partial=None):
         import threading
         self.cfg, self.session, self.ss = cfg, session, subtitles_settings(cfg)
         self.emit_partials = bool(emit_partials)
@@ -2788,6 +3381,7 @@ class LiveSubtitles:
         self.emit_levels = bool(emit_levels)
         self.hint_override = hint_override
         self.max_seconds = max(30, int(max_seconds or 58))
+        self.on_partial = on_partial
         self.last_text = ""
         self.final_ok = False
         self._stop, self._lock = threading.Event(), threading.Lock()
@@ -2804,9 +3398,14 @@ class LiveSubtitles:
         self._window_start_total = 0
         self._committed_text = ""
         self._used_sliding = False
+        self._had_partial_loop = False
         self._proc = self._reader = self._worker = self._endpoint = None
         self._device = ""
         self._use_norm = False
+        self._streaming_mode = False
+        self._stream_pending = bytearray()
+        self._stream_client = None
+        self._stream_failed = False
 
     def enable_partials(self):
         """Allow partial subtitle updates to be sent to the overlay."""
@@ -2842,6 +3441,10 @@ class LiveSubtitles:
         if not ep:
             return False
         self._endpoint = ep
+        self._streaming_mode = (
+            self.ss.get("backend") != "whisper"
+            and _endpoint_supports_streaming(ep, cfg=self.cfg, timeout=0.35)
+        )
         dev = best_mic_device(self.cfg) if self.ss["device"] == "auto" else self.ss["device"]
         self._device = dev
         self._use_norm = dev == AEC_SOURCE
@@ -2854,7 +3457,8 @@ class LiveSubtitles:
             self._proc = None
             return False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._worker = threading.Thread(target=self._infer_loop, daemon=True)
+        worker_target = self._infer_loop_streaming if self._streaming_mode else self._infer_loop
+        self._worker = threading.Thread(target=worker_target, daemon=True)
         self._reader.start()
         self._worker.start()
         return True
@@ -2902,6 +3506,8 @@ class LiveSubtitles:
                     break
                 chunk_rms = _pcm_rms(data)
                 with self._lock:
+                    if self._streaming_mode:
+                        self._stream_pending.extend(data)
                     is_loud = self._chunk_is_loud(chunk_rms)
                     if is_loud:
                         if self._preroll:
@@ -3001,7 +3607,15 @@ class LiveSubtitles:
                     infer_ok = False
                     try:
                         pcm_in = normalize_pcm(snap) if self._use_norm else snap
-                        text = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=hint, timeout=timeout_s))
+                        raw_text = whisper_infer_url(url, pcm_in, hint=hint, timeout=timeout_s)
+                        if has_stt_repetition_loop(raw_text):
+                            self._had_partial_loop = True
+                            cleaned = sanitize_stt_repetition(raw_text)
+                            cand = apply_vocabulary(self.cfg, cleaned) if cleaned else ""
+                            # Never overwrite good live captions with a Whisper repetition loop.
+                            text = "" if (not cand or (seg_text and len(cand) < len(seg_text))) else cand
+                        else:
+                            text = apply_vocabulary(self.cfg, raw_text)
                         infer_ok = True
                     except Exception:
                         text = ""
@@ -3036,7 +3650,99 @@ class LiveSubtitles:
             if spark is not None:
                 spark.close()
 
-    def stop(self):
+    def _infer_loop_streaming(self):
+        """True incremental PCM streaming loop for sherpa-onnx Transducer servers.
+
+        Streams only new 80-160 ms PCM frames over a single persistent HTTP/1.1
+        keep-alive socket so words lock in left-to-right with zero re-encoding.
+        """
+        url = self._endpoint
+        bps = RATE * 2
+        chunk_ms = max(60, min(400, int(self.ss.get("transducer_chunk_ms", 160))))
+        frame_bytes = max(320 * 2, int(bps * (chunk_ms / 1000.0)))
+        frame_bytes -= frame_bytes % 2
+        max_chars = self.ss["max_chars"]
+        timeout_s = max(4.0, float(self.ss["timeout_s"]))
+        hotwords = build_stt_hotwords(self.cfg)
+        spark = Spark() if self.emit_partials else None
+        last_sent = ""
+        client = TransducerStreamClient(url, timeout=timeout_s)
+        try:
+            client.start(sample_rate=RATE, hotwords=hotwords)
+            with self._lock:
+                self._stream_client = client
+        except Exception:
+            client.close()
+            with self._lock:
+                self._stream_failed = True
+                self._streaming_mode = False
+            if spark is not None:
+                spark.close()
+            self._infer_loop()
+            return
+
+        try:
+            last_change_t = 0.0
+            settled_sent = ""
+            live_cursor_active = False
+            while not self._stop.is_set() and read("recording") == self.session:
+                chunk = b""
+                with self._lock:
+                    if len(self._stream_pending) >= frame_bytes:
+                        chunk = bytes(self._stream_pending)
+                        self._stream_pending.clear()
+                text_updated = False
+                if chunk:
+                    try:
+                        raw_text = client.send_chunk(chunk)
+                        if raw_text:
+                            text = apply_vocabulary(self.cfg, raw_text)
+                            with self._lock:
+                                if text != self.last_text:
+                                    self.last_text = text
+                                    last_change_t = time.monotonic()
+                                    text_updated = True
+                                self._last_inferred_total = self._total_bytes
+                                self._last_ok_total = self._total_bytes
+                    except Exception:
+                        with self._lock:
+                            self._stream_failed = True
+                        break
+                cur_text = self.last_text
+                if callable(self.on_partial) and cur_text:
+                    is_settled = (
+                        not text_updated
+                        and cur_text != settled_sent
+                        and last_change_t > 0.0
+                        and (time.monotonic() - last_change_t) >= 0.45
+                    )
+                    if text_updated or is_settled or not live_cursor_active:
+                        try:
+                            live_cursor_active = bool(self.on_partial(cur_text, settled=is_settled))
+                        except Exception:
+                            live_cursor_active = False
+                        if is_settled and live_cursor_active:
+                            settled_sent = cur_text
+                if spark is not None and self._emit_gate.is_set() and cur_text:
+                    if live_cursor_active:
+                        if last_sent:
+                            last_sent = ""
+                            clear_msg = {"state": "partial", "text": ""}
+                            if self.mode == "dictate":
+                                clear_msg["mode"] = "dictate"
+                            spark.send(clear_msg)
+                    else:
+                        msg = partial_overlay_msg(cur_text, max_chars, mode=self.mode)
+                        sent_key = (msg["text"], msg.get("full_text", ""))
+                        if sent_key != last_sent:
+                            last_sent = sent_key
+                            spark.send(msg)
+                self._stop.wait(0.02)
+        finally:
+            if spark is not None:
+                spark.close()
+
+    def stop(self, *, cancel_stream=True):
         self._stop.set()
         proc, self._proc = self._proc, None
         if proc is not None:
@@ -3053,28 +3759,61 @@ class LiveSubtitles:
                     pass
         for t in (self._reader, self._worker):
             if t is not None:
-                t.join(timeout=0.15)
+                t.join(timeout=0.5)
+        if cancel_stream:
+            with self._lock:
+                client, self._stream_client = self._stream_client, None
+            if client is not None:
+                client.cancel()
         return self.last_text
 
     def finalize(self):
         """Stop capture and return a crisp final streamed transcript via the warm local STT server."""
         self.final_ok = False
-        self.stop()
+        self.stop(cancel_stream=False)
         if not self._endpoint:
             return ""
         url = self._endpoint
         bps = RATE * 2
         min_bytes = int(bps * (self.ss["min_audio_ms"] / 1000.0))
-        preview_cap = 30 * bps
-        silence_rms = 0.00015 if self._use_norm else 0.0003
+
         with self._lock:
+            client, self._stream_client = self._stream_client, None
+            trailing = bytes(self._stream_pending)
+            self._stream_pending.clear()
+            stream_ok = bool(self._streaming_mode and client is not None and not self._stream_failed)
             snap, total = bytes(self._pcm), self._total_bytes
             silent_bytes = self._silent_pcm_bytes
             last_speech_total = self._last_speech_total
+
+        if stream_ok:
+            try:
+                final_timeout = max(15.0, float(self.ss["timeout_s"]))
+                raw_final = client.finish(trailing, timeout=final_timeout)
+                final_text = apply_vocabulary(self.cfg, raw_final).strip() if raw_final else ""
+                self.final_ok = True
+                if final_text:
+                    self.last_text, self._last_inferred_total = final_text, total
+                    return final_text
+                return ""
+            except Exception:
+                client.close()
+                # Fall through to one-shot Whisper/HTTP fallback over captured PCM.
+        elif client is not None:
+            client.cancel()
+
+        preview_cap = 30 * bps
+        silence_rms = 0.00015 if self._use_norm else 0.0003
         if len(snap) < min_bytes:
             return self.last_text
-        # Reuse the freshest live partial only when it covered the entire buffer from 0 with no sliding/commit split.
-        full_buffer_partial = (len(snap) <= preview_cap and self._window_start_total == 0 and not self._used_sliding)
+        # Reuse the freshest live partial only when it covered the entire buffer from 0 with no sliding/commit split or repetition loop.
+        full_buffer_partial = (
+            len(snap) <= preview_cap
+            and self._window_start_total == 0
+            and not self._used_sliding
+            and not self._had_partial_loop
+            and not has_stt_repetition_loop(self.last_text)
+        )
         if full_buffer_partial and self.last_text:
             gap = total - self._last_inferred_total
             trailing_silent = (
@@ -3098,7 +3837,21 @@ class LiveSubtitles:
             for chunk in chunks:
                 final_timeout = max(15.0, float(self.ss["timeout_s"]), min(45.0, 4.0 + len(chunk) / bps * 0.6))
                 pcm_in = normalize_pcm(chunk) if self._use_norm else chunk
-                piece = apply_vocabulary(self.cfg, whisper_infer_url(url, pcm_in, hint=hint, timeout=final_timeout))
+                raw_piece = whisper_infer_url(url, pcm_in, hint=hint, timeout=final_timeout)
+                if has_stt_repetition_loop(raw_piece):
+                    # Client-side temperature-fallback retry in case the server still looped.
+                    try:
+                        retry_piece = whisper_infer_url(
+                            url, pcm_in, hint=hint, timeout=final_timeout,
+                            temperature=0.4, temperature_inc=0.2,
+                        )
+                        if retry_piece and not has_stt_repetition_loop(retry_piece):
+                            raw_piece = retry_piece
+                        else:
+                            raw_piece = sanitize_stt_repetition(retry_piece or raw_piece)
+                    except Exception:
+                        raw_piece = sanitize_stt_repetition(raw_piece)
+                piece = apply_vocabulary(self.cfg, raw_piece) if raw_piece else ""
                 any_ok = True
                 if piece:
                     parts.append(piece)
@@ -3111,7 +3864,8 @@ class LiveSubtitles:
                 return ""
         except Exception:
             pass
-        return apply_vocabulary(self.cfg, self.last_text) if self.last_text else ""
+        fallback = sanitize_stt_repetition(self.last_text) if self.last_text else ""
+        return apply_vocabulary(self.cfg, fallback) if fallback else ""
 
 
 def _stt_unit_path():
@@ -3562,8 +4316,20 @@ def ensure_stt_ready(cfg):
     """Ensure a local STT endpoint is ready — automatic setup always uses the private authenticated Unix socket."""
     ep = subtitles_endpoint(cfg)
     if ep:
-        _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
+        _write_stt_install_progress(False, 100, stage="ready", label="Local speech ready")
         return ep
+    ss = subtitles_settings(cfg)
+    if ss["backend"] != "transducer" and _svc_active(STT_UNIT):
+        # Native systemd STT unit is active (e.g. briefly warming up or restarting):
+        # do not spawn a duplicate CPU faster-whisper fallback alongside it.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            ep = subtitles_endpoint(cfg)
+            if ep:
+                _write_stt_install_progress(False, 100, stage="ready", label="Local Whisper ready")
+                return ep
+            time.sleep(0.2)
+        return subtitles_endpoint(cfg)
     with locked("stt_ensure", wait=False) as lk:
         if not lk.held:
             return subtitles_endpoint(cfg)
@@ -3571,6 +4337,22 @@ def ensure_stt_ready(cfg):
         if ep:
             return ep
         try:
+            if ss["backend"] == "transducer":
+                want_final = str(ss.get("transducer_final_spec") or "auto").strip().lower() not in (
+                    "off", "none", "false", "disabled",
+                )
+                need_install = (
+                    not stt_transducer_installed()
+                    or not _is_valid_transducer_dir(ss["transducer_model"])
+                    or (want_final and not ss["transducer_final_model"])
+                )
+                if need_install:
+                    _write_stt_install_progress(True, 4, stage="starting", label="Preparing 2-pass streaming STT…")
+                    install_transducer_stt(cfg, download_models=True)
+                _write_stt_install_progress(True, 80, stage="model", label="Loading Kroko + Parakeet-TDT…")
+                ep = start_transducer_stt(cfg, wait_s=90.0)
+                _write_stt_install_progress(False, 100, stage="ready", label="Local streaming STT ready")
+                return ep
             if not stt_userspace_installed():
                 _write_stt_install_progress(True, 4, stage="starting", label="Preparing local Whisper…")
                 install_userspace_stt()
@@ -3622,6 +4404,8 @@ def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
         return False
     if subtitles_endpoint(cfg):
         return False
+    if _svc_active(STT_UNIT):
+        return False
     prog = read_stt_install_progress()
     if prog.get("active"):
         return False
@@ -3643,16 +4427,51 @@ def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
             close_fds=True,
         )
         log_fh.close()
-        _write_stt_install_progress(True, 3, stage="starting", label="Preparing local Whisper…", pid=proc.pid)
+        _write_stt_install_progress(
+            True, 3, stage="starting",
+            label="Preparing local speech recognition…" if subtitles_settings(cfg)["backend"] == "transducer" else "Preparing local Whisper…",
+            pid=proc.pid,
+        )
         return True
     except OSError:
         return False
+
+
+def _transducer_server_argv(cfg):
+    import shlex
+    ss = subtitles_settings(cfg)
+    py_path = stt_transducer_python()
+    server_script = os.path.realpath(stt_userspace_server_script())
+    if not os.path.isfile(py_path):
+        raise Problem("Streaming Transducer runtime is not installed (run `fogg subtitles install transducer`)")
+    if not _is_valid_transducer_dir(ss["transducer_model"]):
+        raise Problem(f"No streaming Transducer model at {ss['transducer_model']}")
+    threads = ss["threads"] if ss["threads"] > 0 else min(4, max(2, (os.cpu_count() or 4) // 2))
+    argv = [
+        py_path, server_script,
+        "--backend", "transducer",
+        "--host", ss["host"],
+        "--port", str(ss["port"]),
+        "--model-dir", ss["transducer_model"],
+        "--provider", "cpu",
+        "--threads", str(threads),
+        "--hotwords-score", str(ss["hotwords_score"]),
+        "--config", user_config_path(create=False),
+        "--log-file", os.path.join(STATE_DIR, "models.log"),
+    ]
+    if ss["transducer_punct_model"]:
+        argv.extend(["--punct-dir", ss["transducer_punct_model"]])
+    if ss["transducer_final_model"]:
+        argv.extend(["--final-model-dir", ss["transducer_final_model"]])
+    return argv, shlex.join(argv)
 
 
 def _stt_server_argv(cfg):
     import shlex
     import shutil
     ss = subtitles_settings(cfg)
+    if ss["backend"] == "transducer":
+        return _transducer_server_argv(cfg)
     bin_path = shutil.which("whisper-server")
     if not bin_path:
         raise Problem("whisper-server is not installed")
@@ -3754,6 +4573,293 @@ def install_stt(cfg, *, model_name="", start=True):
     return 0
 
 
+STT_TRANSDUCER_UV_PACKAGES = (
+    "sherpa-onnx==2.0.4",
+    "numpy==2.2.6",
+)
+STT_TRANSDUCER_DEFAULT_ARCHIVE = "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06.tar.bz2"
+STT_TRANSDUCER_DEFAULT_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    + STT_TRANSDUCER_DEFAULT_ARCHIVE
+)
+STT_TRANSDUCER_PUNCT_ARCHIVE = "sherpa-onnx-online-punct-en-2024-08-06.tar.bz2"
+STT_TRANSDUCER_PUNCT_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/"
+    + STT_TRANSDUCER_PUNCT_ARCHIVE
+)
+STT_TRANSDUCER_FINAL_ARCHIVE = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2"
+STT_TRANSDUCER_FINAL_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    + STT_TRANSDUCER_FINAL_ARCHIVE
+)
+
+
+def stt_transducer_venv_dir():
+    return os.path.join(DATA_DIR, "stt-transducer-venv")
+
+
+def stt_transducer_python():
+    return os.path.join(stt_transducer_venv_dir(), "bin", "python")
+
+
+def stt_transducer_ready_marker():
+    return os.path.join(stt_transducer_venv_dir(), ".fogg-transducer-ready.json")
+
+
+def stt_transducer_installed():
+    if not (os.path.isfile(stt_userspace_server_script()) and os.path.isfile(stt_transducer_python())):
+        return False
+    marker = _read_json(stt_transducer_ready_marker(), default={})
+    return isinstance(marker, dict) and marker.get("packages") == list(STT_TRANSDUCER_UV_PACKAGES)
+
+
+def stt_transducer_running():
+    return _stt_transducer_healthy()
+
+
+def _download_and_extract_tar_bz2(url, dest_parent, expected_dir_name, *, label=""):
+    import tarfile
+    os.makedirs(dest_parent, exist_ok=True)
+    target_dir = os.path.join(dest_parent, expected_dir_name)
+    if os.path.isdir(target_dir):
+        return target_dir
+    archive_path = os.path.join(dest_parent, os.path.basename(url))
+    try:
+        _download_file(url, archive_path, label=label or os.path.basename(url))
+        with tarfile.open(archive_path, "r:bz2") as tf:
+            # Guard against path traversal in downloaded archives.
+            base_real = os.path.realpath(dest_parent)
+            for member in tf.getmembers():
+                dst = os.path.realpath(os.path.join(dest_parent, member.name))
+                if not (dst == base_real or dst.startswith(base_real + os.sep)):
+                    raise Problem(f"Unsafe path in archive: {member.name}")
+            tf.extractall(dest_parent)
+    finally:
+        try:
+            if os.path.lexists(archive_path):
+                os.unlink(archive_path)
+        except OSError:
+            pass
+    return target_dir
+
+
+def install_transducer_stt(cfg=None, *, download_models=True):
+    """Provision pinned `sherpa-onnx` streaming Transducer runtime + INT8 models (zero sudo)."""
+    venv_dir = stt_transducer_venv_dir()
+    py_path = stt_transducer_python()
+    server_script = stt_userspace_server_script()
+    marker_path = stt_transducer_ready_marker()
+    if not os.path.isfile(server_script):
+        raise Problem(f"Missing STT server script: {server_script}")
+
+    try:
+        if os.path.lexists(marker_path):
+            os.unlink(marker_path)
+    except OSError:
+        pass
+
+    uv_bin = _find_uv_bin()
+    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+    if not os.path.isfile(py_path):
+        if uv_bin:
+            _run_userspace_stt_step(
+                [uv_bin, "venv", "--python", "3.12", venv_dir],
+                "Could not create streaming Transducer runtime",
+                stage="venv", label="Preparing streaming Transducer runtime…",
+                pct_start=6, pct_end=22,
+            )
+        else:
+            py_exe, seen_ver = _find_compatible_python()
+            if not py_exe:
+                if seen_ver and seen_ver >= (3, 14):
+                    raise Problem(_python_compat_error("streaming Transducer", seen_ver, uv_failed=False))
+                py_exe = sys.executable
+            _run_userspace_stt_step(
+                [py_exe, "-m", "venv", venv_dir],
+                "Could not create streaming Transducer runtime",
+                stage="venv", label="Preparing streaming Transducer runtime…",
+                pct_start=6, pct_end=22,
+            )
+
+    if uv_bin:
+        cmd = [uv_bin, "pip", "install", "--python", py_path, *STT_TRANSDUCER_UV_PACKAGES]
+    else:
+        cmd = [py_path, "-m", "pip", "install", *STT_TRANSDUCER_UV_PACKAGES]
+    _run_userspace_stt_step(
+        cmd,
+        "Could not install sherpa-onnx",
+        stage="packages", label="Installing sherpa-onnx streaming runtime…",
+        pct_start=24, pct_end=58,
+    )
+    _run_userspace_stt_step(
+        [py_path, "-c", "import sherpa_onnx, numpy"],
+        "Streaming Transducer dependencies failed to load",
+        stage="verify", label="Verifying sherpa-onnx runtime…",
+        pct_start=58, pct_end=64,
+    )
+    _write_json_atomic(
+        marker_path,
+        {"packages": list(STT_TRANSDUCER_UV_PACKAGES), "verified_at": int(time.time())},
+        mode=0o600,
+    )
+
+    if download_models:
+        models_root = os.path.join(DATA_DIR, "models", "sherpa-onnx")
+        ss = subtitles_settings(cfg or {})
+        if not _is_valid_transducer_dir(ss["transducer_model"]):
+            _download_and_extract_tar_bz2(
+                STT_TRANSDUCER_DEFAULT_URL,
+                models_root,
+                _TRANSDUCER_MODEL_PREFS[0],
+                label="Kroko Zipformer-EN INT8 (68 MB)",
+            )
+        if not ss["transducer_punct_model"]:
+            try:
+                _download_and_extract_tar_bz2(
+                    STT_TRANSDUCER_PUNCT_URL,
+                    models_root,
+                    _TRANSDUCER_PUNCT_PREFS[0],
+                    label="OnlinePunctuation INT8 (7 MB)",
+                )
+            except Problem:
+                pass
+        final_spec = str(ss.get("transducer_final_spec") or "auto").strip().lower()
+        want_final = final_spec not in ("off", "none", "false", "disabled")
+        if want_final and not ss["transducer_final_model"]:
+            _download_and_extract_tar_bz2(
+                STT_TRANSDUCER_FINAL_URL,
+                models_root,
+                _TRANSDUCER_FINAL_PREFS[0],
+                label="Parakeet-TDT-0.6B-v2 INT8 (482 MB)",
+            )
+    return py_path
+
+
+def stop_transducer_stt():
+    """Stop our private streaming Transducer server via authenticated `/shutdown`."""
+    _ensure_private_run_dir()
+    sock_path = _stt_transducer_socket_path()
+    tok_path = _stt_transducer_token_path()
+    with locked("stt_transducer_start", wait=True):
+        if not os.path.lexists(sock_path):
+            try:
+                if os.path.lexists(tok_path):
+                    os.unlink(tok_path)
+            except OSError:
+                pass
+            return False
+
+        stopped = False
+        tok = _read_stt_token(tok_path)
+        if tok and _unix_socket_private(sock_path):
+            try:
+                status, _ = _unix_http_request(sock_path, "POST", "/shutdown", timeout=1.5, token=tok)
+                if status == 200:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and _unix_socket_connectable(sock_path):
+                        time.sleep(0.05)
+                    stopped = not _unix_socket_connectable(sock_path)
+            except OSError:
+                pass
+
+        if _unix_socket_connectable(sock_path):
+            return False
+
+        for fp in (sock_path, tok_path):
+            try:
+                if os.path.lexists(fp):
+                    os.unlink(fp)
+            except OSError:
+                pass
+        return stopped
+
+
+def start_transducer_stt(cfg, *, wait_s=45.0):
+    """Launch `voice/stt_server.py --backend transducer` on a private authenticated Unix socket."""
+    import secrets
+    import subprocess
+    if _stt_transducer_healthy():
+        return stt_transducer_endpoint_url()
+    if not stt_transducer_installed():
+        raise Problem("Streaming Transducer runtime is not installed")
+    py_path = stt_transducer_python()
+    server_script = os.path.realpath(stt_userspace_server_script())
+
+    ss = subtitles_settings(cfg)
+    model_dir = ss["transducer_model"]
+    if not _is_valid_transducer_dir(model_dir):
+        raise Problem(f"No streaming Transducer model at {model_dir}")
+    threads = ss["threads"] if ss["threads"] > 0 else min(4, max(2, (os.cpu_count() or 4) // 2))
+    _ensure_private_run_dir()
+    sock_path = _stt_transducer_socket_path()
+    tok_path = _stt_transducer_token_path()
+    log_path = os.path.join(RUN, "stt_transducer.log")
+
+    with locked("stt_transducer_start", wait=True):
+        if _stt_transducer_healthy():
+            return stt_transducer_endpoint_url()
+        _write_stt_token(secrets.token_urlsafe(32), token_path=tok_path)
+        argv = [
+            py_path, server_script,
+            "--backend", "transducer",
+            "--socket", sock_path,
+            "--token-file", tok_path,
+            "--model-dir", model_dir,
+            "--provider", "cpu",
+            "--threads", str(threads),
+            "--hotwords-score", str(ss["hotwords_score"]),
+            "--idle-unload-s", str(ss["idle_unload_s"]),
+            "--config", user_config_path(create=False),
+            "--log-file", os.path.join(STATE_DIR, "models.log"),
+        ]
+        if ss["transducer_punct_model"]:
+            argv.extend(["--punct-dir", ss["transducer_punct_model"]])
+        if ss["transducer_final_model"]:
+            argv.extend(["--final-model-dir", ss["transducer_final_model"]])
+        try:
+            log_fh = open(log_path, "ab")
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+                close_fds=True,
+            )
+            log_fh.close()
+        except OSError as exc:
+            raise Problem(f"Could not start streaming Transducer server: {exc}") from exc
+
+        deadline = time.monotonic() + max(5.0, float(wait_s))
+        while time.monotonic() < deadline:
+            if _stt_transducer_healthy():
+                return stt_transducer_endpoint_url()
+            if proc.poll() is not None:
+                detail = ""
+                try:
+                    with open(log_path, encoding="utf-8", errors="replace") as lf:
+                        lines = [ln.strip() for ln in lf.readlines() if ln.strip()]
+                    if lines:
+                        detail = lines[-1][:160]
+                except OSError:
+                    pass
+                raise Problem(
+                    f"Streaming Transducer server exited ({detail})" if detail
+                    else "Streaming Transducer server exited unexpectedly"
+                )
+            time.sleep(0.15)
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        raise Problem("Streaming Transducer server timed out starting up")
+
+
 def cmd_subtitles(cfg, argv):
     """fogg subtitles on | off | ensure | install | start | stop | restart | status"""
     import shutil
@@ -3771,11 +4877,66 @@ def cmd_subtitles(cfg, argv):
         return 0
     elif what == "install":
         set_stt_explicitly_stopped(False)
+        ss = subtitles_settings(cfg)
         model_arg = argv[1].strip() if len(argv) > 1 and not argv[1].startswith("-") else ""
+        if ss["backend"] == "transducer" or model_arg.lower() == "transducer":
+            install_transducer_stt(cfg, download_models=True)
+            if "--no-start" not in argv:
+                start_cfg = cfg
+                if ss["backend"] != "transducer":
+                    start_cfg = {**cfg, "subtitles": {**cfg.get("subtitles", {}), "backend": "transducer"}}
+                return cmd_subtitles(start_cfg, ["restart"])
+            return 0
         return install_stt(cfg, model_name=model_arg, start="--no-start" not in argv)
     elif what in ("start", "restart"):
         set_stt_explicitly_stopped(False)
         ss = subtitles_settings(cfg)
+        if ss["backend"] == "transducer":
+            want_final = str(ss.get("transducer_final_spec") or "auto").strip().lower() not in (
+                "off", "none", "false", "disabled",
+            )
+            if (
+                not stt_transducer_installed()
+                or not _is_valid_transducer_dir(ss["transducer_model"])
+                or (want_final and not ss["transducer_final_model"])
+            ):
+                install_transducer_stt(cfg, download_models=True)
+                ss = subtitles_settings(cfg)
+            mode_lbl = (
+                f"2-pass {os.path.basename(ss['transducer_model'])} -> {os.path.basename(ss['transducer_final_model'])}"
+                if ss["transducer_final_model"]
+                else f"{os.path.basename(ss['transducer_model'])}, streaming Transducer"
+            )
+            if IS_DEV_SANDBOX or not shutil.which("systemctl"):
+                if what == "restart":
+                    stop_transducer_stt()
+                ep = start_transducer_stt(cfg, wait_s=90.0)
+                print(f"Live subtitles server ready: {ep} ({mode_lbl})")
+                return 0
+            _, exec_cmd = _transducer_server_argv(cfg)
+            stop_userspace_stt()
+            stop_transducer_stt()
+            _install_and_start_unit(
+                STT_UNIT, _stt_unit_path(), "Fogg subtitles: local 2-pass streaming Transducer STT",
+                exec_cmd, restart=(what == "restart"), err_label="subtitles server",
+            )
+            print("Starting subtitles server…", flush=True)
+            started_t = time.monotonic()
+            deadline = started_t + 60
+            while time.monotonic() < deadline:
+                if _tcp_open(ss["host"], ss["port"]):
+                    info = _stt_http_health_info(ss["url"], timeout=0.6)
+                    if info and info.get("_http_status") == 200 and info.get("status") == "ok":
+                        print(f"Live subtitles server ready: {ss['url']} ({mode_lbl} · CPU)")
+                        return 0
+                    if info and info.get("status") == "error":
+                        raise Problem(f"Subtitles server failed: {info.get('error') or 'load error'}")
+                st = _svc_state(STT_UNIT)
+                if st == "failed" or (st == "inactive" and (time.monotonic() - started_t) > 1.5):
+                    err = _unit_last_error(STT_UNIT)
+                    raise Problem(f"Subtitles server failed: {err}" if err else f"Subtitles server failed (check: journalctl --user -u {STT_UNIT})")
+                time.sleep(0.15)
+            raise Problem(f"Subtitles server did not come up (check: journalctl --user -u {STT_UNIT})")
         use_native = bool(shutil.which("whisper-server") and os.path.exists(ss["model"]))
         if not use_native and stt_userspace_installed():
             if what == "restart":
@@ -3810,28 +4971,44 @@ def cmd_subtitles(cfg, argv):
         set_stt_explicitly_stopped(True)
         _systemctl("disable", "--now", STT_UNIT)
         stop_userspace_stt()
+        stop_transducer_stt()
         print("Live subtitles server stopped.")
     elif what == "unload":
         res = unload_voice_models_now(cfg, stt=True, tts=False).get("stt")
         if res and res.get("unloaded"):
-            print("Unloaded Whisper STT from GPU (standby).")
+            print("Unloaded local STT model (standby).")
         elif res and res.get("busy"):
-            print("Whisper STT is busy; will unload after idle timeout.")
+            print("Local STT is busy; will unload after idle timeout.")
         else:
-            print("Whisper STT is already unloaded or not running.")
+            print("Local STT is already unloaded or not running.")
     elif what == "status":
         ss, ep = subtitles_settings(cfg), subtitles_endpoint(cfg)
         active = _svc_state(STT_UNIT)
         info = stt_health(cfg, timeout=0.6)
-        if not active and stt_userspace_running():
+        if not active and stt_transducer_running():
+            active = "active (transducer)"
+        elif not active and stt_userspace_running():
             active = "active (user-space)"
+        if info and info.get("streaming"):
+            t_model = info.get("model") or os.path.basename(ss["transducer_model"])
+            f_model = info.get("final_model") or (os.path.basename(ss["transducer_final_model"]) if ss["transducer_final_model"] else "")
+            prov = info.get("provider") or "cpu"
+            if info.get("two_pass") and f_model:
+                hw_summary = f"2-pass {t_model} -> {f_model} · {prov.upper()}"
+            else:
+                hw_summary = f"{t_model}, streaming Transducer · {prov.upper()}"
+        elif ep and str(ep).startswith("unix://"):
+            us_model = (info or {}).get("model") or _userspace_stt_model_name(cfg)
+            hw_summary = f"{us_model}, user-space · CPU (faster-whisper)"
+        else:
+            hw_summary = _stt_hw_summary(ss)
         if info and info.get("state") == "standby":
-            extra = f" · standby (GPU idle · {ep})"
+            extra = f" · standby (idle · {ep})"
         elif ep:
             extra = f" · ready ({ep})"
         else:
             extra = f" · server {active or 'stopped'}"
-        print(f'Live subtitles: {"on" if subtitles_enabled(cfg) else "off"} ({_stt_hw_summary(ss)}){extra}')
+        print(f'Live subtitles: {"on" if subtitles_enabled(cfg) else "off"} ({hw_summary}){extra}')
     else:
         print("Usage: fogg subtitles on|off|ensure|install|start|stop|restart|unload|status", file=sys.stderr)
         return 1

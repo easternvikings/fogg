@@ -1651,6 +1651,11 @@ def run_app(argv: list[str]) -> int:
                 "subtitles", "enabled", True, initial=self.fogg.subtitles_enabled(self.cfg),
                 shortcut="Alt+L",
             ))
+            g_speech.add(self._switch_row(
+                "Live Type into Text Box", "Stream dictated words straight into the focused text box (tap-to-latch / toggle)",
+                "dictation", "live_type", True,
+                initial=self.fogg.dictation_settings(self.cfg)["live_type"],
+            ))
 
             vb = self.fogg.vocabulary_settings(self.cfg)
             vocab_on = bool(vb["enabled"])
@@ -1665,7 +1670,7 @@ def run_app(argv: list[str]) -> int:
             self._vocab_rep_rows: list[Adw.ActionRow] = []
             self._vocab_reps_exp = self._expander_row("Mishearing Replacements", self._vocab_reps_summary(), shortcut="Alt+R")
             self._vocab_reps_exp.add_row(self._switch_row(
-                "Include Installed Apps", f"Bias Whisper toward desktop apps ({app_count} found)",
+                "Include Installed Apps", f"Bias speech recognition toward desktop apps ({app_count} found)",
                 "vocabulary", "include_apps", True, extra_cb=lambda _v: self._refresh_vocab_test(),
                 shortcut="Alt+I", expander=self._vocab_reps_exp,
             ))
@@ -1709,9 +1714,14 @@ def run_app(argv: list[str]) -> int:
             page.add(g_speech)
 
             g_adv = Adw.PreferencesGroup()
-            exp_stt = self._expander_row("Speech &amp; Subtitles Advanced", "Streaming, Whisper, and microphone", shortcut="Alt+S", already_escaped=True)
+            exp_stt = self._expander_row("Speech &amp; Subtitles Advanced", "Streaming Transducer, Whisper, and microphone", shortcut="Alt+S", already_escaped=True)
             self._add_rows(exp_stt, [
-                ("switch", "Stream Speech Recognition", "Finalize transcripts from local Whisper", "speech", "stream", True, {"shortcut": "Alt+1"}),
+                ("combo", "STT Engine", "2-Pass Kroko + Parakeet-TDT runs on CPU with 0 VRAM; restart subtitles after changing", "subtitles", "backend", [
+                    ("2-Pass Streaming (Kroko → Parakeet-TDT)", "transducer"),
+                    ("Whisper (whisper-server / faster-whisper)", "whisper"),
+                    ("Auto", "auto"),
+                ], "transducer", {}),
+                ("switch", "Stream Speech Recognition", "Finalize transcripts from local STT", "speech", "stream", True, {"shortcut": "Alt+1"}),
                 ("switch", "Stream Replies Live", "Show answer words as the model writes", "speech", "stream_replies", True, {"shortcut": "Alt+2"}),
                 ("switch", "Early Clause Streaming", "Start speaking long opening clauses early", "speech", "stream_clauses", True, {"shortcut": "Alt+3"}),
                 ("switch", "Local Command Fast-Path", "Handle unambiguous media, volume, workspace, and mute commands instantly with 0 LLM tokens", "speech", "fast_path", True, {"shortcut": "Alt+9"}),

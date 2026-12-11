@@ -345,7 +345,7 @@ def echo_of(heard, said):
 
 def _whisper_server_argv(bin_path, host, port, model, gpu, threads, vad_model, vad_threshold):
     argv = [bin_path, "--host", host, "--port", str(port), "-m", model,
-            "-l", "en", "-nt", "-nf", "-sns", "-bs", "1", "-bo", "1"]
+            "-l", "en", "-nt", "-sns", "-bs", "1", "-bo", "1"]
     if not gpu:
         argv.append("--no-gpu")
     if threads > 0:
@@ -397,6 +397,9 @@ def is_whisper_hallucination(text):
     if norm in _HALLUCINATION_EXACT or any(norm.startswith(p) for p in _HALLUCINATION_PREFIXES):
         return True
     if len(words) >= 4 and len(set(words)) == 1:
+        return True
+    rep_fn = globals().get("sanitize_stt_repetition")
+    if callable(rep_fn) and not rep_fn(s):
         return True
     return False
 
@@ -4057,10 +4060,20 @@ def cmd_check(cfg):
     line(bool(routes), f"{len(routes)} routes")
     stt_ep = subtitles_endpoint(cfg)
     ss_chk = subtitles_settings(cfg)
-    stt_ready_to_start = bool(shutil.which("whisper-server")) and os.path.exists(ss_chk["model"])
+    stt_info = stt_health(cfg, timeout=0.6) if stt_ep else None
+    stt_ready_to_start = (
+        (stt_transducer_installed() and _is_valid_transducer_dir(ss_chk["transducer_model"]))
+        if ss_chk["backend"] == "transducer"
+        else (bool(shutil.which("whisper-server")) and os.path.exists(ss_chk["model"]))
+    )
     stt_fix_hint = "fogg subtitles start" if stt_ready_to_start else "fogg subtitles install"
     if stt_ep:
-        line(True, f"native STT active ({stt_ep})")
+        if stt_info and stt_info.get("streaming"):
+            f_mod = stt_info.get("final_model") or ""
+            m_lbl = f"2-pass {stt_info.get('model', 'transducer')} -> {f_mod}" if (stt_info.get("two_pass") and f_mod) else (stt_info.get("model") or "streaming transducer")
+            line(True, f"native STT active ({stt_ep} · {m_lbl})")
+        else:
+            line(True, f"native STT active ({stt_ep})")
     else:
         line(False, "speech backend (fogg-stt is not running)", stt_fix_hint)
     line(bool(shutil.which("wtype")), "wtype (types text)", "omarchy pkg add wtype")

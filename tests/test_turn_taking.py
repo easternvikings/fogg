@@ -1093,6 +1093,7 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
 
         pcm = b"\x10\x00" * (fogg.RATE // 4)  # 250ms of audio (> min_audio_ms)
         with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "_endpoint_supports_streaming", return_value=False), \
              mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
              mock.patch("shutil.which", return_value="/usr/bin/parec"), \
              mock.patch("subprocess.Popen", return_value=_FakeProc(pcm)), \
@@ -1706,6 +1707,7 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
 
         try:
             with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "_endpoint_supports_streaming", return_value=False), \
                  mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
                  mock.patch("shutil.which", return_value="/usr/bin/parec"), \
                  mock.patch("subprocess.Popen", return_value=fake_proc), \

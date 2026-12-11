@@ -17,6 +17,8 @@ import argparse
 from collections import deque
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
+import gc
+import glob
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +35,8 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.parse
+import uuid
 import wave
 
 try:
@@ -44,6 +48,11 @@ try:
     from faster_whisper import WhisperModel
 except ImportError:  # pragma: no cover
     WhisperModel = None  # type: ignore[assignment]
+
+try:
+    import sherpa_onnx
+except ImportError:  # pragma: no cover
+    sherpa_onnx = None  # type: ignore[assignment]
 
 log = logging.getLogger("fogg.stt")
 DEFAULT_IDLE_UNLOAD_S = 300.0
@@ -124,16 +133,37 @@ class _STTState:
             self.error = str(exc)
             raise
 
-    def transcribe(self, wav_bytes: bytes, prompt: str = "", temperature: float = 0.0, language: str = "en") -> str:
+    def transcribe(
+        self,
+        wav_bytes: bytes,
+        prompt: str = "",
+        temperature: float = 0.0,
+        language: str = "en",
+        temperature_inc: float = 0.2,
+    ) -> str:
         if not self.ready or self.model is None:
             raise RuntimeError(self.error or "Model still loading")
         audio = _wav_to_audio_input(wav_bytes)
         if isinstance(audio, np.ndarray) and audio.size == 0:
             return ""
+        base_temp = max(0.0, min(1.0, float(temperature)))
+        step = max(0.0, float(temperature_inc))
+        if step > 0.0 and base_temp < 1.0:
+            temps = []
+            cur = base_temp
+            while cur <= 1.0001 and len(temps) < 8:
+                temps.append(round(min(1.0, cur), 4))
+                cur += step
+            temp_arg: float | tuple[float, ...] = tuple(temps) if len(temps) > 1 else base_temp
+        else:
+            temp_arg = base_temp
         kwargs = {
             "beam_size": 1,
             "best_of": 1,
-            "temperature": temperature,
+            "temperature": temp_arg,
+            "compression_ratio_threshold": 2.4,
+            "log_prob_threshold": -1.0,
+            "no_speech_threshold": 0.6,
             "vad_filter": True,
             "condition_on_previous_text": False,
         }
@@ -174,6 +204,14 @@ class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStr
 def _make_handler(state: _STTState):
     class STTHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            try:
+                if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
         def log_message(self, fmt, *args):
             return
@@ -256,13 +294,23 @@ def _make_handler(state: _STTState):
                     temperature = float(fields.get("temperature", "0.0"))
                 except ValueError:
                     temperature = 0.0
+                try:
+                    temperature_inc = float(fields.get("temperature_inc", "0.2"))
+                except ValueError:
+                    temperature_inc = 0.2
             else:
-                file_bytes, prompt, temperature, language = body, "", 0.0, "en"
+                file_bytes, prompt, temperature, temperature_inc, language = body, "", 0.0, 0.2, "en"
             if not file_bytes:
                 self._send_json(400, {"error": "missing audio file"})
                 return
             try:
-                text = state.transcribe(file_bytes, prompt=prompt, temperature=temperature, language=language)
+                text = state.transcribe(
+                    file_bytes,
+                    prompt=prompt,
+                    temperature=temperature,
+                    language=language,
+                    temperature_inc=temperature_inc,
+                )
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
                 return
@@ -811,6 +859,14 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
         protocol_version = "HTTP/1.1"
         server_version = "fogg-stt-proxy whisper.cpp"
 
+        def setup(self):
+            super().setup()
+            try:
+                if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         def log_message(self, fmt, *args):
             return
 
@@ -922,6 +978,988 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+# ------------------------------------------- streaming Transducer backend --
+#
+# True incremental streaming ASR via `sherpa-onnx` (Zipformer-Transducer /
+# FastConformer-Transducer INT8 ONNX), with optional lightweight OnlinePunctuation
+# terminal polish (~7 MB) or optional 2-pass offline TDT finalizer, per-stream
+# BPE hotword biasing, persistent HTTP/1.1 keep-alive streaming endpoints, and
+# automatic idle memory unloading.
+
+DEFAULT_TRANSDUCER_TAIL_PAD_S = 0.90
+DEFAULT_TRANSDUCER_STREAM_TTL_S = 60.0
+DEFAULT_HOTWORDS_SCORE = 2.0
+
+
+def _pcm16_to_float32(raw_bytes: bytes):
+    """Convert raw 16 kHz mono s16le PCM bytes to normalized [-1, 1] float32 samples."""
+    n_bytes = (len(raw_bytes) // 2) * 2
+    if n_bytes <= 0:
+        return np.zeros(0, dtype=np.float32) if np is not None else []
+    clipped = raw_bytes[:n_bytes]
+    if np is not None:
+        return np.frombuffer(clipped, dtype=np.int16).astype(np.float32) / 32768.0
+    import array
+    arr = array.array("h")
+    arr.frombytes(clipped)
+    return [x / 32768.0 for x in arr]
+
+
+def _pick_onnx_file(model_dir: str, stem: str) -> str:
+    """Prefer `<stem>*.int8.onnx` in `model_dir`, falling back to `<stem>*.onnx`."""
+    int8_hits = sorted(glob.glob(os.path.join(model_dir, f"{stem}*.int8.onnx")))
+    if int8_hits:
+        return int8_hits[0]
+    all_hits = sorted(glob.glob(os.path.join(model_dir, f"{stem}*.onnx")))
+    if all_hits:
+        return all_hits[0]
+    return ""
+
+
+def _discover_transducer_files(model_dir: str) -> dict:
+    """Locate encoder/decoder/joiner ONNX + tokens.txt inside a sherpa-onnx model directory."""
+    root = os.path.expanduser(str(model_dir or "").strip())
+    if not root or not os.path.isdir(root):
+        raise FileNotFoundError(f"Transducer model directory not found: {model_dir!r}")
+    encoder = _pick_onnx_file(root, "encoder")
+    decoder = _pick_onnx_file(root, "decoder")
+    joiner = _pick_onnx_file(root, "joiner")
+    tokens = os.path.join(root, "tokens.txt")
+    missing = [name for name, fp in (
+        ("encoder*.onnx", encoder),
+        ("decoder*.onnx", decoder),
+        ("joiner*.onnx", joiner),
+        ("tokens.txt", tokens if os.path.isfile(tokens) else ""),
+    ) if not fp]
+    if missing:
+        raise FileNotFoundError(f"Incomplete transducer model in {root}: missing {', '.join(missing)}")
+    low_name = os.path.basename(os.path.abspath(root)).lower()
+    is_nemo = any(k in low_name for k in ("nemo", "fast-conformer", "fastconformer", "nemotron", "parakeet"))
+    model_type = "nemo_transducer" if is_nemo else ""
+    # sherpa-onnx's OnlineRecognizerTransducerNeMoImpl currently supports greedy_search only;
+    # Zipformer / standard transducers support modified_beam_search + dynamic per-stream hotwords.
+    supports_hotwords = not is_nemo
+    return {
+        "dir": root,
+        "name": os.path.basename(os.path.abspath(root)),
+        "encoder": encoder,
+        "decoder": decoder,
+        "joiner": joiner,
+        "tokens": tokens,
+        "model_type": model_type,
+        "supports_hotwords": supports_hotwords,
+    }
+
+
+def _discover_punct_files(punct_dir: str) -> dict | None:
+    """Locate optional OnlinePunctuation int8 model + bpe.vocab in `punct_dir`."""
+    root = os.path.expanduser(str(punct_dir or "").strip())
+    if not root or not os.path.isdir(root):
+        return None
+    model = _pick_onnx_file(root, "model")
+    vocab = os.path.join(root, "bpe.vocab")
+    if model and os.path.isfile(vocab):
+        return {"dir": root, "model": model, "vocab": vocab}
+    return None
+
+
+def _load_token_set(tokens_path: str) -> tuple[set[str], bool]:
+    """Read `tokens.txt` into `(token_symbols, has_lowercase)` for zero-dependency BPE encoding."""
+    toks: set[str] = set()
+    try:
+        with open(tokens_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    toks.add(parts[0])
+    except OSError:
+        return set(), False
+    has_lower = any(any(c.islower() for c in t) for t in toks if not t.startswith("<"))
+    return toks, has_lower
+
+
+def _encode_hotwords_bpe(words: list[str] | tuple[str, ...], token_set: set[str], has_lowercase: bool) -> str:
+    """Encode custom vocabulary phrases into sherpa-onnx `/`-delimited BPE token sequences.
+
+    Pure-Python greedy longest-match against `tokens.txt` (zero `sentencepiece` dependency).
+    Words with symbols absent from `tokens.txt` (e.g. digits in letter-only BPE models)
+    are safely skipped so stream creation never fails.
+    """
+    if not words or not token_set:
+        return ""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw in words:
+        w = " ".join(str(raw or "").split()).strip()
+        if not w or len(w) > 48:
+            continue
+        variants = [w]
+        if has_lowercase and w.lower() != w:
+            variants.append(w.lower())
+        for cand in variants:
+            pieces: list[str] = []
+            ok = True
+            for part in cand.split():
+                s = "\u2581" + (part if has_lowercase else part.upper())
+                i = 0
+                while i < len(s):
+                    best = None
+                    for j in range(len(s), i, -1):
+                        sub = s[i:j]
+                        if sub in token_set:
+                            best = sub
+                            break
+                    if best is None:
+                        ok = False
+                        break
+                    pieces.append(best)
+                    i += len(best)
+                if not ok:
+                    break
+            if ok and pieces:
+                encoded = " ".join(pieces)
+                if encoded not in seen:
+                    seen.add(encoded)
+                    lines.append(encoded)
+    return "/".join(lines)
+
+
+def _extract_hotwords_from_prompt(prompt: str) -> list[str]:
+    """Extract custom vocabulary terms from a Fogg `prompt` hint string for `/inference` biasing."""
+    s = str(prompt or "").strip()
+    if not s:
+        return []
+    low = s.lower()
+    idx = low.find("vocabulary:")
+    tail = s[idx + len("vocabulary:"):] if idx >= 0 else s
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in tail.replace(".", ",").split(","):
+        t = " ".join(raw.split()).strip()
+        if t and len(t) <= 40 and t.lower() not in seen:
+            seen.add(t.lower())
+            terms.append(t)
+    return terms[:40]
+
+
+def _apply_terminal_punctuation(raw_text: str, punct_fn) -> str:
+    """Apply lightweight punctuation polish while preserving native casing/punctuation when present.
+
+    - For uncased/unpunctuated models (e.g. FastConformer / LibriSpeech Zipformer): runs full
+      `punct_fn(raw_text.lower())` for casing + punctuation.
+    - For natively cased/punctuated models (e.g. Kroko Zipformer): keeps native casing and
+      mid-sentence punctuation intact, borrowing terminal `.` / `?` / `!` from `punct_fn`
+      only when missing at the end of the utterance.
+    """
+    text = " ".join((raw_text or "").split()).strip()
+    if not text or punct_fn is None:
+        return text
+    has_mixed_case = any(c.islower() for c in text) and any(c.isupper() for c in text)
+    has_internal_punct = any(c in ",.?!" for c in text)
+    try:
+        if has_mixed_case or has_internal_punct:
+            if text[-1] in ".?!":
+                return text
+            polished = str(punct_fn(text.lower()) or "").strip()
+            term = polished[-1] if (polished and polished[-1] in ".?!") else "."
+            return text + term
+        polished = str(punct_fn(text.lower()) or "").strip()
+        return polished or text
+    except Exception:
+        return text
+
+
+class _ActiveTransducerStream:
+    __slots__ = ("stream_id", "stream", "sample_rate", "hotwords_active", "last_text", "created_at", "updated_at", "pcm_chunks")
+
+    def __init__(self, stream_id: str, stream, sample_rate: int, hotwords_active: bool, collect_pcm: bool):
+        now = time.monotonic()
+        self.stream_id = stream_id
+        self.stream = stream
+        self.sample_rate = sample_rate
+        self.hotwords_active = hotwords_active
+        self.last_text = ""
+        self.created_at = now
+        self.updated_at = now
+        self.pcm_chunks: list[bytes] | None = [] if collect_pcm else None
+
+
+class _TransducerState:
+    """Stateful streaming Transducer engine with per-stream hotwords and idle unloading."""
+
+    def __init__(
+        self,
+        model_dir: str,
+        *,
+        punct_dir: str = "",
+        final_model_dir: str = "",
+        provider: str = "cpu",
+        threads: int = 4,
+        decoding_method: str = "auto",
+        hotwords_score: float = DEFAULT_HOTWORDS_SCORE,
+        tail_pad_s: float = DEFAULT_TRANSDUCER_TAIL_PAD_S,
+        idle_unload_s: float = DEFAULT_IDLE_UNLOAD_S,
+        explicit_idle_override: bool = False,
+        config_path: str = "",
+        log_file: str = "",
+        auth_token: str = "",
+        lazy: bool = False,
+        poll_interval_s: float = 0.5,
+        stream_ttl_s: float = DEFAULT_TRANSDUCER_STREAM_TTL_S,
+        recognizer_factory=None,
+        punct_factory=None,
+        final_recognizer_factory=None,
+    ) -> None:
+        self.model_dir = str(model_dir or "").strip()
+        self.punct_dir = str(punct_dir or "").strip()
+        self.final_model_dir = str(final_model_dir or "").strip()
+        self.provider = str(provider or "cpu").strip().lower() or "cpu"
+        self.threads = max(1, int(threads))
+        self.decoding_method = str(decoding_method or "auto").strip().lower() or "auto"
+        self.hotwords_score = max(0.1, float(hotwords_score))
+        self.tail_pad_s = max(0.0, min(2.0, float(tail_pad_s)))
+        self.auth_token = auth_token
+        self._idle_unload_s = max(0.0, float(idle_unload_s))
+        self._explicit_idle_override = bool(explicit_idle_override)
+        self._config_path = str(config_path or "")
+        self._config_mtime_ns = self._stat_config_mtime()
+        self._log_file = str(log_file or "")
+        self._poll_interval_s = max(0.02, float(poll_interval_s))
+        self._stream_ttl_s = max(2.0, float(stream_ttl_s))
+        self._recognizer_factory = recognizer_factory
+        self._punct_factory = punct_factory
+        self._final_recognizer_factory = final_recognizer_factory
+
+        self._cond = threading.Condition()
+        self._infer_lock = threading.Lock()
+        self._state = "standby"
+        self._ever_ready = bool(lazy)
+        self._error = ""
+        self._model_name = os.path.basename(os.path.abspath(os.path.expanduser(self.model_dir))) if self.model_dir else "transducer"
+        self._final_model_name = os.path.basename(os.path.abspath(os.path.expanduser(self.final_model_dir))) if self.final_model_dir else ""
+        self._supports_hotwords = False
+        self._token_set: set[str] = set()
+        self._tokens_has_lower = False
+        self._recognizer = None
+        self._punct = None
+        self._final_recognizer = None
+        self._streams: dict[str, _ActiveTransducerStream] = {}
+        self._active_requests = 0
+        self._last_activity = time.monotonic()
+        self._stop_requested = False
+        self._reaper_thread: threading.Thread | None = None
+
+    def _stat_config_mtime(self) -> int:
+        if not self._config_path:
+            return 0
+        try:
+            return os.stat(self._config_path).st_mtime_ns
+        except OSError:
+            return 0
+
+    def _sync_config_if_changed(self) -> None:
+        if self._explicit_idle_override or not self._config_path:
+            return
+        mt = self._stat_config_mtime()
+        if mt and mt != self._config_mtime_ns:
+            self._config_mtime_ns = mt
+            new_val = _read_idle_unload_from_config(self._config_path, self._idle_unload_s)
+            with self._cond:
+                if abs(new_val - self._idle_unload_s) > 1e-6:
+                    self._idle_unload_s = new_val
+                    self._cond.notify_all()
+
+    def _build_default_recognizer(self, spec: dict, use_beam: bool):
+        if sherpa_onnx is None:
+            raise RuntimeError("sherpa-onnx is required for transducer STT mode")
+        kwargs = {
+            "tokens": spec["tokens"],
+            "encoder": spec["encoder"],
+            "decoder": spec["decoder"],
+            "joiner": spec["joiner"],
+            "num_threads": self.threads,
+            "sample_rate": 16000,
+            "feature_dim": 80,
+            "provider": self.provider,
+            "enable_endpoint_detection": False,
+            "decoding_method": "modified_beam_search" if use_beam else "greedy_search",
+        }
+        if spec["model_type"]:
+            kwargs["model_type"] = spec["model_type"]
+        if use_beam:
+            kwargs["max_active_paths"] = 4
+            kwargs["hotwords_score"] = self.hotwords_score
+        return sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
+
+    def _build_default_punct(self, pspec: dict):
+        if sherpa_onnx is None:
+            return None
+        cfg = sherpa_onnx.OnlinePunctuationConfig(
+            model_config=sherpa_onnx.OnlinePunctuationModelConfig(
+                cnn_bilstm=pspec["model"],
+                bpe_vocab=pspec["vocab"],
+                num_threads=min(2, self.threads),
+                provider="cpu",
+            )
+        )
+        return sherpa_onnx.OnlinePunctuation(cfg)
+
+    def _build_default_final_recognizer(self, fspec: dict):
+        if sherpa_onnx is None:
+            return None
+        return sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=fspec["encoder"],
+            decoder=fspec["decoder"],
+            joiner=fspec["joiner"],
+            tokens=fspec["tokens"],
+            num_threads=self.threads,
+            sample_rate=16000,
+            feature_dim=80,
+            decoding_method="greedy_search",
+            model_type=fspec["model_type"] or "transducer",
+            provider=self.provider,
+        )
+
+    def load(self, reason: str = "startup") -> None:
+        with self._cond:
+            if self._stop_requested:
+                raise RuntimeError("Transducer server stopping")
+            if self._state == "ready" and self._recognizer is not None:
+                self._last_activity = time.monotonic()
+                return
+            if self._state == "loading":
+                while self._state == "loading" and not self._stop_requested:
+                    self._cond.wait(timeout=0.2)
+                if self._state == "ready" and self._recognizer is not None:
+                    return
+                raise RuntimeError(self._error or "Transducer model failed to load")
+            self._state = "loading"
+            self._error = ""
+            self._cond.notify_all()
+
+        t0 = time.monotonic()
+        _append_model_log(self._log_file, f"Loading streaming transducer ({self._model_name} on {self.provider}, reason={reason})...")
+        try:
+            if self._recognizer_factory is not None:
+                rec, meta = self._recognizer_factory(self)
+                spec = {
+                    "name": meta.get("name", self._model_name),
+                    "supports_hotwords": bool(meta.get("supports_hotwords", True)),
+                    "tokens": meta.get("tokens", ""),
+                }
+                token_set = set(meta.get("token_set", set()))
+                has_lower = bool(meta.get("has_lower", True))
+                if not token_set and spec["tokens"] and os.path.isfile(spec["tokens"]):
+                    token_set, has_lower = _load_token_set(spec["tokens"])
+            else:
+                spec = _discover_transducer_files(self.model_dir)
+                token_set, has_lower = _load_token_set(spec["tokens"])
+                want_beam = (
+                    spec["supports_hotwords"]
+                    and self.decoding_method in ("auto", "modified_beam_search")
+                )
+                rec = self._build_default_recognizer(spec, use_beam=want_beam)
+
+            punct = None
+            if self._punct_factory is not None:
+                punct = self._punct_factory(self)
+            elif self.punct_dir:
+                pspec = _discover_punct_files(self.punct_dir)
+                if pspec is not None:
+                    punct = self._build_default_punct(pspec)
+
+            final_rec = None
+            final_name = ""
+            if self._final_recognizer_factory is not None:
+                final_rec = self._final_recognizer_factory(self)
+                final_name = self._final_model_name or "2-pass-final"
+            elif self.final_model_dir:
+                fspec = _discover_transducer_files(self.final_model_dir)
+                final_rec = self._build_default_final_recognizer(fspec)
+                final_name = fspec["name"]
+
+            elapsed = time.monotonic() - t0
+            with self._cond:
+                if self._stop_requested:
+                    self._state = "stopped"
+                    self._cond.notify_all()
+                    return
+                self._recognizer = rec
+                self._punct = punct
+                self._final_recognizer = final_rec
+                self._model_name = spec["name"]
+                self._final_model_name = final_name
+                self._supports_hotwords = bool(spec["supports_hotwords"] and self.decoding_method != "greedy_search")
+                self._token_set = token_set
+                self._tokens_has_lower = has_lower
+                self._state = "ready"
+                self._ever_ready = True
+                self._error = ""
+                self._last_activity = time.monotonic()
+                self._cond.notify_all()
+            _append_model_log(
+                self._log_file,
+                f"Streaming transducer ready in {elapsed:.2f}s (model={self._model_name}, provider={self.provider}, "
+                f"hotwords={self._supports_hotwords}, punct={punct is not None}, two_pass={final_rec is not None})",
+            )
+        except Exception as exc:
+            err = str(exc)
+            with self._cond:
+                self._recognizer = None
+                self._punct = None
+                self._final_recognizer = None
+                self._state = "error"
+                self._error = err
+                self._cond.notify_all()
+            _append_model_log(self._log_file, f"Streaming transducer failed to load: {err}")
+            raise
+
+    def start(self, *, eager: bool = True) -> None:
+        self._reaper_thread = threading.Thread(target=self._reaper_loop, name="fogg-transducer-reaper", daemon=True)
+        self._reaper_thread.start()
+        if eager:
+            self.trigger_warmup(reason="startup")
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop_requested = True
+            self._state = "stopped"
+            self._streams.clear()
+            self._recognizer = None
+            self._punct = None
+            self._final_recognizer = None
+            self._cond.notify_all()
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            self._reaper_thread.join(timeout=2.0)
+
+    def trigger_warmup(self, reason: str = "warmup") -> dict:
+        need_load = False
+        with self._cond:
+            if self._stop_requested:
+                return self._health_locked()
+            self._last_activity = time.monotonic()
+            if self._state in ("standby", "error"):
+                need_load = True
+            info = self._health_locked()
+        if need_load:
+            def _bg():
+                try:
+                    self.load(reason=reason)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg, name="fogg-transducer-warmup", daemon=True).start()
+            with self._cond:
+                return self._health_locked()
+        return info
+
+    def set_idle_unload_s(self, seconds: float, *, source: str = "api") -> float:
+        val = max(0.0, float(seconds))
+        with self._cond:
+            self._idle_unload_s = val
+            self._config_mtime_ns = self._stat_config_mtime()
+            self._cond.notify_all()
+        desc = f"{int(round(val))}s" if val > 0 else "never"
+        _append_model_log(self._log_file, f"Set transducer idle unload timeout to {desc} (source={source})")
+        return val
+
+    def unload_now(self, reason: str = "manual") -> dict:
+        with self._cond:
+            if self._state != "ready" or self._recognizer is None:
+                return {"unloaded": False, "state": self._state, "loaded": self._state == "ready"}
+            if self._active_requests > 0 or self._streams:
+                return {"unloaded": False, "busy": True, "state": self._state, "loaded": True}
+            self._state = "unloading"
+            self._recognizer = None
+            self._punct = None
+            self._final_recognizer = None
+            self._cond.notify_all()
+        gc.collect()
+        _append_model_log(self._log_file, f"Unloaded streaming transducer ({self._model_name}, reason={reason})")
+        with self._cond:
+            if not self._stop_requested:
+                self._state = "standby"
+            self._cond.notify_all()
+        return {"unloaded": True, "state": "standby", "loaded": False}
+
+    def _reaper_loop(self) -> None:
+        while True:
+            self._sync_config_if_changed()
+            do_unload = False
+            idle_elapsed = 0.0
+            with self._cond:
+                if self._stop_requested:
+                    return
+                now = time.monotonic()
+                stale = [
+                    sid for sid, st in self._streams.items()
+                    if (now - st.updated_at) > self._stream_ttl_s
+                ]
+                for sid in stale:
+                    self._streams.pop(sid, None)
+                wait_s = self._poll_interval_s
+                if (
+                    self._state == "ready"
+                    and self._idle_unload_s > 0
+                    and self._active_requests == 0
+                    and not self._streams
+                ):
+                    idle_elapsed = now - self._last_activity
+                    remaining = self._idle_unload_s - idle_elapsed
+                    if remaining <= 0:
+                        do_unload = True
+                        self._state = "unloading"
+                        self._recognizer = None
+                        self._punct = None
+                        self._final_recognizer = None
+                        self._cond.notify_all()
+                    else:
+                        wait_s = min(self._poll_interval_s, max(0.02, remaining))
+                if not do_unload:
+                    self._cond.wait(timeout=wait_s)
+                    continue
+            gc.collect()
+            _append_model_log(
+                self._log_file,
+                f"Unloaded streaming transducer after {idle_elapsed:.0f}s idle ({self._model_name})",
+            )
+            with self._cond:
+                if not self._stop_requested:
+                    self._state = "standby"
+                self._cond.notify_all()
+
+    def _ensure_ready(self, reason: str = "request") -> None:
+        with self._cond:
+            loaded = self._state == "ready" and self._recognizer is not None
+        if not loaded:
+            self.load(reason=reason)
+
+    def _begin_request(self) -> None:
+        with self._cond:
+            self._active_requests += 1
+            self._last_activity = time.monotonic()
+
+    def _end_request(self) -> None:
+        with self._cond:
+            self._active_requests = max(0, self._active_requests - 1)
+            self._last_activity = time.monotonic()
+            self._cond.notify_all()
+
+    def _punct_callable(self):
+        p = self._punct
+        if p is None:
+            return None
+        if callable(p):
+            return p
+        fn = getattr(p, "add_punctuation_with_case", None)
+        return fn if callable(fn) else None
+
+    def create_stream(
+        self,
+        *,
+        sample_rate: int = 16000,
+        hotwords: list[str] | None = None,
+    ) -> dict:
+        self._begin_request()
+        try:
+            self._ensure_ready(reason="stream")
+            sr = max(8000, min(48000, int(sample_rate or 16000)))
+            hw_encoded = ""
+            if hotwords and self._supports_hotwords and self._token_set:
+                hw_encoded = _encode_hotwords_bpe(hotwords, self._token_set, self._tokens_has_lower)
+            with self._infer_lock:
+                rec = self._recognizer
+                if rec is None:
+                    raise RuntimeError("Transducer model unloaded")
+                stream = rec.create_stream(hotwords=hw_encoded) if hw_encoded else rec.create_stream()
+            sid = uuid.uuid4().hex
+            entry = _ActiveTransducerStream(
+                sid, stream, sr, bool(hw_encoded),
+                collect_pcm=(self._final_recognizer is not None),
+            )
+            with self._cond:
+                self._streams[sid] = entry
+                self._last_activity = time.monotonic()
+            return {
+                "stream_id": sid,
+                "sample_rate": sr,
+                "hotwords_active": bool(hw_encoded),
+                "two_pass": self._final_recognizer is not None,
+            }
+        finally:
+            self._end_request()
+
+    def feed_chunk(self, stream_id: str, pcm_bytes: bytes) -> dict:
+        self._begin_request()
+        try:
+            with self._cond:
+                entry = self._streams.get(stream_id)
+                if entry is None:
+                    raise KeyError(f"Unknown stream id: {stream_id}")
+                rec = self._recognizer
+                if rec is None:
+                    raise RuntimeError("Transducer model unloaded")
+            if entry.pcm_chunks is not None and pcm_bytes:
+                entry.pcm_chunks.append(pcm_bytes)
+            samples = _pcm16_to_float32(pcm_bytes)
+            with self._infer_lock:
+                if len(samples) > 0:
+                    entry.stream.accept_waveform(entry.sample_rate, samples)
+                while rec.is_ready(entry.stream):
+                    rec.decode_stream(entry.stream)
+                text = str(rec.get_result(entry.stream) or "").strip()
+                is_ep = bool(rec.is_endpoint(entry.stream)) if hasattr(rec, "is_endpoint") else False
+            entry.last_text = text
+            entry.updated_at = time.monotonic()
+            return {"text": text, "is_endpoint": is_ep}
+        finally:
+            self._end_request()
+
+    def finish_stream(self, stream_id: str, pcm_bytes: bytes = b"") -> dict:
+        self._begin_request()
+        try:
+            with self._cond:
+                entry = self._streams.pop(stream_id, None)
+                if entry is None:
+                    raise KeyError(f"Unknown stream id: {stream_id}")
+                rec = self._recognizer
+                final_rec = self._final_recognizer
+                punct_fn = self._punct_callable()
+                if rec is None:
+                    raise RuntimeError("Transducer model unloaded")
+
+            if entry.pcm_chunks is not None and pcm_bytes:
+                entry.pcm_chunks.append(pcm_bytes)
+
+            tail_samples = int(entry.sample_rate * self.tail_pad_s)
+            tail_pad = np.zeros(tail_samples, dtype=np.float32) if np is not None else [0.0] * tail_samples
+
+            with self._infer_lock:
+                if pcm_bytes:
+                    samples = _pcm16_to_float32(pcm_bytes)
+                    if len(samples) > 0:
+                        entry.stream.accept_waveform(entry.sample_rate, samples)
+                if tail_samples > 0:
+                    entry.stream.accept_waveform(entry.sample_rate, tail_pad)
+                entry.stream.input_finished()
+                while rec.is_ready(entry.stream):
+                    rec.decode_stream(entry.stream)
+                raw_text = str(rec.get_result(entry.stream) or "").strip()
+
+                two_pass_used = False
+                final_text = raw_text
+                if final_rec is not None and entry.pcm_chunks:
+                    full_pcm = b"".join(entry.pcm_chunks)
+                    full_samples = _pcm16_to_float32(full_pcm)
+                    if len(full_samples) > 0:
+                        f_stream = final_rec.create_stream()
+                        f_stream.accept_waveform(entry.sample_rate, full_samples)
+                        final_rec.decode_stream(f_stream)
+                        cand = str(getattr(getattr(f_stream, "result", None), "text", "") or "").strip()
+                        if cand:
+                            final_text = cand
+                            two_pass_used = True
+                if not two_pass_used and final_text and punct_fn is not None:
+                    final_text = _apply_terminal_punctuation(final_text, punct_fn)
+
+            return {"text": final_text, "raw_text": raw_text, "two_pass": two_pass_used}
+        finally:
+            self._end_request()
+
+    def cancel_stream(self, stream_id: str) -> dict:
+        with self._cond:
+            removed = self._streams.pop(stream_id, None) is not None
+            self._last_activity = time.monotonic()
+            self._cond.notify_all()
+        return {"cancelled": removed}
+
+    def transcribe(
+        self,
+        wav_bytes: bytes,
+        prompt: str = "",
+        temperature: float = 0.0,
+        language: str = "en",
+        temperature_inc: float = 0.2,
+    ) -> str:
+        """Backward-compatible one-shot WAV transcription for `/inference` callers (e.g. wake word)."""
+        pcm_raw = b""
+        sr = 16000
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                sr = wf.getframerate() or 16000
+                if wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+                    pcm_raw = wf.readframes(wf.getnframes())
+        except Exception:
+            pcm_raw = wav_bytes
+        if not pcm_raw:
+            return ""
+        hotwords = _extract_hotwords_from_prompt(prompt) if prompt else None
+        meta = self.create_stream(sample_rate=sr, hotwords=hotwords)
+        sid = meta["stream_id"]
+        try:
+            res = self.finish_stream(sid, pcm_raw)
+            return str(res.get("text") or "").strip()
+        except BaseException:
+            self.cancel_stream(sid)
+            raise
+
+    def _health_locked(self) -> dict:
+        loaded = self._state == "ready" and self._recognizer is not None
+        ready = loaded or (self._ever_ready and self._state in ("standby", "loading", "unloading"))
+        return {
+            "status": "ok" if ready else ("error" if self._state == "error" else "loading"),
+            "ready": ready,
+            "loaded": loaded,
+            "warming": self._state == "loading",
+            "state": self._state,
+            "service": "fogg-stt",
+            "backend": "sherpa-onnx",
+            "streaming": True,
+            "hotwords": self._supports_hotwords,
+            "two_pass": self._final_recognizer is not None,
+            "model": self._model_name,
+            "final_model": self._final_model_name,
+            "provider": self.provider,
+            "idle_unload_s": self._idle_unload_s,
+            "active_streams": len(self._streams),
+            "active_requests": self._active_requests,
+            "error": self._error,
+        }
+
+    def health(self) -> dict:
+        with self._cond:
+            return self._health_locked()
+
+
+def _make_transducer_handler(state: _TransducerState):
+    class TransducerSTTHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "fogg-stt-transducer"
+
+        def setup(self):
+            super().setup()
+            try:
+                if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        def log_message(self, fmt, *args):
+            return
+
+        def address_string(self):
+            return "unix" if not isinstance(self.client_address, tuple) else str(self.client_address[0])
+
+        def _send_json(self, status: int, payload: dict, *, keep_alive: bool = False):
+            raw = json.dumps(payload).encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "keep-alive" if keep_alive else "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                if not keep_alive:
+                    self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def _authorized(self) -> bool:
+            if not state.auth_token:
+                return True
+            auth = (self.headers.get("Authorization") or "").strip()
+            if not auth.startswith("Bearer "):
+                return False
+            provided = auth[7:].strip()
+            return bool(provided) and hmac.compare_digest(provided, state.auth_token)
+
+        def _want_keep_alive(self) -> bool:
+            conn_hdr = (self.headers.get("Connection") or "").strip().lower()
+            if conn_hdr == "close":
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            route = self.path.split("?", 1)[0].rstrip("/")
+            if route in ("", "/health"):
+                info = state.health()
+                self._send_json(200 if info["ready"] else 503, info)
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            keep_alive = self._want_keep_alive()
+
+            if route == "/shutdown":
+                self._send_json(200, {"status": "stopping"})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if route == "/warmup":
+                self._send_json(200, state.trigger_warmup(reason="warmup"))
+                return
+            if route == "/unload":
+                self._send_json(200, state.unload_now(reason="manual"))
+                return
+            if route == "/config":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    data = json.loads(raw.decode("utf-8") or "{}")
+                    if not isinstance(data, dict) or "idle_unload_s" not in data:
+                        self._send_json(400, {"error": "missing idle_unload_s"})
+                        return
+                    val = state.set_idle_unload_s(float(data["idle_unload_s"]), source="api")
+                except Exception as exc:
+                    self._send_json(400, {"error": f"bad config: {exc}"})
+                    return
+                self._send_json(200, {"idle_unload_s": val})
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > 32 * 1024 * 1024:
+                self._send_json(400, {"error": "invalid content length"})
+                return
+            body = self.rfile.read(length) if length > 0 else b""
+
+            if route == "/stream/start":
+                try:
+                    data = json.loads(body.decode("utf-8") or "{}") if body else {}
+                    if not isinstance(data, dict):
+                        data = {}
+                    sr = int(data.get("sample_rate") or 16000)
+                    raw_hw = data.get("hotwords")
+                    hotwords = [str(w) for w in raw_hw] if isinstance(raw_hw, list) else None
+                    res = state.create_stream(sample_rate=sr, hotwords=hotwords)
+                except Exception as exc:
+                    self._send_json(503, {"error": str(exc)})
+                    return
+                self._send_json(200, res, keep_alive=keep_alive)
+                return
+
+            if route in ("/stream/chunk", "/stream/finish", "/stream/cancel"):
+                sid = (qs.get("id") or [""])[0].strip()
+                if not sid:
+                    self._send_json(400, {"error": "missing stream id"}, keep_alive=keep_alive)
+                    return
+                try:
+                    if route == "/stream/chunk":
+                        res = state.feed_chunk(sid, body)
+                    elif route == "/stream/finish":
+                        res = state.finish_stream(sid, body)
+                    else:
+                        res = state.cancel_stream(sid)
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)}, keep_alive=keep_alive)
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                    return
+                self._send_json(200, res, keep_alive=(keep_alive and route == "/stream/chunk"))
+                return
+
+            if route not in ("/inference", "/v1/audio/transcriptions"):
+                self._send_json(404, {"error": "not found"})
+                return
+            if not body:
+                self._send_json(400, {"error": "missing audio file"})
+                return
+            ctype = self.headers.get("Content-Type") or ""
+            if "multipart/form-data" in ctype:
+                fields, file_bytes = _parse_multipart(ctype, body)
+                prompt = fields.get("prompt", "")
+                language = fields.get("language", "en").strip() or "en"
+            else:
+                file_bytes, prompt, language = body, "", "en"
+            if not file_bytes:
+                self._send_json(400, {"error": "missing audio file"})
+                return
+            try:
+                text = state.transcribe(file_bytes, prompt=prompt, language=language)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(200, {"text": text})
+
+    return TransducerSTTHandler
+
+
+def _run_transducer_server(args) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    if sherpa_onnx is None:
+        raise RuntimeError("sherpa-onnx is required for --backend transducer")
+    cfg_path = args.config or os.path.expanduser("~/.config/fogg/config.toml")
+    explicit_idle = args.idle_unload_s is not None
+    if explicit_idle:
+        idle_s = max(0.0, float(args.idle_unload_s))
+    else:
+        env_idle = os.environ.get("FOGG_STT_IDLE_UNLOAD_S")
+        if env_idle is not None and env_idle.strip():
+            idle_s = max(0.0, float(env_idle))
+            explicit_idle = True
+        else:
+            idle_s = _read_idle_unload_from_config(cfg_path, DEFAULT_IDLE_UNLOAD_S)
+
+    auth_token = _read_auth_token(args.token_file)
+    state = _TransducerState(
+        args.model_dir,
+        punct_dir=args.punct_dir,
+        final_model_dir=args.final_model_dir,
+        provider=args.provider,
+        threads=max(1, args.threads),
+        hotwords_score=args.hotwords_score,
+        tail_pad_s=args.tail_pad_s,
+        idle_unload_s=idle_s,
+        explicit_idle_override=explicit_idle,
+        config_path=cfg_path if os.path.isfile(cfg_path) else args.config,
+        log_file=args.log_file,
+        auth_token=auth_token,
+        lazy=args.lazy,
+    )
+
+    if args.socket:
+        httpd = _ThreadingUnixHTTPServer(args.socket, _make_transducer_handler(state))
+        where = f"unix://{args.socket}"
+    else:
+        httpd = _ReusableThreadingHTTPServer((args.host, args.port), _make_transducer_handler(state))
+        where = f"http://{args.host}:{args.port}/inference"
+
+    def _shutdown(_signum, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    desc = f"{int(round(idle_s))}s" if idle_s > 0 else "never"
+    log.info("Fogg streaming Transducer STT listening on %s (idle_unload=%s)", where, desc)
+    state.start(eager=not args.lazy)
+    try:
+        httpd.serve_forever(poll_interval=0.1)
+    finally:
+        state.stop()
+        httpd.server_close()
+        if args.socket:
+            try:
+                if os.path.lexists(args.socket):
+                    os.unlink(args.socket)
+            except OSError:
+                pass
+    h = state.health()
+    if h.get("error") and not h.get("ready"):
+        return 1
+    return 0
+
+
 def _run_proxy_whisper(args, whisper_argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     cfg_path = args.config or os.path.expanduser("~/.config/fogg/config.toml")
@@ -970,15 +2008,28 @@ def main(argv=None):
         whisper_argv = raw_argv[sep + 1:]
         raw_argv = raw_argv[:sep]
 
-    ap = argparse.ArgumentParser(description="Fogg local Whisper HTTP server & idle-unloading proxy")
+    ap = argparse.ArgumentParser(description="Fogg local STT HTTP server & idle-unloading proxy")
     ap.add_argument("--proxy-whisper", action="store_true", help="Supervise native whisper-server passed after `--`")
+    ap.add_argument("--backend", choices=("faster-whisper", "transducer"), default="faster-whisper",
+                    help="Local STT engine when not using --proxy-whisper")
+    ap.add_argument("--model-dir", default="",
+                    help="Path to sherpa-onnx streaming transducer model directory (for --backend transducer)")
+    ap.add_argument("--punct-dir", default="",
+                    help="Optional path to sherpa-onnx OnlinePunctuation model directory")
+    ap.add_argument("--final-model-dir", default="",
+                    help="Optional path to offline 2-pass transducer/TDT model directory (e.g. Parakeet-TDT INT8)")
+    ap.add_argument("--provider", default="cpu", help="ONNX Runtime execution provider (cpu, cuda, coreml)")
+    ap.add_argument("--hotwords-score", type=float, default=DEFAULT_HOTWORDS_SCORE,
+                    help="Biasing score for [vocabulary] hotwords under modified_beam_search")
+    ap.add_argument("--tail-pad-s", type=float, default=DEFAULT_TRANSDUCER_TAIL_PAD_S,
+                    help="Trailing silence padding (seconds) appended on stream finalize to flush lookahead")
     ap.add_argument("--idle-unload-s", type=float, default=None,
-                    help="Seconds of inactivity before unloading whisper-server (0 = never; defaults to config/300s)")
+                    help="Seconds of inactivity before unloading model (0 = never; defaults to config/300s)")
     ap.add_argument("--config", default=os.environ.get("FOGG_CONFIG", ""),
                     help="Optional Fogg config.toml path for reading/watching speech.idle_unload_s")
     ap.add_argument("--log-file", default=os.environ.get("FOGG_MODEL_LOG", ""),
                     help="Optional runtime log file for load/unload events")
-    ap.add_argument("--lazy", action="store_true", help="Start in standby and load whisper-server on first request/warmup")
+    ap.add_argument("--lazy", action="store_true", help="Start in standby and load model on first request/warmup")
     ap.add_argument("--socket", default="", help="Private owner-only Unix domain socket path")
     ap.add_argument("--token-file", default="", help="Owner-only (0600) bearer token file")
     ap.add_argument("--host", default="127.0.0.1")
@@ -994,6 +2045,11 @@ def main(argv=None):
         if not whisper_argv:
             ap.error("--proxy-whisper requires the whisper-server command after `--`")
         return _run_proxy_whisper(args, whisper_argv)
+
+    if args.backend == "transducer":
+        if not args.model_dir:
+            ap.error("--backend transducer requires --model-dir")
+        return _run_transducer_server(args)
 
     if WhisperModel is None or np is None:
         raise RuntimeError("faster-whisper and numpy are required for user-space STT mode")

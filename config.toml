@@ -123,6 +123,7 @@ idle_unload_s = 300         # unload GPU voice models (Whisper & Kokoro) after i
 [dictation]
 enabled = true
 output = "type"             # "type" (at cursor, clipboard fallback if window gone) or "clipboard"
+live_type = true            # stream words directly into the focused text box as you speak (tap-to-latch / toggle / non-modifier keys)
 trailing = ""               # optional text appended after each dictation (e.g. " " or "\n")
 max_seconds = 300           # safety cap for latched hands-free dictation
 
@@ -130,7 +131,7 @@ max_seconds = 300           # safety cap for latched hands-free dictation
 enabled = true
 include_apps = true         # include installed desktop app names in Whisper hints
 words = ["Fogg", "Omarchy", "Hyprland", "Wayland", "PipeWire", "T3 Code", "VoxType"]
-replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "hyperland" = "Hyprland", "pipe wire" = "PipeWire", "t three code" = "T3 Code", "vox type" = "VoxType" }
+replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "amarchy" = "Omarchy", "a marchi" = "Omarchy", "hyperland" = "Hyprland", "pipe wire" = "PipeWire", "t three code" = "T3 Code", "vox type" = "VoxType" }
 
 [safety]
 confirm_destructive = true  # require spoken "yes" before risky/destructive commands
@@ -141,8 +142,14 @@ extra_patterns = []
 
 [subtitles]
 enabled = true
+backend = "transducer"      # "transducer" (2-pass Kroko -> Parakeet-TDT-0.6B INT8), "whisper", or "auto"
 url = "http://127.0.0.1:8179/inference"
-model = "auto"              # auto picks best installed model for your GPU/CPU (or set a .bin path)
+model = "auto"              # auto picks best installed Whisper model (used when backend = "whisper" or fallback)
+transducer_model = "auto"   # auto-discovers Kroko Zipformer-EN INT8 (live streaming partials + hotwords)
+transducer_punct_model = "auto"  # lightweight 7 MB OnlinePunctuation fallback when 2-pass is disabled
+transducer_final_model = "auto"  # auto-discovers Parakeet-TDT-0.6B-v2 INT8 (2-pass final polish on key-up; "off" for single-pass)
+transducer_chunk_ms = 160   # incremental PCM frame size for streaming transducer (80-320 ms)
+hotwords_score = 2.0        # [vocabulary] biasing weight for streaming transducer
 gpu = true                  # false = force CPU-only (0 MB VRAM)
 hint = "Fogg."
 device = "auto"             # uses PipeWire AEC mic when loaded, else @DEFAULT_SOURCE@

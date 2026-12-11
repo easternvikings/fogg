@@ -416,8 +416,10 @@ if (( ! NO_RESTART )); then
         ui_note "Stopping & disabling $u (omarchy-shell hosts the bar widget)"
         systemctl --user disable --now "$u" >/dev/null 2>&1 || true
       elif [[ "$u" == "fogg-stt.service" ]] && [[ -f "$HOME/.config/systemd/user/fogg-stt.service" ]] \
-          && ! grep -q "stt_server\.py" "$HOME/.config/systemd/user/fogg-stt.service"; then
-        ui_step "Upgrading $u to idle-unloading STT proxy"
+          && { ! grep -q "stt_server\.py" "$HOME/.config/systemd/user/fogg-stt.service" \
+               || { grep -qE '^\s*backend\s*=\s*"transducer"' "$HOME/.config/fogg/config.toml" 2>/dev/null \
+                    && ! grep -q -- "--backend transducer" "$HOME/.config/systemd/user/fogg-stt.service"; }; }; then
+        ui_step "Migrating $u to active STT backend"
         /usr/bin/fogg subtitles restart >/dev/null 2>&1 || systemctl --user restart "$u"
       elif [[ "$u" == "fogg-voice.service" ]] && [[ -f "$HOME/.config/systemd/user/fogg-voice.service" ]] \
           && ! grep -q -- "--log-file" "$HOME/.config/systemd/user/fogg-voice.service"; then

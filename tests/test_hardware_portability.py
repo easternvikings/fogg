@@ -17,6 +17,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+os.environ.setdefault("FOGG_NO_WAYLAND_VK", "1")
 
 
 def _load_fogg():
