@@ -2750,6 +2750,90 @@ def makase_last_path():
     return os.path.join(RUN, "makase_last.json")
 
 
+def makase_warm_ts_path():
+    return os.path.join(RUN, "makase_warm_ts")
+
+
+_MAKASE_WARM_RE = None
+
+
+def maybe_warm_makase(cfg, partial_text, *, min_interval_s=60.0):
+    """Speculatively warm Makase's page cache when a live partial hits desktop-setting keywords.
+
+    Detached (`start_new_session=True`), non-blocking, and throttled to <= 1 per `min_interval_s`
+    via `RUN/makase_warm_ts`. Returns True if `makase warm` was spawned.
+    """
+    global _MAKASE_WARM_RE
+    text = str(partial_text or "").strip()
+    if not text:
+        return False
+    if _MAKASE_WARM_RE is None:
+        import re
+        _MAKASE_WARM_RE = re.compile(
+            r"\b(?:themes?|fonts?|wallpapers?|waybar|top\s+bar|status\s+bar|omarchy\s+bar|dock|"
+            r"hyprland|gaps?|borders?|blur|opacity|keybinds?|keybindings?|autostart|makase)\b",
+            re.IGNORECASE,
+        )
+    if not _MAKASE_WARM_RE.search(text):
+        return False
+    if not makase_available(cfg):
+        return False
+    binary = makase_binary() or "makase"
+    now = time.time()
+    ts_path = makase_warm_ts_path() if RUN else ""
+    if ts_path:
+        try:
+            with open(ts_path, encoding="utf-8") as fh:
+                last_ts = float(fh.read().strip() or "0")
+            if last_ts > 0 and (now - last_ts) < float(min_interval_s):
+                return False
+        except (OSError, ValueError):
+            pass
+        import threading
+        tmp = f"{ts_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(f"{now:.3f}\n")
+            os.replace(tmp, ts_path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    import subprocess
+    try:
+        subprocess.Popen(
+            [binary, "warm"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+_MAKASE_GENERIC_QUESTIONS = frozenset((
+    "what would you like to change",
+    "what do you want to change",
+    "what setting would you like to change",
+    "which option would you like",
+    "what would you like to do",
+    "how can i help",
+))
+
+
+def _makase_is_generic_question(raw_text):
+    clean = str(raw_text or "").strip()
+    if not clean:
+        return True
+    norm = " ".join(clean.lower().rstrip("?!. ").split())
+    return (not norm) or (norm in _MAKASE_GENERIC_QUESTIONS) or norm.startswith("what would you like to change")
+
+
 def _makase_record_applied(summary, undoable):
     p = makase_last_path()
     if undoable:
@@ -2901,15 +2985,22 @@ def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, co
         reply = f"Undid: {summary}." if summary else "Undid the last desktop change."
         return _ans(reply, makase_event="undone")
     if ev_kind == "question":
-        q = str(ev.get("text") or "Which option would you like?").strip()
-        return _ans(q, makase_event="question")
+        raw_q = str(ev.get("text") or "").strip()
+        q = raw_q or "Which option would you like?"
+        extra = {"_makase_fallback_eligible": True} if _makase_is_generic_question(raw_q) else {}
+        return _ans(q, makase_event="question", **extra)
     if ev_kind == "handoff":
         reason = str(ev.get("reason") or "Makase cannot make that change.").strip()
-        return _ans(reason, makase_event="handoff")
+        return _ans(reason, makase_event="handoff", _makase_fallback_eligible=True)
     if ev_kind == "setup":
-        return _ans("Makase hasn't downloaded its local model yet. Run makase setup first.", makase_event="setup")
+        return _ans(
+            "Makase hasn't downloaded its local model yet. Run makase setup first.",
+            makase_event="setup",
+            _makase_fallback_eligible=True,
+        )
     if ev_kind == "error":
-        raise Problem(str(ev.get("message") or err or "Makase could not plan that change.").strip())
+        msg = str(ev.get("message") or err or "Makase could not plan that change.").strip()
+        return _ans(msg, makase_event="error", _makase_fallback_eligible=True)
     if ev_kind == "proposal":
         prop_id = str(ev.get("id") or "").strip()
         tier = str(ev.get("tier") or "confirm").strip().lower()
@@ -2919,6 +3010,10 @@ def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, co
             raise Problem("Makase returned a proposal without a plan id.")
         auto_ok = confirmed or (tier == "apply" and ms["auto_apply_safe"] and not replaces)
         if auto_ok:
+            try:
+                overlay("thinking", text=f"Applying · {summary or 'desktop change'}")
+            except Exception:
+                pass
             return makase_run(cfg, op="apply", plan_id=prop_id, heard=heard, dry=False, confirmed=True)
         prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=False)
         return _ans(

@@ -1,5 +1,73 @@
 # --------------------------------------------------------- router & model --
 
+def _trim_prompt_text(text, max_len):
+    s = " ".join(str(text or "").split())
+    if len(s) <= max_len:
+        return s
+    cut = s[: max_len - 1].rsplit(" ", 1)[0].rstrip(".,;:-(")
+    return (cut or s[: max_len - 1]) + "…"
+
+
+def _compact_routes_for_prompt(routes):
+    """Return a non-mutating compact copy of `routes` for the router system prompt.
+
+    Deduplicates enum map aliases that point to the same canonical target, strips
+    tautological arg descriptions, normalizes whitespace, and caps legacy verbose
+    descriptions so older `~/.config/fogg/config.toml` files shrink automatically
+    while `resolve_args()` retains every alias in the live `routes` dict.
+    """
+    compact = {}
+    for name, route in routes.items():
+        if not isinstance(route, dict):
+            compact[name] = route
+            continue
+        r = dict(route)
+        rdesc = _trim_prompt_text(r.get("description") or "", 140)
+        if rdesc:
+            r["description"] = rdesc
+        elif "description" in r:
+            r["description"] = ""
+        specs = arg_specs(route)
+        if specs:
+            new_args = {}
+            for arg, sp in specs.items():
+                nsp = dict(sp)
+                arg_low = str(arg).lower()
+                desc = " ".join(str(nsp.get("description") or "").split())
+                desc_low = desc.lower()
+                if desc_low in (arg_low, f"{arg_low}s", "unused"):
+                    desc = ""
+                elif (
+                    desc
+                    and not any(c in desc for c in "/|:,;-'\"")
+                    and len(desc_low.split()) <= 3
+                    and arg_low in desc_low.split()
+                ):
+                    desc = ""
+                if "map" in nsp and isinstance(nsp["map"], dict):
+                    by_val, order = {}, []
+                    for k, v in nsp["map"].items():
+                        ks, vs = str(k), str(v)
+                        vl = vs.lower()
+                        if vl not in by_val:
+                            by_val[vl] = (ks, vs)
+                            order.append(vl)
+                        elif ks.lower() == vl:
+                            by_val[vl] = (ks, vs)
+                    nsp["map"] = {by_val[vl][0]: by_val[vl][1] for vl in order}
+                    first_k = by_val[order[0]][0] if order else ""
+                    if desc and first_k and desc.lower() == f"default {first_k.lower()}":
+                        desc = ""
+                if desc:
+                    nsp["description"] = _trim_prompt_text(desc, 78)
+                else:
+                    nsp.pop("description", None)
+                new_args[arg] = nsp
+            r["args"] = new_args
+        compact[name] = r
+    return compact
+
+
 def instructions(cfg, routes):
     """Everything the model is told before it hears a word."""
     bare = [name for name, route in routes.items() if not route.get("args")] or ["-"]
@@ -13,14 +81,13 @@ def instructions(cfg, routes):
     _append_core_behavior(parts)
     if "task" in routes:
         parts.append(
-            "Background tasks: handle unrelated requests normally without cancelling running tasks; "
-            "route 'stop'/'cancel that'/'never mind' to task(op='cancel'), status questions to task(op='list'), "
-            "and task redirections to task(op='cancel') + harness(task=...)."
+            "Background tasks: handle unrelated requests normally; "
+            "'stop'/'cancel that'/'never mind' -> task(op='cancel'), status -> task(op='list')."
         )
     if self_improve_enabled(cfg):
         parts.append(SELF_IMPROVE_PROMPT)
         _append_learned_rules(cfg, parts)
-    parts.append("Routes:\n" + route_menu(routes, desktop_apps()))
+    parts.append("Routes:\n" + route_menu(_compact_routes_for_prompt(routes), []))
     parts.append(REPLY_RULES % (", ".join(bare), bare[0]))
     return "\n\n".join(p for p in parts if p)
 
@@ -1100,12 +1167,389 @@ _FAST_PATH_MAKASE_UNDO = frozenset((
     "revert", "revert that", "revert last", "revert last change", "revert the last change",
 ))
 
+_FAST_PATH_WINDOW = {
+    "fullscreen": "fullscreen",
+    "toggle fullscreen": "fullscreen",
+    "float": "float",
+    "float window": "float",
+    "float this window": "float",
+    "toggle float": "float",
+    "close window": "close",
+    "close this window": "close",
+}
+
+_FAST_PATH_NIGHTLIGHT = frozenset((
+    "night light", "nightlight", "toggle night light", "toggle nightlight",
+    "night light on", "night light off", "nightlight on", "nightlight off",
+    "turn on night light", "turn off night light", "turn night light on", "turn night light off",
+))
+
+_FAST_PATH_SCREENSHOT = {
+    "screenshot": "smart",
+    "take a screenshot": "smart",
+    "take screenshot": "smart",
+    "fullscreen screenshot": "fullscreen",
+    "take a fullscreen screenshot": "fullscreen",
+    "take fullscreen screenshot": "fullscreen",
+    "region screenshot": "region",
+    "take a region screenshot": "region",
+    "take region screenshot": "region",
+}
+
+_FAST_PATH_STAY = {
+    "stay with me": "on",
+    "keep listening": "on",
+    "thats all": "off",
+}
+
+_FAST_PATH_TALKBACK = {
+    "talkback on": "on",
+    "talk back on": "on",
+    "turn on talkback": "on",
+    "turn talkback on": "on",
+    "enable talkback": "on",
+    "talkback off": "off",
+    "talk back off": "off",
+    "turn off talkback": "off",
+    "turn talkback off": "off",
+    "disable talkback": "off",
+}
+
+_FAST_PATH_WAKE_WORD = {
+    "wake word on": "on",
+    "turn on wake word": "on",
+    "turn on the wake word": "on",
+    "turn wake word on": "on",
+    "enable wake word": "on",
+    "wake word off": "off",
+    "turn off wake word": "off",
+    "turn off the wake word": "off",
+    "turn wake word off": "off",
+    "disable wake word": "off",
+}
+
+_FAST_PATH_CLIPBOARD = {
+    "copy that": {"mode": "copy", "source": "last_reply"},
+    "copy last reply": {"mode": "copy", "source": "last_reply"},
+    "copy the last reply": {"mode": "copy", "source": "last_reply"},
+    "copy your last reply": {"mode": "copy", "source": "last_reply"},
+    "copy reply": {"mode": "copy", "source": "last_reply"},
+    "copy last answer": {"mode": "copy", "source": "last_reply"},
+    "copy what i said": {"mode": "copy", "source": "last_heard"},
+    "copy my last words": {"mode": "copy", "source": "last_heard"},
+    "copy transcription": {"mode": "copy", "source": "last_heard"},
+    "copy last transcription": {"mode": "copy", "source": "last_heard"},
+    "copy the transcription": {"mode": "copy", "source": "last_heard"},
+}
+
+_FAST_PATH_MODEL = {
+    "use haiku": {"op": "switch", "model": "haiku"},
+    "use sonnet": {"op": "switch", "model": "sonnet"},
+    "use opus": {"op": "switch", "model": "opus"},
+    "use flash": {"op": "switch", "model": "flash"},
+    "use codex": {"op": "switch", "provider": "codex"},
+    "use local": {"op": "switch", "provider": "local"},
+    "use local model": {"op": "switch", "provider": "local"},
+}
+
+_FAST_PATH_DEVICE = {
+    "brightness up": {"control": "brightness", "action": "up"},
+    "increase brightness": {"control": "brightness", "action": "up"},
+    "turn brightness up": {"control": "brightness", "action": "up"},
+    "turn up brightness": {"control": "brightness", "action": "up"},
+    "turn up the brightness": {"control": "brightness", "action": "up"},
+    "brighter": {"control": "brightness", "action": "up"},
+    "brightness down": {"control": "brightness", "action": "down"},
+    "decrease brightness": {"control": "brightness", "action": "down"},
+    "lower brightness": {"control": "brightness", "action": "down"},
+    "turn brightness down": {"control": "brightness", "action": "down"},
+    "turn down brightness": {"control": "brightness", "action": "down"},
+    "turn down the brightness": {"control": "brightness", "action": "down"},
+    "dimmer": {"control": "brightness", "action": "down"},
+    "mute mic": {"control": "mic", "action": "off"},
+    "mute the mic": {"control": "mic", "action": "off"},
+    "mute microphone": {"control": "mic", "action": "off"},
+    "mute the microphone": {"control": "mic", "action": "off"},
+    "mic off": {"control": "mic", "action": "off"},
+    "microphone off": {"control": "mic", "action": "off"},
+    "turn off mic": {"control": "mic", "action": "off"},
+    "turn off the mic": {"control": "mic", "action": "off"},
+    "turn off microphone": {"control": "mic", "action": "off"},
+    "turn off the microphone": {"control": "mic", "action": "off"},
+    "unmute mic": {"control": "mic", "action": "on"},
+    "unmute the mic": {"control": "mic", "action": "on"},
+    "unmute microphone": {"control": "mic", "action": "on"},
+    "unmute the microphone": {"control": "mic", "action": "on"},
+    "mic on": {"control": "mic", "action": "on"},
+    "microphone on": {"control": "mic", "action": "on"},
+    "turn on mic": {"control": "mic", "action": "on"},
+    "turn on the mic": {"control": "mic", "action": "on"},
+    "turn on microphone": {"control": "mic", "action": "on"},
+    "turn on the microphone": {"control": "mic", "action": "on"},
+    "toggle mic": {"control": "mic", "action": "toggle"},
+    "toggle the mic": {"control": "mic", "action": "toggle"},
+    "toggle microphone": {"control": "mic", "action": "toggle"},
+    "toggle the microphone": {"control": "mic", "action": "toggle"},
+    "toggle mic mute": {"control": "mic", "action": "toggle"},
+    "do not disturb on": {"control": "dnd", "action": "on"},
+    "turn on do not disturb": {"control": "dnd", "action": "on"},
+    "enable do not disturb": {"control": "dnd", "action": "on"},
+    "dnd on": {"control": "dnd", "action": "on"},
+    "do not disturb off": {"control": "dnd", "action": "off"},
+    "turn off do not disturb": {"control": "dnd", "action": "off"},
+    "disable do not disturb": {"control": "dnd", "action": "off"},
+    "dnd off": {"control": "dnd", "action": "off"},
+    "do not disturb": {"control": "dnd", "action": "toggle"},
+    "toggle do not disturb": {"control": "dnd", "action": "toggle"},
+    "do not disturb toggle": {"control": "dnd", "action": "toggle"},
+    "dnd": {"control": "dnd", "action": "toggle"},
+    "toggle dnd": {"control": "dnd", "action": "toggle"},
+    "dnd toggle": {"control": "dnd", "action": "toggle"},
+    "dismiss notifications": {"control": "dnd", "action": "dismiss"},
+    "dismiss all notifications": {"control": "dnd", "action": "dismiss"},
+    "clear notifications": {"control": "dnd", "action": "dismiss"},
+    "clear all notifications": {"control": "dnd", "action": "dismiss"},
+    "bluetooth on": {"control": "bluetooth", "action": "on"},
+    "turn on bluetooth": {"control": "bluetooth", "action": "on"},
+    "turn bluetooth on": {"control": "bluetooth", "action": "on"},
+    "enable bluetooth": {"control": "bluetooth", "action": "on"},
+    "bluetooth off": {"control": "bluetooth", "action": "off"},
+    "turn off bluetooth": {"control": "bluetooth", "action": "off"},
+    "turn bluetooth off": {"control": "bluetooth", "action": "off"},
+    "disable bluetooth": {"control": "bluetooth", "action": "off"},
+    "switch audio": {"control": "audio_output", "action": "switch"},
+    "switch audio output": {"control": "audio_output", "action": "switch"},
+    "toggle audio output": {"control": "audio_output", "action": "switch"},
+    "next audio output": {"control": "audio_output", "action": "switch"},
+    "switch to headphones": {"control": "audio_output", "action": "switch", "target": "headphones"},
+    "switch audio to headphones": {"control": "audio_output", "action": "switch", "target": "headphones"},
+    "use headphones": {"control": "audio_output", "action": "switch", "target": "headphones"},
+    "switch to speakers": {"control": "audio_output", "action": "switch", "target": "speakers"},
+    "switch audio to speakers": {"control": "audio_output", "action": "switch", "target": "speakers"},
+    "use speakers": {"control": "audio_output", "action": "switch", "target": "speakers"},
+    "open settings": {"control": "settings", "action": "panel"},
+    "open fogg settings": {"control": "settings", "action": "panel"},
+    "fogg settings": {"control": "settings", "action": "panel"},
+    "open chat history": {"control": "history", "action": "panel"},
+    "open history": {"control": "history", "action": "panel"},
+    "chat history": {"control": "history", "action": "panel"},
+    "show chat history": {"control": "history", "action": "panel"},
+    "open wifi panel": {"control": "network", "action": "panel"},
+    "open wi fi panel": {"control": "network", "action": "panel"},
+    "wifi panel": {"control": "network", "action": "panel"},
+    "open network panel": {"control": "network", "action": "panel"},
+    "open wifi": {"control": "network", "action": "panel"},
+    "open wi fi": {"control": "network", "action": "panel"},
+    "open bluetooth panel": {"control": "bluetooth", "action": "panel"},
+    "bluetooth panel": {"control": "bluetooth", "action": "panel"},
+    "open bluetooth": {"control": "bluetooth", "action": "panel"},
+    "open audio panel": {"control": "audio_output", "action": "panel"},
+    "audio panel": {"control": "audio_output", "action": "panel"},
+    "open sound panel": {"control": "audio_output", "action": "panel"},
+    "open audio": {"control": "audio_output", "action": "panel"},
+    "open power panel": {"control": "power", "action": "panel"},
+    "power panel": {"control": "power", "action": "panel"},
+    "open power menu": {"control": "power", "action": "panel"},
+    "open power": {"control": "power", "action": "panel"},
+}
+
+_FAST_PATH_TASK_LIST = frozenset((
+    "list tasks", "running tasks", "list running tasks",
+    "show tasks", "show running tasks", "task status", "tasks status",
+))
+_FAST_PATH_TASK_CANCEL_ALL = frozenset((
+    "cancel all tasks", "stop all tasks", "abort all tasks",
+))
+_FAST_PATH_TIMER_STATUS = frozenset((
+    "timer status", "check timer", "check timers", "list timers",
+))
+_FAST_PATH_TIMER_CANCEL = frozenset((
+    "cancel timer", "stop timer", "cancel the timer", "stop the timer",
+))
+_FAST_PATH_TIMER_CANCEL_ALL = frozenset((
+    "cancel all timers", "stop all timers",
+))
+_FAST_PATH_NOTES_LIST = frozenset((
+    "list notes", "list my notes", "read notes", "read my notes", "show notes", "show my notes",
+))
+_FAST_PATH_NOTES_DELETE_LAST = frozenset((
+    "delete last note", "delete the last note", "remove last note", "remove the last note",
+))
+_FAST_PATH_WINDOWS_LIST = frozenset((
+    "list windows", "show windows", "open windows",
+))
+
+_FAST_PATH_OPEN_APP_EXCLUDE = frozenset((
+    "settings", "fogg settings", "tutorial", "fogg tutorial", "orb tutorial",
+    "setup", "setup wizard", "chat history", "history",
+    "wifi", "wi-fi", "wi fi", "wifi panel", "network", "network panel",
+    "bluetooth", "bluetooth panel", "audio", "audio panel", "sound", "sound panel",
+    "power", "power panel", "power menu",
+))
+_FAST_PATH_OPEN_APP_BAD_PREFIXES = ("a ", "an ", "this ", "that ", "my ", "the ", "task ")
+
+_FAST_PATH_SPOKEN_DUR_NUMS = (
+    ("forty five", "45"), ("thirty", "30"), ("twenty", "20"), ("fifteen", "15"),
+    ("twelve", "12"), ("ten", "10"), ("nine", "9"), ("eight", "8"), ("seven", "7"),
+    ("six", "6"), ("five", "5"), ("four", "4"), ("three", "3"), ("two", "2"),
+    ("sixty", "60"),
+)
+_FAST_PATH_DUR_UNIT = r"(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)"
+_FAST_PATH_DUR_PATTERN = (
+    rf"^(?:half\s+(?:a\s+minute|minute|an\s+hour|hour)|"
+    rf"(?:(?:an?|one|\d+(?:\.\d+)?)\s*{_FAST_PATH_DUR_UNIT}"
+    rf"(?:\s+(?:an?|one|\d+(?:\.\d+)?)\s*{_FAST_PATH_DUR_UNIT})?))$"
+)
+
+
+def _fp_task_num(tok):
+    if tok in _FAST_PATH_NUMBERS:
+        return _FAST_PATH_NUMBERS[tok]
+    if tok.isdigit() and 1 <= int(tok) <= 99:
+        return str(int(tok))
+    return ""
+
+
+def _fp_validate_timer_duration(raw_dur):
+    import re
+    s = str(raw_dur or "").strip()
+    if not s:
+        return ""
+    norm_s = s
+    for word, dig in _FAST_PATH_SPOKEN_DUR_NUMS:
+        norm_s = re.sub(rf"\b{word}\b", dig, norm_s, flags=re.I)
+    if not re.fullmatch(_FAST_PATH_DUR_PATTERN, norm_s, flags=re.I):
+        return ""
+    if "parse_duration_s" in globals() and callable(parse_duration_s):
+        try:
+            parse_duration_s(norm_s)
+        except Exception:
+            return ""
+    return norm_s
+
+
+def _fp_match_desktop_app(apps, wanted, *, allow_prefix=True):
+    w = str(wanted or "").strip().lower()
+    if not w or not apps:
+        return None
+    exact = []
+    seen_exact = set()
+    for a in apps:
+        nm = str(a.get("name") or "")
+        nml = nm.lower()
+        if nml == w and nml not in seen_exact:
+            exact.append(a)
+            seen_exact.add(nml)
+    if len(exact) == 1:
+        return exact[0]
+    if len(w) >= 3:
+        stem_hits = []
+        seen_stem = set()
+        for a in apps:
+            aid = str(a.get("id") or "")
+            stem = aid[:-8].lower() if aid.lower().endswith(".desktop") else aid.lower()
+            nml = str(a.get("name") or "").lower()
+            if stem == w and nml not in seen_stem:
+                stem_hits.append(a)
+                seen_stem.add(nml)
+        if len(stem_hits) == 1:
+            return stem_hits[0]
+    if allow_prefix and len(w) >= 3:
+        word_pref_hits = []
+        seen_wp = set()
+        for a in apps:
+            nml = str(a.get("name") or "").lower()
+            if nml.startswith(w + " ") and nml not in seen_wp:
+                word_pref_hits.append(a)
+                seen_wp.add(nml)
+        if len(word_pref_hits) == 1:
+            return word_pref_hits[0]
+        if len(word_pref_hits) > 1:
+            return None
+        pref_hits = []
+        seen_pref = set()
+        for a in apps:
+            nml = str(a.get("name") or "").lower()
+            if nml.startswith(w) and nml not in seen_pref:
+                pref_hits.append(a)
+                seen_pref.add(nml)
+        if len(pref_hits) == 1:
+            return pref_hits[0]
+    return None
+
+
+def _fp_match_live_window(clients, wanted):
+    import re
+    q_low = str(wanted or "").strip().lower()
+    q_comp = re.sub(r"[^a-z0-9]+", "", q_low)
+    if len(q_comp) < 2 or not clients:
+        return False
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        cls = str(c.get("class") or "").strip().lower()
+        icls = str(c.get("initialClass") or "").strip().lower()
+        cls_tail = cls.rsplit(".", 1)[-1] if cls else ""
+        icls_tail = icls.rsplit(".", 1)[-1] if icls else ""
+        tokens = (cls, icls, cls_tail, icls_tail)
+        if any(t and (q_low == t or q_comp == re.sub(r"[^a-z0-9]+", "", t)) for t in tokens):
+            return True
+    return False
+
+
+def _fp_match_makase(raw_trim, phrase):
+    import re
+    m_pref = re.match(r"^makase[\s,.:;-]+(.+)$", raw_trim, flags=re.I)
+    if m_pref:
+        req = m_pref.group(1).strip()
+        if not req:
+            return None
+        if req.lower() in ("undo", "revert"):
+            return ("undo", "")
+        return ("ask", req)
+    m_theme = re.fullmatch(
+        r"(?:switch|change|set)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?theme\s+to\s+(.+)",
+        phrase,
+    )
+    if m_theme and not re.search(r"\b(?:in|for|on|of)\b", m_theme.group(1)):
+        return ("ask", raw_trim)
+    if re.fullmatch(r"(?:next|random)\s+(?:(?:omarchy|desktop|system)\s+)?theme", phrase):
+        return ("ask", raw_trim)
+    if re.fullmatch(r"(?:change|next|random|cycle)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?wallpaper", phrase):
+        return ("ask", raw_trim)
+    m_wp = re.fullmatch(
+        r"(?:set|change)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?wallpaper\s+to\s+(.+)",
+        phrase,
+    )
+    if m_wp and not re.search(r"\b(?:in|for|of)\b", m_wp.group(1)):
+        return ("ask", raw_trim)
+    if re.fullmatch(
+        r"(?:move|hide|show|toggle)\s+(?:the\s+)?(?:waybar|top\s+bar|status\s+bar|omarchy\s+bar|dock)(?:\s+.+)?",
+        phrase,
+    ):
+        return ("ask", raw_trim)
+    m_font = re.fullmatch(
+        r"(?:set|change)\s+(?:the\s+)?(?:desktop|system|omarchy)\s+font\s+to\s+(.+)",
+        phrase,
+    )
+    if m_font and not re.search(r"\b(?:in|for|of)\b", m_font.group(1)):
+        return ("ask", raw_trim)
+    if re.fullmatch(
+        r"(?:set|increase|decrease|enable|disable|toggle)\s+(?:the\s+)?(?:hyprland|window|desktop|omarchy)\s+"
+        r"(?:gaps?|borders?|border\s+size|blur|opacity|rounding)(?:\s+.+)?",
+        phrase,
+    ):
+        return ("ask", raw_trim)
+    return None
+
 
 def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     """Deterministic <20ms, 0-token local router for unambiguous short commands.
 
     Returns `[(route_name, args)]` or `None` to fall through to the LLM router.
-    Strictly guarded against questions, multi-clause sentences, and >6-word utterances.
+    Strictly guarded against questions, multi-clause sentences, and >6-word utterances
+    (up to 14 words only for explicit prefixed payload commands: `note ...`,
+    `take a note ...`, `set [a] timer ...`, `makase ...`).
     """
     import re
     if not speech_settings(cfg).get("fast_path", True):
@@ -1113,27 +1557,40 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     raw = str(heard or "").strip()
     if not raw or "?" in raw:
         return None
-    # Strip optional leading wake-word address ("Hey Fogg, ...", "Fogg, ...") without touching
-    # Fogg as the object ("mute fogg").
+    # Strip optional leading wake-word address ("Hey Fogg, ...", "Fogg, ...") from raw
+    # BEFORE punctuation/casing stripping so payloads preserve IPs, %, and contractions.
     wake_words = [str(w).strip().lower() for w in (cfg.get("wake", {}).get("words") or ("fogg", "fog")) if str(w).strip()]
-    norm = re.sub(r"[\"'`’“”]+", "", raw.lower())
-    norm = re.sub(r"[.,!;:]+$", "", norm).strip()
+    raw_cmd = raw
     if wake_words:
         w_pat = "|".join(re.escape(w) for w in sorted(set(wake_words), key=len, reverse=True))
-        m_wake = re.match(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", norm)
+        m_wake = re.match(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", raw_cmd, flags=re.I)
         if m_wake:
-            norm = m_wake.group(1).strip()
+            raw_cmd = m_wake.group(1).strip()
+    raw_trim = re.sub(r"[.!;:]+$", "", raw_cmd).strip()
+    if not raw_trim:
+        return None
+    norm = re.sub(r"[\"'`’“”]+", "", raw_cmd.lower())
+    norm = re.sub(r"[.,!;:]+$", "", norm).strip()
     norm = re.sub(r"[-/]+", " ", norm)
     norm = re.sub(r"[^\w\s]", "", norm)
     words = norm.split()
-    if not words or len(words) > 6:
+    if not words:
         return None
-    if words[0] in _FAST_PATH_QUESTION_HEADS:
+    is_prefixed_payload = bool(re.match(
+        r"^(?:take\s+a\s+note|note|set\s+(?:a\s+)?timer|makase)\b",
+        raw_trim,
+        flags=re.I,
+    ))
+    max_words = 14 if is_prefixed_payload else 6
+    if len(words) > max_words or len(raw_trim.split()) > max_words:
+        return None
+    phrase = " ".join(words)
+    if words[0] in _FAST_PATH_QUESTION_HEADS and not phrase.startswith("do not disturb"):
         return None
     if any(w in _FAST_PATH_CONJUNCTIONS for w in words):
         return None
-    phrase = " ".join(words)
 
+    # 1. Core exact lookup tables (voice, media, volume, workspace, cancel, makase undo).
     if phrase in _FAST_PATH_VOICE and "voice" in routes:
         return [("voice", {"state": _FAST_PATH_VOICE[phrase]})]
     if phrase in _FAST_PATH_MEDIA and "media" in routes:
@@ -1158,6 +1615,152 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             return [("ignore", {})]
     if phrase in _FAST_PATH_MAKASE_UNDO and "makase" in routes and "makase_has_recent_undo" in globals() and makase_has_recent_undo():
         return [("makase", {"op": "undo"})]
+
+    # 2. Window, nightlight, screenshot, stay, talkback, wake_word, clipboard, model.
+    if phrase in _FAST_PATH_WINDOW and "window" in routes:
+        return [("window", {"action": _FAST_PATH_WINDOW[phrase]})]
+    if phrase in _FAST_PATH_NIGHTLIGHT and "nightlight" in routes:
+        return [("nightlight", {})]
+    if phrase in _FAST_PATH_SCREENSHOT and "screenshot" in routes:
+        return [("screenshot", {"what": _FAST_PATH_SCREENSHOT[phrase]})]
+    if "stay" in routes:
+        raw_apos = raw_trim.replace("’", "'").lower()
+        if raw_apos == "that's all":
+            return [("stay", {"state": "off"})]
+        if phrase in _FAST_PATH_STAY:
+            return [("stay", {"state": _FAST_PATH_STAY[phrase]})]
+    if phrase in _FAST_PATH_TALKBACK and "talkback" in routes:
+        return [("talkback", {"state": _FAST_PATH_TALKBACK[phrase]})]
+    if phrase in _FAST_PATH_WAKE_WORD and "wake_word" in routes:
+        return [("wake_word", {"state": _FAST_PATH_WAKE_WORD[phrase]})]
+    if phrase in _FAST_PATH_CLIPBOARD and "clipboard" in routes:
+        return [("clipboard", dict(_FAST_PATH_CLIPBOARD[phrase]))]
+    if phrase in _FAST_PATH_MODEL and "model" in routes:
+        return [("model", dict(_FAST_PATH_MODEL[phrase]))]
+
+    # 3. Device hardware controls & desktop/Fogg UI panels (before open_app & windows).
+    if "device" in routes:
+        if phrase in _FAST_PATH_DEVICE:
+            return [("device", dict(_FAST_PATH_DEVICE[phrase]))]
+        m_br = re.fullmatch(r"(?:set\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent)?", raw_trim, flags=re.I)
+        if m_br:
+            pct = int(m_br.group(1))
+            if 1 <= pct <= 100:
+                return [("device", {"control": "brightness", "action": "set", "target": f"{pct}%"})]
+
+    # 4. Background task controls (before open_app & windows).
+    if "task" in routes:
+        if phrase in _FAST_PATH_TASK_LIST:
+            return [("task", {"op": "list"})]
+        if phrase in _FAST_PATH_TASK_CANCEL_ALL:
+            return [("task", {"op": "cancel", "target": "all"})]
+        m_tc = re.fullmatch(r"(?:cancel|stop|abort)\s+task\s+([a-z0-9]+)", phrase)
+        if m_tc:
+            tok = m_tc.group(1)
+            if tok == "all":
+                return [("task", {"op": "cancel", "target": "all"})]
+            tnum = _fp_task_num(tok)
+            if tnum:
+                return [("task", {"op": "cancel", "target": tnum})]
+        m_tf = re.fullmatch(r"(?:switch to|focus|back to)\s+task\s+([a-z0-9]+)", phrase)
+        if m_tf:
+            tnum = _fp_task_num(m_tf.group(1))
+            if tnum:
+                return [("task", {"op": "focus", "target": tnum})]
+        m_to = re.fullmatch(r"open\s+task\s+([a-z0-9]+)(?:\s+in\s+t3(?:\s+code)?)?", phrase)
+        if m_to:
+            tnum = _fp_task_num(m_to.group(1))
+            if tnum:
+                return [("task", {"op": "open", "target": tnum})]
+
+    # 5. Timers (duration validated via parse_duration_s, extracted from pre-stripped raw).
+    if "timer" in routes:
+        if phrase in _FAST_PATH_TIMER_STATUS:
+            return [("timer", {"op": "status"})]
+        if phrase in _FAST_PATH_TIMER_CANCEL:
+            return [("timer", {"op": "cancel"})]
+        if phrase in _FAST_PATH_TIMER_CANCEL_ALL:
+            return [("timer", {"op": "cancel", "label": "all"})]
+        m_tl = re.fullmatch(r"set\s+(?:a\s+)?timer\s+(?:for\s+)?(.+?)\s+for\s+(.+)", raw_trim, flags=re.I)
+        if m_tl:
+            dur = _fp_validate_timer_duration(m_tl.group(1))
+            lbl = m_tl.group(2).strip()
+            if dur and lbl:
+                return [("timer", {"op": "start", "duration": dur, "label": lbl})]
+        m_ts = re.fullmatch(r"set\s+(?:a\s+)?timer\s+(?:for\s+)?(.+)", raw_trim, flags=re.I)
+        if m_ts:
+            dur = _fp_validate_timer_duration(m_ts.group(1))
+            if dur:
+                return [("timer", {"op": "start", "duration": dur})]
+        m_td = re.fullmatch(r"(.+?)\s+timer", raw_trim, flags=re.I)
+        if m_td:
+            dur = _fp_validate_timer_duration(m_td.group(1))
+            if dur:
+                return [("timer", {"op": "start", "duration": dur})]
+
+    # 6. Notes (payload extracted from pre-stripped raw to preserve IPs, %, contractions).
+    if "notes" in routes:
+        if phrase in _FAST_PATH_NOTES_LIST:
+            return [("notes", {"op": "list"})]
+        if phrase in _FAST_PATH_NOTES_DELETE_LAST:
+            return [("notes", {"op": "delete", "query": "last"})]
+        m_note = re.match(r"^(?:take\s+a\s+note|note)\s*[:,;-]?\s+(.+)$", raw_trim, flags=re.I)
+        if m_note:
+            body = m_note.group(1).strip()
+            if body:
+                return [("notes", {"op": "add", "text": body})]
+
+    # 7. Anchored Makase desktop-setting direct-route (never bare CSS/coding terms).
+    if "makase" in routes:
+        mk_hit = _fp_match_makase(raw_trim, phrase)
+        if mk_hit is not None and "makase_available" in globals() and makase_available(cfg):
+            mk_op, mk_req = mk_hit
+            if mk_op == "undo":
+                return [("makase", {"op": "undo"})]
+            return [("makase", {"op": "ask", "request": mk_req})]
+
+    # 8. Windows (list, move to workspace, focus live window or exact installed app).
+    if "windows" in routes:
+        if phrase in _FAST_PATH_WINDOWS_LIST:
+            return [("windows", {"op": "list"})]
+        m_wm = re.fullmatch(r"move\s+(?:this\s+)?window\s+to\s+(?:workspace|desktop)\s+([a-z0-9]+)", phrase)
+        if m_wm and m_wm.group(1) in _FAST_PATH_NUMBERS:
+            return [("windows", {"op": "move", "workspace": _FAST_PATH_NUMBERS[m_wm.group(1)]})]
+        m_wf = re.fullmatch(r"(?:switch\s+to|focus)\s+(.+)", raw_trim, flags=re.I)
+        if m_wf:
+            cand = m_wf.group(1).strip()
+            cand_low = cand.lower()
+            if cand and not cand_low.startswith(("on ", "a ", "an ", "the ", "this ", "that ", "my ")):
+                clients = []
+                if "_hypr_clients" in globals() and callable(_hypr_clients):
+                    try:
+                        clients = _hypr_clients()
+                    except Exception:
+                        clients = []
+                if _fp_match_live_window(clients, cand):
+                    return [("windows", {"op": "focus", "query": cand})]
+                app = _fp_match_desktop_app(desktop_apps(), cand, allow_prefix=False)
+                if app is not None:
+                    return [("windows", {"op": "focus", "query": app["name"]})]
+
+    # 9. Installed desktop apps (exact or unambiguous prefix match only; strict exclusions).
+    if "open_app" in routes:
+        m_app = re.fullmatch(r"(?:open|launch|start)\s+(.+)", raw_trim, flags=re.I)
+        if m_app:
+            cand = m_app.group(1).strip()
+            cand_low = cand.lower()
+            if (
+                cand
+                and cand_low not in _FAST_PATH_OPEN_APP_EXCLUDE
+                and not cand_low.startswith(_FAST_PATH_OPEN_APP_BAD_PREFIXES)
+                and "://" not in cand_low
+                and "www." not in cand_low
+                and " in " not in cand_low
+            ):
+                app = _fp_match_desktop_app(desktop_apps(), cand, allow_prefix=True)
+                if app is not None:
+                    return [("open_app", {"name": app["name"]})]
+
     return None
 
 
@@ -1184,19 +1787,22 @@ def fast_path_run(cfg, state="", dry=False):
 
 
 def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_delta=None,
-           *, allow_fallback=True, bypass_cooldown=False):
+           *, allow_fallback=True, bypass_cooldown=False, skip_fast_path=False):
     """Ask the model where `heard` goes. Returns ([(route name, args)], facts).
     `brain` is a prewarmed Claude handle (or `_DeferredBrain`) if one was started
     earlier; it is used up here either way. `history` is recent_exchanges(), for
     follow-ups. `stop`: see Claude.ask; TalkedOn is passed on. `on_delta`: optional
-    callback receiving incremental text chunks as the model streams."""
-    fast_calls = match_local_fast_path(cfg, routes, heard)
-    if fast_calls is not None:
-        if isinstance(brain, _DeferredBrain):
-            brain.close(wait=False)
-        elif brain:
-            brain.close()
-        return fast_calls, {"fast_path": True, "model_ms": 0}
+    callback receiving incremental text chunks as the model streams.
+    When `skip_fast_path=True`, bypass `match_local_fast_path()` and go directly to
+    the LLM router."""
+    if not skip_fast_path:
+        fast_calls = match_local_fast_path(cfg, routes, heard)
+        if fast_calls is not None:
+            if isinstance(brain, _DeferredBrain):
+                brain.close(wait=False)
+            elif brain:
+                brain.close()
+            return fast_calls, {"fast_path": True, "model_ms": 0}
     if isinstance(brain, _DeferredBrain):
         deferred = brain
         brain = deferred.take(wait_s=1.0, stop=stop)

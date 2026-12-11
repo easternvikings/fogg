@@ -1279,6 +1279,8 @@ class _TransducerState:
         self._supports_hotwords = False
         self._token_set: set[str] = set()
         self._tokens_has_lower = False
+        self._hotwords_cache: dict[tuple[str, ...], str] = {}
+        self._hotwords_cache_max = 16
         self._recognizer = None
         self._punct = None
         self._final_recognizer = None
@@ -1489,6 +1491,7 @@ class _TransducerState:
                 self._supports_hotwords = bool(spec["supports_hotwords"] and self.decoding_method != "greedy_search")
                 self._token_set = token_set
                 self._tokens_has_lower = has_lower
+                self._hotwords_cache.clear()
                 self._state = "ready"
                 self._ever_ready = True
                 self._error = ""
@@ -1508,6 +1511,7 @@ class _TransducerState:
                 self._punct = None
                 self._final_recognizer = None
                 self._final_loading = False
+                self._hotwords_cache.clear()
                 self._state = "error"
                 self._error = err
                 self._cond.notify_all()
@@ -1525,6 +1529,7 @@ class _TransducerState:
             self._stop_requested = True
             self._state = "stopped"
             self._streams.clear()
+            self._hotwords_cache.clear()
             self._recognizer = None
             self._punct = None
             self._final_recognizer = None
@@ -1578,6 +1583,7 @@ class _TransducerState:
             self._final_recognizer = None
             self._final_loading = False
             self._final_generation += 1
+            self._hotwords_cache.clear()
             self._cond.notify_all()
         gc.collect()
         _append_model_log(self._log_file, f"Unloaded streaming transducer ({self._model_name}, reason={reason})")
@@ -1632,6 +1638,7 @@ class _TransducerState:
                             self._final_recognizer = None
                             self._final_loading = False
                             self._final_generation += 1
+                            self._hotwords_cache.clear()
                             self._cond.notify_all()
                         else:
                             wait_s = min(self._poll_interval_s, max(0.02, remaining))
@@ -1680,6 +1687,28 @@ class _TransducerState:
         fn = getattr(p, "add_punctuation_with_case", None)
         return fn if callable(fn) else None
 
+    def _encode_hotwords_cached(self, hotwords: list[str] | tuple[str, ...]) -> str:
+        key = tuple(str(w or "") for w in hotwords)
+        if not key:
+            return ""
+        with self._cond:
+            cached = self._hotwords_cache.get(key)
+            if cached is not None:
+                del self._hotwords_cache[key]
+                self._hotwords_cache[key] = cached
+                return cached
+            token_set = self._token_set
+            has_lower = self._tokens_has_lower
+        if not token_set:
+            return ""
+        encoded = _encode_hotwords_bpe(key, token_set, has_lower)
+        with self._cond:
+            if self._token_set is token_set and self._tokens_has_lower == has_lower:
+                self._hotwords_cache[key] = encoded
+                while len(self._hotwords_cache) > self._hotwords_cache_max:
+                    self._hotwords_cache.pop(next(iter(self._hotwords_cache)), None)
+        return encoded
+
     def create_stream(
         self,
         *,
@@ -1692,7 +1721,7 @@ class _TransducerState:
             sr = max(8000, min(48000, int(sample_rate or 16000)))
             hw_encoded = ""
             if hotwords and self._supports_hotwords and self._token_set:
-                hw_encoded = _encode_hotwords_bpe(hotwords, self._token_set, self._tokens_has_lower)
+                hw_encoded = self._encode_hotwords_cached(hotwords)
             with self._infer_lock:
                 rec = self._recognizer
                 if rec is None:

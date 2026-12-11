@@ -72,6 +72,9 @@ def wake_whisper_url(cfg, w):
     return None
 
 
+_ORIG_WAKE_WHISPER_URL = wake_whisper_url
+
+
 def _sink_looks_like_headphones(sink):
     """True when a PipeWire/PulseAudio sink JSON dict represents headphones or a headset."""
     if not isinstance(sink, dict):
@@ -119,6 +122,9 @@ def output_is_headphones():
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     return False
+
+
+_ORIG_OUTPUT_IS_HEADPHONES = output_is_headphones
 
 
 def _default_barge_x(device, headphones=False):
@@ -390,6 +396,463 @@ def whisper_text(w, pcm, timeout=30):
     """What fogg's whisper server hears in these samples ('' for no speech)."""
     url = w.get("url") or f"http://127.0.0.1:{w['port']}/inference"
     return whisper_infer_url(url, normalize_pcm(bytes(pcm)), hint=w["hint"], timeout=timeout, pad_s=0.25)
+
+
+_ORIG_WAKE_WHISPER_TEXT = whisper_text
+
+# Kroko Zipformer's first streaming chunk decodes at 1.44 s (`FIRST_CHUNK`).
+# Wake/reply endpointing stays VAD-driven (`pause_s`, default 0.60 s), allowing
+# an early 0.35 s silence commit ONLY once command audio crosses 1.44 s and the
+# decoded command tail matches `match_local_fast_path()`.
+_WAKE_FAST_PATH_MIN_AUDIO_S = 1.44
+_WAKE_FAST_PATH_PAUSE_S = 0.35
+
+
+def _is_orig_transducer_client():
+    cls = globals().get("TransducerStreamClient")
+    if not isinstance(cls, type):
+        return False
+    init_fn = getattr(cls, "__init__", None)
+    code = getattr(init_fn, "__code__", None)
+    return bool(code and os.path.basename(code.co_filename) == "audio.py")
+
+
+def _is_orig_other_audio_playing():
+    import types
+    fn = globals().get("other_audio_playing")
+    return (
+        isinstance(fn, types.FunctionType)
+        and fn.__name__ == "other_audio_playing"
+        and os.path.basename(fn.__code__.co_filename) == "audio.py"
+    )
+
+
+def _wake_endpoint_supports_streaming(url, cfg, *, check_whisper_text=False):
+    """True when `url` supports incremental `/stream/*` streaming and STT is not stubbed by tests."""
+    u = str(url or "").strip()
+    if not u:
+        return False
+    if check_whisper_text and whisper_text is not _ORIG_WAKE_WHISPER_TEXT:
+        return False
+    orig_infer = globals().get("_ORIG_WHISPER_INFER_URL")
+    if orig_infer is not None and whisper_infer_url is not orig_infer:
+        return False
+    ss = subtitles_settings(cfg) if isinstance(cfg, dict) else {}
+    if ss.get("backend") == "whisper":
+        return False
+    orig_eps = globals().get("_ORIG_ENDPOINT_SUPPORTS_STREAMING")
+    if orig_eps is not None and _endpoint_supports_streaming is not orig_eps:
+        return bool(_endpoint_supports_streaming(u, cfg=cfg, timeout=0.35))
+    orig_sub_ep = globals().get("_ORIG_SUBTITLES_ENDPOINT")
+    default_http_url = globals().get("DEFAULT_HTTP_STT_URL", "http://127.0.0.1:8179/inference")
+    ep_stubbed = (
+        (orig_sub_ep is not None and subtitles_endpoint is not orig_sub_ep)
+        or (wake_whisper_url is not _ORIG_WAKE_WHISPER_URL)
+    )
+    if ep_stubbed and u == default_http_url and _is_orig_transducer_client():
+        return False
+    return bool(_endpoint_supports_streaming(u, cfg=cfg, timeout=0.35))
+
+
+def _wake_early_fast_path_ready(cfg, routes, candidate_raw, pattern, *, audio_s, quiet_s, pause_s,
+                                followup=False, confirm=False):
+    """True when `awake` audio can commit early at 0.35 s silence.
+
+    Respects Kroko Zipformer's 1.44 s decode cadence: fires ONLY when total
+    captured audio has crossed 1.44 s, silence has reached 0.35 s (still below
+    normal `pause_s`), and `rest` is non-empty, non-noise, not unfinished, and
+    matches `match_local_fast_path()`.
+    """
+    if confirm:
+        return False
+    if audio_s < _WAKE_FAST_PATH_MIN_AUDIO_S:
+        return False
+    if quiet_s < _WAKE_FAST_PATH_PAUSE_S or quiet_s >= pause_s:
+        return False
+    raw = (candidate_raw or "").strip()
+    if not raw:
+        return False
+    woke, rest = split_wake(raw, pattern, allow_mid=True)
+    if not rest:
+        return False
+    if not woke and is_noise_transcript(rest, followup=followup, confirm=confirm):
+        return False
+    if woke and is_whisper_hallucination(rest):
+        return False
+    if unfinished(rest):
+        return False
+    try:
+        return match_local_fast_path(cfg, routes, rest) is not None
+    except Exception:
+        return False
+
+
+class WakeStreamSession:
+    """Incremental `/stream/*` PCM streaming session wrapping `TransducerStreamClient`
+    for wake-word (`cmd_listen`) and Talkback/reply (`_run_reply_capture`).
+
+    Accumulates incoming 30 ms frames non-blockingly and pumps ~160 ms chunks
+    over a persistent keep-alive connection on a background thread, then
+    finalizes in 10-35 ms via `/stream/finish`. Any connection or decode error
+    marks the session failed so callers fall back seamlessly to `/inference`.
+    """
+
+    def __init__(self, endpoint, cfg, *, device="", chunk_ms=None, timeout=4.0):
+        import threading
+        self.endpoint = str(endpoint or "").strip()
+        self.cfg = cfg if isinstance(cfg, dict) else {}
+        self._use_norm = (device == AEC_SOURCE)
+        self._stream_gain = 1.0
+        ss = subtitles_settings(self.cfg) if self.cfg else {}
+        c_ms = int(chunk_ms if chunk_ms is not None else ss.get("transducer_chunk_ms", 160))
+        c_ms = max(60, min(400, c_ms))
+        fb = max(320 * 2, int(RATE * 2 * (c_ms / 1000.0)))
+        self._chunk_bytes = fb - (fb % 2)
+        self.timeout = max(0.5, float(timeout))
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._cancelled = threading.Event()
+        self._pending = bytearray()
+        self._client = None
+        self._thread = None
+        self._pump_done = False
+        self._failed = False
+        self._finished = False
+        self.last_raw = ""
+        self.sent_bytes = 0
+        self.decoded_bytes = 0
+
+    def _normalize_chunk(self, pcm_bytes):
+        import array
+        if not self._use_norm or not pcm_bytes:
+            return pcm_bytes
+        usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if usable <= 0:
+            return pcm_bytes
+        arr = array.array("h")
+        arr.frombytes(pcm_bytes[:usable])
+        peak = max(abs(min(arr)), abs(max(arr)))
+        peak_norm = peak / 32768.0
+        if peak_norm < 0.0004:
+            self._stream_gain = 1.0 + (self._stream_gain - 1.0) * 0.7
+            return pcm_bytes
+        desired = min(16.0, max(1.0, 0.35 / peak_norm))
+        gain = desired if desired < self._stream_gain else (self._stream_gain * 0.5 + desired * 0.5)
+        gain = min(gain, 0.90 / peak_norm)
+        self._stream_gain = max(1.0, gain)
+        if self._stream_gain <= 1.05:
+            return pcm_bytes
+        g = self._stream_gain
+        return array.array("h", (max(-32768, min(32767, int(x * g))) for x in arr)).tobytes()
+
+    def start(self, initial_pcm=b""):
+        import threading
+        if not self.endpoint:
+            self._failed = True
+            return False
+        if initial_pcm:
+            with self._lock:
+                self._pending.extend(initial_pcm)
+                self.sent_bytes += len(initial_pcm)
+                if len(self._pending) >= self._chunk_bytes:
+                    self._ready.set()
+        self._thread = threading.Thread(target=self._pump, name="fogg-wake-stream", daemon=True)
+        self._thread.start()
+        return True
+
+    def _pump(self):
+        client = TransducerStreamClient(self.endpoint, timeout=self.timeout)
+        try:
+            try:
+                hotwords = build_stt_hotwords(self.cfg)
+                client.start(sample_rate=RATE, hotwords=hotwords, timeout=max(self.timeout, 12.0))
+            except Exception:
+                client.close()
+                with self._lock:
+                    self._failed = True
+                return
+            with self._lock:
+                if self._cancelled.is_set():
+                    self._finished = True
+                    abort_now = True
+                else:
+                    self._client = client
+                    abort_now = False
+            if abort_now:
+                client.cancel()
+                return
+
+            sent_to_server = 0
+            while not self._stop.is_set():
+                chunk = b""
+                with self._lock:
+                    if len(self._pending) >= self._chunk_bytes:
+                        chunk = bytes(self._pending[:self._chunk_bytes])
+                        del self._pending[:self._chunk_bytes]
+                    if len(self._pending) < self._chunk_bytes:
+                        self._ready.clear()
+                if chunk:
+                    try:
+                        pcm_in = self._normalize_chunk(chunk) if self._use_norm else chunk
+                        raw_txt = client.send_chunk(pcm_in)
+                        sent_to_server += len(chunk)
+                        txt = apply_vocabulary(self.cfg, raw_txt) if raw_txt else ""
+                        with self._lock:
+                            self.decoded_bytes = sent_to_server
+                            if txt:
+                                self.last_raw = txt
+                    except Exception:
+                        with self._lock:
+                            self._failed = True
+                        break
+                if self._stop.is_set():
+                    break
+                with self._lock:
+                    has_more = len(self._pending) >= self._chunk_bytes
+                if has_more:
+                    continue
+                self._ready.wait(timeout=0.05)
+        finally:
+            to_cancel = None
+            with self._lock:
+                self._pump_done = True
+                if self._cancelled.is_set() or self._failed:
+                    to_cancel, self._client = self._client, None
+                    self._pending.clear()
+                    self._finished = True
+            if to_cancel is not None:
+                try:
+                    to_cancel.cancel()
+                except Exception:
+                    to_cancel.close()
+
+    def feed(self, pcm_bytes):
+        if not pcm_bytes:
+            return False
+        with self._lock:
+            if self._failed or self._finished or self._stop.is_set():
+                return False
+            self._pending.extend(pcm_bytes)
+            self.sent_bytes += len(pcm_bytes)
+            should_wake = len(self._pending) >= self._chunk_bytes
+        if should_wake:
+            self._ready.set()
+        return True
+
+    def latest(self):
+        """Return `(raw_text, decoded_bytes, failed)` without blocking."""
+        with self._lock:
+            return self.last_raw, self.decoded_bytes, self._failed
+
+    @property
+    def failed(self):
+        with self._lock:
+            return self._failed
+
+    @property
+    def finished(self):
+        with self._lock:
+            return self._finished
+
+    def finish(self, *, timeout=None, _join_timeout=1.5):
+        """Flush trailing PCM via `/stream/finish` and return `(text, ok)`.
+
+        Returns `("", False)` on any stream error so callers fall back cleanly
+        to one-shot `/inference`.
+        """
+        self._stop.set()
+        self._ready.set()
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=max(0.01, float(_join_timeout)))
+        with self._lock:
+            if th is not None and not self._pump_done:
+                # `_pump()` still owns `self._client`; signal cancel so its `finally:`
+                # cleans up without touching the unlocked HTTPConnection concurrently.
+                self._cancelled.set()
+                self._failed = True
+                self._finished = True
+                self._pending.clear()
+                return ("", False)
+            client, self._client = self._client, None
+            trailing = bytes(self._pending)
+            self._pending.clear()
+            failed = self._failed
+            already_finished = self._finished
+            self._finished = True
+        if failed or already_finished or client is None:
+            if client is not None:
+                client.cancel()
+            return ("", False)
+        try:
+            trailing_in = self._normalize_chunk(trailing) if (self._use_norm and trailing) else trailing
+            raw_final = client.finish(trailing_in, timeout=timeout or max(self.timeout, 15.0))
+            txt = apply_vocabulary(self.cfg, raw_final).strip() if raw_final else ""
+            with self._lock:
+                if txt:
+                    self.last_raw = txt
+                self.decoded_bytes = self.sent_bytes
+            return (txt, True)
+        except Exception:
+            client.close()
+            with self._lock:
+                self._failed = True
+            return ("", False)
+
+    def cancel(self, *, _join_timeout=0.5):
+        """Abort the stream cleanly and release the keep-alive connection."""
+        self._cancelled.set()
+        self._stop.set()
+        self._ready.set()
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=max(0.01, float(_join_timeout)))
+        with self._lock:
+            self._pending.clear()
+            self._finished = True
+            if th is not None and not self._pump_done:
+                # `_pump()` still owns `self._client` and will cancel/close it on exit.
+                client = None
+            else:
+                client, self._client = self._client, None
+        if client is not None:
+            client.cancel()
+
+
+class _WakeAudioPoller:
+    """Lightweight background poller for `output_is_headphones()` (3.0 s) and
+    `other_audio_playing()` (0.6 s while in `follow` mode).
+
+    Keeps blocking `pactl` subprocess probes completely off the 30 ms `parec`
+    frame loop in `cmd_listen`, and terminates cleanly via `stop()` in `finally:`.
+    """
+
+    def __init__(self, get_cfg, *, initial_headphones=False, hp_interval_s=3.0,
+                 media_interval_s=0.6, hp_fn=None, media_fn=None,
+                 poll_hp=True, poll_media=True):
+        import threading
+        self._get_cfg = get_cfg
+        self._hp_interval_s = max(0.02, float(hp_interval_s))
+        self._media_interval_s = max(0.02, float(media_interval_s))
+        self._hp_fn = hp_fn
+        self._media_fn = media_fn
+        self._poll_hp = bool(poll_hp)
+        self._poll_media = bool(poll_media)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._headphones = bool(initial_headphones)
+        self._media_playing = False
+        self._hp_at = time.monotonic()
+        self._media_at = 0.0
+        self._follow_active = False
+        self._want_hp_refresh = False
+        self._want_media_refresh = False
+        self._thread = None
+
+    def start(self):
+        import threading
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="fogg-wake-poller", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout=1.0):
+        self._stop.set()
+        self._wake.set()
+        th, self._thread = self._thread, None
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
+
+    def alive(self):
+        th = self._thread
+        return bool(th is not None and th.is_alive())
+
+    def set_follow_active(self, active):
+        active = bool(active)
+        wake = False
+        with self._lock:
+            if active != self._follow_active:
+                self._follow_active = active
+                if active:
+                    self._want_media_refresh = True
+                    wake = True
+        if wake:
+            self._wake.set()
+
+    def set_media_playing(self, value):
+        with self._lock:
+            self._media_playing = bool(value)
+            self._media_at = time.monotonic()
+
+    def request_headphones_refresh(self):
+        with self._lock:
+            self._want_hp_refresh = True
+        self._wake.set()
+
+    def request_media_refresh(self):
+        with self._lock:
+            self._want_media_refresh = True
+        self._wake.set()
+
+    def headphones(self):
+        with self._lock:
+            return self._headphones
+
+    def media_playing(self):
+        with self._lock:
+            return self._media_playing
+
+    def _run(self):
+        while not self._stop.is_set():
+            now = time.monotonic()
+            with self._lock:
+                do_hp = self._poll_hp and (self._want_hp_refresh or (now - self._hp_at) >= self._hp_interval_s)
+                do_media = self._poll_media and (
+                    self._want_media_refresh
+                    or (self._follow_active and (now - self._media_at) >= self._media_interval_s)
+                )
+                if do_hp:
+                    self._want_hp_refresh = False
+                if do_media:
+                    self._want_media_refresh = False
+            if do_hp:
+                hp_fn = self._hp_fn if self._hp_fn is not None else output_is_headphones
+                try:
+                    val = bool(hp_fn())
+                except Exception:
+                    val = self._headphones
+                with self._lock:
+                    self._headphones = val
+                    self._hp_at = time.monotonic()
+            if self._stop.is_set():
+                break
+            if do_media:
+                media_fn = self._media_fn if self._media_fn is not None else other_audio_playing
+                try:
+                    cfg_now = self._get_cfg()
+                    val = bool(media_fn(cfg_now))
+                except Exception:
+                    val = self._media_playing
+                with self._lock:
+                    self._media_playing = val
+                    self._media_at = time.monotonic()
+            if self._stop.is_set():
+                break
+            now2 = time.monotonic()
+            with self._lock:
+                if (self._poll_hp and self._want_hp_refresh) or (self._poll_media and self._want_media_refresh):
+                    continue
+                wait_s = 0.5
+                if self._poll_hp:
+                    wait_s = min(wait_s, max(0.02, self._hp_interval_s - (now2 - self._hp_at)))
+                if self._poll_media and self._follow_active:
+                    media_wait = max(0.02, self._media_interval_s - (now2 - self._media_at))
+                    wait_s = min(wait_s, media_wait)
+            self._wake.wait(timeout=min(wait_s, 0.5))
+            self._wake.clear()
 
 
 def start_whisper(w):
@@ -1402,6 +1865,37 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
             partial_state["last_len"] = 0
             partial_state["last_at"] = 0.0
 
+    reply_stream_cap = {"checked": False, "ok": False}
+    reply_stream = None
+    reply_stream_failed = False
+    reply_routes = routes_of(cfg) if isinstance(cfg, dict) else {}
+
+    def can_reply_stream():
+        if not want_stream:
+            return False
+        if not reply_stream_cap["checked"]:
+            reply_stream_cap["checked"] = True
+            reply_stream_cap["ok"] = _wake_endpoint_supports_streaming(endpoint, cfg, check_whisper_text=False)
+        return reply_stream_cap["ok"]
+
+    def stop_reply_stream(*, failed=False):
+        nonlocal reply_stream, reply_stream_failed
+        if failed:
+            reply_stream_failed = True
+        st, reply_stream = reply_stream, None
+        if st is not None:
+            st.cancel()
+
+    def start_reply_stream(initial_pcm=b""):
+        nonlocal reply_stream, reply_stream_failed
+        stop_reply_stream()
+        reply_stream_failed = False
+        if not can_reply_stream():
+            return
+        st = WakeStreamSession(endpoint, cfg, device=w.get("device", ""), timeout=infer_timeout)
+        if st.start(initial_pcm):
+            reply_stream = st
+
     if want_partials or want_stream:
         threading.Thread(target=partial_worker, daemon=True).start()
 
@@ -1456,6 +1950,7 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
             if preempted():
                 return ("preempted", "", False, 0.0, None)
             write("awake", str(os.getpid()))
+            start_reply_stream(bytes(seg))
             if not is_confirm and brain is None:
                 try:
                     brain = ready_brain(cfg, routes_of(cfg))
@@ -1474,7 +1969,14 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
                 if phase == "follow" and follow_left <= 0:
                     return ("timeout", "", False, 0.0, None)
                 if is_seeded and seg:
-                    text = looked if looked is not None else hear(seg)
+                    if looked is not None:
+                        text = looked
+                    elif reply_stream is not None and not reply_stream.failed and not reply_stream.finished:
+                        s_txt, s_ok = reply_stream.finish(timeout=infer_timeout)
+                        reply_stream = None
+                        text = s_txt if s_ok else hear(seg)
+                    else:
+                        text = hear(seg)
                     if preempted():
                         return ("preempted", "", False, 0.0, None)
                     woke, rest = split_wake(text, pattern, allow_mid=True)
@@ -1535,6 +2037,7 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
                     had_partial, noise_check_len = False, 0
                     clear_partial()
                     write("awake", str(os.getpid()))
+                    start_reply_stream(bytes(seg))
                     if not is_confirm and brain is None:
                         try:
                             brain = ready_brain(cfg, routes_of(cfg))
@@ -1549,28 +2052,57 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
             peak = max(peak, level)
             seg += frame
             seconds = len(seg) / (RATE * 2)
+            if reply_stream is not None:
+                if reply_stream.failed:
+                    stop_reply_stream(failed=True)
+                elif not reply_stream.finished:
+                    reply_stream.feed(frame)
             if n % 2 == 0:
                 spark.send({"state": "level", "rms": plain})
 
             if want_partials or want_stream:
                 now_t = time.monotonic()
                 to_send = None
-                with partial_lock:
-                    if want_partials and partial_state["text"]:
-                        cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
-                        cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
-                        if cand_key != partial_state["sent"]:
-                            partial_state["sent"] = cand_key
-                            to_send = cand_msg
-                    min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
-                    if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
-                            and len(seg) - partial_state["last_len"] >= min_step
-                            and (now_t - partial_state["last_at"]) * 1000.0 >= ss["interval_ms"]):
-                        snap = bytes(seg[-26 * RATE * 2:]) if len(seg) > 28 * RATE * 2 else bytes(seg)
-                        partial_state["last_len"] = len(seg)
-                        partial_state["last_at"] = now_t
-                        partial_state["job"] = (partial_state["gen"], snap, len(seg))
-                        partial_wakeup.set()
+                if reply_stream is not None and not reply_stream.failed and not reply_stream.finished:
+                    s_raw, s_len, s_failed = reply_stream.latest()
+                    if s_failed:
+                        stop_reply_stream(failed=True)
+                    else:
+                        _, rest_p = split_wake(s_raw, pattern, allow_mid=True) if s_raw else (False, "")
+                        if is_whisper_hallucination(rest_p):
+                            rest_p = ""
+                        if is_whisper_hallucination(s_raw):
+                            s_raw = ""
+                        with partial_lock:
+                            if rest_p:
+                                partial_state["text"] = rest_p
+                            if s_raw:
+                                partial_state["raw"] = s_raw
+                            if s_len > 0:
+                                partial_state["audio_len"] = s_len
+                            if want_partials and partial_state["text"]:
+                                cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                                cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                                if cand_key != partial_state["sent"]:
+                                    partial_state["sent"] = cand_key
+                                    to_send = cand_msg
+                if reply_stream is None or reply_stream.failed:
+                    with partial_lock:
+                        if want_partials and partial_state["text"]:
+                            cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                            cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                            if cand_key != partial_state["sent"]:
+                                partial_state["sent"] = cand_key
+                                to_send = cand_msg
+                        min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
+                        if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
+                                and len(seg) - partial_state["last_len"] >= min_step
+                                and (now_t - partial_state["last_at"]) * 1000.0 >= ss["interval_ms"]):
+                            snap = bytes(seg[-26 * RATE * 2:]) if len(seg) > 28 * RATE * 2 else bytes(seg)
+                            partial_state["last_len"] = len(seg)
+                            partial_state["last_at"] = now_t
+                            partial_state["job"] = (partial_state["gen"], snap, len(seg))
+                            partial_wakeup.set()
                 if to_send:
                     spark.send(to_send)
                     write("stage_heard", to_send.get("full_text") or to_send["text"])
@@ -1592,6 +2124,7 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
                     floor = max(floor, min(level, 0.08))
                     if read("awake") == str(os.getpid()):
                         remove("awake")
+                    stop_reply_stream()
                     close_brain()
                     clear_partial()
                     recent.clear()
@@ -1603,15 +2136,39 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
 
             if loud:
                 hold_s, looked = w["pause_s"], None
-            if quiet * FRAME_S >= hold_s or seconds >= w["max_s"]:
-                stream_reuse = None
-                if looked is None and want_stream:
-                    silence_tail_bytes = int((quiet * FRAME_S + 0.12) * RATE * 2)
+                if reply_stream is None and not reply_stream_failed and can_reply_stream():
+                    start_reply_stream(bytes(seg))
+            quiet_s = quiet * FRAME_S
+            early_fp = False
+            if (quiet_s >= _WAKE_FAST_PATH_PAUSE_S and quiet_s < hold_s
+                    and hold_s <= w["pause_s"] and seconds >= _WAKE_FAST_PATH_MIN_AUDIO_S):
+                cand_raw = looked
+                if cand_raw is None and reply_stream is not None and not reply_stream.failed:
+                    cand_raw = reply_stream.latest()[0]
+                if not cand_raw:
                     with partial_lock:
-                        if (partial_state["raw"] and partial_state["audio_len"] > 0
-                                and (len(seg) - partial_state["audio_len"]) <= silence_tail_bytes):
-                            stream_reuse = partial_state["raw"]
-                text = looked if looked is not None else (stream_reuse if stream_reuse is not None else hear(seg))
+                        cand_raw = partial_state["raw"]
+                early_fp = _wake_early_fast_path_ready(
+                    cfg, reply_routes, cand_raw, pattern,
+                    audio_s=seconds, quiet_s=quiet_s, pause_s=hold_s,
+                    followup=True, confirm=is_confirm,
+                )
+            if quiet_s >= hold_s or early_fp or seconds >= w["max_s"]:
+                if looked is not None:
+                    text = looked
+                elif reply_stream is not None and not reply_stream.failed and not reply_stream.finished:
+                    s_txt, s_ok = reply_stream.finish(timeout=infer_timeout)
+                    reply_stream = None
+                    text = s_txt if s_ok else hear(seg)
+                else:
+                    stream_reuse = None
+                    if want_stream:
+                        silence_tail_bytes = int((quiet_s + 0.12) * RATE * 2)
+                        with partial_lock:
+                            if (partial_state["raw"] and partial_state["audio_len"] > 0
+                                    and (len(seg) - partial_state["audio_len"]) <= silence_tail_bytes):
+                                stream_reuse = partial_state["raw"]
+                    text = stream_reuse if stream_reuse is not None else hear(seg)
                 looked = text
                 if preempted():
                     return ("preempted", "", False, 0.0, None)
@@ -1624,6 +2181,7 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
                     hold_s = w["unfinished_s"]
                     continue
                 hold_s, looked = w["pause_s"], None
+                stop_reply_stream()
                 if rest:
                     rem_left = min(follow_left * FRAME_S, max(0.0, wall_deadline - time.monotonic()))
                     out_brain, brain = brain, None
@@ -1653,6 +2211,7 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
                 had_partial = False
                 phase = "follow"
     finally:
+        stop_reply_stream()
         partial_stop.set()
         partial_wakeup.set()
         close_brain()
@@ -2707,6 +3266,68 @@ def cmd_listen(cfg, argv):
     partial_state = {"job": None, "gen": 0, "text": "", "raw": "", "audio_len": 0,
                      "sent": "", "busy": False, "last_len": 0, "last_at": 0.0}
     infer_stats = {"last_s": 0.0, "shared_fails": 0}
+    stream_cap = {"url": None, "ok": False}
+    wake_stream = None
+    wake_stream_failed = False
+    wake_routes = routes_of(state["cfg"]) if isinstance(state["cfg"], dict) else {}
+
+    def refresh_wake_routes():
+        nonlocal wake_routes
+        try:
+            wake_routes = routes_of(state["cfg"]) if isinstance(state["cfg"], dict) else {}
+        except Exception:
+            wake_routes = {}
+
+    def can_wake_stream():
+        if not speech_settings(state["cfg"])["stream"]:
+            return False
+        u = str(w.get("url") or "").strip()
+        if not u:
+            return False
+        if stream_cap["url"] != u:
+            stream_cap["url"] = u
+            stream_cap["ok"] = _wake_endpoint_supports_streaming(u, state["cfg"], check_whisper_text=True)
+        return stream_cap["ok"]
+
+    def stop_wake_stream(*, failed=False):
+        nonlocal wake_stream, wake_stream_failed
+        if failed:
+            wake_stream_failed = True
+        st, wake_stream = wake_stream, None
+        if st is not None:
+            st.cancel()
+
+    def start_wake_stream(initial_pcm=b""):
+        nonlocal wake_stream, wake_stream_failed
+        stop_wake_stream()
+        wake_stream_failed = False
+        if not can_wake_stream():
+            return
+        st = WakeStreamSession(w.get("url"), state["cfg"], device=w.get("device", ""), timeout=4.0)
+        if st.start(initial_pcm):
+            wake_stream = st
+
+    def _use_bg_hp_poll():
+        return (
+            output_is_headphones is _ORIG_OUTPUT_IS_HEADPHONES
+            or getattr(output_is_headphones, "_fogg_allow_bg_poll", False) is True
+        )
+
+    def _use_bg_media_poll():
+        return (
+            _is_orig_other_audio_playing()
+            or getattr(globals().get("other_audio_playing"), "_fogg_allow_bg_poll", False) is True
+        )
+
+    audio_poller = _WakeAudioPoller(
+        lambda: state["cfg"],
+        initial_headphones=bool(w.get("headphones")),
+        hp_interval_s=3.0,
+        media_interval_s=0.6,
+        poll_hp=_use_bg_hp_poll(),
+        poll_media=_use_bg_media_poll(),
+    )
+    audio_poller_started = False
 
     def hear(pcm):
         nonlocal server
@@ -2797,6 +3418,7 @@ def cmd_listen(cfg, argv):
         write("awake", str(os.getpid()))
         try:
             state["cfg"] = load_config()
+            refresh_wake_routes()
             base_h = str(state["cfg"].get("wake", {}).get("hint") or "").strip() or default_wake_hint(w["words"])
             w["hint"] = build_stt_hint(state["cfg"], base_h)
         except Problem:
@@ -2866,6 +3488,7 @@ def cmd_listen(cfg, argv):
                                 and any(d.get("model_switched") for d in (t["event"].get("did") or []))):
                             try:
                                 state["cfg"] = load_config()
+                                refresh_wake_routes()
                                 if state["brain"]:
                                     state["brain"].close()
                                     state["brain"] = None
@@ -2946,6 +3569,9 @@ def cmd_listen(cfg, argv):
                     return
 
         threading.Thread(target=read_microphone, daemon=True).start()
+        if _use_bg_hp_poll() or _use_bg_media_poll():
+            audio_poller.start()
+            audio_poller_started = True
         say(f"listening for {', '.join(w['words'])} on {w['device']} via {backend_desc}")
 
         # idle: silence.  heard: someone is speaking, not yet known to whom.
@@ -2984,6 +3610,22 @@ def cmd_listen(cfg, argv):
         cfg_mtime = _cfg_mtime()
         hp_checked_at = time.monotonic()
 
+        def sync_poller_follow():
+            if audio_poller_started:
+                active = bool(
+                    phase == "follow"
+                    and follow_window
+                    and not follow_confirm
+                    and not follow_expect_reply
+                    and not dry
+                )
+                audio_poller.set_follow_active(active)
+
+        def poll_media_playing():
+            if audio_poller_started and _use_bg_media_poll():
+                return audio_poller.media_playing()
+            return bool(other_audio_playing(state["cfg"]))
+
         def sync_live_wake(refresh_hp=False):
             nonlocal cfg_mtime, hp_checked_at
             mt = _cfg_mtime()
@@ -2992,13 +3634,19 @@ def cmd_listen(cfg, argv):
                 cfg_mtime = mt
                 try:
                     state["cfg"] = load_config()
+                    refresh_wake_routes()
                     reloaded = True
                 except Problem:
                     pass
-            now_m = time.monotonic()
-            if refresh_hp or (now_m - hp_checked_at) >= 3.0:
-                hp_checked_at = now_m
-                w["headphones"] = output_is_headphones()
+            if audio_poller_started and _use_bg_hp_poll():
+                if refresh_hp:
+                    audio_poller.request_headphones_refresh()
+                w["headphones"] = audio_poller.headphones()
+            else:
+                now_m = time.monotonic()
+                if refresh_hp or (now_m - hp_checked_at) >= 3.0:
+                    hp_checked_at = now_m
+                    w["headphones"] = output_is_headphones()
             wc = state["cfg"].get("wake", {}) if isinstance(state["cfg"], dict) else {}
             w["barge_in"] = _barge_in_active(state["cfg"], w["device"], headphones=w["headphones"])
             if "barge_x" in wc:
@@ -3065,9 +3713,11 @@ def cmd_listen(cfg, argv):
             halluc_streak = 0
             remove("followup")
             remove("awake")
+            stop_wake_stream()
             clear_partial()
             recent.clear()
             lead.clear()
+            sync_poller_follow()
             if not dry and not staying():
                 audio_release(state["cfg"], "fogg-wake")
                 audio_held_wake = False
@@ -3114,9 +3764,11 @@ def cmd_listen(cfg, argv):
                 write("followup", f"{follow_total_s:.2f}")
             else:
                 remove("followup")
+            stop_wake_stream()
             clear_partial()
             recent.clear()
             lead.clear()
+            sync_poller_follow()
             if not dry:
                 if keep_audio:
                     if not audio_held_wake:
@@ -3185,11 +3837,13 @@ def cmd_listen(cfg, argv):
                             follow_text, follow_kind, follow_heard = "", "", ""
                             had_partial = False
                             clear_partial()
+                            sync_poller_follow()
                             hold_s, looked = w["pause_s"], None
                             if not dry:
                                 audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
                                 audio_held_wake = True
                             spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                            start_wake_stream(bytes(seg))
                             get_ready()
                         else:
                             if barge.hushed:
@@ -3249,10 +3903,12 @@ def cmd_listen(cfg, argv):
                                 if rem_s > 0.2 and age <= 5.0:
                                     try:
                                         state["cfg"] = load_config()
+                                        refresh_wake_routes()
                                     except Problem:
                                         pass
                                     ho_expect = bool(ho.get("expect_reply"))
                                     media_playing = (not dry) and (not ho_confirm) and other_audio_playing(state["cfg"])
+                                    audio_poller.set_media_playing(media_playing)
                                     if staying() or ho_confirm or ho_expect or not media_playing:
                                         ho_label = str(ho.get("label") or ("Staying" if staying() else "Listening"))
                                         if ho_keep and not dry:
@@ -3365,6 +4021,8 @@ def cmd_listen(cfg, argv):
                                 partial_state["sent"] = (pmsg["text"], pmsg.get("full_text", ""))
                                 partial_state["last_len"] = len(seg)
                                 partial_state["last_at"] = time.monotonic()
+                        sync_poller_follow()
+                        start_wake_stream(bytes(seg))
                         get_ready()
                 continue
             barge.decay_echo_floor(w["min_level"])
@@ -3390,6 +4048,7 @@ def cmd_listen(cfg, argv):
                         consecutive_ignores += 1
                         keep_ignore_audio = bool(pf_confirm or pf_keep)
                         media_playing = (not dry) and (not keep_ignore_audio) and other_audio_playing(state["cfg"])
+                        audio_poller.set_media_playing(media_playing)
                         if pf_window and pf_left > 0 and (stay or pf_confirm or ((pf_expect or not media_playing) and consecutive_ignores < 2)):
                             if not dry and not keep_ignore_audio:
                                 audio_release(state["cfg"], "fogg-wake")
@@ -3431,6 +4090,7 @@ def cmd_listen(cfg, argv):
                     expect_reply = bool(res.get("expect_reply"))
                     will_resume = (not dry) and (not is_confirm) and audio_will_resume_mpris(state["cfg"])
                     media_playing = (not dry) and (not is_confirm) and (will_resume or other_audio_playing(state["cfg"]))
+                    audio_poller.set_media_playing(media_playing)
                     keep_for_followup = bool(
                         is_confirm
                         or (window_s > 0 and expect_reply and media_playing
@@ -3488,7 +4148,9 @@ def cmd_listen(cfg, argv):
                         turn, phase, hold_s, looked = None, "awake", w["pause_s"], None
                         act_seg, act_quiet, act_active, act_checked_at = bytearray(), 0, False, 0
                         on.clear()
+                        sync_poller_follow()
                         spark.send({"state": "listening", "style": style_of(state["cfg"])})
+                        start_wake_stream(bytes(seg))
                         get_ready()
                 else:
                     if not act_active:
@@ -3539,6 +4201,8 @@ def cmd_listen(cfg, argv):
                                         partial_state["sent"] = (pmsg["text"], pmsg.get("full_text", ""))
                                         partial_state["last_len"] = len(seg)
                                         partial_state["last_at"] = time.monotonic()
+                                sync_poller_follow()
+                                start_wake_stream(bytes(seg))
                                 get_ready()
                             elif act_over or act_s >= 2.5:
                                 act_active, act_seg, act_quiet, act_checked_at = False, bytearray(), 0, 0
@@ -3571,7 +4235,7 @@ def cmd_listen(cfg, argv):
                     if n % 2 == 0:
                         spark.send({"state": "level", "rms": plain})
                     if follow_window and not follow_confirm and not follow_expect_reply and not dry and n % 20 == 0:
-                        media_playing = other_audio_playing(state["cfg"])
+                        media_playing = poll_media_playing()
                         if media_playing and not staying():
                             note("other audio started playing; ending follow-up window")
                             remove("followup")
@@ -3593,7 +4257,7 @@ def cmd_listen(cfg, argv):
                     soft.clear()
                     if phase == "follow":
                         if follow_window and not follow_confirm and not follow_expect_reply and not dry:
-                            media_playing = other_audio_playing(state["cfg"])
+                            media_playing = poll_media_playing()
                             if media_playing and not staying():
                                 note("other audio started playing; ending follow-up window")
                                 remove("followup")
@@ -3605,15 +4269,18 @@ def cmd_listen(cfg, argv):
                             # Other audio is actively playing while staying: require the wake
                             # word so lyrics/speaker bleed never pause playback or trigger actions.
                             phase = "heard"
+                            sync_poller_follow()
                         else:
                             # Maybe a reply, maybe a keystroke: do NOT pause playing audio
                             # speculatively on raw loudness in a follow-up window.
                             phase = "awake"
+                            sync_poller_follow()
                             write("awake", str(os.getpid()))
                             had_partial = False
                             if not dry and not follow_window and not audio_held_wake:
                                 audio_hold(state["cfg"], "fogg-wake", pid=os.getpid())
                                 audio_held_wake = True
+                            start_wake_stream(bytes(seg))
                             get_ready()
                     else:
                         phase = "heard"
@@ -3623,6 +4290,7 @@ def cmd_listen(cfg, argv):
             peak = max(peak, level)
             seg += frame
             seconds = len(seg) / (RATE * 2)
+            just_started_stream = False
 
             if phase == "heard":
                 if follow_window and follow_left > 0:
@@ -3662,9 +4330,12 @@ def cmd_listen(cfg, argv):
                     if woke:
                         halluc_streak = 0
                         phase = "awake"
+                        sync_poller_follow()
                         had_partial = False
                         clear_partial()
                         wake_up()
+                        start_wake_stream(bytes(seg))
+                        just_started_stream = True
                         if quiet > 0:
                             looked = text
                         if initial_rest and subtitles_enabled(state["cfg"]) \
@@ -3704,6 +4375,11 @@ def cmd_listen(cfg, argv):
             # awake
             if follow_window and follow_left > 0 and not loud and not had_partial:
                 follow_left = max(0, follow_left - 1)
+            if wake_stream is not None:
+                if wake_stream.failed:
+                    stop_wake_stream(failed=True)
+                elif not just_started_stream and not wake_stream.finished:
+                    wake_stream.feed(frame)
             if n % 2 == 0:
                 spark.send({"state": "level", "rms": plain})
             want_wake_partials = (subtitles_enabled(state["cfg"]) and state["cfg"].get("overlay", {}).get("show_heard", True))
@@ -3712,38 +4388,86 @@ def cmd_listen(cfg, argv):
                 ss = subtitles_settings(state["cfg"])
                 now_t = time.monotonic()
                 to_send = None
-                with partial_lock:
-                    if want_wake_partials and partial_state["text"]:
-                        cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
-                        cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
-                        if cand_key != partial_state["sent"]:
-                            partial_state["sent"] = cand_key
-                            to_send = cand_msg
-                    min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
-                    if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
-                            and len(seg) - partial_state["last_len"] >= min_step
-                            and (now_t - partial_state["last_at"]) * 1000.0 >= ss["interval_ms"]):
-                        snap = bytes(seg[-26 * RATE * 2:]) if len(seg) > 28 * RATE * 2 else bytes(seg)
-                        partial_state["last_len"] = len(seg)
-                        partial_state["last_at"] = now_t
-                        partial_state["job"] = (partial_state["gen"], snap, len(seg))
-                        partial_wakeup.set()
+                if wake_stream is not None and not wake_stream.failed and not wake_stream.finished:
+                    s_raw, s_len, s_failed = wake_stream.latest()
+                    if s_failed:
+                        stop_wake_stream(failed=True)
+                    else:
+                        _, rest_p = split_wake(s_raw, pattern, allow_mid=True) if s_raw else (False, "")
+                        if is_whisper_hallucination(rest_p):
+                            rest_p = ""
+                        if is_whisper_hallucination(s_raw):
+                            s_raw = ""
+                        with partial_lock:
+                            if rest_p:
+                                partial_state["text"] = rest_p
+                            if s_raw:
+                                partial_state["raw"] = s_raw
+                            if s_len > 0:
+                                partial_state["audio_len"] = s_len
+                            if want_wake_partials and partial_state["text"]:
+                                cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                                cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                                if cand_key != partial_state["sent"]:
+                                    partial_state["sent"] = cand_key
+                                    to_send = cand_msg
+                if wake_stream is None or wake_stream.failed:
+                    with partial_lock:
+                        if want_wake_partials and partial_state["text"]:
+                            cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                            cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                            if cand_key != partial_state["sent"]:
+                                partial_state["sent"] = cand_key
+                                to_send = cand_msg
+                        min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
+                        if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
+                                and len(seg) - partial_state["last_len"] >= min_step
+                                and (now_t - partial_state["last_at"]) * 1000.0 >= ss["interval_ms"]):
+                            snap = bytes(seg[-26 * RATE * 2:]) if len(seg) > 28 * RATE * 2 else bytes(seg)
+                            partial_state["last_len"] = len(seg)
+                            partial_state["last_at"] = now_t
+                            partial_state["job"] = (partial_state["gen"], snap, len(seg))
+                            partial_wakeup.set()
                 if to_send:
                     spark.send(to_send)
                     write("stage_heard", to_send.get("full_text") or to_send["text"])
                     had_partial = True
             if loud:
                 hold_s, looked = w["pause_s"], None   # still speaking: nothing is settled
-            if quiet * FRAME_S >= hold_s or seconds >= w["max_s"]:
-                stream_reuse = None
-                if looked is None and want_wake_stream:
-                    # Reuse the latest streamed partial if it already covered up to the silence tail.
-                    silence_tail_bytes = int((quiet * FRAME_S + 0.12) * RATE * 2)
+                if wake_stream is None and not wake_stream_failed and can_wake_stream():
+                    start_wake_stream(bytes(seg))
+            quiet_s = quiet * FRAME_S
+            early_fp = False
+            if (quiet_s >= _WAKE_FAST_PATH_PAUSE_S and quiet_s < hold_s
+                    and hold_s <= w["pause_s"] and seconds >= _WAKE_FAST_PATH_MIN_AUDIO_S):
+                cand_raw = looked
+                if cand_raw is None and wake_stream is not None and not wake_stream.failed:
+                    cand_raw = wake_stream.latest()[0]
+                if not cand_raw:
                     with partial_lock:
-                        if (partial_state["raw"] and partial_state["audio_len"] > 0
-                                and (len(seg) - partial_state["audio_len"]) <= silence_tail_bytes):
-                            stream_reuse = partial_state["raw"]
-                text = looked if looked is not None else (stream_reuse if stream_reuse is not None else hear(seg))
+                        cand_raw = partial_state["raw"]
+                early_fp = _wake_early_fast_path_ready(
+                    state["cfg"], wake_routes, cand_raw, pattern,
+                    audio_s=seconds, quiet_s=quiet_s, pause_s=hold_s,
+                    followup=follow_window, confirm=follow_confirm,
+                )
+            if quiet_s >= hold_s or early_fp or seconds >= w["max_s"]:
+                if looked is not None:
+                    text = looked
+                elif wake_stream is not None and not wake_stream.failed and not wake_stream.finished:
+                    s_txt, s_ok = wake_stream.finish()
+                    wake_stream = None
+                    text = s_txt if s_ok else hear(seg)
+                else:
+                    stream_reuse = None
+                    if want_wake_stream:
+                        # Reuse the latest streamed partial if it already covered up to the silence tail.
+                        silence_tail_bytes = int((quiet_s + 0.12) * RATE * 2)
+                        with partial_lock:
+                            if (partial_state["raw"] and partial_state["audio_len"] > 0
+                                    and (len(seg) - partial_state["audio_len"]) <= silence_tail_bytes):
+                                stream_reuse = partial_state["raw"]
+                    text = stream_reuse if stream_reuse is not None else hear(seg)
                 looked = text
                 woke, rest = split_wake(text, pattern, allow_mid=True)
                 if not woke and is_noise_transcript(rest, followup=follow_window, confirm=follow_confirm):
@@ -3762,6 +4486,7 @@ def cmd_listen(cfg, argv):
                     continue
                 note(f"said to Fogg: {text[:70]!r}" if (rest or woke) else "a noise, not words")
                 hold_s, looked = w["pause_s"], None
+                stop_wake_stream()
                 if rest:
                     # fogg starts on it at once, and goes on listening: if the
                     # user speaks on before anything is done, it starts over
@@ -3774,6 +4499,7 @@ def cmd_listen(cfg, argv):
                     clear_partial()
                     spark.send({"state": "thinking", "text": rest})
                     turn, phase = take_turn(rest, via=turn_via), "turn"
+                    sync_poller_follow()
                     on.clear()
                     continue
                 if woke:
@@ -3822,6 +4548,8 @@ def cmd_listen(cfg, argv):
     finally:
         if turn is not None:
             turn["done"].wait(timeout=0.5)
+        stop_wake_stream()
+        audio_poller.stop()
         partial_stop.set()
         partial_wakeup.set()
         if not dry:

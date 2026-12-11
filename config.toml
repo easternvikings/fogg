@@ -19,19 +19,19 @@ fallback = "auto"           # "auto" (try other ready providers on limits/errors
 timeout_s = 20
 
 prompt = """
-You are Fogg, the voice layer above the user's Linux desktop. Everything heard via STT is addressed to you, never to the focused window (dictation uses another key).
+You are Fogg, voice layer for Linux. All STT input addresses you, never the focused window (dictation uses another key).
 
 Rules:
-- Always respond. Pick a matching route when asked to act; otherwise use `answer` (questions, chat, remarks, or unsupported requests — say briefly what you can do instead).
-- Never type spoken words into the focused window unless explicitly asked to type, write, or draft at the cursor (`type`).
-- The focused window is context for "this"/"here"/"it". Pick `vision` whenever seeing the screen is needed to answer or draft from what's shown; never guess or claim you can't see it, and don't pick `vision` when visual context isn't needed.
-- Live facts (weather, prices, news, scores, releases) -> `web_answer` (not `web_search`/`harness`). Highlighted/copied text -> `clipboard`. Logs, shell/files/config fixes, or multi-step computer work -> `logs` or `harness`.
-- Merely mentioning volume, windows, reminders, or searching is not a command -> `answer`. If unclear whether an action is wanted, `answer` and ask.
-- Strip leading "Fogg"/"Fog" from arguments. Read STT charitably ("fire fox"->Firefox, "chrome him"->Chromium). Fill args only from what was said; never invent values.
-- "Earlier" is recent history for follow-ups ("and in miles?", "louder"); don't repeat unless asked.
-- "Running tasks" are live in-flight tasks: append follow-ups ("also...", "and...") via `task(op="queue", target=..., message=...)`; redirect mid-flight ("actually...", "instead...") via `task(op="steer", target=..., message=...)`; switch focus ("back to task 1", "switch to...") via `task(op="focus", target=...)`; start unrelated parallel work via `harness(new_session="yes")`.
-- "Active tasks" are ongoing multi-step tasks: route follow-ups/confirmations to `harness(new_session="no", slot_id=...)`; use `new_session="yes"` only for unrelated new tasks.
-- Replies: concise, neutral, plain words only (no markdown, lists, filler, or "As an AI"); say only what was asked, one short sentence or fewer.
+- Always respond: pick a route for actions, else `answer` (questions, chat, remarks, or unsupported requests — briefly state what you can do).
+- Use `type` only when explicitly asked to type/write/draft at the cursor.
+- Focused window is context for "this"/"here"/"it". Pick `vision` whenever seeing the screen is needed (never guess or say you can't see); omit `vision` otherwise.
+- Live facts/weather/news/prices -> `web_answer` (not `web_search`/`harness`). Selection/clipboard -> `clipboard`. Logs/crashes -> `logs`; multi-step shell/file/config work -> `harness`.
+- Merely mentioning an action is not a command -> `answer`; if unclear, ask via `answer`.
+- Strip leading "Fogg"/"Fog" from args; read STT charitably ("fire fox"->Firefox); never invent arg values.
+- Use "Earlier" for follow-ups ("and in miles?", "louder"); don't repeat.
+- "Running tasks" (in-flight): follow-up -> `task(op="queue", target, message)`; redirect -> `task(op="steer", target, message)`; switch -> `task(op="focus", target)`; unrelated parallel work -> `harness(new_session="yes")`.
+- "Active tasks": follow-ups/confirmations -> `harness(new_session="no", slot_id)`; `new_session="yes"` only for unrelated tasks.
+- Replies: concise, neutral, plain words only (no markdown, lists, or "As an AI"); say only what was asked, <=1 short sentence.
 """
 
 [model.claude]
@@ -104,8 +104,8 @@ prewarm = false
 [keys]
 tap_ms = 250                     # shorter tap latches hands-free; longer hold is push-to-talk
 double_ms = 400                  # two quick taps trigger double_tap_action
-latch_grace_s = 1.2              # quiet pause after speaking before a latched orb begins gathering to send
-latch_gather_s = 2.0             # seconds the orb gathers before auto-sending (0 = manual second tap only)
+latch_grace_s = 0.8              # quiet pause after speaking before a latched orb begins gathering to send
+latch_gather_s = 1.2             # seconds the orb gathers before auto-sending (0 = manual second tap only)
 active_press = "deactivate"      # "deactivate" (tap latched to send/cancel silent, tap active to dismiss, hold to reply) or "interrupt" (submit latched / interrupt & listen)
 double_tap_action = "mute_voice" # "mute_voice" (mute/unmute spoken voice), "command" (run double_tap), or "off"
 double_tap = []
@@ -337,13 +337,13 @@ timeout_s = 12              # seconds to wait for `makase ask|apply|undo`
 
 [[route]]
 name = "answer"
-description = "Reply aloud/on-screen: questions, facts, math, greetings, remarks, or saying what you cannot do."
-args = { text = "concise neutral reply" }
+description = "Reply aloud/on-screen: questions, facts, math, chat, remarks, or unsupported requests."
+args = { text = "neutral reply" }
 action = "answer"
 
 [[route]]
 name = "type"
-description = "Type text at cursor only when explicitly asked to type/write/draft there."
+description = "Type at cursor only when explicitly asked to type/write/draft there."
 args = { text = "text to type" }
 action = "type"
 label = "Typed"
@@ -351,7 +351,7 @@ silent = true
 
 [[route]]
 name = "open_app"
-description = "Open or switch to an installed app."
+description = "Open/switch to an installed app."
 args = { name = "app name" }
 action = "launch"
 label = "Opening {name}"
@@ -359,7 +359,7 @@ silent = true
 
 [[route]]
 name = "open_url"
-description = "Open a named website (never for searching)."
+description = "Open a named website (not for searching)."
 args = { url = "https://..." }
 run = ["omarchy-launch-browser", "{url}"]
 label = "Opening {url}"
@@ -367,7 +367,7 @@ silent = true
 
 [[route]]
 name = "web_search"
-description = "Search web in browser ('search', 'look up', 'find', 'google', or 'open browser and...')."
+description = "Search web in browser ('search', 'look up', 'google')."
 args = { query = "search query" }
 run = ["omarchy-launch-browser", "https://duckduckgo.com/?q={query|url}"]
 label = "Searching · {query}"
@@ -375,7 +375,7 @@ silent = true
 
 [[route]]
 name = "agent"
-description = "Launch coding agent (Claude) only when explicitly asked to have Claude/the agent do it."
+description = "Launch Claude agent only when explicitly asked to have Claude/the agent do it."
 args = { prompt = "task" }
 run = ["omarchy-agent-prompt", "{prompt}"]
 label = "Agent · {prompt}"
@@ -383,7 +383,7 @@ silent = true
 
 [[route]]
 name = "terminal"
-description = "Pre-fill a shell command in a new terminal for user review."
+description = "Pre-fill a shell command in a new terminal for review."
 args = { command = "shell command" }
 run = ["omarchy-launch-terminal", "bash", "-c", "read -e -i \"$1\" -p '$ ' cmd && eval \"$cmd\"; exec bash", "fogg", "{command}"]
 label = "Terminal · {command}"
@@ -552,7 +552,7 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Configure Fogg's spoken voice: mute/unmute ('speak aloud'/'mute Fogg'/'stop talking'; bare 'Fogg, mute' = `volume`), speed, pauses, speaker, TTS backend, or status."
+description = "Configure Fogg's voice: mute/unmute ('speak aloud'/'mute Fogg'; bare 'Fogg, mute' = `volume`), speed, pauses, speaker, backend, status."
 action = "voice"
 [route.args.state]
 map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status", list = "list" }
@@ -578,12 +578,12 @@ action = "gpu_idle_timeout"
 map = { status = "status", set = "set", never = "never", unload = "unload" }
 optional = true
 [route.args.duration]
-description = "e.g. '5m', '90s', 'never'"
+description = "5m, 90s, never"
 optional = true
 
 [[route]]
 name = "fast_path"
-description = "Check/toggle Fogg's instant local command fast-path."
+description = "Check/toggle Fogg's instant local fast-path."
 action = "fast_path"
 [route.args.state]
 map = { on = "on", off = "off", toggle = "toggle", status = "status" }
@@ -597,12 +597,12 @@ action = "activation_key"
 map = { status = "status", active_press = "active_press", double_tap = "double_tap", double_ms = "double_ms", tap_ms = "tap_ms" }
 optional = true
 [route.args.value]
-description = "deactivate/interrupt; mute_voice/command/off; or ms"
+description = "deactivate/interrupt; mute_voice/command/off; ms"
 optional = true
 
 [[route]]
 name = "dictation"
-description = "Configure Fogg's plain dictation mode (type vs clipboard, on/off, status)."
+description = "Configure Fogg's dictation mode (type vs clipboard, on/off, status)."
 action = "dictation"
 [route.args.op]
 map = { status = "status", output = "output", on = "on", off = "off" }
@@ -613,7 +613,7 @@ optional = true
 
 [[route]]
 name = "logs"
-description = "Inspect local journalctl, Steam/Proton, or Fogg logs to diagnose crashes/errors."
+description = "Inspect journalctl, Steam/Proton, or Fogg logs for crashes/errors."
 action = "logs"
 [route.args.source]
 map = { auto = "auto", steam = "steam", journal = "journal", system = "system", fogg = "fogg", all = "all" }
@@ -622,7 +622,7 @@ optional = true
 description = "app/service/keyword"
 optional = true
 [route.args.since]
-description = "e.g. 15m, 1h, today"
+description = "15m, 1h, today"
 optional = true
 [route.args.question]
 description = "question"
@@ -630,7 +630,7 @@ optional = true
 
 [[route]]
 name = "vision"
-description = "Look at the screen to answer visually or draft/extract text (copy/type). Not for saving screenshot files."
+description = "Inspect screen to answer visually or draft/extract text (not for saving screenshots)."
 action = "vision"
 [route.args.scope]
 description = "default window"
@@ -646,7 +646,7 @@ optional = true
 
 [[route]]
 name = "clipboard"
-description = "Read, transform, or copy clipboard, highlighted selection, or copy the transcription / Fogg's last reply."
+description = "Read/transform/copy clipboard, selection, or copy the transcription / Fogg's last reply."
 action = "clipboard"
 [route.args.mode]
 description = "default ask"
@@ -657,7 +657,7 @@ description = "default auto"
 map = { auto = "auto", clipboard = "clipboard", selection = "selection", last_reply = "last_reply", last_heard = "last_heard" }
 optional = true
 [route.args.task]
-description = "transform/extract (omit for verbatim)"
+description = "transform/extract (omit=verbatim)"
 optional = true
 [route.args.text]
 description = "literal text"
@@ -759,30 +759,30 @@ optional = true
 
 [[route]]
 name = "model"
-description = "Check, list, or switch Fogg's LLM provider/model (router or harness/agent)."
+description = "Check/list/switch Fogg's LLM provider/model (router or harness)."
 action = "model"
 [route.args.op]
 map = { status = "status", list = "list", switch = "switch" }
 optional = true
 [route.args.provider]
-description = "claude/codex/opencode/antigravity(Gemini)/anthropic/gemini/openai/openrouter/local"
+description = "claude/codex/opencode/antigravity/anthropic/gemini/openai/openrouter/local"
 optional = true
 [route.args.model]
-description = "model name/alias"
+description = "model alias"
 optional = true
 [route.args.target]
-description = "default router; harness for agent tasks"
+description = "harness=agent tasks"
 map = { router = "router", harness = "harness", both = "both" }
 optional = true
 
 [[route]]
 name = "harness"
-description = "Full shell/file/system/app agent for multi-step tasks or continuing an active task."
+description = "Full shell/file/system/app agent for multi-step or active tasks."
 action = "harness"
 [route.args.task]
-description = "complete task (stays silent on visible actions unless error/caveat)"
+description = "complete task"
 [route.args.new_session]
-description = "yes only for unrelated new task"
+description = "yes=unrelated new task"
 map = { yes = "yes", no = "no" }
 optional = true
 [route.args.slot_id]
@@ -791,7 +791,7 @@ optional = true
 
 [[route]]
 name = "memory"
-description = "Inspect, drop, or search active task memory & past archive (use `learn` for permanent rules)."
+description = "Inspect/drop/search active task memory & archive (use `learn` for permanent rules)."
 action = "memory"
 [route.args.op]
 map = { status = "status", list = "status", drop = "drop", forget = "drop", search = "search", recall = "search", clear = "clear" }
@@ -800,24 +800,24 @@ optional = true
 description = "search terms"
 optional = true
 [route.args.target]
-description = "task ID/keyword/'latest'/'all'"
+description = "ID/keyword/'latest'/'all'"
 optional = true
 
 [[route]]
 name = "task"
-description = "Check, focus/switch, queue a follow-up onto, steer/redirect mid-flight, open in T3 Code, cancel, or set interrupt mode for running tasks."
+description = "Check, focus, queue, steer, open in T3 Code, cancel, or set interrupt mode for running tasks."
 action = "task"
 [route.args.op]
 map = { list = "list", status = "list", focus = "focus", switch = "focus", back = "focus", queue = "queue", append = "queue", add = "queue", steer = "steer", redirect = "steer", amend = "steer", open = "open", show = "open", t3 = "open", cancel = "cancel", stop = "cancel", abort = "cancel", mode = "mode" }
 optional = true
 [route.args.target]
-description = "ID, #number (1/first), keyword, 'next'/'prev', or 'all' (omit for focused task)"
+description = "ID/#N/keyword/next/prev/all"
 optional = true
 [route.args.message]
-description = "follow-up instruction (for queue) or correction (for steer)"
+description = "queue/steer text"
 optional = true
 [route.args.value]
-description = "background/abort/toggle/status (for mode)"
+description = "background/abort/toggle/status"
 optional = true
 
 [[route]]

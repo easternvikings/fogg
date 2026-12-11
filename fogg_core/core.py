@@ -1881,15 +1881,29 @@ def desktop_apps():
     data_dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
     folders = tuple(os.path.join(d, "applications") for d in data_dirs)
     mtimes = []
+    fp = []
     for folder in folders:
         try:
             st = os.stat(folder)
             mtimes.append((st.st_mtime_ns, st.st_size))
+            fp.append([folder, st.st_mtime_ns, st.st_size])
         except OSError:
             mtimes.append(None)
+            fp.append([folder, None, None])
     cache_key = (folders, tuple(mtimes))
     if _DESKTOP_APPS_CACHE["key"] == cache_key and _DESKTOP_APPS_CACHE["apps"] is not None:
         return list(_DESKTOP_APPS_CACHE["apps"])
+
+    cache_path = os.path.join(RUN, "desktop_apps.json") if RUN else ""
+    if cache_path:
+        disk = _read_json(cache_path, default=None)
+        if (isinstance(disk, dict) and disk.get("v") == 1
+                and disk.get("fp") == fp and isinstance(disk.get("apps"), list)):
+            disk_apps = [a for a in disk["apps"] if isinstance(a, dict) and "id" in a and "name" in a]
+            if len(disk_apps) == len(disk["apps"]):
+                _DESKTOP_APPS_CACHE["key"] = cache_key
+                _DESKTOP_APPS_CACHE["apps"] = tuple(disk_apps)
+                return list(disk_apps)
 
     apps, seen = [], set()
     for folder in folders:
@@ -1924,6 +1938,25 @@ def desktop_apps():
                                                          entry.get("Keywords"), fn[:-8])))})
     _DESKTOP_APPS_CACHE["key"] = cache_key
     _DESKTOP_APPS_CACHE["apps"] = tuple(apps)
+    if cache_path:
+        import json
+        import threading
+        tmp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"v": 1, "fp": fp, "apps": apps}, fh, ensure_ascii=False)
+            os.replace(tmp, cache_path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return apps
 
 
@@ -2995,7 +3028,7 @@ def _deliver_answer(cfg, event, answer, said_line, *, voice_stream=None,
 
 
 def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_back=None,
-           abort_check=None, confirmed=False, spark=None):
+           abort_check=None, confirmed=False, spark=None, skip_fast_path=False):
     """Route what was heard and carry it out. Returns the log entry."""
     facts = dict(facts or {})
     o, sp = cfg.get("overlay", {}), speech_settings(cfg)
@@ -3152,198 +3185,255 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     _close_brain_safe(brain, wait=False)
                     brain = None
 
-    if calls is None and decide is _ORIG_DECIDE:
-        fast_calls = match_local_fast_path(cfg, routes, heard)
-        if fast_calls is not None:
-            if brain:
-                _close_brain_safe(brain, wait=False)
-                brain = None
-            if not committed and taken_back and taken_back(final=True):
-                raise TalkedOn()
-            calls = fast_calls
-            facts.update(fast_path=True, model_ms=0)
+    def _decide_extra_kw(skip_fp):
+        kw = {}
+        if on_delta:
+            kw["on_delta"] = on_delta
+        if skip_fp:
+            target_fn = decide
+            se = getattr(decide, "side_effect", None)
+            if callable(se):
+                target_fn = se
+            try:
+                import inspect
+                sig = inspect.signature(target_fn)
+                if "skip_fast_path" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kw["skip_fast_path"] = True
+            except (TypeError, ValueError):
+                pass
+        return kw
 
-    if calls is None:
-        history = _get_history()
-        if not dry and not exec_confirmed:
-            wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
-            if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
-                exec_confirmed = True
+    fast_path_hit = False
+    done, labels, answer, failed = [], [], "", ""
+    failed_route, crash_exc = "", None
+    for _dispatch_attempt in range(2):
+        if calls is None and not skip_fast_path and decide is _ORIG_DECIDE:
+            fast_calls = match_local_fast_path(cfg, routes, heard)
+            if fast_calls is not None:
+                if brain:
+                    _close_brain_safe(brain, wait=False)
+                    brain = None
+                if not committed and taken_back and taken_back(final=True):
+                    raise TalkedOn()
+                calls = fast_calls
+                fast_path_hit = True
+                facts.update(fast_path=True, model_ms=0)
+
+        if calls is None:
+            history = _get_history()
+            if not dry and not exec_confirmed:
+                wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
+                if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
+                    exec_confirmed = True
+            try:
+                calls, model_facts = decide(
+                    cfg, routes, heard, window, brain, history,
+                    stop=_stop_or_barged, **_decide_extra_kw(skip_fast_path),
+                )
+                if not committed and taken_back and taken_back(final=True):
+                    raise TalkedOn()
+            except TalkedOn:
+                if voice_stream is not None and voice_stream.barged_in:
+                    return _finish_barged_turn()
+                if voice_stream is not None:
+                    voice_stream.abort()
+                raise
+            if not skip_fast_path and bool((model_facts or {}).get("fast_path")):
+                fast_path_hit = True
+            facts.update(model_facts)
+
+        done, labels, answer, failed = [], [], "", ""
+        failed_route, crash_exc = "", None
+        target = exec_window
+        makase_fallback_retry = False
         try:
-            calls, model_facts = decide(cfg, routes, heard, window, brain, history,
-                                        stop=_stop_or_barged, **({"on_delta": on_delta} if on_delta else {}))
-            if not committed and taken_back and taken_back(final=True):
-                raise TalkedOn()
+            for idx, (name, raw_args) in enumerate(calls):
+                entry = {"route": name, "args": raw_args}
+                is_direct_makase_ask = (
+                    fast_path_hit
+                    and not skip_fast_path
+                    and not dry
+                    and len(calls) == 1
+                    and idx == 0
+                    and name == "makase"
+                    and str((raw_args or {}).get("op") or "ask").strip().lower() == "ask"
+                )
+                try:
+                    route_obj = (
+                        routes.get(name)
+                        or (_bug_report_route_spec() if name == "bug_report"
+                            else _t3_connect_route_spec() if name == "t3_connect"
+                            else makase_route_spec() if name == "makase"
+                            else routes[name])
+                    )
+                    if not exec_confirmed:
+                        risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
+                        if risk:
+                            entry.update(needs_confirmation=True, confirm_prompt=risk["prompt"], confirm_reason=risk["reason"])
+                            answer = risk["prompt"]
+                            if dry:
+                                done.append(entry)
+                                break
+                            if voice_stream is not None:
+                                voice_stream.abort()
+                                voice_stream = None
+                            saved_conf = save_pending_confirmation(cfg, calls[idx:], exec_heard, exec_window, risk)
+                            confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
+                            facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
+                            entry["answer"] = answer
+                            done.append(entry)
+                            break
+
+                    if (not dry and name == "media"
+                            and str(raw_args.get("action") or "").strip().lower() == "play_pause"
+                            and audio_has_paused_mpris()):
+                        audio_drop_mpris()
+                        result = {"label": "Media · paused", "kind": "action"}
+                    else:
+                        media_act = str(raw_args.get("action") or "").strip().lower() if name == "media" else ""
+                        want_media_verify = False
+                        if (not dry and name == "media" and media_act in ("play", "play_pause")
+                                and audio_settings(cfg)["verify_playback"]):
+                            intent = _media_play_intent(media_act, exec_heard)
+                            if intent is True:
+                                want_media_verify = True
+                            elif intent is None:
+                                players_before = _mpris_list_players(audio_settings(cfg)["ignore"])
+                                want_media_verify = not any(
+                                    p.get("status") == "Playing" and not _is_non_media_player(p)
+                                    for p in players_before
+                                )
+                        txt_stream = None
+                        on_ans_delta = None
+                        if (not dry and route_obj.get("action") in ("logs", "vision", "clipboard", "web_answer", "harness")
+                                and not (route_obj.get("action") == "vision"
+                                         and str(raw_args.get("output") or "").strip().lower() in ("copy", "type"))
+                                and not (route_obj.get("action") == "clipboard"
+                                         and str(raw_args.get("mode") or "").strip().lower() in ("copy", "type", "read"))
+                                and voice_stream is None and (want_voice_stream or want_reply_stream)):
+                            txt_stream = TextSentenceStream(stream_clauses=sp["stream_clauses"])
+                            on_ans_delta = _make_delta_cb(txt_stream)
+                            if route_obj.get("action") == "harness":
+                                def _reset_harness_stream(_ts=txt_stream):
+                                    nonlocal voice_stream
+                                    _ts.reset()
+                                    if voice_stream is not None:
+                                        voice_stream.abort()
+                                        voice_stream = None
+                                on_ans_delta._on_reset = _reset_harness_stream
+                        act_kind = route_obj.get("action")
+                        if (spark is not None and not dry
+                                and act_kind in ("logs", "vision", "clipboard", "web_answer",
+                                                 "harness", "makase", "bug_report", "setup_wizard", "task")):
+                            spark.close()
+                        call_history = _get_history() if act_kind in ("logs", "vision", "clipboard", "web_answer", "harness") else history
+                        result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
+                                         window=exec_window, history=call_history, stop=_stop_or_barged,
+                                         abort_check=abort_check, on_answer_delta=on_ans_delta,
+                                         confirmed=exec_confirmed, turn_facts=facts)
+                        if is_direct_makase_ask and result.get("_makase_fallback_eligible"):
+                            makase_fallback_retry = True
+                            break
+                        if txt_stream is not None and voice_stream is not None:
+                            for piece in txt_stream.finish():
+                                voice_stream.push(piece, txt_stream.text)
+                        if want_media_verify:
+                            v = verify_media_playback(cfg, window=exec_window)
+                            result["media_verify"] = v
+                            if not v.get("ok") and v.get("issue"):
+                                result.update(_ans(v["issue"], media_verify=v))
+                    if "command" in result:
+                        target = None
+                    if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
+                        entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
+                    if result.get("makase_confirm"):
+                        mc = result["makase_confirm"]
+                        entry.update(
+                            needs_confirmation=True,
+                            confirm_prompt=mc["prompt"],
+                            confirm_reason=mc["reason"],
+                            makase_event=result.get("makase_event", "proposal"),
+                            makase_plan_id=mc["plan_id"],
+                        )
+                        answer = mc["prompt"]
+                        if not dry:
+                            if voice_stream is not None:
+                                voice_stream.abort()
+                                voice_stream = None
+                            saved_conf = save_pending_confirmation(
+                                cfg,
+                                [("makase", {"op": "apply", "plan_id": mc["plan_id"]})],
+                                exec_heard,
+                                exec_window,
+                                mc,
+                            )
+                            confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
+                            facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
+                            entry["answer"] = answer
+                        done.append(entry)
+                        break
+                    entry.update({k: v for k, v in result.items()
+                                  if k in ("command", "typed", "copied", "clipboard_source", "web_source",
+                                           "window_address", "watch_id", "note_id", "timer_id",
+                                           "evolve_request", "evolve_op", "evolve_cancel", "learned", "answer", "log_sources",
+                                           "vision_scope", "vision_output", "vision_ms", "vision_bytes",
+                                           "harness_task", "harness_tools", "harness_session", "harness_slot",
+                                           "harness_backend", "t3_thread_id", "t3_link", "silent",
+                                           "model_switched", "model_provider", "model_name",
+                                           "configured_provider", "configured_model", "fallback_from",
+                                           "media_verify",
+                                           "bug_report_id", "bug_report_action",
+                                           "makase_event", "makase_plan_id", "makase_undoable",
+                                           "voice_muted", "voice_toggle")})
+                    if result["kind"] == "answer":
+                        answer = result["label"]
+                        if answer and name != "answer" and "answer" not in entry:
+                            entry["answer"] = answer
+                    elif result["label"] and not result.get("silent"):
+                        labels.append(result["label"])
+                except (TalkedOn, BackgroundedTask):
+                    raise
+                except Problem as e:
+                    if is_direct_makase_ask:
+                        makase_fallback_retry = True
+                        break
+                    entry["error"] = failed = str(e)
+                    failed_route = name
+                except Exception as e:
+                    import traceback
+                    entry["error"] = failed = f"{type(e).__name__}: {e}"
+                    failed_route = name
+                    crash_exc = (e, traceback.format_exc(), name)
+                done.append(entry)
+                if failed:
+                    break
+        except BackgroundedTask as bg:
+            if voice_stream is not None:
+                voice_stream.abort()
+            done.append({"route": "harness", "args": {"task": bg.label}, "backgrounded": True, "task_id": bg.task_id})
+            event = {"heard": heard, "window": window, "did": done, "backgrounded": True, "task_id": bg.task_id, **facts}
+            log_event(**event)
+            return event
         except TalkedOn:
             if voice_stream is not None and voice_stream.barged_in:
                 return _finish_barged_turn()
             if voice_stream is not None:
                 voice_stream.abort()
             raise
-        facts.update(model_facts)
 
-    done, labels, answer, failed = [], [], "", ""
-    failed_route, crash_exc = "", None
-    target = exec_window
-    try:
-        for idx, (name, raw_args) in enumerate(calls):
-            entry = {"route": name, "args": raw_args}
-            try:
-                route_obj = (
-                    routes.get(name)
-                    or (_bug_report_route_spec() if name == "bug_report"
-                        else _t3_connect_route_spec() if name == "t3_connect"
-                        else makase_route_spec() if name == "makase"
-                        else routes[name])
-                )
-                if not exec_confirmed:
-                    risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
-                    if risk:
-                        entry.update(needs_confirmation=True, confirm_prompt=risk["prompt"], confirm_reason=risk["reason"])
-                        answer = risk["prompt"]
-                        if dry:
-                            done.append(entry)
-                            break
-                        if voice_stream is not None:
-                            voice_stream.abort()
-                            voice_stream = None
-                        saved_conf = save_pending_confirmation(cfg, calls[idx:], exec_heard, exec_window, risk)
-                        confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
-                        facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
-                        entry["answer"] = answer
-                        done.append(entry)
-                        break
-
-                if (not dry and name == "media"
-                        and str(raw_args.get("action") or "").strip().lower() == "play_pause"
-                        and audio_has_paused_mpris()):
-                    audio_drop_mpris()
-                    result = {"label": "Media · paused", "kind": "action"}
-                else:
-                    media_act = str(raw_args.get("action") or "").strip().lower() if name == "media" else ""
-                    want_media_verify = False
-                    if (not dry and name == "media" and media_act in ("play", "play_pause")
-                            and audio_settings(cfg)["verify_playback"]):
-                        intent = _media_play_intent(media_act, exec_heard)
-                        if intent is True:
-                            want_media_verify = True
-                        elif intent is None:
-                            players_before = _mpris_list_players(audio_settings(cfg)["ignore"])
-                            want_media_verify = not any(
-                                p.get("status") == "Playing" and not _is_non_media_player(p)
-                                for p in players_before
-                            )
-                    txt_stream = None
-                    on_ans_delta = None
-                    if (not dry and route_obj.get("action") in ("logs", "vision", "clipboard", "web_answer", "harness")
-                            and not (route_obj.get("action") == "vision"
-                                     and str(raw_args.get("output") or "").strip().lower() in ("copy", "type"))
-                            and not (route_obj.get("action") == "clipboard"
-                                     and str(raw_args.get("mode") or "").strip().lower() in ("copy", "type", "read"))
-                            and voice_stream is None and (want_voice_stream or want_reply_stream)):
-                        txt_stream = TextSentenceStream(stream_clauses=sp["stream_clauses"])
-                        on_ans_delta = _make_delta_cb(txt_stream)
-                        if route_obj.get("action") == "harness":
-                            def _reset_harness_stream(_ts=txt_stream):
-                                nonlocal voice_stream
-                                _ts.reset()
-                                if voice_stream is not None:
-                                    voice_stream.abort()
-                                    voice_stream = None
-                            on_ans_delta._on_reset = _reset_harness_stream
-                    act_kind = route_obj.get("action")
-                    if (spark is not None and not dry
-                            and act_kind in ("logs", "vision", "clipboard", "web_answer",
-                                             "harness", "makase", "bug_report", "setup_wizard", "task")):
-                        spark.close()
-                    call_history = _get_history() if act_kind in ("logs", "vision", "clipboard", "web_answer", "harness") else history
-                    result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
-                                     window=exec_window, history=call_history, stop=_stop_or_barged,
-                                     abort_check=abort_check, on_answer_delta=on_ans_delta,
-                                     confirmed=exec_confirmed, turn_facts=facts)
-                    if txt_stream is not None and voice_stream is not None:
-                        for piece in txt_stream.finish():
-                            voice_stream.push(piece, txt_stream.text)
-                    if want_media_verify:
-                        v = verify_media_playback(cfg, window=exec_window)
-                        result["media_verify"] = v
-                        if not v.get("ok") and v.get("issue"):
-                            result.update(_ans(v["issue"], media_verify=v))
-                if "command" in result:
-                    target = None
-                if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
-                    entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
-                if result.get("makase_confirm"):
-                    mc = result["makase_confirm"]
-                    entry.update(
-                        needs_confirmation=True,
-                        confirm_prompt=mc["prompt"],
-                        confirm_reason=mc["reason"],
-                        makase_event=result.get("makase_event", "proposal"),
-                        makase_plan_id=mc["plan_id"],
-                    )
-                    answer = mc["prompt"]
-                    if not dry:
-                        if voice_stream is not None:
-                            voice_stream.abort()
-                            voice_stream = None
-                        saved_conf = save_pending_confirmation(
-                            cfg,
-                            [("makase", {"op": "apply", "plan_id": mc["plan_id"]})],
-                            exec_heard,
-                            exec_window,
-                            mc,
-                        )
-                        confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
-                        facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
-                        entry["answer"] = answer
-                    done.append(entry)
-                    break
-                entry.update({k: v for k, v in result.items()
-                              if k in ("command", "typed", "copied", "clipboard_source", "web_source",
-                                       "window_address", "watch_id", "note_id", "timer_id",
-                                       "evolve_request", "evolve_op", "evolve_cancel", "learned", "answer", "log_sources",
-                                       "vision_scope", "vision_output", "vision_ms", "vision_bytes",
-                                       "harness_task", "harness_tools", "harness_session", "harness_slot",
-                                       "harness_backend", "t3_thread_id", "t3_link", "silent",
-                                       "model_switched", "model_provider", "model_name",
-                                       "configured_provider", "configured_model", "fallback_from",
-                                       "media_verify",
-                                       "bug_report_id", "bug_report_action",
-                                       "makase_event", "makase_plan_id", "makase_undoable",
-                                       "voice_muted", "voice_toggle")})
-                if result["kind"] == "answer":
-                    answer = result["label"]
-                    if answer and name != "answer" and "answer" not in entry:
-                        entry["answer"] = answer
-                elif result["label"] and not result.get("silent"):
-                    labels.append(result["label"])
-            except (TalkedOn, BackgroundedTask):
-                raise
-            except Problem as e:
-                entry["error"] = failed = str(e)
-                failed_route = name
-            except Exception as e:
-                import traceback
-                entry["error"] = failed = f"{type(e).__name__}: {e}"
-                failed_route = name
-                crash_exc = (e, traceback.format_exc(), name)
-            done.append(entry)
-            if failed:
-                break
-    except BackgroundedTask as bg:
-        if voice_stream is not None:
-            voice_stream.abort()
-        done.append({"route": "harness", "args": {"task": bg.label}, "backgrounded": True, "task_id": bg.task_id})
-        event = {"heard": heard, "window": window, "did": done, "backgrounded": True, "task_id": bg.task_id, **facts}
-        log_event(**event)
-        return event
-    except TalkedOn:
-        if voice_stream is not None and voice_stream.barged_in:
-            return _finish_barged_turn()
-        if voice_stream is not None:
-            voice_stream.abort()
-        raise
+        if makase_fallback_retry:
+            skip_fast_path = True
+            fast_path_hit = False
+            calls = None
+            brain = None
+            history_loaded = False
+            history = ""
+            facts.pop("fast_path", None)
+            facts["makase_fallback"] = True
+            continue
+        break
 
     if not calls:
         why = facts.get("model_error", "")
@@ -4133,13 +4223,13 @@ def keys_settings(cfg):
     else:
         dt_cmd = [str(x).strip() for x in raw_cmd if str(x).strip()]
     try:
-        latch_grace_s = max(0.2, min(10.0, float(k.get("latch_grace_s", 1.2))))
+        latch_grace_s = max(0.2, min(10.0, float(k.get("latch_grace_s", 0.8))))
     except (TypeError, ValueError):
-        latch_grace_s = 1.2
+        latch_grace_s = 0.8
     try:
-        latch_gather_s = max(0.0, min(10.0, float(k.get("latch_gather_s", 2.0))))
+        latch_gather_s = max(0.0, min(10.0, float(k.get("latch_gather_s", 1.2))))
     except (TypeError, ValueError):
-        latch_gather_s = 2.0
+        latch_gather_s = 1.2
     return {
         "tap_ms": max(50, min(2000, int(k.get("tap_ms", 250)))),
         "double_ms": max(100, min(3000, int(k.get("double_ms", 400)))),
@@ -5219,11 +5309,29 @@ def cmd_worker(cfg, session):
         gather_sent = False
         grace_s = ks["latch_grace_s"]
         gather_s = ks["latch_gather_s"]
+        last_partial_seen = ""
+        partial_fp_hit = False
+        fp_seen_text = ""
+        fp_seen_at = None
+        fp_wait_s = 0.0
+        fp_gather_sent = False
         while read("recording") == session and time.monotonic() - started < 3600:
+            raw_last = getattr(live, "last_text", "") if live is not None else ""
+            partial_now = raw_last.strip() if isinstance(raw_last, str) else ""
+            if partial_now != last_partial_seen:
+                last_partial_seen = partial_now
+                partial_fp_hit = bool(partial_now and match_local_fast_path(cfg, routes, partial_now) is not None)
+                # Observe live partials here (rather than hijacking `LiveSubtitles.on_partial`,
+                # which suppresses overlay bubbles for dictation live-cursor typing).
+                if partial_now:
+                    warm_fn = globals().get("maybe_warm_makase")
+                    if callable(warm_fn):
+                        try:
+                            warm_fn(cfg, partial_now)
+                        except Exception:
+                            pass
             if not deferred_brain.started:
-                raw_last = getattr(live, "last_text", "") if live is not None else ""
-                partial_now = raw_last.strip() if isinstance(raw_last, str) else ""
-                if (partial_now and match_local_fast_path(cfg, routes, partial_now) is None) or (
+                if (partial_now and not partial_fp_hit) or (
                     not partial_now and (time.monotonic() - started) >= 0.25
                 ):
                     deferred_brain.start(lambda _c=cfg, _r=routes: ready_brain(_c, _r))
@@ -5246,24 +5354,58 @@ def cmd_worker(cfg, session):
             auto_send_pause = False
             if (latched_ui_sent and is_latched_now and gather_s > 0
                     and live is not None and callable(getattr(live, "silence_seconds", None))):
-                spoken_text = bool((live.last_text or "").strip())
-                silent_s = live.silence_seconds() if spoken_text else 0.0
-                if spoken_text and silent_s >= grace_s:
-                    if silent_s >= (grace_s + gather_s):
+                spoken_text = bool(partial_now)
+                has_speech_fn = getattr(live, "has_speech", None)
+                had_speech = bool(has_speech_fn()) if callable(has_speech_fn) else spoken_text
+                silent_s = live.silence_seconds() if (spoken_text and had_speech) else 0.0
+                now_t = time.monotonic()
+                if spoken_text and had_speech and partial_fp_hit and silent_s >= 0.20:
+                    if fp_seen_text != partial_now or fp_seen_at is None:
+                        fp_seen_text = partial_now
+                        fp_seen_at = now_t
+                        fp_wait_s = max(0.20, 0.80 - silent_s)
+                        fp_gather_sent = False
+                    elapsed_fp = now_t - fp_seen_at
+                    if elapsed_fp >= fp_wait_s or silent_s >= (grace_s + gather_s):
                         auto_send_pause = True
-                    elif not gather_sent:
-                        rem_ms = max(100, int(round((grace_s + gather_s - silent_s) * 1000)))
+                    elif not fp_gather_sent:
+                        rem_ms = max(100, int(round((fp_wait_s - elapsed_fp) * 1000)))
                         _emit_overlay(
                             "latched",
                             spark=shared_spark,
                             latched=True,
                             gather_ms=rem_ms,
-                            gather_total_ms=int(round(gather_s * 1000)),
+                            gather_total_ms=max(rem_ms, int(round(fp_wait_s * 1000))),
                         )
                         gather_sent = True
-                elif gather_sent:
-                    _emit_overlay("latched", spark=shared_spark, latched=True, gather_ms=0)
-                    gather_sent = False
+                        fp_gather_sent = True
+                else:
+                    fp_seen_text = ""
+                    fp_seen_at = None
+                    fp_wait_s = 0.0
+                    fp_gather_sent = False
+                    unfinished_fn = globals().get("unfinished")
+                    eff_gather_s = (
+                        gather_s + 0.6
+                        if (spoken_text and callable(unfinished_fn) and unfinished_fn(partial_now))
+                        else gather_s
+                    )
+                    if spoken_text and had_speech and silent_s >= grace_s:
+                        if silent_s >= (grace_s + eff_gather_s):
+                            auto_send_pause = True
+                        elif not gather_sent:
+                            rem_ms = max(100, int(round((grace_s + eff_gather_s - silent_s) * 1000)))
+                            _emit_overlay(
+                                "latched",
+                                spark=shared_spark,
+                                latched=True,
+                                gather_ms=rem_ms,
+                                gather_total_ms=int(round(eff_gather_s * 1000)),
+                            )
+                            gather_sent = True
+                    elif gather_sent:
+                        _emit_overlay("latched", spark=shared_spark, latched=True, gather_ms=0)
+                        gather_sent = False
             alive_fn = getattr(live, "alive", None)
             stopped_itself = (live is not None and callable(alive_fn) and not alive_fn()) or (time.monotonic() - started) >= 300
             rel_val = read("release")

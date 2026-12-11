@@ -17,6 +17,7 @@ from __future__ import annotations
 import atexit
 import base64
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import os
@@ -394,6 +395,9 @@ def is_local_endpoint(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or host.endswith(".local")
 
 
+_DEFAULT_ZERO_THINK = "<think>\n\n</think>\n\n"
+
+
 def provider_settings(cfg: dict, provider: str | None = None) -> dict:
     """Return normalized settings dict for `provider` merged with defaults."""
     prov = normalize_provider(provider) if provider else provider_of(cfg)
@@ -428,6 +432,13 @@ def provider_settings(cfg: dict, provider: str | None = None) -> dict:
     else:
         thinking_budget = None
 
+    raw_cp = sec.get("cache_prompt", prov == "local")
+    cache_prompt = raw_cp if isinstance(raw_cp, bool) else (str(raw_cp).strip().lower() in ("1", "true", "yes", "on"))
+    raw_stp = sec.get("stop_think_prefix", "")
+    stop_think_prefix = _DEFAULT_ZERO_THINK if raw_stp is True else (str(raw_stp) if isinstance(raw_stp, str) and raw_stp else "")
+    raw_zts = sec.get("zero_think_suffix", "")
+    zero_think_suffix = _DEFAULT_ZERO_THINK if raw_zts is True else (str(raw_zts) if isinstance(raw_zts, str) and raw_zts else "")
+
     out = {
         "provider": prov,
         "endpoint": endpoint,
@@ -440,6 +451,9 @@ def provider_settings(cfg: dict, provider: str | None = None) -> dict:
         "max_tokens": max(1, max_tokens),
         "extra": extra,
         "prewarm": bool(sec.get("prewarm", False)),
+        "cache_prompt": cache_prompt,
+        "stop_think_prefix": stop_think_prefix,
+        "zero_think_suffix": zero_think_suffix,
         "prompt_suffix": str(sec.get("prompt_suffix") or "").strip(),
         "thinking_budget": thinking_budget,
         "timeout_s": float(m.get("timeout_s", 20) or 20),
@@ -863,6 +877,196 @@ def omarchy_agents_summary(*, usage_dir: str | None = None, now: float | None = 
     return out
 
 
+_ORIG_SHUTIL_WHICH = shutil.which
+_ORIG_OMARCHY_AGENT_STATUS = omarchy_agent_status
+_ORIG_OMARCHY_AGENTS_SUMMARY = omarchy_agents_summary
+_PROVIDER_READY_TTL_S = 30.0
+
+
+def provider_ready_cache_path(run_dir: str) -> str:
+    return os.path.join(run_dir, "provider_ready.json") if run_dir else ""
+
+
+def _stat_fp(path: str) -> list:
+    if not path:
+        return ["", None, None]
+    try:
+        st = os.stat(path)
+        return [path, st.st_mtime_ns, st.st_size]
+    except OSError:
+        return [path, None, None]
+
+
+def _provider_ready_cache_mocked() -> bool:
+    return (
+        shutil.which is not _ORIG_SHUTIL_WHICH
+        or omarchy_agents_summary is not _ORIG_OMARCHY_AGENTS_SUMMARY
+        or omarchy_agent_status is not _ORIG_OMARCHY_AGENT_STATUS
+    )
+
+
+def _provider_ready_fingerprint(cfg: dict, config_dir: str) -> tuple[str, dict]:
+    cfg_path = os.environ.get("FOGG_CONFIG", "").strip() or (
+        os.path.join(config_dir, "config.toml") if config_dir else ""
+    )
+    config_fp = _stat_fp(cfg_path)
+
+    keys_dir = os.path.join(config_dir, "keys") if config_dir else ""
+    keys_dir_fp = _stat_fp(keys_dir)
+    keys_files_fp: list[list] = []
+    if keys_dir and keys_dir_fp[1] is not None:
+        try:
+            for fn in sorted(os.listdir(keys_dir)):
+                if fn.endswith(".key"):
+                    keys_files_fp.append(_stat_fp(os.path.join(keys_dir, fn)))
+        except OSError:
+            pass
+
+    usage_dir = omarchy_agents_usage_dir()
+    usage_fp = [_stat_fp(usage_dir)]
+    if usage_dir and usage_fp[0][1] is not None:
+        for agent_id in sorted(set(_OMARCHY_AGENT_ID_MAP.values())):
+            usage_fp.append(_stat_fp(os.path.join(usage_dir, f"{agent_id}.json")))
+
+    path_hash = hashlib.sha256(os.environ.get("PATH", "").encode("utf-8", "replace")).hexdigest()[:16]
+
+    cfg_sig: dict[str, list] = {}
+    env_vars: set[str] = set()
+    for pid, spec in PROVIDERS.items():
+        ps = provider_settings(cfg, pid)
+        if spec.get("default_api_key_env"):
+            env_vars.add(spec["default_api_key_env"])
+        for fb in spec.get("fallback_api_key_envs") or ():
+            env_vars.add(fb)
+        if ps.get("api_key_env"):
+            env_vars.add(ps["api_key_env"])
+        key_file_fp = _stat_fp(os.path.expanduser(ps["api_key_file"])) if ps.get("api_key_file") else None
+        cfg_sig[pid] = [
+            ps.get("command") if spec.get("is_cli") else None,
+            bool(ps.get("api_key")),
+            key_file_fp,
+            ps.get("api_key_env", ""),
+            ps.get("endpoint", ""),
+        ]
+
+    # Hash env key presence/state without ever persisting raw secrets.
+    env_state = [
+        (var, bool(os.environ.get(var, "").strip()))
+        for var in sorted(env_vars)
+    ]
+    ctx_env = [
+        os.environ.get(k, "")
+        for k in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "FOGG_CONFIG", "FOGG_OMARCHY_AGENTS_DIR")
+    ]
+    fp_obj = {
+        "config": config_fp,
+        "keys_dir": keys_dir_fp,
+        "keys_files": keys_files_fp,
+        "usage": usage_fp,
+        "path_hash": path_hash,
+        "cfg": cfg_sig,
+        "env": env_state,
+        "ctx": ctx_env,
+    }
+    digest = hashlib.sha256(json.dumps(fp_obj, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    meta = {
+        "config_mtime": config_fp[1],
+        "keys_dir_mtime": keys_dir_fp[1],
+        "path_hash": path_hash,
+    }
+    return digest, meta
+
+
+def _omarchy_map_has_expired_reset(omap: dict, now: float) -> bool:
+    for st in (omap or {}).values():
+        if not isinstance(st, dict):
+            continue
+        for lim in st.get("limits") or ():
+            if isinstance(lim, dict):
+                rt = lim.get("resets_at")
+                if isinstance(rt, (int, float)) and rt <= now:
+                    return True
+    return False
+
+
+def _load_or_build_provider_ready(
+    cfg: dict,
+    config_dir: str,
+    run_dir: str,
+    *,
+    now: float | None = None,
+) -> dict | None:
+    """Load or refresh stat-fingerprinted `RUN/provider_ready.json` readiness snapshot.
+
+    Automatically bypassed when `run_dir` is empty or when `shutil.which` /
+    `omarchy_agents_summary` / `omarchy_agent_status` are monkeypatched in tests.
+    """
+    if not run_dir or _provider_ready_cache_mocked():
+        return None
+    cache_path = provider_ready_cache_path(run_dir)
+    fp, meta = _provider_ready_fingerprint(cfg, config_dir)
+    ts_now = time.time() if now is None else float(now)
+
+    try:
+        with open(cache_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if (
+            isinstance(data, dict)
+            and data.get("v") == 1
+            and data.get("fp") == fp
+            and isinstance(data.get("cli_ready"), dict)
+            and isinstance(data.get("key_ready"), dict)
+            and isinstance(data.get("omarchy_map"), dict)
+        ):
+            cached_ts = float(data.get("ts") or 0.0)
+            if cached_ts > 0 and (cached_ts - 1.0) <= ts_now <= (cached_ts + _PROVIDER_READY_TTL_S):
+                if not _omarchy_map_has_expired_reset(data["omarchy_map"], ts_now):
+                    return data
+    except (OSError, ValueError, TypeError):
+        pass
+
+    omap = omarchy_agents_summary(now=ts_now)
+    cli_ready: dict[str, bool] = {}
+    key_ready: dict[str, bool] = {}
+    for pid, spec in PROVIDERS.items():
+        if spec.get("is_cli"):
+            ps = provider_settings(cfg, pid)
+            cmd = (ps.get("command") or spec.get("default_command") or [pid])[0]
+            cli_ready[pid] = bool(shutil.which(os.path.expanduser(str(cmd))))
+        elif pid != "local":
+            ks = provider_key_status(cfg, pid, config_dir)
+            key_ready[pid] = (not ks["needs_key"]) or ks["configured"]
+
+    payload = {
+        "v": 1,
+        "ts": ts_now,
+        "fp": fp,
+        "config_mtime": meta["config_mtime"],
+        "keys_dir_mtime": meta["keys_dir_mtime"],
+        "path_hash": meta["path_hash"],
+        "cli_ready": cli_ready,
+        "key_ready": key_ready,
+        "omarchy_map": omap,
+    }
+    tmp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, cache_path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return payload
+
+
 def _provider_ready_for_fallback(
     cfg: dict,
     pid: str,
@@ -871,17 +1075,27 @@ def _provider_ready_for_fallback(
     explicit: bool = False,
     probe_local: bool = True,
     omarchy_map: dict[str, dict] | None = None,
+    ready_snap: dict | None = None,
 ) -> bool:
     spec = PROVIDERS[pid]
     if spec.get("is_cli"):
-        ps = provider_settings(cfg, pid)
-        cmd = (ps.get("command") or spec.get("default_command") or [pid])[0]
-        if not shutil.which(os.path.expanduser(str(cmd))):
-            return False
+        if ready_snap is not None and pid in ready_snap.get("cli_ready", {}):
+            if not ready_snap["cli_ready"][pid]:
+                return False
+        else:
+            ps = provider_settings(cfg, pid)
+            cmd = (ps.get("command") or spec.get("default_command") or [pid])[0]
+            if not shutil.which(os.path.expanduser(str(cmd))):
+                return False
         if not explicit:
             # Consult Omarchy Agents widget readiness when available so unauthenticated
             # CLIs (e.g. codex "Waiting for auth") are skipped automatically.
-            ost = omarchy_map.get(pid) if omarchy_map is not None else omarchy_agent_status(pid)
+            if omarchy_map is not None:
+                ost = omarchy_map.get(pid)
+            elif ready_snap is not None:
+                ost = ready_snap.get("omarchy_map", {}).get(pid)
+            else:
+                ost = omarchy_agent_status(pid)
             if ost is not None and ost["needs_auth"]:
                 return False
         return True
@@ -892,6 +1106,8 @@ def _provider_ready_for_fallback(
             return False
         ep = provider_settings(cfg, "local").get("endpoint") or "http://127.0.0.1:11434/v1"
         return _local_endpoint_tcp_reachable(ep)
+    if ready_snap is not None and pid in ready_snap.get("key_ready", {}):
+        return bool(ready_snap["key_ready"][pid])
     ks = provider_key_status(cfg, pid, config_dir)
     return (not ks["needs_key"]) or ks["configured"]
 
@@ -903,18 +1119,28 @@ def fallback_candidates(
     *,
     probe_local: bool = True,
     omarchy_map: dict[str, dict] | None = None,
+    run_dir: str = "",
+    _ready_snap: dict | None = None,
 ) -> list[str]:
     """Return ordered list of ready fallback provider IDs for `primary`."""
     prim = normalize_provider(primary) if primary else provider_of(cfg)
     setting = fallback_setting_of(cfg)
     if setting == "off":
         return []
+    snap = _ready_snap
+    if snap is None and run_dir:
+        snap = _load_or_build_provider_ready(cfg, config_dir, run_dir)
     if setting == "auto":
-        omap = omarchy_agents_summary() if omarchy_map is None else omarchy_map
+        if omarchy_map is not None:
+            omap = omarchy_map
+        elif snap is not None:
+            omap = snap["omarchy_map"]
+        else:
+            omap = omarchy_agents_summary()
         ready = [
             pid for pid in FALLBACK_PROVIDER_ORDER
             if pid != prim and _provider_ready_for_fallback(
-                cfg, pid, config_dir, explicit=False, probe_local=probe_local, omarchy_map=omap,
+                cfg, pid, config_dir, explicit=False, probe_local=probe_local, omarchy_map=omap, ready_snap=snap,
             )
         ]
         if not omap or len(ready) <= 1:
@@ -928,7 +1154,9 @@ def fallback_candidates(
         )
     return [
         pid for pid in setting
-        if pid != prim and pid in PROVIDERS and _provider_ready_for_fallback(cfg, pid, config_dir, explicit=True, probe_local=probe_local)
+        if pid != prim and pid in PROVIDERS and _provider_ready_for_fallback(
+            cfg, pid, config_dir, explicit=True, probe_local=probe_local, ready_snap=snap,
+        )
     ]
 
 
@@ -1113,9 +1341,12 @@ def effective_model_status(
     configured_label = _describe_provider_model(cfg, configured_prov, configured_model)
 
     cds = active_provider_cooldowns(run_dir) if run_dir else {}
-    omap = omarchy_agents_summary()
+    snap = _load_or_build_provider_ready(cfg, config_dir, run_dir) if run_dir else None
+    omap = snap["omarchy_map"] if snap is not None else omarchy_agents_summary()
     paused = _provider_paused_state(configured_prov, cds, omap)
-    cands = fallback_candidates(cfg, configured_prov, config_dir, probe_local=probe_local, omarchy_map=omap)
+    cands = fallback_candidates(
+        cfg, configured_prov, config_dir, probe_local=probe_local, omarchy_map=omap, run_dir=run_dir, _ready_snap=snap,
+    )
     healthy_cands = [pid for pid in cands if _provider_paused_state(pid, cds, omap) is None]
 
     if paused is not None and healthy_cands:
@@ -3440,6 +3671,17 @@ class OpenAICompatAdapter(BaseAdapter):
              timeout_s=None, extra=None, stop=None, on_delta=None) -> tuple[str, dict]:
         model = self._effective_model()
         api_msgs = self._build_messages(messages, system_prompt)
+        added_think_prefill = False
+        if self.provider_id == "local" and api_msgs and api_msgs[-1].get("role") == "user":
+            zts = self.settings.get("zero_think_suffix") or ""
+            if zts and isinstance(api_msgs[-1].get("content"), str):
+                cur_c = api_msgs[-1]["content"]
+                sep = "\n" if (cur_c and not cur_c.endswith("\n") and not zts.startswith("\n")) else ""
+                api_msgs[-1]["content"] = cur_c + sep + zts
+            stp = self.settings.get("stop_think_prefix") or ""
+            if stp:
+                api_msgs.append({"role": "assistant", "content": stp})
+                added_think_prefill = True
         reasoning = self.provider_id == "openai" and _is_openai_reasoning_model(model)
         tok_limit = int(max_tokens or self.settings["max_tokens"] or 400)
         body: dict = {"model": model, "messages": api_msgs}
@@ -3454,6 +3696,8 @@ class OpenAICompatAdapter(BaseAdapter):
             ext.setdefault("response_format", {"type": "json_object"})
         else:
             ext.pop("response_format", None)
+        if self.provider_id == "local" and self.settings.get("cache_prompt", True) and "cache_prompt" not in ext:
+            ext["cache_prompt"] = True
         if reasoning and "reasoning_effort" not in ext:
             eff = self._effective_effort()
             if eff in ("low", "medium", "high"):
@@ -3468,18 +3712,30 @@ class OpenAICompatAdapter(BaseAdapter):
             return self._send(body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
         except urllib.error.HTTPError as e:
             err_msg = _format_http_error(e)
-            if e.code == 400:
+            retry_code = e.code
+            if self.provider_id == "local" and retry_code in (400, 422) and ("cache_prompt" in body or added_think_prefill):
+                # Non-llama.cpp local servers may reject `cache_prompt` or assistant prefill; retry cleanly.
+                body.pop("cache_prompt", None)
+                if added_think_prefill and api_msgs and api_msgs[-1].get("role") == "assistant":
+                    api_msgs.pop()
+                    added_think_prefill = False
+                try:
+                    return self._send(body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
+                except urllib.error.HTTPError as e2:
+                    err_msg = _format_http_error(e2)
+                    retry_code = e2.code
+            if retry_code == 400 or (self.provider_id == "local" and retry_code == 422):
                 # Strip optional tuning fields rejected by strict/minimal servers and retry once.
                 stripped = False
-                for opt_key in ("response_format", "reasoning_effort"):
+                for opt_key in ("response_format", "reasoning_effort", "cache_prompt"):
                     if opt_key in body:
                         body.pop(opt_key, None)
                         stripped = True
                 if stripped:
                     try:
                         return self._send(body, headers, timeout_s=timeout_s, stop=stop, on_delta=on_delta)
-                    except urllib.error.HTTPError as e2:
-                        err_msg = _format_http_error(e2)
+                    except urllib.error.HTTPError as e3:
+                        err_msg = _format_http_error(e3)
             label = PROVIDERS[self.provider_id]["label"]
             raise RuntimeError(f"{label} API error ({err_msg})") from None
 
@@ -3728,12 +3984,15 @@ class ModelClient:
         if setting == "off":
             return [self.provider], None
         cds = {} if self.bypass_cooldown else (active_provider_cooldowns(self.run_dir) if self.run_dir else {})
-        omap = {} if (self.bypass_cooldown and setting != "auto") else omarchy_agents_summary()
+        snap = _load_or_build_provider_ready(self.cfg, self.config_dir, self.run_dir) if self.run_dir else None
+        omap = {} if (self.bypass_cooldown and setting != "auto") else (
+            snap["omarchy_map"] if snap is not None else omarchy_agents_summary()
+        )
         primary_cd = None if self.bypass_cooldown else _provider_paused_state(self.provider, cds, omap)
         probe_local = (self.provider == "local") or (primary_cd is not None)
         cands = fallback_candidates(
             self.cfg, self.provider, self.config_dir,
-            probe_local=probe_local, omarchy_map=omap,
+            probe_local=probe_local, omarchy_map=omap, run_dir=self.run_dir, _ready_snap=snap,
         )
         if self.claude_brain_factory is None:
             cands = [p for p in cands if p != "claude"]
