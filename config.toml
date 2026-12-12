@@ -17,6 +17,7 @@
 provider = "claude"
 fallback = "auto"           # "auto" (try other ready providers on limits/errors), "off", a provider id (e.g. "codex"), or list ["codex", "antigravity"]
 timeout_s = 20
+send_folder_names = false   # opt-in: include top-level XDG/home/bookmarked folder names in model routing prompts (off keeps them local)
 
 prompt = """
 You are Fogg, voice layer for Linux. All STT input addresses you, never the focused window (dictation uses another key).

@@ -183,6 +183,15 @@ def going_on():
         return ""
 
 
+def _send_folder_names_enabled(cfg):
+    """Opt-in privacy flag: only include top-level/bookmarked folder names in
+    model-routed prompts when `[model] send_folder_names = true` (default False)."""
+    if not isinstance(cfg, dict):
+        return False
+    m = cfg.get("model")
+    return bool(m.get("send_folder_names", False)) if isinstance(m, dict) else False
+
+
 def question(heard, window, history="", cfg=None):
     where = " | ".join(filter(None, (window.get("class"), window.get("title")))) or "none"
     earlier = f"Earlier, already dealt with:\n{history}\n\n" if history else ""
@@ -200,7 +209,11 @@ def question(heard, window, history="", cfg=None):
     noted = f"Going on: {noted}\n" if noted else ""
     running_tasks = running_tasks_context()
     active_mem = memory_router_context(cfg) if callable(globals().get("memory_router_context")) else ""
-    folders_ctx = _user_folders_prompt_line() if callable(globals().get("_user_folders_prompt_line")) else ""
+    folders_ctx = (
+        _user_folders_prompt_line()
+        if _send_folder_names_enabled(cfg) and callable(globals().get("_user_folders_prompt_line"))
+        else ""
+    )
     tour_ctx = active_orb_tour_context()
     return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{active_mem}{folders_ctx}{tour_ctx}"
             f"Focused window: {where}\nHeard: {heard}")

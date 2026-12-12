@@ -170,7 +170,7 @@ SETTING_RULES = {
     **{k: ("bool", None, None, None) for k in (
         ("voice", "enabled"), ("voice", "trim_silence"),
         ("subtitles", "enabled"), ("subtitles", "gpu"),
-        ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"), ("sounds", "dictation"),
+        ("model", "send_folder_names"), ("model.openai", "prewarm"), ("model.local", "prewarm"), ("sounds", "enabled"), ("sounds", "dictation"),
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),

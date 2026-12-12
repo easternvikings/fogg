@@ -2057,6 +2057,7 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Memory Window (s)", "Keep recent exchanges in context (0 = off)", "conversation", "memory_s", 180, 0, 3600, 15, {"shortcut": "Alt+6"}),
                 ("spin", "Remembered Turns", "", "conversation", "turns", 4, 0, 20, 1, {"shortcut": "Alt+7"}),
                 ("entry", "Fallback Route", "fallback", "route", "", False, "Leave empty for none", {"shortcut": "Alt+8"}),
+                ("switch", "Send Folder Names to Model", "Opt-in: include top-level XDG/home/bookmarked folder names in model routing prompts (off keeps folder names local)", "model", "send_folder_names", False, {}),
             ])
             g_adv.add(exp_model)
 
@@ -2087,7 +2088,7 @@ def run_app(argv: list[str]) -> int:
                 ("switch", "Local Harness Fallback", "Run locally if T3 Code is closed or unreachable", "t3", "fallback_to_local", True, {}),
                 ("slider", "Confirmation Window", "", "safety", "confirm_timeout_s", 30, 5, 120, 5, lambda v: f"{int(v)} s", True, [(5, "5s"), (30, "30s"), (60, "60s"), (120, "120s")], {"shortcut": "Alt+Shift+9"}),
                 ("entry", "Always-Confirm Routes", "safety", "confirm_routes", "lock", True, "Comma-separated", {"shortcut": "Alt+Shift+R"}),
-                ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close", True, "Comma-separated route:arg entries", {"shortcut": "Alt+Shift+A"}),
+                ("entry", "Always-Confirm Actions", "safety", "confirm_actions", "window:close, desktop:idle", True, "Comma-separated route:arg entries", {"shortcut": "Alt+Shift+A"}),
                 ("entry", "Extra Risky Regex Patterns", "safety", "extra_patterns", "", True, "Comma-separated", {"shortcut": "Alt+Shift+P"}),
             ])
             g_adv.add(exp_agent)

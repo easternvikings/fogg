@@ -637,16 +637,47 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
             ), mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
                  mock.patch.object(fogg, "open_folder_command", return_value=["uwsm-app", "--", "folio.desktop", videos_p]):
                 res = fogg.handle(self.cfg, "Open the videos folder.", dry=True, window={"class": "foot", "title": "~"})
-                # Router question() dynamically reflects the user's folder names.
-                q = fogg.question("can you open my stuff?", {"class": "foot", "title": "~"}, cfg=self.cfg)
+                # Privacy default: question() MUST NOT leak local folder or bookmark names
+                # to the model unless `[model] send_folder_names = true` is explicitly opted in.
+                q_default = fogg.question("what time is it?", {"class": "foot", "title": "~"}, cfg=self.cfg)
+                q_none_cfg = fogg.question("can you open my stuff?", {"class": "foot", "title": "~"}, cfg=None)
+                q_legacy = fogg.question("what time is it?", {"class": "foot", "title": "~"}, cfg={"model": {"provider": "claude"}})
+                opt_in_cfg = {**self.cfg, "model": {**self.cfg.get("model", {}), "send_folder_names": True}}
+                q_opt_in = fogg.question("can you open my stuff?", {"class": "foot", "title": "~"}, cfg=opt_in_cfg)
             self.assertTrue(res["fast_path"])
             self.assertEqual(res["model_ms"], 0)
             self.assertEqual(res["did"][0]["route"], "open_folder")
             self.assertEqual(res["did"][0]["command"], ["uwsm-app", "--", "folio.desktop", videos_p])
             self.assertTrue(res["did"][0]["silent"])
-            self.assertIn("User folders:", q)
-            self.assertIn("Vaizdo įrašai", q)
-            self.assertIn("My Clips", q)
+            self.assertFalse(self.cfg["model"].get("send_folder_names", True))
+            self.assertIn(("model", "send_folder_names"), fogg.SETTING_RULES)
+            for q_off in (q_default, q_none_cfg, q_legacy):
+                self.assertNotIn("User folders:", q_off)
+                self.assertNotIn("Vaizdo įrašai", q_off)
+                self.assertNotIn("My Clips", q_off)
+            self.assertIn("User folders:", q_opt_in)
+            self.assertIn("Vaizdo įrašai", q_opt_in)
+            self.assertIn("My Clips", q_opt_in)
+
+            # End-to-end decide(): unrelated model-routed requests send zero folder/bookmark names by default.
+            seen_prompts = []
+            fake_client = mock.MagicMock()
+            fake_client.provider = "claude"
+            def _fake_route(sys_p, user_p, **kw):
+                seen_prompts.append((sys_p, user_p))
+                return '{"route":"answer","args":{"text":"Hi."}}', {"provider": "claude", "model": "opus"}
+            fake_client.route.side_effect = _fake_route
+            with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir), \
+                 mock.patch.object(fogg, "model_client", return_value=fake_client):
+                fogg.decide(self.cfg, self.routes, "tell me a joke", {"class": "foot", "title": "~"})
+                fogg.decide(opt_in_cfg, self.routes, "can you open my recordings folder", {"class": "foot", "title": "~"})
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertNotIn("User folders:", seen_prompts[0][1])
+            self.assertNotIn("Vaizdo įrašai", seen_prompts[0][1])
+            self.assertNotIn("My Clips", seen_prompts[0][1])
+            self.assertIn("User folders:", seen_prompts[1][1])
+            self.assertIn("Vaizdo įrašai", seen_prompts[1][1])
+            self.assertIn("My Clips", seen_prompts[1][1])
 
         # Ambiguous depth-2 raises a clear spoken Problem when LLM routes open_folder.
         with self.assertRaises(fogg.Problem) as ctx:
