@@ -29,7 +29,7 @@ Fogg is listed on `plugins.omarchy.org` via [`omacom/omarchy-plugin-marketplace`
   1. Work locally or on a feature branch while iterating on code, `preview.png`, `manifest.json`, and `README.md`.
   2. Batch everything you want in the release before pushing to `origin/master`.
   3. **Do not push additional commits to `origin/master` while a verification issue is open** — changing HEAD invalidates the pending verification SHA.
-  4. **HARD RULE:** NEVER run `git push` (branches or tags, including `FOGG_ALLOW_MASTER_PUSH=1`), `gh release create`, or `gh issue create` without asking the user first and receiving explicit confirmation for those exact GitHub actions. Phrases like *"push to prod"* mean local `/usr/lib/fogg` (`./bin/install`) ONLY — stop after `./bin/release` and ask before touching GitHub.
+  4. **HARD RULE:** NEVER run `git push` (branches or tags, including `FOGG_ALLOW_MASTER_PUSH=1`), `gh release create`, or `gh issue create` without asking the user first and receiving explicit confirmation for those exact GitHub actions. Phrases like *"push"* or *"push to prod"* mean local `dev` + `/usr/lib/fogg` (`./bin/install`) ONLY — stop after `./bin/release` and ask before touching GitHub.
 
 ## 3. Pre-Push Checklist
 
