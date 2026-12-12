@@ -679,6 +679,35 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
             self.assertIn("Vaizdo įrašai", seen_prompts[1][1])
             self.assertIn("My Clips", seen_prompts[1][1])
 
+            # Strict boolean opt-in: quoted strings (e.g. `send_folder_names = "false"`, `"true"`)
+            # and non-bool truthy values loaded from manually edited TOML MUST NOT send folder names.
+            for bad_raw in ("false", "true", "no", "0", 1, ["true"], None):
+                bad_cfg = {**self.cfg, "model": {**self.cfg.get("model", {}), "send_folder_names": bad_raw}}
+                self.assertFalse(fogg._send_folder_names_enabled(bad_cfg), f"must reject {bad_raw!r}")
+                q_bad = fogg.question("what time is it?", {"class": "foot", "title": "~"}, cfg=bad_cfg)
+                self.assertNotIn("User folders:", q_bad)
+                self.assertNotIn("Vaizdo įrašai", q_bad)
+                self.assertNotIn("My Clips", q_bad)
+
+            # End-to-end TOML load_config() + decide() with quoted `send_folder_names = "false"`.
+            quoted_toml = os.path.join(td, "quoted.toml")
+            with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as sf:
+                raw_toml = sf.read().replace("send_folder_names = false", 'send_folder_names = "false"', 1)
+            with open(quoted_toml, "w", encoding="utf-8") as df:
+                df.write(raw_toml)
+            with mock.patch.dict(os.environ, {"FOGG_CONFIG": quoted_toml}):
+                loaded_quoted = fogg.load_config()
+            self.assertEqual(loaded_quoted["model"]["send_folder_names"], "false")
+            self.assertFalse(fogg._send_folder_names_enabled(loaded_quoted))
+            seen_prompts.clear()
+            with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir), \
+                 mock.patch.object(fogg, "model_client", return_value=fake_client):
+                fogg.decide(loaded_quoted, self.routes, "tell me a joke", {"class": "foot", "title": "~"})
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertNotIn("User folders:", seen_prompts[0][1])
+            self.assertNotIn("Vaizdo įrašai", seen_prompts[0][1])
+            self.assertNotIn("My Clips", seen_prompts[0][1])
+
         # Ambiguous depth-2 raises a clear spoken Problem when LLM routes open_folder.
         with self.assertRaises(fogg.Problem) as ctx:
             fogg.find_folder(fogg.user_folders(), "pola", strict=False)

@@ -185,11 +185,11 @@ def going_on():
 
 def _send_folder_names_enabled(cfg):
     """Opt-in privacy flag: only include top-level/bookmarked folder names in
-    model-routed prompts when `[model] send_folder_names = true` (default False)."""
+    model-routed prompts when `[model] send_folder_names = true` (explicit bool)."""
     if not isinstance(cfg, dict):
         return False
     m = cfg.get("model")
-    return bool(m.get("send_folder_names", False)) if isinstance(m, dict) else False
+    return isinstance(m, dict) and m.get("send_folder_names") is True
 
 
 def question(heard, window, history="", cfg=None):

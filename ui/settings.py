@@ -926,12 +926,14 @@ def run_app(argv: list[str]) -> int:
             row._shortcut = shortcut
             return row
 
-        def _switch_row(self, title, subtitle, section, key, default, extra_cb=None, initial=None, shortcut=None, expander=None):
+        def _switch_row(self, title, subtitle, section, key, default, extra_cb=None, initial=None, shortcut=None, expander=None, strict_bool=False):
+            coerce = (lambda v: v is True) if strict_bool else bool
             row = Adw.SwitchRow(
                 title=format_title_with_shortcut(title, shortcut),
                 subtitle=GLib.markup_escape_text(subtitle or ""),
             )
-            row.set_active(bool(self._get(section, key, default) if initial is None else initial))
+            raw_val = self._get(section, key, default) if initial is None else initial
+            row.set_active(coerce(raw_val))
 
             def _on_notify(r, _p):
                 val = r.get_active()
@@ -940,7 +942,7 @@ def run_app(argv: list[str]) -> int:
                     extra_cb(val)
 
             row.connect("notify::active", _on_notify)
-            self._bound_syncers[(section, key)] = lambda v, r=row: r.set_active(bool(v)) if r.get_active() != bool(v) else None
+            self._bound_syncers[(section, key)] = lambda v, r=row, fn=coerce: r.set_active(fn(v)) if r.get_active() != fn(v) else None
             self._bind_shortcut(shortcut, row, expander=expander)
             return row
 
@@ -2057,7 +2059,7 @@ def run_app(argv: list[str]) -> int:
                 ("spin", "Memory Window (s)", "Keep recent exchanges in context (0 = off)", "conversation", "memory_s", 180, 0, 3600, 15, {"shortcut": "Alt+6"}),
                 ("spin", "Remembered Turns", "", "conversation", "turns", 4, 0, 20, 1, {"shortcut": "Alt+7"}),
                 ("entry", "Fallback Route", "fallback", "route", "", False, "Leave empty for none", {"shortcut": "Alt+8"}),
-                ("switch", "Send Folder Names to Model", "Opt-in: include top-level XDG/home/bookmarked folder names in model routing prompts (off keeps folder names local)", "model", "send_folder_names", False, {}),
+                ("switch", "Send Folder Names to Model", "Opt-in: include top-level XDG/home/bookmarked folder names in model routing prompts (off keeps folder names local)", "model", "send_folder_names", False, {"strict_bool": True}),
             ])
             g_adv.add(exp_model)
 
