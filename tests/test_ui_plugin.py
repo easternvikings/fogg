@@ -1132,7 +1132,7 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
                 ("omarchy-plugin-list", '#!/bin/sh\necho \'[{"id":"easternvikings.fogg","enabled":true}]\'\n'),
                 ("systemctl", "#!/bin/sh\nexit 1\n"),
                 ("wtype", "#!/bin/sh\nexit 0\n"),
-                ("jq", "#!/bin/sh\nexit 0\n"),
+                ("jq", "#!/bin/sh\ncat >/dev/null\nexit 0\n"),
             ):
                 p = os.path.join(fake_bin, name)
                 with open(p, "w", encoding="utf-8") as fh:
