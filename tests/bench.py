@@ -261,7 +261,7 @@ _FAST_PATH_CORE_POSITIVES = (
     "mute fogg",
     "workspace 2",
     "switch to workspace three",
-    "undo",
+    "undo theme",
 )
 
 _FAST_PATH_EXTENDED_POSITIVES = (
@@ -293,7 +293,7 @@ _FAST_PATH_EXTENDED_POSITIVES = (
     "copy last reply",
     "move top bar to bottom",
     "next theme",
-    "makase hide dock",
+    "hide the top bar",
 )
 
 _FAST_PATH_ADVERSARIAL_NEGATIVES = (
@@ -337,7 +337,6 @@ def run_fast_path(fogg=None, sandbox=None):
         cfg = fogg.load_config()
         cfg.setdefault("speech", {})["fast_path"] = True
         cfg.setdefault("voice", {})["enabled"] = False
-        cfg.setdefault("makase", {})["enabled"] = "auto"
         window = {"class": "foot", "title": "user@host:~"}
         fake_apps = [
             {"id": "firefox.desktop", "path": "/tmp/firefox.desktop", "name": "Firefox",
@@ -374,9 +373,6 @@ def run_fast_path(fogg=None, sandbox=None):
 
         with mock.patch.object(fogg, "desktop_apps", return_value=fake_apps), \
              mock.patch.object(fogg, "_hypr_clients", return_value=fake_clients), \
-             mock.patch.object(fogg, "makase_available", return_value=True), \
-             mock.patch.object(fogg, "makase_binary", return_value="/usr/bin/makase"), \
-             mock.patch.object(fogg, "makase_has_recent_undo", return_value=True), \
              mock.patch.object(fogg, "tasks_snapshot", return_value=[]), \
              mock.patch.object(fogg, "model_client", return_value=_DummyClient()), \
              mock.patch.object(fogg, "overlay", return_value=True), \
@@ -643,7 +639,7 @@ def run_prompt(fogg=None, sandbox=None):
 
 
 def run_e2e_mock(fogg=None, sandbox=None):
-    """Benchmark mocked PTT fast-path turn + mocked Makase direct-route apply & fallback timing."""
+    """Benchmark mocked PTT fast-path turn + native Omarchy desktop fast-path timing."""
     own_tmp = None
     if fogg is None:
         own_tmp, sandbox = _make_offline_sandbox()
@@ -654,9 +650,6 @@ def run_e2e_mock(fogg=None, sandbox=None):
         cfg.setdefault("voice", {})["enabled"] = False
         cfg.setdefault("sounds", {})["enabled"] = False
         cfg.setdefault("audio", {})["pause_other"] = False
-        cfg.setdefault("makase", {})["enabled"] = "auto"
-        cfg.setdefault("makase", {})["auto_apply_safe"] = True
-        cfg.setdefault("makase", {})["allow_auto_apply"] = True
         win = {"class": "foot", "title": "user@host:~", "address": "0x1"}
 
         # 1) Mocked PTT fast-path finish() -> handle() -> run_command() timing.
@@ -679,121 +672,39 @@ def run_e2e_mock(fogg=None, sandbox=None):
                 ptt_samples.append((time.perf_counter() - t0) * 1000.0)
         ptt_ok = len(run_calls) == 10
 
-        # 2) Mocked Makase direct-route apply timing (proposal -> safe auto-apply).
-        def _fake_makase_apply(_bin, args, stdin_text="", timeout_s=15.0):
-            if args[:1] == ["ask"]:
-                return 0, {
-                    "event": "proposal",
-                    "id": "plan-bench-1",
-                    "summary": "Move top bar to bottom",
-                    "tier": "apply",
-                    "undoable": True,
-                }, ""
-            if args[:1] == ["apply"]:
-                return 0, {
-                    "event": "applied",
-                    "id": "plan-bench-1",
-                    "summary": "Moved top bar to bottom",
-                    "undoable": True,
-                }, ""
-            return 1, {"event": "error", "message": "unexpected"}, ""
-
-        class _FallbackClient:
-            provider = "mock"
-            model = "mock"
-
-            def __init__(self):
-                self.calls = 0
-
-            def route(self, *_a, **_kw):
-                self.calls += 1
-                return (
-                    json.dumps({"route": "answer", "args": {"text": "Handled by Fogg LLM."}}),
-                    {"tokens": [120, 8], "provider": "mock"},
-                )
-
-        makase_apply_samples = []
-        apply_client = _FallbackClient()
-        makase_phrase = "move top bar to bottom"
-        direct_supported = False
-        with mock.patch.object(fogg, "makase_available", return_value=True), \
-             mock.patch.object(fogg, "makase_binary", return_value="/usr/bin/makase"), \
-             mock.patch.object(fogg, "_makase_exec", side_effect=_fake_makase_apply), \
-             mock.patch.object(fogg, "model_client", return_value=apply_client), \
+        # 2) Native Omarchy desktop fast-path timing (0 LLM calls).
+        desktop_samples = []
+        desktop_cmds = []
+        llm_mock = mock.MagicMock(side_effect=AssertionError("LLM must not be called"))
+        with mock.patch.object(fogg, "model_client", llm_mock), \
              mock.patch.object(fogg, "focused_window", return_value=win), \
              mock.patch.object(fogg, "overlay", return_value=True), \
              mock.patch.object(fogg, "overlay_send", return_value=True), \
-             mock.patch.object(fogg, "cue"):
-            routes = fogg.routes_of(cfg)
-            direct_supported = fogg.match_local_fast_path(cfg, routes, makase_phrase) is not None
+             mock.patch.object(fogg, "cue"), \
+             mock.patch.object(fogg, "run_command", side_effect=lambda argv: desktop_cmds.append(argv)):
             for _ in range(10):
                 t0 = time.perf_counter()
-                if direct_supported:
-                    ev = fogg.handle(cfg, makase_phrase, dry=False, window=win)
-                else:
-                    # Fallback exercise if router fast-path matcher hasn't been expanded yet.
-                    with mock.patch.object(
-                        fogg, "match_local_fast_path",
-                        return_value=[("makase", {"op": "ask", "request": makase_phrase})],
-                    ):
-                        ev = fogg.handle(cfg, makase_phrase, dry=False, window=win)
-                makase_apply_samples.append((time.perf_counter() - t0) * 1000.0)
-        apply_ok = bool(ev.get("did")) and (ev["did"][0].get("makase_event") == "applied") and apply_client.calls == 0
-
-        # 3) Mocked Makase direct-route fallback (handoff -> transparent retry on Fogg LLM).
-        def _fake_makase_handoff(_bin, args, stdin_text="", timeout_s=15.0):
-            return 0, {"event": "handoff", "reason": "Not a desktop setting"}, ""
-
-        makase_fb_samples = []
-        fb_client = _FallbackClient()
-        fb_phrase = "makase check git status"
-        with mock.patch.object(fogg, "makase_available", return_value=True), \
-             mock.patch.object(fogg, "makase_binary", return_value="/usr/bin/makase"), \
-             mock.patch.object(fogg, "_makase_exec", side_effect=_fake_makase_handoff), \
-             mock.patch.object(fogg, "model_client", return_value=fb_client), \
-             mock.patch.object(fogg, "focused_window", return_value=win), \
-             mock.patch.object(fogg, "overlay", return_value=True), \
-             mock.patch.object(fogg, "overlay_send", return_value=True), \
-             mock.patch.object(fogg, "cue"):
-            fb_direct = fogg.match_local_fast_path(cfg, routes, fb_phrase) is not None
-            for _ in range(10):
-                t0 = time.perf_counter()
-                if fb_direct:
-                    ev_fb = fogg.handle(cfg, fb_phrase, dry=False, window=win)
-                else:
-                    with mock.patch.object(
-                        fogg, "match_local_fast_path",
-                        return_value=[("makase", {"op": "ask", "request": fb_phrase})],
-                    ):
-                        ev_fb = fogg.handle(cfg, fb_phrase, dry=False, window=win)
-                makase_fb_samples.append((time.perf_counter() - t0) * 1000.0)
-        fb_ok = bool(ev_fb.get("did")) and (ev_fb["did"][0].get("route") == "answer") and (fb_client.calls == 10)
+                ev = fogg.handle(cfg, "move top bar to bottom", dry=False, window=win)
+                desktop_samples.append((time.perf_counter() - t0) * 1000.0)
+        desktop_ok = (
+            len(desktop_cmds) == 10
+            and desktop_cmds[-1] == ["omarchy-bar", "position", "bottom"]
+            and bool(ev.get("fast_path"))
+        )
 
         ptt_p50, ptt_p95 = _percentile(ptt_samples, 50), _percentile(ptt_samples, 95)
-        app_p50, app_p95 = _percentile(makase_apply_samples, 50), _percentile(makase_apply_samples, 95)
-        fb_p50, fb_p95 = _percentile(makase_fb_samples, 50), _percentile(makase_fb_samples, 95)
-        ok = ptt_ok and apply_ok and fb_ok
+        desk_p50, desk_p95 = _percentile(desktop_samples, 50), _percentile(desktop_samples, 95)
+        ok = ptt_ok and desktop_ok
         print("\n[e2e-mock]")
         print(f"  PTT fast-path turn (10x):       p50={_fmt_ms(ptt_p50)}  p95={_fmt_ms(ptt_p95)}  ok={ptt_ok}")
-        print(
-            f"  Makase direct-route apply (10x): p50={_fmt_ms(app_p50)}  p95={_fmt_ms(app_p95)}  "
-            f"llm_calls={apply_client.calls}  ok={apply_ok}"
-        )
-        print(
-            f"  Makase handoff->LLM fb (10x):    p50={_fmt_ms(fb_p50)}  p95={_fmt_ms(fb_p95)}  "
-            f"llm_calls={fb_client.calls}  ok={fb_ok}"
-        )
-        summary = (
-            f"ptt_fp={_fmt_ms(ptt_p50)} | makase_apply={_fmt_ms(app_p50)} | "
-            f"makase_fb={_fmt_ms(fb_p50)}"
-        )
+        print(f"  Desktop fast-path turn (10x):   p50={_fmt_ms(desk_p50)}  p95={_fmt_ms(desk_p95)}  ok={desktop_ok}")
+        summary = f"ptt_fp={_fmt_ms(ptt_p50)} | desktop_fp={_fmt_ms(desk_p50)}"
         return {
             "name": "e2e-mock",
             "ok": ok,
             "summary": summary,
             "ptt_p50_ms": ptt_p50,
-            "makase_apply_p50_ms": app_p50,
-            "makase_fb_p50_ms": fb_p50,
+            "desktop_p50_ms": desk_p50,
         }
     finally:
         if own_tmp is not None:
@@ -973,7 +884,7 @@ def main(argv=None):
     parser.add_argument("--fast-path", action="store_true", help="Benchmark fast-path positives/negatives & wizard guard")
     parser.add_argument("--cache", action="store_true", help="Benchmark desktop_apps() & 10k-line log.jsonl tail cache")
     parser.add_argument("--prompt", action="store_true", help="Benchmark shipped instructions() size & prefix invariance")
-    parser.add_argument("--e2e-mock", action="store_true", help="Benchmark mocked PTT + Makase direct-route & fallback")
+    parser.add_argument("--e2e-mock", action="store_true", help="Benchmark mocked PTT + native desktop fast-path")
     parser.add_argument("--all-offline", action="store_true", help="Run all zero-network offline suites with summary table")
 
     args = parser.parse_intermixed_args(argv)

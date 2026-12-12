@@ -287,10 +287,6 @@ SETTING_RULES = {
     ("memory", "archive_max_entries"): ("int", 1, 10000, None),
     ("memory", "archive_retention_days"): ("int", 1, 3650, None),
     ("updates", "check"): ("bool", None, None, None),
-    ("makase", "enabled"): ("barge_in", None, None, None),
-    ("makase", "auto_apply_safe"): ("bool", None, None, None),
-    ("makase", "allow_auto_apply"): ("bool", None, None, None),
-    ("makase", "timeout_s"): ("int", 2, 120, None),
 }
 
 
@@ -806,10 +802,8 @@ def routes_of(cfg):
                 out[name] = r
     if "open_app" in out and "open_folder" not in out and "open_folder" not in disabled and "_open_folder_route_spec" in globals():
         out["open_folder"] = _open_folder_route_spec()
-    if "makase_available" in globals() and makase_available(cfg):
-        mr = makase_route_spec()
-        if mr["name"] not in out and mr["name"] not in disabled:
-            out[mr["name"]] = mr
+    if "device" in out and "desktop" not in out and "desktop" not in disabled and "_desktop_route_spec" in globals():
+        out["desktop"] = _desktop_route_spec()
     return out
 
 
@@ -2640,11 +2634,10 @@ def pending_confirm_path():
 
 
 def clear_pending_confirmation():
-    for p in (pending_confirm_path(), os.path.join(RUN, "makase_pending.json")):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
+    try:
+        os.unlink(pending_confirm_path())
+    except OSError:
+        pass
 
 
 def load_pending_confirmation(cfg=None):
@@ -2714,7 +2707,7 @@ def _said_line(cfg, heard):
 
 def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             history="", stop=None, abort_check=None, on_answer_delta=None, confirmed=False,
-            turn_facts=None, approved_makase_plan_id=""):
+            turn_facts=None):
     """Carry out one decision. Returns {'label', 'kind'} for the spark."""
     name, action = route["name"], route.get("action")
     effective_args = _fill_action_arg_fallbacks(route, raw_args, heard)
@@ -3049,26 +3042,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
     elif action == "setup_wizard":
         result.update(setup_wizard_run(cfg, command=val("command"), target=val("target"),
                                        dry=dry, source="voice", window=window))
-    elif action == "makase":
-        op_v = val("op")
-        pid_v = val("plan_id")
-        is_approved_apply = (
-            op_v.lower() == "apply"
-            and confirmed is True
-            and bool(approved_makase_plan_id)
-            and approved_makase_plan_id == pid_v
-        )
-        result.update(makase_run(
-            cfg,
-            op=op_v,
-            request=val("request"),
-            plan_id=pid_v,
-            heard=heard,
-            dry=dry,
-            confirmed=is_approved_apply,
-            approved_plan_id=approved_makase_plan_id if is_approved_apply else "",
-            source="voice",
-        ))
+    elif action == "desktop":
+        result.update(desktop_run(cfg, target=val("target"), op=val("op"), value=val("value"), dry=dry))
     elif action == "none":
         result["kind"] = "none"
     elif "run" in route:
@@ -3100,6 +3075,7 @@ _STATELESS_ROUTES = frozenset((
     "nightlight",
     "lock",
     "device",
+    "desktop",
     "clipboard",
     "vision",
     "web_answer",
@@ -3114,6 +3090,7 @@ _STATELESS_ACTIONS = frozenset((
     "open_folder",
     "windows",
     "device",
+    "desktop",
     "clipboard",
     "vision",
     "web_answer",
@@ -3123,7 +3100,7 @@ _STATELESS_ACTIONS = frozenset((
 
 
 def _turn_state_changed(done, routes=None):
-    """True when any executed route may mutate Fogg settings/tasks/memory/notes/timer/makase/t3/harness/wizard/tour."""
+    """True when any executed route may mutate Fogg settings/tasks/memory/notes/timer/t3/harness/wizard/tour."""
     if not done:
         return False
     routes = routes or {}
@@ -3132,7 +3109,7 @@ def _turn_state_changed(done, routes=None):
             return True
         if entry.get("error") or entry.get("voice_toggle") or entry.get("model_switched"):
             return True
-        if entry.get("makase_event") or entry.get("bug_report_id") or entry.get("harness_task") or entry.get("t3_thread_id"):
+        if entry.get("bug_report_id") or entry.get("harness_task") or entry.get("t3_thread_id"):
             return True
         rname = str(entry.get("route") or "")
         if rname in _STATELESS_ROUTES:
@@ -3203,7 +3180,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                       dedupe_thinking=True)
 
     calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
-    approved_makase_plan_id = ""
     confirm_pending, confirm_timeout_s = False, 0
     if not dry and not confirmed:
         pending = consume_pending_confirmation(cfg)
@@ -3212,7 +3188,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             reply_kind = classify_confirmation_reply(heard, wake_words)
             is_bug_offer = pending.get("reason") == "bug_report"
             is_t3_offer = pending.get("reason") == "t3_connect"
-            is_makase_confirm = pending.get("reason") == "makase_confirm"
             if is_bug_offer and reply_kind == "other":
                 reply_kind = _classify_bug_offer_reply(heard, wake_words)
             if reply_kind in ("yes", "no", "t3") and brain:
@@ -3224,35 +3199,15 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     bid = str((p_args if isinstance(p_args, dict) else {}).get("bug_id") or "")
                     calls = [("bug_report", {"op": "t3", "bug_id": bid})]
                 else:
-                    allowed_extra = ("bug_report", "t3_connect") + (("makase",) if is_makase_confirm else ())
                     calls = [(c[0], c[1] if isinstance(c[1], dict) else {})
                              for c in pending.get("calls") or ()
-                             if c and (c[0] in routes or c[0] in allowed_extra)
-                             and not (not is_makase_confirm and c[0] == "makase")] or None
-                    if is_makase_confirm:
-                        if reply_kind != "yes":
-                            valid_calls = []
-                        else:
-                            cand_pid = str(pending.get("plan_id") or "").strip()
-                            valid_calls = []
-                            for cname, cargs in calls:
-                                if cname == "makase":
-                                    cop = str(cargs.get("op") or "").strip().lower()
-                                    cpid = str(cargs.get("plan_id") or "").strip()
-                                    if cop == "apply" and cpid and (not cand_pid or cand_pid == cpid):
-                                        approved_makase_plan_id = cpid
-                                        valid_calls.append((cname, {"op": "apply", "plan_id": cpid}))
-                        calls = valid_calls or None
+                             if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))] or None
                 if calls:
                     exec_heard = str(pending.get("heard") or heard)
                     exec_window = pending.get("window") or window
                     exec_confirmed = True
                     facts.update(confirmed_action=True, model_ms=0)
             elif reply_kind == "no":
-                try:
-                    os.unlink(os.path.join(RUN, "makase_pending.json"))
-                except OSError:
-                    pass
                 if is_t3_offer:
                     _t3_mark_offer_state("declined", offered=True)
                 event = {"heard": heard, "window": window, "did": [], "confirmation_cancelled": True,
@@ -3269,11 +3224,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 return event
             else:
                 facts["confirmation_abandoned"] = True
-            if not approved_makase_plan_id:
-                try:
-                    os.unlink(os.path.join(RUN, "makase_pending.json"))
-                except OSError:
-                    pass
 
     voice_stream, committed = None, False
     want_voice_stream = (not dry) and voice_enabled(cfg) and voice_is_streaming(cfg)
@@ -3436,32 +3386,15 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         done, labels, answer, failed = [], [], "", ""
         failed_route, crash_exc = "", None
         target = exec_window
-        makase_fallback_retry = False
         try:
             for idx, (name, raw_args) in enumerate(calls):
                 entry = {"route": name, "args": raw_args}
-                is_direct_makase_ask = (
-                    fast_path_hit
-                    and not skip_fast_path
-                    and not dry
-                    and len(calls) == 1
-                    and idx == 0
-                    and name == "makase"
-                    and str((raw_args or {}).get("op") or "ask").strip().lower() == "ask"
-                )
                 try:
                     route_obj = (
-                        _makase_internal_apply_route_spec()
-                        if (name == "makase" and approved_makase_plan_id
-                            and str((raw_args or {}).get("op") or "").strip().lower() == "apply"
-                            and str((raw_args or {}).get("plan_id") or "").strip() == approved_makase_plan_id)
-                        else (
-                            routes.get(name)
-                            or (_bug_report_route_spec() if name == "bug_report"
-                                else _t3_connect_route_spec() if name == "t3_connect"
-                                else makase_route_spec() if name == "makase"
-                                else routes[name])
-                        )
+                        routes.get(name)
+                        or (_bug_report_route_spec() if name == "bug_report"
+                            else _t3_connect_route_spec() if name == "t3_connect"
+                            else routes[name])
                     )
                     if not exec_confirmed:
                         risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
@@ -3521,19 +3454,13 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         act_kind = route_obj.get("action")
                         if (spark is not None and not dry
                                 and act_kind in ("logs", "vision", "clipboard", "web_answer",
-                                                 "harness", "makase", "bug_report", "setup_wizard", "task")):
+                                                 "harness", "bug_report", "setup_wizard", "task")):
                             spark.close()
                         call_history = _get_history() if act_kind in ("logs", "vision", "clipboard", "web_answer", "harness") else history
                         result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
                                          window=exec_window, history=call_history, stop=_stop_or_barged,
                                          abort_check=abort_check, on_answer_delta=on_ans_delta,
-                                         confirmed=exec_confirmed, turn_facts=facts,
-                                         approved_makase_plan_id=approved_makase_plan_id)
-                        if name == "makase":
-                            approved_makase_plan_id = ""
-                        if is_direct_makase_ask and result.get("_makase_fallback_eligible"):
-                            makase_fallback_retry = True
-                            break
+                                         confirmed=exec_confirmed, turn_facts=facts)
                         if txt_stream is not None and voice_stream is not None:
                             for piece in txt_stream.finish():
                                 voice_stream.push(piece, txt_stream.text)
@@ -3546,32 +3473,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         target = None
                     if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
                         entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
-                    if result.get("makase_confirm"):
-                        mc = result["makase_confirm"]
-                        entry.update(
-                            needs_confirmation=True,
-                            confirm_prompt=mc["prompt"],
-                            confirm_reason=mc["reason"],
-                            makase_event=result.get("makase_event", "proposal"),
-                            makase_plan_id=mc["plan_id"],
-                        )
-                        answer = mc["prompt"]
-                        if not dry:
-                            if voice_stream is not None:
-                                voice_stream.abort()
-                                voice_stream = None
-                            saved_conf = save_pending_confirmation(
-                                cfg,
-                                [("makase", {"op": "apply", "plan_id": mc["plan_id"]})],
-                                exec_heard,
-                                exec_window,
-                                mc,
-                            )
-                            confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
-                            facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
-                            entry["answer"] = answer
-                        done.append(entry)
-                        break
                     entry.update({k: v for k, v in result.items()
                                   if k in ("command", "typed", "copied", "clipboard_source", "web_source",
                                            "window_address", "watch_id", "note_id", "timer_id",
@@ -3583,7 +3484,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                                            "configured_provider", "configured_model", "fallback_from",
                                            "media_verify",
                                            "bug_report_id", "bug_report_action",
-                                           "makase_event", "makase_plan_id", "makase_undoable",
                                            "voice_muted", "voice_toggle")})
                     if result["kind"] == "answer":
                         answer = result["label"]
@@ -3594,9 +3494,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 except (TalkedOn, BackgroundedTask):
                     raise
                 except Problem as e:
-                    if is_direct_makase_ask:
-                        makase_fallback_retry = True
-                        break
                     entry["error"] = failed = str(e)
                     failed_route = name
                 except Exception as e:
@@ -3620,17 +3517,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             if voice_stream is not None:
                 voice_stream.abort()
             raise
-
-        if makase_fallback_retry:
-            skip_fast_path = True
-            fast_path_hit = False
-            calls = None
-            brain = None
-            history_loaded = False
-            history = ""
-            facts.pop("fast_path", None)
-            facts["makase_fallback"] = True
-            continue
         break
 
     if not calls:
@@ -5519,15 +5405,6 @@ def cmd_worker(cfg, session):
             if partial_now != last_partial_seen:
                 last_partial_seen = partial_now
                 partial_fp_hit = bool(partial_now and match_local_fast_path(cfg, routes, partial_now) is not None)
-                # Observe live partials here (rather than hijacking `LiveSubtitles.on_partial`,
-                # which suppresses overlay bubbles for dictation live-cursor typing).
-                if partial_now:
-                    warm_fn = globals().get("maybe_warm_makase")
-                    if callable(warm_fn):
-                        try:
-                            warm_fn(cfg, partial_now)
-                        except Exception:
-                            pass
             if not deferred_brain.started:
                 if (partial_now and not partial_fp_hit) or (
                     not partial_now and (time.monotonic() - started) >= 0.25

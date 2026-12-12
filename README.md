@@ -179,7 +179,7 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
 | `evolve` | Voice self-upgrades dispatched to [T3 Code](https://t3.codes) (`omarchy-pkg-add t3code-bin`) or your terminal coding agent (`claude`, `codex`, `opencode`) |
 | `web_answer` | Live spoken weather (Open-Meteo / Omarchy) and factual web lookup |
 | `notes` / `timer` / `watch` | Scratchpad notes, spoken countdown timers, and background process/port/file watchers (`fogg announce`) |
-| `makase` | Optional local Omarchy/Hyprland desktop-config bridge (`[makase] enabled = "auto"`, `fogg makase`) to tweak themes, fonts, bar/dock, gaps, and keybindings with undo & approval prompts |
+| `open_folder` / `desktop` | Instant `<20 ms` OS controls: open your live XDG/home/bookmarked folders (`folio`/`xdg-open`), switch/cycle/undo Omarchy themes, cycle wallpapers, set system fonts, move/toggle the bar, animations, stay-awake, screensaver, and touchpad |
 | `updates` | Zero-telemetry daily release tag check via `git ls-remote --tags --refs` (`fogg updates [status\|check\|on\|off]`, `[updates] check = true`) |
 | **Hands-free wake word** | Optional `fogg-listen.service` (off by default, `fogg wake on`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`) and follow-up listening window (`converse_s`) |
 
@@ -230,7 +230,6 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 | **`playerctl`** | MPRIS media control and auto-pause while speaking |
 | **LLM provider** | `claude`, `codex`, `opencode`, or `agy` CLI (no API key), API key for Gemini / Anthropic / OpenAI / OpenRouter, or local OpenAI-compatible server (Ollama, llama.cpp, vLLM, LM Studio) |
 | **T3 Code** (`t3code-bin`) | Optional companion for live `fogg t3 connect` agent threads and background `fogg evolve` self-upgrade threads |
-| **Makase** (`makase`) | Optional local Omarchy/Hyprland desktop-config CLI bridge (`[makase] enabled = "auto"`, `fogg makase`) |
 
 ---
 
@@ -241,7 +240,7 @@ Settings live in `~/.config/fogg/config.toml` and reload fresh on every press. E
 - **Streaming STT & live typing (`[subtitles]`, `[dictation]`)**: `backend = "transducer"` (default single-pass Kroko Zipformer-EN INT8 + OnlinePunctuation; `transducer_final_model = "off"`, set `"auto"` for 2-pass Parakeet-TDT-0.6B-v2 INT8, or `"whisper"`/`"auto"` — see [docs/streaming-transducer.md](docs/streaming-transducer.md)); `live_type = true` streams words live at the cursor.
 - **Providers & fallback (`[model]`)**: `"claude"`, `"codex"`, `"opencode"`, `"antigravity"`, `"gemini"`, `"anthropic"`, `"openai"`, `"openrouter"`, or `"local"`, with `fallback = "auto"` (or an explicit priority list / `"off"`). API keys are stored locally in `~/.config/fogg/keys/` (`0600`). Switch anytime with `fogg model use PROVIDER [MODEL]` or `fogg settings --page model`.
 - **T3 Code (`[t3]`) & 3-tier memory (`[memory]`)**: connect live T3 Code threads via `fogg t3 connect` (with `fallback_to_local = true`); configure working-task slot caps, TTL, learned rules, and SQLite FTS5 archive retention under `[memory]`.
-- **Updates & Makase (`[updates]`, `[makase]`)**: `[updates] check = true` (`fogg updates off` to disable daily release tag checks); `[makase] enabled = "auto"` (`auto_apply_safe = false` and `allow_auto_apply = false` — explicit confirmation is required by default, including on legacy configs retaining `auto_apply_safe = true`; both `auto_apply_safe = true` and `allow_auto_apply = true` must be set before non-sensitive `tier = "apply"` auto-apply is enabled).
+- **Updates (`[updates]`)**: `[updates] check = true` (`fogg updates off` to disable daily release tag checks).
 - **Orb theme (`[overlay]`)**: `theme = "omarchy"` (default) follows your active Omarchy theme live; `"classic"` keeps the original prism, and `"custom"` uses your own four `colors`.
 - **Power & responsiveness**: tune GPU/RAM idle unload (`idle_unload_s = 300` or `fogg gpu-idle`), local fast-path (`fast_path = true`), hybrid latch timing (`latch_grace_s`, `latch_gather_s`), and speaker-safe barge-in (`barge_in = "auto"`).
 - **Custom routes (`[[route]]`)**: define in `config.toml` or drop `.toml` files into `~/.config/fogg/routes.d/`.
@@ -311,7 +310,6 @@ fogg history [open | list [N] | --json [N]]
 fogg web [-n] [--weather [PLACE]] QUERY...
 fogg windows list | focus | move | close ...
 fogg device audio | mic | brightness | dnd | bluetooth ...
-fogg makase [status | ask [-n] TEXT... | undo [-n] | apply PLAN_ID [-n]]
 fogg notes list | add | delete | clear
 fogg timer set | status | cancel
 fogg watch list | cancel | process | port | file ...

@@ -85,10 +85,11 @@ class TestConfigAndRoutes(unittest.TestCase):
             self.assertIn("dictation", routes)
             self.assertIn("talkback", routes)
             self.assertIn("open_folder", routes)
+            self.assertIn("desktop", routes)
             self.assertIn("gpu_idle_timeout", routes)
             self.assertNotIn("evolve", routes)
             self.assertNotIn("learn", routes)
-            self.assertEqual(len(routes), 47)
+            self.assertEqual(len(routes), 48)
 
     def test_routes_d_dropins_append_override_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:

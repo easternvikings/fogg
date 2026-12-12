@@ -66,17 +66,32 @@ _FAKE_CLIENTS = [
 ]
 
 
+_FAKE_THEMES = [
+    {"slug": "tokyo-night", "name": "Tokyo Night", "norm": "tokyo night", "compact": "tokyonight"},
+    {"slug": "catppuccin", "name": "Catppuccin", "norm": "catppuccin", "compact": "catppuccin"},
+    {"slug": "catppuccin-latte", "name": "Catppuccin Latte", "norm": "catppuccin latte", "compact": "catppuccinlatte"},
+    {"slug": "gruvbox", "name": "Gruvbox", "norm": "gruvbox", "compact": "gruvbox"},
+]
+
+_FAKE_FONTS = [
+    "Adwaita Mono",
+    "iA Writer Mono S",
+    "JetBrainsMono Nerd Font",
+    "Liberation Mono",
+]
+
+
 class TestFastPathPositiveMatrix(unittest.TestCase):
     def setUp(self):
         self.cfg = _shipped_cfg()
         self.routes = fogg.routes_of(self.cfg)
-        self.routes_with_makase = {**self.routes, "makase": fogg.makase_route_spec()}
 
-    def _assert_fp(self, phrase, expected_route, expected_args, *, routes=None, makase_ok=False):
+    def _assert_fp(self, phrase, expected_route, expected_args, *, routes=None):
         rt = self.routes if routes is None else routes
         with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
              mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
-             mock.patch.object(fogg, "makase_available", return_value=makase_ok):
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
             got = fogg.match_local_fast_path(self.cfg, rt, phrase)
         self.assertEqual(got, [(expected_route, expected_args)], f"mismatch for {phrase!r}")
         # Every emitted (route, args) pair MUST pass resolve_args() against real config.toml!
@@ -202,45 +217,46 @@ class TestFastPathPositiveMatrix(unittest.TestCase):
         self._assert_fp("use codex", "model", {"op": "switch", "provider": "codex"})
         self._assert_fp("use local", "model", {"op": "switch", "provider": "local"})
 
-    def test_anchored_makase_direct_route(self):
+    def test_native_omarchy_desktop_fast_path(self):
         cases = (
-            ("makase move the top bar to the bottom of the screen", "move the top bar to the bottom of the screen"),
-            ("Hey Fogg, makase set border_size to 2", "set border_size to 2"),
-            ("switch omarchy theme to catppuccin-mocha", "switch omarchy theme to catppuccin-mocha"),
-            ("change desktop theme to Tokyo Night", "change desktop theme to Tokyo Night"),
-            ("switch system theme to gruvbox", "switch system theme to gruvbox"),
-            ("next theme", "next theme"),
-            ("random theme", "random theme"),
-            ("change desktop wallpaper", "change desktop wallpaper"),
-            ("next wallpaper", "next wallpaper"),
-            ("move top bar to bottom", "move top bar to bottom"),
-            ("hide the waybar", "hide the waybar"),
-            ("toggle status bar", "toggle status bar"),
-            ("show omarchy bar", "show omarchy bar"),
-            ("hide the dock", "hide the dock"),
-            ("set desktop font to JetBrains Mono", "set desktop font to JetBrains Mono"),
-            ("set system font to Inter", "set system font to Inter"),
-            ("set hyprland gaps to 8", "set hyprland gaps to 8"),
-            ("increase window gaps", "increase window gaps"),
-            ("decrease window borders", "decrease window borders"),
-            ("set window opacity to 0.9", "set window opacity to 0.9"),
-            ("toggle hyprland blur", "toggle hyprland blur"),
-            ("set window rounding to 6", "set window rounding to 6"),
+            ("switch theme to Tokyo Night", {"target": "theme", "op": "set", "value": "tokyo-night"}),
+            ("switch omarchy theme to catppuccin-latte", {"target": "theme", "op": "set", "value": "catppuccin-latte"}),
+            ("change desktop theme to Tokyo", {"target": "theme", "op": "set", "value": "tokyo-night"}),
+            ("switch system theme to gruvbox", {"target": "theme", "op": "set", "value": "gruvbox"}),
+            ("next theme", {"target": "theme", "op": "next"}),
+            ("random theme", {"target": "theme", "op": "random"}),
+            ("undo theme", {"target": "theme", "op": "undo"}),
+            ("previous theme", {"target": "theme", "op": "undo"}),
+            ("list themes", {"target": "theme", "op": "list"}),
+            ("change desktop wallpaper", {"target": "wallpaper", "op": "next"}),
+            ("next wallpaper", {"target": "wallpaper", "op": "next"}),
+            ("move top bar to bottom", {"target": "bar", "op": "position", "value": "bottom"}),
+            ("move status bar to top", {"target": "bar", "op": "position", "value": "top"}),
+            ("hide the waybar", {"target": "bar", "op": "hide"}),
+            ("toggle status bar", {"target": "bar", "op": "toggle"}),
+            ("show omarchy bar", {"target": "bar", "op": "show"}),
+            ("make top bar glassy", {"target": "bar", "op": "background", "value": "glassy"}),
+            ("set desktop font to JetBrains Mono", {"target": "font", "op": "set", "value": "JetBrainsMono Nerd Font"}),
+            ("set system font to Adwaita Mono", {"target": "font", "op": "set", "value": "Adwaita Mono"}),
+            ("toggle animations", {"target": "animations", "op": "toggle"}),
+            ("turn off hyprland animations", {"target": "animations", "op": "off"}),
+            ("stay awake", {"target": "idle", "op": "on"}),
+            ("allow idle", {"target": "idle", "op": "off"}),
+            ("toggle screensaver", {"target": "screensaver", "op": "toggle"}),
+            ("disable touchpad", {"target": "touchpad", "op": "off"}),
         )
-        for phrase, expected_req in cases:
-            self._assert_fp(
-                phrase,
-                "makase",
-                {"op": "ask", "request": expected_req},
-                routes=self.routes_with_makase,
-                makase_ok=True,
-            )
+        for phrase, expected_args in cases:
+            self._assert_fp(phrase, "desktop", expected_args)
 
-        # Disabled when makase_available(cfg) is False or route absent.
-        with mock.patch.object(fogg, "makase_available", return_value=False):
-            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes_with_makase, "move top bar to bottom"))
-        with mock.patch.object(fogg, "makase_available", return_value=True):
-            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "move top bar to bottom"))
+        # Disabled when `desktop` route is absent.
+        no_desktop = {k: v for k, v in self.routes.items() if k != "desktop"}
+        self.assertIsNone(fogg.match_local_fast_path(self.cfg, no_desktop, "move top bar to bottom"))
+
+        # Unknown theme/font names must NOT fast-path (defer cleanly to LLM).
+        with mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
+            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "switch theme to nonexistent"))
+            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "set desktop font to Comic Sans"))
 
     def test_route_presence_gating(self):
         # Removing a route from `routes` disables its fast-path cleanly.
@@ -253,7 +269,7 @@ class TestFastPathPositiveMatrix(unittest.TestCase):
 class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
     def setUp(self):
         self.cfg = _shipped_cfg()
-        self.routes = {**fogg.routes_of(self.cfg), "makase": fogg.makase_route_spec()}
+        self.routes = fogg.routes_of(self.cfg)
 
     def test_adversarial_negative_matrix_never_false_positives(self):
         negatives = (
@@ -272,7 +288,7 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
             "brightness up or down",
             "mute mic if talking",
             "note buy milk and eggs",
-            "makase change theme and open firefox",
+            "move top bar to bottom and mute",
             # open_app exclusions & ambiguous prefixes
             "open tutorial",
             "open a new tab",
@@ -296,7 +312,7 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
             # brightness out-of-range
             "brightness 0%",
             "brightness 250%",
-            # Bare CSS / coding terms MUST NOT hit Makase!
+            # Bare CSS / coding terms MUST NOT hit desktop controls!
             "make the border rounded",
             "increase the gap",
             "decrease the gap",
@@ -318,11 +334,11 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
             "use python",
             "this is way too many words for a normal fast path command",
             "note " + " ".join(f"w{i}" for i in range(15)),
-            "makase " + " ".join(f"w{i}" for i in range(15)),
         )
         with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
              mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
-             mock.patch.object(fogg, "makase_available", return_value=True):
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
             for phrase in negatives:
                 hit = fogg.match_local_fast_path(self.cfg, self.routes, phrase)
                 self.assertIsNone(hit, f"FALSE POSITIVE on {phrase!r}: {hit!r}")
@@ -373,11 +389,10 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
             os.makedirs(run_dir)
             os.makedirs(state_dir)
             with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir), \
-                 mock.patch.object(fogg, "makase_available", return_value=True), \
                  mock.patch.object(fogg, "model_client", return_value=fake_client):
                 # Default skip_fast_path=False hits fast-path and skips LLM.
                 calls_fp, facts_fp = fogg.decide(self.cfg, self.routes, "move top bar to bottom", {})
-                self.assertEqual(calls_fp, [("makase", {"op": "ask", "request": "move top bar to bottom"})])
+                self.assertEqual(calls_fp, [("desktop", {"target": "bar", "op": "position", "value": "bottom"})])
                 self.assertTrue(facts_fp["fast_path"])
                 fake_client.route.assert_not_called()
 
@@ -395,12 +410,14 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
             "fullscreen", "brightness 50%", "mute mic", "do not disturb on",
             "night light", "screenshot", "5 minute timer", "note server is 10.0.0.42",
             "list tasks", "stay with me", "that's all", "copy that", "use haiku",
+            "next theme", "move top bar to bottom", "hide the top bar",
             "make the border rounded", "increase the gap", "what time is it?",
         ]
         times_ms = []
         with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
              mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
-             mock.patch.object(fogg, "makase_available", return_value=True):
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
             for phrase in samples * 3:
                 t0 = time.perf_counter()
                 fogg.match_local_fast_path(self.cfg, self.routes, phrase)
@@ -422,19 +439,16 @@ class TestPromptDietAndConfigDefaults(unittest.TestCase):
     def test_prompt_diet_size_app_omission_core_rules_and_static_prefix_invariance(self):
         cfg = _shipped_cfg()
         routes = fogg.routes_of(cfg)
-        routes_with_makase = {**routes, "makase": fogg.makase_route_spec()}
 
         sentinel_apps = [{"name": "ZzzUniqueAppSentinel", "generic": "CustomWidget", "id": "zzz.desktop"}]
         with mock.patch.object(fogg, "desktop_apps", return_value=sentinel_apps):
             prompt1 = fogg.instructions(cfg, routes)
             prompt2 = fogg.instructions(cfg, routes)
-            prompt_mk = fogg.instructions(cfg, routes_with_makase)
 
         # Static prefix strictly byte-identical across turns.
         self.assertEqual(prompt1, prompt2)
-        # Shipped prompt hits diet target (<= 9,600 chars, both with and without Makase).
+        # Shipped prompt hits diet target (<= 9,600 chars).
         self.assertLessEqual(len(prompt1), 9600, f"instructions() too large: {len(prompt1)} chars")
-        self.assertLessEqual(len(prompt_mk), 9600, f"instructions() with makase too large: {len(prompt_mk)} chars")
         # Apps are NOT injected by instructions(), while direct route_menu(routes, apps) still renders them.
         self.assertNotIn("ZzzUniqueAppSentinel", prompt1)
         direct_menu = fogg.route_menu(routes, sentinel_apps)
@@ -565,8 +579,7 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
             ("open work/fogg", fogg_p),
         )
         with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
-             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
-             mock.patch.object(fogg, "makase_available", return_value=False):
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS):
             for phrase, expected_path in positives:
                 hit = fogg.match_local_fast_path(self.cfg, self.routes, phrase)
                 self.assertEqual(hit, [("open_folder", {"path": expected_path})], f"failed for {phrase!r}")

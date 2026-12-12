@@ -2060,7 +2060,8 @@ def _migrate_config_brand_casing(toml_text):
     return "".join(out)
 
 
-_DEPRECATED_ROUTES = frozenset({"audio_duck"})
+_DEPRECATED_ROUTES = frozenset({"audio_duck", "makase"})
+_DEPRECATED_SECTIONS = frozenset({"makase"})
 _DEPRECATED_KEYS = frozenset({
     ("audio", "duck"),
     ("audio", "duck_level"),
@@ -2078,6 +2079,10 @@ _DEPRECATED_KEYS = frozenset({
     ("wake", "language"),
     ("voice", "language"),
     ("speech", "reply_listen"),
+    ("makase", "enabled"),
+    ("makase", "auto_apply_safe"),
+    ("makase", "allow_auto_apply"),
+    ("makase", "timeout_s"),
 })
 
 
@@ -2126,6 +2131,33 @@ def _strip_deprecated_config(toml_text, *, remove_routes=(), remove_keys=()):
                     removed.append(f"-{section}.{m.group(1)}")
                     continue
             out.append(ln)
+        # Drop now-empty deprecated [section] headers (e.g. legacy [makase]).
+        if _DEPRECATED_SECTIONS:
+            cleaned = []
+            i = 0
+            while i < len(out):
+                st = out[i].strip()
+                if st.startswith("[") and st.endswith("]") and not st.startswith("[["):
+                    sec_name = st[1:-1].strip()
+                    if sec_name in _DEPRECATED_SECTIONS:
+                        j = i + 1
+                        has_keys = False
+                        while j < len(out):
+                            nxt = out[j].strip()
+                            if nxt.startswith("["):
+                                break
+                            if nxt and not nxt.startswith("#"):
+                                has_keys = True
+                                break
+                            j += 1
+                        if not has_keys:
+                            i += 1
+                            while i < len(out) and not out[i].strip():
+                                i += 1
+                            continue
+                cleaned.append(out[i])
+                i += 1
+            out = cleaned
         lines = out
 
     return "".join(lines), removed

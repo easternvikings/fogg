@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for Tier 2 stat-fingerprinted disk caches, Makase bridge optimizations,
+"""Offline unit tests for Tier 2 stat-fingerprinted disk caches,
 Tap-Latch early fast-path endpointing, and Tier 3 [model.local] KV prefix caching."""
 
 import io
@@ -274,256 +274,6 @@ class TestProviderReadyDiskCache(unittest.TestCase):
                 self.assertIsNone(providers._load_or_build_provider_ready(cfg, self.cfg_dir, self.run_dir))
 
 
-class TestMakaseOptimizationsAndFallback(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.run_dir = os.path.join(self.tmp.name, "run")
-        self.state_dir = os.path.join(self.tmp.name, "state")
-        self.cfg_dir = os.path.join(self.tmp.name, "config")
-        for d in (self.run_dir, self.state_dir, self.cfg_dir):
-            os.makedirs(d, exist_ok=True)
-        self.cfg_path = os.path.join(self.cfg_dir, "config.toml")
-        with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as src:
-            with open(self.cfg_path, "w", encoding="utf-8") as dst:
-                dst.write(src.read())
-        self.patchers = [
-            mock.patch.object(fogg, "RUN", self.run_dir),
-            mock.patch.object(fogg, "STATE_DIR", self.state_dir),
-            mock.patch.object(fogg, "CONFIG_DIR", self.cfg_dir),
-            mock.patch.object(fogg, "LOG", os.path.join(self.state_dir, "log.jsonl")),
-            mock.patch.dict(os.environ, {"FOGG_CONFIG": self.cfg_path}, clear=False),
-        ]
-        for p in self.patchers:
-            p.start()
-
-    def tearDown(self):
-        for p in reversed(self.patchers):
-            p.stop()
-        self.tmp.cleanup()
-
-    def test_maybe_warm_makase_keyword_gating_and_60s_throttle(self):
-        cfg = fogg.load_config()
-        spawned = []
-
-        def fake_popen(argv, **kwargs):
-            spawned.append((list(argv), kwargs))
-            return mock.Mock()
-
-        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-             mock.patch("subprocess.Popen", side_effect=fake_popen):
-            # Non-desktop commands never trigger `makase warm`.
-            for non_match in ("", "open firefox", "volume up", "what is the capital of France", "pause music"):
-                self.assertFalse(fogg.maybe_warm_makase(cfg, non_match), non_match)
-            self.assertEqual(spawned, [])
-
-            # Desktop-setting partial spawns detached `makase warm` and records timestamp.
-            self.assertTrue(fogg.maybe_warm_makase(cfg, "move the top bar to the bottom"))
-            self.assertEqual(len(spawned), 1)
-            self.assertEqual(spawned[0][0], ["/usr/local/bin/makase", "warm"])
-            self.assertTrue(spawned[0][1].get("start_new_session"))
-            ts_path = fogg.makase_warm_ts_path()
-            self.assertTrue(os.path.isfile(ts_path))
-
-            # Second matching partial within 60s is throttled.
-            self.assertFalse(fogg.maybe_warm_makase(cfg, "switch theme to gruvbox"))
-            self.assertEqual(len(spawned), 1)
-
-            # Once >60s old, another desktop keyword partial warms again.
-            with open(ts_path, "w", encoding="utf-8") as fh:
-                fh.write(f"{time.time() - 65.0:.3f}\n")
-            self.assertTrue(fogg.maybe_warm_makase(cfg, "change wallpaper"))
-            self.assertEqual(len(spawned), 2)
-
-        # Disabled Makase never spawns.
-        cfg_off = dict(cfg, makase={"enabled": False})
-        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-             mock.patch("subprocess.Popen", side_effect=AssertionError("disabled makase must not warm")):
-            self.assertFalse(fogg.maybe_warm_makase(cfg_off, "switch theme to nord"))
-
-    def test_makase_pre_apply_overlay_feedback_before_apply(self):
-        cfg = fogg.load_config()
-        cfg.setdefault("makase", {})["auto_apply_safe"] = True
-        cfg["makase"]["allow_auto_apply"] = True
-        events_order = []
-
-        def fake_overlay(state, **kwargs):
-            events_order.append(("overlay", state, kwargs.get("text")))
-            return True
-
-        def fake_run(cmd, **kwargs):
-            events_order.append(("exec", list(cmd)))
-            if cmd[1] == "ask":
-                return mock.Mock(
-                    returncode=0,
-                    stdout=json.dumps({
-                        "event": "proposal",
-                        "id": "plan42",
-                        "tier": "apply",
-                        "summary": "Move the bar to the bottom",
-                        "replaces": None,
-                    }) + "\n",
-                    stderr="",
-                )
-            if cmd[1] == "apply":
-                return mock.Mock(
-                    returncode=0,
-                    stdout=json.dumps({
-                        "event": "applied",
-                        "summary": "Move the bar to the bottom",
-                        "undoable": True,
-                    }) + "\n",
-                    stderr="",
-                )
-            raise AssertionError(cmd)
-
-        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-             mock.patch.object(fogg, "overlay", side_effect=fake_overlay), \
-             mock.patch("subprocess.run", side_effect=fake_run):
-            res = fogg.makase_run(cfg, op="ask", request="move top bar to bottom")
-
-        self.assertEqual(res["makase_event"], "applied")
-        self.assertEqual(
-            events_order,
-            [
-                ("exec", ["/usr/local/bin/makase", "ask"]),
-                ("overlay", "thinking", "Applying · Move the bar to the bottom"),
-                ("exec", ["/usr/local/bin/makase", "apply", "plan42"]),
-            ],
-        )
-
-    def test_makase_direct_route_fallback_matrix_and_specific_question_preserved(self):
-        cfg = fogg.load_config()
-        cfg["voice"]["enabled"] = False
-        win = {"class": "foot", "title": "term"}
-
-        # 1) Verify _makase_fallback_eligible flags on makase_run().
-        for ev_payload, expect_fb in (
-            ({"event": "handoff", "reason": "Makase only changes desktop settings."}, True),
-            ({"event": "setup", "need": "model"}, True),
-            ({"event": "error", "message": "Could not plan"}, True),
-            ({"event": "question", "text": "What would you like to change?"}, True),
-            ({"event": "question", "text": ""}, True),
-            ({"event": "question", "text": "Which theme?"}, False),
-        ):
-            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=json.dumps(ev_payload) + "\n", stderr="")):
-                res = fogg.makase_run(cfg, op="ask", request="change something")
-            self.assertEqual(bool(res.get("_makase_fallback_eligible")), expect_fb, ev_payload)
-
-        # 2) In handle(), direct fast-path Makase returning handoff/setup/error/generic question
-        #    re-runs recent_exchanges() and retries decide(..., skip_fast_path=True).
-        for ev_payload in (
-            {"event": "handoff", "reason": "Makase only changes desktop settings."},
-            {"event": "setup", "need": "model"},
-            {"event": "error", "message": "Makase internal error"},
-            {"event": "question", "text": "What would you like to change?"},
-        ):
-            decide_calls = []
-
-            def fake_decide(c, r, h, w, br, hist, stop=None, on_delta=None, skip_fast_path=False):
-                decide_calls.append({"heard": h, "history": hist, "skip_fast_path": skip_fast_path})
-                if not skip_fast_path:
-                    return [("makase", {"op": "ask", "request": h})], {"fast_path": True, "model_ms": 0}
-                return [("answer", {"text": "Handled by LLM router."})], {"model_ms": 42}
-
-            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=json.dumps(ev_payload) + "\n", stderr="")), \
-                 mock.patch.object(fogg, "recent_exchanges", return_value="User: prior turn") as m_hist, \
-                 mock.patch.object(fogg, "decide", side_effect=fake_decide), \
-                 mock.patch.object(fogg, "overlay"), \
-                 mock.patch.object(fogg, "log_event"), \
-                 mock.patch.object(fogg, "record_last_reply"):
-                ev = fogg.handle(cfg, "makase tweak something", window=win)
-
-            self.assertEqual(len(decide_calls), 2, ev_payload)
-            self.assertTrue(decide_calls[1]["skip_fast_path"], ev_payload)
-            self.assertEqual(decide_calls[1]["history"], "User: prior turn")
-            self.assertGreaterEqual(m_hist.call_count, 2)
-            self.assertTrue(ev.get("makase_fallback"), ev_payload)
-            self.assertNotIn("fast_path", ev)
-            self.assertEqual(ev["did"][0]["route"], "answer")
-            self.assertEqual(ev["did"][0]["args"]["text"], "Handled by LLM router.")
-
-        # 3) Specific Makase disambiguation question ("Which theme?") does NOT trigger LLM fallback.
-        decide_calls_q = []
-
-        def fake_decide_q(c, r, h, w, br, hist, stop=None, on_delta=None, skip_fast_path=False):
-            decide_calls_q.append(skip_fast_path)
-            return [("makase", {"op": "ask", "request": h})], {"fast_path": True, "model_ms": 0}
-
-        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-             mock.patch("subprocess.run", return_value=mock.Mock(
-                 returncode=0, stdout=json.dumps({"event": "question", "text": "Which theme?"}) + "\n", stderr="",
-             )), \
-             mock.patch.object(fogg, "decide", side_effect=fake_decide_q), \
-             mock.patch.object(fogg, "overlay"), \
-             mock.patch.object(fogg, "log_event"), \
-             mock.patch.object(fogg, "record_last_reply"):
-            ev_q = fogg.handle(cfg, "switch desktop theme", window=win)
-
-        self.assertEqual(decide_calls_q, [False])
-        self.assertEqual(ev_q["did"][0]["answer"], "Which theme?")
-        self.assertFalse(ev_q.get("makase_fallback", False))
-
-        # 4) Non-fast-path LLM-routed Makase handoff does NOT loop back to LLM router.
-        decide_calls_llm = []
-
-        def fake_decide_llm(c, r, h, w, br, hist, stop=None, on_delta=None, skip_fast_path=False):
-            decide_calls_llm.append(skip_fast_path)
-            return [("makase", {"op": "ask", "request": h})], {"model_ms": 50}
-
-        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-             mock.patch("subprocess.run", return_value=mock.Mock(
-                 returncode=0, stdout=json.dumps({"event": "handoff", "reason": "Makase only changes desktop settings."}) + "\n", stderr="",
-             )), \
-             mock.patch.object(fogg, "decide", side_effect=fake_decide_llm), \
-             mock.patch.object(fogg, "overlay"), \
-             mock.patch.object(fogg, "log_event"), \
-             mock.patch.object(fogg, "record_last_reply"):
-            ev_llm = fogg.handle(cfg, "do something", window=win)
-
-        self.assertEqual(decide_calls_llm, [False])
-        self.assertEqual(ev_llm["did"][0]["makase_event"], "handoff")
-
-        # 5) Legacy mocked `decide` without `skip_fast_path` parameter works without TypeError.
-        legacy_called = []
-
-        def legacy_decide(c, r, h, w, br, hist, stop=None, on_delta=None):
-            legacy_called.append(h)
-            return [("answer", {"text": "Legacy decide ok."})], {"model_ms": 15}
-
-        with mock.patch.object(fogg, "decide", side_effect=legacy_decide), \
-             mock.patch.object(fogg, "overlay"), \
-             mock.patch.object(fogg, "log_event"), \
-             mock.patch.object(fogg, "record_last_reply"):
-            ev_leg = fogg.handle(cfg, "pause", window=win, skip_fast_path=True)
-        self.assertEqual(legacy_called, ["pause"])
-        self.assertEqual(ev_leg["did"][0]["args"]["text"], "Legacy decide ok.")
-
-        # 6) Real `match_local_fast_path` -> Makase handoff -> falls back to LLM router (`decide`).
-        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
-             mock.patch("subprocess.run", return_value=mock.Mock(
-                 returncode=0, stdout=json.dumps({"event": "handoff", "reason": "Not a desktop setting."}) + "\n", stderr="",
-             )), \
-             mock.patch.object(fogg, "match_local_fast_path", side_effect=[
-                 [("makase", {"op": "ask", "request": "makase write a script"})],
-                 None,
-             ]), \
-             mock.patch.object(fogg, "model_client") as m_client, \
-             mock.patch.object(fogg, "overlay"), \
-             mock.patch.object(fogg, "log_event"), \
-             mock.patch.object(fogg, "record_last_reply"):
-            fake_cli = mock.Mock()
-            fake_cli.provider = "openai"
-            fake_cli.route.return_value = ('{"route": "answer", "args": {"text": "LLM handled it."}}', {"provider": "openai", "model_ms": 30})
-            m_client.return_value = fake_cli
-            ev_e2e = fogg.handle(cfg, "makase write a script", window=win)
-        self.assertTrue(ev_e2e.get("makase_fallback"))
-        self.assertEqual(ev_e2e["did"][0]["route"], "answer")
-        self.assertEqual(ev_e2e["did"][0]["args"]["text"], "LLM handled it.")
-        self.assertEqual(fake_cli.route.call_count, 1)
-
-
 class TestTapLatchEarlyFastPathEndpointing(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -599,12 +349,10 @@ class TestTapLatchEarlyFastPathEndpointing(unittest.TestCase):
             fin_calls.append({"preheard": preheard, "from_latch": from_latch, "at": time.monotonic()})
             fogg.remove("recording")
 
-        warm_seen = []
         with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
              mock.patch.object(fogg, "LiveSubtitles", _FakeLive), \
              mock.patch.object(fogg, "ready_brain", return_value=None), \
              mock.patch.object(fogg, "subtitles_enabled", return_value=True), \
-             mock.patch.object(fogg, "maybe_warm_makase", side_effect=lambda c, t: warm_seen.append(t)), \
              mock.patch.object(fogg, "audio_hold"), \
              mock.patch.object(fogg, "audio_release"), \
              mock.patch.object(fogg, "finish", side_effect=fake_finish):
@@ -619,7 +367,6 @@ class TestTapLatchEarlyFastPathEndpointing(unittest.TestCase):
             live_state.update(text="pause", has_speech=True, silence=0.0)
             time.sleep(0.28)
             self.assertEqual(fin_calls, [])
-            self.assertIn("pause", warm_seen)
 
             # Start shortened gather at 0.30s silence (wait=0.50s), then resume speaking -> cancels gather!
             live_state["silence"] = 0.30

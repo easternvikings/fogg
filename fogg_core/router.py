@@ -999,9 +999,6 @@ def _extract_route_args(item, route):
                 args[key] = top_val.strip()
                 break
 
-    if action == "makase":
-        args.pop("plan_id", None)
-
     return args
 
 
@@ -1068,11 +1065,6 @@ def parse_reply(text, routes):
                 rname = item["route"]
                 route = routes[rname]
                 rargs = _extract_route_args(item, route)
-                if str((route or {}).get("action") or "").strip().lower() == "makase":
-                    rargs.pop("plan_id", None)
-                    op_val = str(rargs.get("op") or "").strip().lower()
-                    if op_val not in ("", "ask", "undo"):
-                        continue
                 calls.append((rname, rargs))
         if calls:
             if not _calls_missing_required_args(calls, routes):
@@ -1171,12 +1163,6 @@ _FAST_PATH_VOICE = {
 }
 _FAST_PATH_CANCEL = frozenset((
     "cancel", "never mind", "nevermind", "cancel that", "forget it",
-))
-
-_FAST_PATH_MAKASE_UNDO = frozenset((
-    "undo", "undo that", "undo it", "undo last", "undo change",
-    "undo last change", "undo the last change",
-    "revert", "revert that", "revert last", "revert last change", "revert the last change",
 ))
 
 _FAST_PATH_WINDOW = {
@@ -2138,49 +2124,98 @@ def _fp_match_folder_bare(raw_trim):
     return None
 
 
-def _fp_match_makase(raw_trim, phrase):
+def _fp_match_desktop(raw_trim, phrase):
+    """Match unambiguous native Omarchy desktop commands (themes, wallpapers, fonts, bar, toggles).
+
+    Strictly anchored so bare CSS/coding terms (`toggle bar`, `set font to monospace`,
+    `change theme to dark in vscode`) never false-positive.
+    """
     import re
-    m_pref = re.match(r"^makase[\s,.:;-]+(.+)$", raw_trim, flags=re.I)
-    if m_pref:
-        req = m_pref.group(1).strip()
-        if not req:
-            return None
-        if req.lower() in ("undo", "revert"):
-            return ("undo", "")
-        return ("ask", req)
+
+    # 1. Themes (dynamically validated against installed Omarchy themes).
     m_theme = re.fullmatch(
         r"(?:switch|change|set)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?theme\s+to\s+(.+)",
         phrase,
     )
     if m_theme and not re.search(r"\b(?:in|for|on|of)\b", m_theme.group(1)):
-        return ("ask", raw_trim)
-    if re.fullmatch(r"(?:next|random)\s+(?:(?:omarchy|desktop|system)\s+)?theme", phrase):
-        return ("ask", raw_trim)
+        cand = m_theme.group(1).strip()
+        if callable(globals().get("omarchy_themes")) and callable(globals().get("find_omarchy_theme")):
+            hit = find_omarchy_theme(omarchy_themes(), cand, strict=True)
+            if hit:
+                return {"target": "theme", "op": "set", "value": hit["slug"]}
+    m_tn = re.fullmatch(r"(next|random)\s+(?:(?:omarchy|desktop|system)\s+)?theme", phrase)
+    if m_tn:
+        return {"target": "theme", "op": m_tn.group(1)}
+    if re.fullmatch(r"(?:previous|undo|revert)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?theme", phrase):
+        return {"target": "theme", "op": "undo"}
+    if phrase in ("list themes", "list omarchy themes", "show themes"):
+        return {"target": "theme", "op": "list"}
+
+    # 2. Wallpapers.
     if re.fullmatch(r"(?:change|next|random|cycle)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?wallpaper", phrase):
-        return ("ask", raw_trim)
-    m_wp = re.fullmatch(
-        r"(?:set|change)\s+(?:(?:the\s+)?(?:omarchy|desktop|system)\s+)?wallpaper\s+to\s+(.+)",
+        return {"target": "wallpaper", "op": "next"}
+
+    # 3. Top bar (anchored to waybar / top bar / status bar / omarchy bar — never bare `toggle bar`).
+    m_bar_vis = re.fullmatch(
+        r"(hide|show|toggle)\s+(?:the\s+)?(?:waybar|top\s+bar|status\s+bar|omarchy\s+bar)",
         phrase,
     )
-    if m_wp and not re.search(r"\b(?:in|for|of)\b", m_wp.group(1)):
-        return ("ask", raw_trim)
-    if re.fullmatch(
-        r"(?:move|hide|show|toggle)\s+(?:the\s+)?(?:waybar|top\s+bar|status\s+bar|omarchy\s+bar|dock)(?:\s+.+)?",
+    if m_bar_vis:
+        return {"target": "bar", "op": m_bar_vis.group(1)}
+    m_bar_pos = re.fullmatch(
+        r"(?:move|put)\s+(?:the\s+)?(?:waybar|top\s+bar|status\s+bar|omarchy\s+bar)\s+(?:to\s+)?(?:the\s+)?(top|bottom|left|right)",
         phrase,
-    ):
-        return ("ask", raw_trim)
+    )
+    if m_bar_pos:
+        return {"target": "bar", "op": "position", "value": m_bar_pos.group(1)}
+    m_bar_bg = re.fullmatch(
+        r"(?:set|make)\s+(?:the\s+)?(?:waybar|top\s+bar|status\s+bar|omarchy\s+bar)\s+(?:background\s+)?(opaque|glassy|transparent|none)",
+        phrase,
+    )
+    if m_bar_bg:
+        val = "glassy" if m_bar_bg.group(1) == "transparent" else m_bar_bg.group(1)
+        return {"target": "bar", "op": "background", "value": val}
+
+    # 4. System monospace font (anchored to desktop/system/omarchy + dynamically validated).
     m_font = re.fullmatch(
         r"(?:set|change)\s+(?:the\s+)?(?:desktop|system|omarchy)\s+font\s+to\s+(.+)",
         phrase,
     )
     if m_font and not re.search(r"\b(?:in|for|of)\b", m_font.group(1)):
-        return ("ask", raw_trim)
-    if re.fullmatch(
-        r"(?:set|increase|decrease|enable|disable|toggle)\s+(?:the\s+)?(?:hyprland|window|desktop|omarchy)\s+"
-        r"(?:gaps?|borders?|border\s+size|blur|opacity|rounding)(?:\s+.+)?",
+        cand = m_font.group(1).strip()
+        if callable(globals().get("omarchy_fonts")) and callable(globals().get("find_omarchy_font")):
+            hit = find_omarchy_font(omarchy_fonts(), cand, strict=True)
+            if hit:
+                return {"target": "font", "op": "set", "value": hit}
+
+    # 5. Desktop toggles (animations, stay-awake/idle, screensaver, touchpad).
+    m_anim = re.fullmatch(
+        r"(toggle|enable|disable|turn\s+on|turn\s+off)\s+(?:the\s+)?(?:(?:desktop|hyprland|window)\s+)?animations",
         phrase,
-    ):
-        return ("ask", raw_trim)
+    )
+    if m_anim:
+        verb = m_anim.group(1)
+        op = "on" if verb in ("enable", "turn on") else ("off" if verb in ("disable", "turn off") else "toggle")
+        return {"target": "animations", "op": op}
+
+    if phrase in ("stay awake", "stay awake on", "turn on stay awake", "enable stay awake",
+                  "keep awake", "prevent sleep", "disable idle", "turn off idle"):
+        return {"target": "idle", "op": "on"}
+    if phrase in ("allow idle", "enable idle", "turn on idle", "stay awake off",
+                  "turn off stay awake", "disable stay awake"):
+        return {"target": "idle", "op": "off"}
+    if phrase in ("toggle idle", "toggle stay awake"):
+        return {"target": "idle", "op": "toggle"}
+
+    if phrase in ("toggle screensaver", "toggle the screensaver"):
+        return {"target": "screensaver", "op": "toggle"}
+
+    m_tp = re.fullmatch(r"(toggle|enable|disable|turn\s+on|turn\s+off)\s+(?:the\s+)?touchpad", phrase)
+    if m_tp:
+        verb = m_tp.group(1)
+        op = "on" if verb in ("enable", "turn on") else ("off" if verb in ("disable", "turn off") else "toggle")
+        return {"target": "touchpad", "op": op}
+
     return None
 
 
@@ -2190,7 +2225,7 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     Returns `[(route_name, args)]` or `None` to fall through to the LLM router.
     Strictly guarded against questions, multi-clause sentences, and >6-word utterances
     (up to 14 words only for explicit prefixed payload commands: `note ...`,
-    `take a note ...`, `set [a] timer ...`, `makase ...`).
+    `take a note ...`, `set [a] timer ...`).
     """
     import re
     if not speech_settings(cfg).get("fast_path", True):
@@ -2218,7 +2253,7 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     if not words:
         return None
     is_prefixed_payload = bool(re.match(
-        r"^(?:take\s+a\s+note|note|set\s+(?:a\s+)?timer|makase)\b",
+        r"^(?:take\s+a\s+note|note|set\s+(?:a\s+)?timer)\b",
         raw_trim,
         flags=re.I,
     ))
@@ -2231,7 +2266,7 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     if any(w in _FAST_PATH_CONJUNCTIONS for w in words):
         return None
 
-    # 1. Core exact lookup tables (voice, media, volume, workspace, cancel, makase undo).
+    # 1. Core exact lookup tables (voice, media, volume, workspace, cancel).
     if phrase in _FAST_PATH_VOICE and "voice" in routes:
         return [("voice", {"state": _FAST_PATH_VOICE[phrase]})]
     if phrase in _FAST_PATH_MEDIA and "media" in routes:
@@ -2254,8 +2289,6 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             return [("task", {"op": "cancel"})]
         if not running and "ignore" in routes:
             return [("ignore", {})]
-    if phrase in _FAST_PATH_MAKASE_UNDO and "makase" in routes and "makase_has_recent_undo" in globals() and makase_has_recent_undo():
-        return [("makase", {"op": "undo"})]
 
     # 2. Window, nightlight, screenshot, stay, talkback, wake_word, clipboard, model.
     if phrase in _FAST_PATH_WINDOW and "window" in routes:
@@ -2351,14 +2384,11 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             if body:
                 return [("notes", {"op": "add", "text": body})]
 
-    # 7. Anchored Makase desktop-setting direct-route (never bare CSS/coding terms).
-    if "makase" in routes:
-        mk_hit = _fp_match_makase(raw_trim, phrase)
-        if mk_hit is not None and "makase_available" in globals() and makase_available(cfg):
-            mk_op, mk_req = mk_hit
-            if mk_op == "undo":
-                return [("makase", {"op": "undo"})]
-            return [("makase", {"op": "ask", "request": mk_req})]
+    # 7. Native Omarchy desktop controls (themes, wallpapers, fonts, bar, toggles; never bare CSS terms).
+    if "desktop" in routes:
+        dk_hit = _fp_match_desktop(raw_trim, phrase)
+        if dk_hit is not None:
+            return [("desktop", dk_hit)]
 
     # 8. Windows (list, move to workspace, focus live window or exact installed app).
     if "windows" in routes:

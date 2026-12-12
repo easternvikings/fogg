@@ -326,12 +326,6 @@ tray_icon = "monochrome"    # "monochrome" (adapts to Omarchy theme) or "color" 
 [updates]
 check = true                # check once a day for newer Fogg plugin releases via `git ls-remote --tags` (`fogg updates off` to disable)
 
-[makase]
-enabled = "auto"            # "auto" (enable local Makase desktop-config bridge when `makase` is on PATH), true, or false
-auto_apply_safe = false     # require explicit user confirmation by default; explicit allow_auto_apply = true opt-in is also required before auto_apply_safe = true takes effect
-allow_auto_apply = false    # explicit opt-in required before auto_apply_safe = true takes effect
-timeout_s = 12              # seconds to wait for `makase ask|apply|undo`
-
 
 # ---------------------------------------------------------------- routes --
 # Drop extra route files into ~/.config/fogg/routes.d/*.toml to extend or override.
@@ -734,6 +728,19 @@ map = { toggle = "toggle", on = "on", off = "off", up = "up", down = "down", set
 optional = true
 [route.args.target]
 description = "device, %, or Settings page"
+optional = true
+
+[[route]]
+name = "desktop"
+description = "Omarchy desktop: theme, wallpaper, font, bar, animations, stay-awake/idle, screensaver, touchpad."
+action = "desktop"
+[route.args.target]
+map = { theme = "theme", wallpaper = "wallpaper", font = "font", bar = "bar", animations = "animations", idle = "idle", screensaver = "screensaver", touchpad = "touchpad" }
+[route.args.op]
+map = { set = "set", next = "next", random = "random", undo = "undo", list = "list", status = "status", toggle = "toggle", on = "on", off = "off", show = "show", hide = "hide", position = "position", background = "background" }
+optional = true
+[route.args.value]
+description = "name, side, or style"
 optional = true
 
 [[route]]

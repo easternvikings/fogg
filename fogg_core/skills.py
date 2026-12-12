@@ -2685,523 +2685,428 @@ def model_run(cfg, op="", provider="", model="", target="", dry=False, turn_fact
     )
 
 
-# ------------------------------------------------------------ makase bridge --
+# ---------------------------------------------------------- omarchy desktop --
 
-def makase_settings(cfg=None):
-    m = (cfg or {}).get("makase", {}) if isinstance(cfg, dict) else {}
-    raw_en = m.get("enabled", "auto")
-    if isinstance(raw_en, bool):
-        enabled = raw_en
-    else:
-        s = str(raw_en or "auto").strip().lower()
-        enabled = "auto" if s == "auto" else (s in ("true", "1", "yes", "on"))
-    try:
-        timeout_s = max(2, min(120, int(round(float(m.get("timeout_s", 12))))))
-    except (TypeError, ValueError):
-        timeout_s = 12
-    allow_auto_apply = m.get("allow_auto_apply") is True
-    requested_auto_apply = m.get("auto_apply_safe") is True
-    auto_apply_blocked = requested_auto_apply and not allow_auto_apply
-    auto_apply_effective = requested_auto_apply and allow_auto_apply
+_OMARCHY_THEMES_CACHE = {"key": None, "themes": None}
+_OMARCHY_FONTS_CACHE = {"key": None, "ts": 0.0, "fonts": None}
+
+
+def _desktop_route_spec():
     return {
-        "enabled": enabled,
-        "auto_apply_safe": auto_apply_effective,
-        "requested_auto_apply_safe": requested_auto_apply,
-        "allow_auto_apply": allow_auto_apply,
-        "auto_apply_blocked": auto_apply_blocked,
-        "auto_apply_effective": auto_apply_effective,
-        "timeout_s": timeout_s,
-    }
-
-
-def makase_binary():
-    """Return path to `makase` binary on PATH / ~/.local/bin, or empty string."""
-    return _which_with_user_bins("makase") or ""
-
-
-def makase_available(cfg=None):
-    """True when the optional Makase CLI bridge is enabled and `makase` is installed."""
-    if makase_settings(cfg)["enabled"] is False:
-        return False
-    return bool(makase_binary())
-
-
-def makase_route_spec():
-    return {
-        "name": "makase",
-        "description": (
-            "Propose local Omarchy/Hyprland desktop changes via Makase "
-            "(themes, fonts, wallpapers, bar/dock position, gaps, borders, corners, blur, opacity, "
-            "mouse/touchpad/keyboard settings, keybindings, autostart, Omarchy menu entries, "
-            "or 'undo' last desktop change; applying changes requires explicit user confirmation). "
-            "Never use for volume, brightness, Bluetooth, night light, lock, reminders, "
-            "screenshots, windows, apps, vision, clipboard, or coding tasks."
-        ),
-        "action": "makase",
+        "name": "desktop",
+        "description": "Omarchy desktop: theme, wallpaper, font, bar, animations, stay-awake/idle, screensaver, touchpad.",
+        "action": "desktop",
         "args": {
+            "target": {
+                "map": {
+                    "theme": "theme",
+                    "wallpaper": "wallpaper",
+                    "font": "font",
+                    "bar": "bar",
+                    "animations": "animations",
+                    "idle": "idle",
+                    "screensaver": "screensaver",
+                    "touchpad": "touchpad",
+                },
+            },
             "op": {
-                "map": {"ask": "ask", "undo": "undo"},
+                "map": {
+                    "set": "set",
+                    "next": "next",
+                    "random": "random",
+                    "undo": "undo",
+                    "list": "list",
+                    "status": "status",
+                    "toggle": "toggle",
+                    "on": "on",
+                    "off": "off",
+                    "show": "show",
+                    "hide": "hide",
+                    "position": "position",
+                    "background": "background",
+                },
                 "optional": True,
             },
-            "request": {
-                "description": "plain-English desktop change request",
-                "optional": True,
-            },
+            "value": {"description": "name, side, or style", "optional": True},
         },
     }
 
 
-def _makase_internal_apply_route_spec():
-    """Internal-only route spec used exclusively by `handle()` for user-confirmed pending Makase plans."""
-    return {
-        "name": "makase",
-        "action": "makase",
-        "args": {
-            "op": {"map": {"apply": "apply"}, "optional": False},
-            "plan_id": {"description": "approved Makase plan id", "optional": False},
-        },
-    }
+def _desktop_stat_sig(p):
+    try:
+        st = os.stat(p)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
-def makase_last_path():
-    return os.path.join(RUN, "makase_last.json")
+def _theme_display_name(slug):
+    """Match `omarchy-theme-list` display formatting (`tokyo-night` -> `Tokyo Night`)."""
+    import re
+    s = str(slug or "").strip()
+    if not s:
+        return ""
+    if " " in s or any(c.isupper() for c in s):
+        return s
+    return re.sub(r"(^|-)([a-z])", lambda m: m.group(1) + m.group(2).upper(), s).replace("-", " ")
 
 
-def makase_pending_path():
-    return os.path.join(RUN, "makase_pending.json")
+def _theme_norm(text):
+    import re
+    s = str(text or "").strip().lower()
+    s = re.sub(r"[-_/]+", " ", s)
+    s = re.sub(r"[^\w\s]", "", s, flags=re.UNICODE)
+    return " ".join(s.split())
 
 
-def makase_warm_ts_path():
-    return os.path.join(RUN, "makase_warm_ts")
-
-
-_MAKASE_WARM_RE = None
-
-
-def maybe_warm_makase(cfg, partial_text, *, min_interval_s=60.0):
-    """Speculatively warm Makase's page cache when a live partial hits desktop-setting keywords.
-
-    Detached (`start_new_session=True`), non-blocking, and throttled to <= 1 per `min_interval_s`
-    via `RUN/makase_warm_ts`. Returns True if `makase warm` was spawned.
-    """
-    global _MAKASE_WARM_RE
-    text = str(partial_text or "").strip()
-    if not text:
-        return False
-    if _MAKASE_WARM_RE is None:
-        import re
-        _MAKASE_WARM_RE = re.compile(
-            r"\b(?:themes?|fonts?|wallpapers?|waybar|top\s+bar|status\s+bar|omarchy\s+bar|dock|"
-            r"hyprland|gaps?|borders?|blur|opacity|keybinds?|keybindings?|autostart|makase)\b",
-            re.IGNORECASE,
-        )
-    if not _MAKASE_WARM_RE.search(text):
-        return False
-    if not makase_available(cfg):
-        return False
-    binary = makase_binary() or "makase"
-    now = time.time()
-    ts_path = makase_warm_ts_path() if RUN else ""
-    if ts_path:
-        try:
-            with open(ts_path, encoding="utf-8") as fh:
-                last_ts = float(fh.read().strip() or "0")
-            if last_ts > 0 and (now - last_ts) < float(min_interval_s):
-                return False
-        except (OSError, ValueError):
-            pass
-        import threading
-        tmp = f"{ts_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            os.makedirs(RUN, mode=0o700, exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(f"{now:.3f}\n")
-            os.replace(tmp, ts_path)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+def omarchy_themes():
+    """Dynamically discover installed Omarchy themes (stat-cached, zero hardcoding)."""
+    import shutil
     import subprocess
+    home = os.path.normpath(os.path.abspath(os.path.expanduser("~")))
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    user_dir = os.path.join(xdg_cfg, "omarchy", "themes")
+    omarchy_path = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+    sys_dir = os.path.join(omarchy_path, "themes")
+
+    key = (user_dir, sys_dir, _desktop_stat_sig(user_dir), _desktop_stat_sig(sys_dir))
+    if _OMARCHY_THEMES_CACHE["key"] == key and _OMARCHY_THEMES_CACHE["themes"] is not None:
+        return list(_OMARCHY_THEMES_CACHE["themes"])
+
+    slugs = set()
+    avail_bin = shutil.which("omarchy-theme-available")
+    for idx, base_dir in enumerate((user_dir, sys_dir)):
+        try:
+            with os.scandir(base_dir) as it:
+                for e in it:
+                    if e.name.startswith("."):
+                        continue
+                    try:
+                        if not e.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    if idx == 1 and os.path.isfile(os.path.join(e.path, "hardware")):
+                        if not avail_bin:
+                            continue
+                        try:
+                            r = subprocess.run([avail_bin, e.name], capture_output=True, timeout=1.0)
+                            if r.returncode != 0:
+                                continue
+                        except (OSError, subprocess.SubprocessError):
+                            continue
+                    slugs.add(e.name)
+        except OSError:
+            continue
+
+    themes = []
+    for slug in sorted(slugs, key=lambda s: s.lower()):
+        name = _theme_display_name(slug)
+        norm = _theme_norm(name)
+        themes.append({
+            "slug": slug,
+            "name": name,
+            "norm": norm,
+            "compact": norm.replace(" ", ""),
+        })
+    _OMARCHY_THEMES_CACHE["key"] = key
+    _OMARCHY_THEMES_CACHE["themes"] = tuple(themes)
+    return themes
+
+
+def omarchy_current_theme():
+    """Return current Omarchy theme slug from state file, or empty string."""
+    home = os.path.expanduser("~")
+    state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    p = os.path.join(state_home, "omarchy", "current", "theme.name")
     try:
-        subprocess.Popen(
-            [binary, "warm"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-        return True
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
     except OSError:
-        return False
+        return ""
 
 
-_MAKASE_GENERIC_QUESTIONS = frozenset((
-    "what would you like to change",
-    "what do you want to change",
-    "what setting would you like to change",
-    "which option would you like",
-    "what would you like to do",
-    "how can i help",
-))
-
-
-def _makase_is_generic_question(raw_text):
-    clean = str(raw_text or "").strip()
-    if not clean:
-        return True
-    norm = " ".join(clean.lower().rstrip("?!. ").split())
-    return (not norm) or (norm in _MAKASE_GENERIC_QUESTIONS) or norm.startswith("what would you like to change")
-
-
-def _makase_record_applied(summary, undoable):
-    p = makase_last_path()
-    if undoable:
-        try:
-            _write_private_json_atomic(p, {"ts": time.time(), "summary": str(summary or ""), "undoable": True}, mode=0o600)
-        except OSError:
-            pass
-    else:
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-
-
-def makase_has_recent_undo(max_age_s=300):
-    data = _read_private_json_nofollow(makase_last_path(), default=None)
-    if not isinstance(data, dict) or not data.get("undoable"):
-        return False
-    ts = float(data.get("ts") or 0)
-    return ts > 0 and (time.time() - ts) <= float(max_age_s)
-
-
-def _makase_clear_pending(plan_id=None):
-    """Remove pending Makase proposal record (optionally only if matching `plan_id`)."""
-    p = makase_pending_path()
-    try:
-        os.lstat(p)
-    except OSError:
-        return
-    try:
-        _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
-    except OSError:
-        return
-    with locked("makase_pending.lock"):
-        try:
-            _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
-        except OSError:
-            return
-        if plan_id:
-            data = _read_private_json_nofollow(p, default=None)
-            if isinstance(data, dict) and str(data.get("plan_id") or "").strip() not in ("", str(plan_id).strip()):
-                return
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-
-
-def _makase_save_pending(cfg, plan_id, *, summary="", replaces="", tier="confirm"):
-    pid = str(plan_id or "").strip()
-    if not pid:
+def find_omarchy_theme(themes, wanted, *, strict=False):
+    """Resolve a spoken theme name against discovered `omarchy_themes()`."""
+    import difflib
+    q = _theme_norm(wanted)
+    if not q or not themes:
         return None
-    ttl_s = max(10, int(safety_settings(cfg).get("confirm_timeout_s", 45)))
-    now_t = time.time()
-    payload = {
-        "plan_id": pid,
-        "summary": str(summary or "").strip(),
-        "replaces": str(replaces or "").strip(),
-        "tier": str(tier or "confirm").strip().lower(),
-        "created_at": now_t,
-        "expires_at": now_t + ttl_s,
-    }
-    p = makase_pending_path()
-    _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
-    with locked("makase_pending.lock"):
-        _write_private_json_atomic(p, payload, mode=0o600)
-    return payload
+    q_comp = q.replace(" ", "")
 
+    # 1. Exact match on slug, normalized display name, or compact form.
+    for t in themes:
+        if q in (t["norm"], t["slug"].lower()) or q_comp == t["compact"]:
+            return t
 
-def _makase_consume_pending(plan_id):
-    """Atomically read, validate, and consume `makase_pending.json` for `plan_id`."""
-    pid = str(plan_id or "").strip()
-    if not pid:
-        return None
-    p = makase_pending_path()
-    try:
-        os.lstat(p)
-    except OSError:
-        return None
-    try:
-        _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
-    except OSError:
-        return None
-    with locked("makase_pending.lock"):
-        try:
-            _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
-        except OSError:
+    # 2. Unambiguous word-prefix / prefix match (e.g. "tokyo" -> "Tokyo Night").
+    if len(q) >= 3:
+        wp = [t for t in themes if t["norm"].startswith(q + " ")]
+        if len(wp) == 1:
+            return wp[0]
+        if len(wp) > 1:
             return None
-        data = _read_private_json_nofollow(p, default=None)
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-    if not isinstance(data, dict):
+        pf = [t for t in themes if t["norm"].startswith(q) or t["compact"].startswith(q_comp)]
+        if len(pf) == 1:
+            return pf[0]
+
+    if strict:
         return None
-    stored_pid = str(data.get("plan_id") or "").strip()
-    if not stored_pid or stored_pid != pid:
-        return None
-    try:
-        exp = float(data.get("expires_at") or 0)
-    except (TypeError, ValueError):
-        return None
-    if time.time() > exp:
-        return None
-    return data
+
+    # 3. Close fuzzy match for minor STT typos (LLM-routed `desktop` only).
+    by_norm = {t["norm"]: t for t in themes}
+    close = difflib.get_close_matches(q, list(by_norm), n=1, cutoff=0.72)
+    return by_norm[close[0]] if close else None
 
 
-_MAKASE_SENSITIVE_RE = None
-
-
-def _makase_is_sensitive_proposal(request, heard, ev):
-    """True when a Makase request or proposal targets sensitive config (keybindings, autostart, exec, scripts, auth)."""
-    global _MAKASE_SENSITIVE_RE
-    if isinstance(ev, dict) and ev.get("sensitive"):
-        return True
-    if _MAKASE_SENSITIVE_RE is None:
-        import re
-        _MAKASE_SENSITIVE_RE = re.compile(
-            r"(?:"
-            r"(?<![a-z0-9])(?:key[_-]?binds?|key[_-]?bindings?|key[_-]?maps?|bindings?(?:\.(?:conf|lua))?|"
-            r"(?:un)?bind[delmrsc]?|hot[_-]?keys?|shortcuts?|"
-            r"autostart(?:\.conf)?|exec(?:[-_ ]?once)?|startup|systemd|services?|sudo|pkexec|doas|"
-            r"env(?:ironment)?|scripts?|shell|cron(?:tab)?|hyprland\.conf)(?![a-z0-9])"
-            r"|bindings\.(?:conf|lua)|autostart\.conf|hyprland\.conf"
-            r")",
-            re.IGNORECASE,
-        )
-    parts = [request, heard]
-    if isinstance(ev, dict):
-        for k in ("summary", "detail", "target", "replaces", "category", "domain", "path", "file", "files", "changes", "paths"):
-            v = ev.get(k)
-            if v:
-                parts.append(v if isinstance(v, str) else repr(v))
-    blob = "\n".join(str(p or "") for p in parts if p)
-    return bool(_MAKASE_SENSITIVE_RE.search(blob))
-
-
-def _makase_exec(binary, args, *, stdin_text=None, timeout_s=12):
-    """Run `makase` with piped stdio (never passing user request on argv) and parse last JSON event."""
-    import json
+def omarchy_fonts():
+    """Dynamically discover installed Omarchy monospace fonts (stat-cached)."""
+    import shutil
     import subprocess
-    try:
-        r = subprocess.run(
-            [binary, *args],
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired as e:
-        raise Problem("Makase timed out.") from e
-    except OSError as e:
-        raise Problem(f"Could not run makase: {e}") from e
+    home = os.path.expanduser("~")
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    dirs = (
+        os.path.join(xdg_data, "fonts"),
+        "/usr/local/share/fonts",
+        "/usr/share/fonts",
+    )
+    key = tuple((d, _desktop_stat_sig(d)) for d in dirs)
+    now = time.monotonic()
+    if (
+        _OMARCHY_FONTS_CACHE["key"] == key
+        and _OMARCHY_FONTS_CACHE["fonts"] is not None
+        and (now - _OMARCHY_FONTS_CACHE["ts"]) < 60.0
+    ):
+        return list(_OMARCHY_FONTS_CACHE["fonts"])
 
-    event = None
-    for line in reversed((r.stdout or "").splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
+    fonts = []
+    list_bin = shutil.which("omarchy-font-list")
+    if list_bin:
         try:
-            parsed = json.loads(line)
-            if isinstance(parsed, dict):
-                event = parsed
-                break
-        except ValueError:
-            continue
-    return r.returncode, event, (r.stderr or "").strip()
+            r = subprocess.run([list_bin], capture_output=True, text=True, timeout=3.0)
+            if r.returncode == 0:
+                fonts = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        except (OSError, subprocess.SubprocessError):
+            fonts = []
+    _OMARCHY_FONTS_CACHE["key"] = key
+    _OMARCHY_FONTS_CACHE["ts"] = now
+    _OMARCHY_FONTS_CACHE["fonts"] = tuple(fonts)
+    return fonts
 
 
-def _makase_confirm_prompt(summary, replaces="", changed=False):
-    clean = str(summary or "Apply this desktop change").strip().rstrip(".")
-    rep = str(replaces or "").strip().rstrip(".")
-    prefix = "Desktop state changed. Updated plan: " if changed else ""
-    if rep:
-        return f"{prefix}{clean}. {rep}. Say yes to apply, or no to cancel."
-    return f"{prefix}{clean}. Say yes to apply, or no to cancel."
+def find_omarchy_font(fonts, wanted, *, strict=False):
+    """Resolve a spoken font name (e.g. 'JetBrains Mono' -> 'JetBrainsMono Nerd Font')."""
+    import difflib
+    q = _theme_norm(wanted)
+    if not q or not fonts:
+        return None
+    q_comp = q.replace(" ", "")
+    entries = []
+    for f in fonts:
+        nf = _theme_norm(f)
+        entries.append((f, nf, nf.replace(" ", "")))
+
+    for raw, nf, cf in entries:
+        if q == nf or q_comp == cf:
+            return raw
+
+    if len(q_comp) >= 3:
+        wp = [raw for raw, nf, _cf in entries if nf.startswith(q + " ")]
+        if len(wp) == 1:
+            return wp[0]
+        cp = [raw for raw, _nf, cf in entries if cf.startswith(q_comp)]
+        if len(cp) == 1:
+            return cp[0]
+
+    if strict:
+        return None
+
+    by_comp = {cf: raw for raw, _nf, cf in entries}
+    close = difflib.get_close_matches(q_comp, list(by_comp), n=1, cutoff=0.72)
+    return by_comp[close[0]] if close else None
 
 
-def _makase_applied_reply(summary, undoable):
-    clean = str(summary or "Desktop change applied").strip().rstrip(".")
-    return f"{clean}. Say undo to revert." if undoable else f"{clean}."
+def _desktop_prev_theme_path():
+    return os.path.join(RUN, "prev_theme")
 
 
-def _makase_apply_exec(cfg, binary, pid, timeout_s):
-    """Internal helper to run `makase apply <pid>` and handle applied / TOCTOU proposal events."""
-    rc, ev, err = _makase_exec(binary, ["apply", pid], timeout_s=timeout_s)
-    if isinstance(ev, dict) and ev.get("event") == "applied":
-        summary = str(ev.get("summary") or "").strip()
-        undoable = bool(ev.get("undoable"))
-        _makase_record_applied(summary, undoable)
-        return _ans(
-            _makase_applied_reply(summary, undoable),
-            makase_event="applied",
-            makase_plan_id=pid,
-            makase_undoable=undoable,
-        )
-    if isinstance(ev, dict) and ev.get("event") == "proposal":
-        new_pid = str(ev.get("id") or pid).strip()
-        summary = str(ev.get("summary") or "").strip()
-        replaces = str(ev.get("replaces") or "").strip()
-        tier = str(ev.get("tier") or "confirm").strip().lower()
-        _makase_save_pending(cfg, new_pid, summary=summary, replaces=replaces, tier=tier)
-        prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=bool(ev.get("changed")))
-        return _ans(
-            prompt,
-            makase_event="proposal",
-            makase_plan_id=new_pid,
-            makase_confirm={
-                "plan_id": new_pid,
-                "summary": summary or f"Apply Makase plan {new_pid}",
-                "replaces": replaces,
-                "prompt": prompt,
-                "reason": "makase_confirm",
-            },
-        )
-    msg = (ev.get("message") if isinstance(ev, dict) else "") or err or f"Makase apply failed (exit {rc})."
-    raise Problem(str(msg).strip())
+def _desktop_save_prev_theme(slug):
+    if not slug or not RUN:
+        return
+    try:
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+        with open(_desktop_prev_theme_path(), "w", encoding="utf-8") as fh:
+            fh.write(slug.strip() + "\n")
+    except OSError:
+        pass
 
 
-def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False,
-               confirmed=False, approved_plan_id="", source="voice"):
-    """Execute a local Omarchy/Hyprland desktop change or undo via optional `makase` CLI."""
-    ms = makase_settings(cfg)
-    if ms["enabled"] is False:
-        raise Problem("Makase bridge is disabled (enable with `fogg config set makase.enabled auto`).")
-    binary = makase_binary()
-    if not binary:
-        raise Problem("Makase is not installed on PATH.")
+def _desktop_read_prev_theme():
+    try:
+        with open(_desktop_prev_theme_path(), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
 
-    op_norm = str(op or "").strip().lower()
-    pid = str(plan_id or "").strip()
-    if not op_norm:
-        op_norm = "ask"
-    if op_norm not in ("ask", "apply", "undo"):
-        raise Problem(f"Unknown makase operation: {op!r}")
 
-    if op_norm == "undo":
-        if dry:
-            return _ans("Would undo the last Makase desktop change.", makase_op="undo")
-        rc, ev, err = _makase_exec(binary, ["undo"], timeout_s=ms["timeout_s"])
-        if isinstance(ev, dict) and ev.get("event") == "undone":
-            _makase_record_applied("", False)
-            summary = str(ev.get("summary") or "").strip().rstrip(".")
-            reply = f"Undid: {summary}." if summary else "Undid the last desktop change."
-            return _ans(reply, makase_event="undone")
-        msg = (ev.get("message") if isinstance(ev, dict) else "") or err or "Nothing to undo."
-        raise Problem(str(msg).strip())
+def desktop_run(cfg, *, target="", op="", value="", dry=False):
+    """Execute native Omarchy desktop controls (theme, wallpaper, font, bar, toggles)."""
+    import json
+    import random
+    import shutil
+    import subprocess
 
-    if op_norm == "apply":
-        if not pid:
-            raise Problem("Missing Makase plan id to apply.")
-        if confirmed is not True:
-            raise Problem("Makase apply requires explicit user confirmation.")
-        src_norm = str(source or "voice").strip().lower()
-        if src_norm != "cli":
-            approved_pid = str(approved_plan_id or "").strip()
-            if not approved_pid or approved_pid != pid:
-                raise Problem("Makase apply requires user approval of that exact plan.")
-            pending_plan = _makase_consume_pending(pid)
-            if not pending_plan:
-                raise Problem("Makase pending plan is missing, expired, or does not match.")
-        if dry:
-            return _ans(f"Would apply Makase plan {pid}.", makase_op="apply", makase_plan_id=pid)
-        if src_norm == "cli":
-            _makase_clear_pending(pid)
-            pc = _read_private_json_nofollow(pending_confirm_path(), default=None)
-            if isinstance(pc, dict) and pc.get("reason") == "makase_confirm":
-                pc_pid = str(pc.get("plan_id") or "").strip()
-                if not pc_pid:
-                    for c in pc.get("calls") or ():
-                        if c and c[0] == "makase" and isinstance(c[1], dict):
-                            pc_pid = str(c[1].get("plan_id") or "").strip()
-                            break
-                if pc_pid == pid:
-                    clear_pending_confirmation()
-        return _makase_apply_exec(cfg, binary, pid, ms["timeout_s"])
+    tgt = str(target or "").strip().lower()
+    op_n = str(op or "").strip().lower()
+    val = str(value or "").strip()
 
-    # op == "ask"
-    req = str(request or heard or "").strip()
-    if not req:
-        raise Problem("Tell me what desktop setting to change.")
-    if dry:
-        return _ans(f"Would ask Makase: {req}", makase_op="ask", makase_request=req)
+    if tgt == "theme":
+        if op_n == "status":
+            cur = omarchy_current_theme()
+            return _ans(f"Current theme is {_theme_display_name(cur)}." if cur else "Current theme is unknown.")
+        themes = omarchy_themes()
+        if op_n == "list":
+            if not themes:
+                return _ans("No Omarchy themes found.")
+            cur = omarchy_current_theme()
+            cur_note = f", currently {_theme_display_name(cur)}" if cur else ""
+            sample = ", ".join(t["name"] for t in themes[:6])
+            more = f", and {len(themes) - 6} more" if len(themes) > 6 else ""
+            return _ans(f"{len(themes)} themes installed{cur_note}: {sample}{more}.")
+        if op_n == "undo":
+            prev = _desktop_read_prev_theme()
+            if not prev:
+                raise Problem("No previous theme to switch back to.")
+            chosen = find_omarchy_theme(themes, prev, strict=False) or {
+                "slug": prev, "name": _theme_display_name(prev),
+            }
+        elif op_n == "next":
+            if not themes:
+                raise Problem("No Omarchy themes found.")
+            cur = omarchy_current_theme()
+            cur_idx = next((i for i, t in enumerate(themes) if t["slug"] == cur), -1)
+            chosen = themes[(cur_idx + 1) % len(themes)]
+        elif op_n == "random":
+            if not themes:
+                raise Problem("No Omarchy themes found.")
+            cur = omarchy_current_theme()
+            pool = [t for t in themes if t["slug"] != cur] or themes
+            chosen = random.choice(pool)
+        else:
+            if not val:
+                raise Problem("Tell me which theme to switch to.")
+            chosen = find_omarchy_theme(themes, val, strict=False)
+            if not chosen:
+                raise Problem(f"No theme called {val}.")
+        cmd = ["omarchy-theme-set", chosen["slug"]]
+        if not dry:
+            cur = omarchy_current_theme()
+            if cur and cur != chosen["slug"]:
+                _desktop_save_prev_theme(cur)
+            run_command(cmd)
+        return {"label": f"Theme · {chosen['name']}", "kind": "action", "command": cmd, "silent": True}
 
-    rc, ev, err = _makase_exec(binary, ["ask"], stdin_text=req + "\n", timeout_s=ms["timeout_s"])
-    if not isinstance(ev, dict):
-        raise Problem(err or f"Makase returned no JSON event (exit {rc}).")
+    if tgt == "wallpaper":
+        cmd = ["omarchy-theme-bg-next"]
+        if not dry:
+            run_command(cmd)
+        return {"label": "Next wallpaper", "kind": "action", "command": cmd, "silent": True}
 
-    ev_kind = str(ev.get("event") or "").strip().lower()
-    if ev_kind == "undone":
-        _makase_record_applied("", False)
-        summary = str(ev.get("summary") or "").strip().rstrip(".")
-        reply = f"Undid: {summary}." if summary else "Undid the last desktop change."
-        return _ans(reply, makase_event="undone")
-    if ev_kind == "question":
-        raw_q = str(ev.get("text") or "").strip()
-        q = raw_q or "Which option would you like?"
-        extra = {"_makase_fallback_eligible": True} if _makase_is_generic_question(raw_q) else {}
-        return _ans(q, makase_event="question", **extra)
-    if ev_kind == "handoff":
-        reason = str(ev.get("reason") or "Makase cannot make that change.").strip()
-        return _ans(reason, makase_event="handoff", _makase_fallback_eligible=True)
-    if ev_kind == "setup":
-        return _ans(
-            "Makase hasn't downloaded its local model yet. Run makase setup first.",
-            makase_event="setup",
-            _makase_fallback_eligible=True,
-        )
-    if ev_kind == "error":
-        msg = str(ev.get("message") or err or "Makase could not plan that change.").strip()
-        return _ans(msg, makase_event="error", _makase_fallback_eligible=True)
-    if ev_kind == "proposal":
-        prop_id = str(ev.get("id") or "").strip()
-        tier = str(ev.get("tier") or "confirm").strip().lower()
-        summary = str(ev.get("summary") or "").strip()
-        replaces = str(ev.get("replaces") or "").strip()
-        if not prop_id:
-            raise Problem("Makase returned a proposal without a plan id.")
-        sensitive = _makase_is_sensitive_proposal(req, heard, ev)
-        auto_ok = bool(
-            tier == "apply"
-            and ms["allow_auto_apply"] is True
-            and ms["auto_apply_safe"] is True
-            and not replaces
-            and not sensitive
-        )
-        if auto_ok:
+    if tgt == "font":
+        if op_n == "status":
+            cur_bin = shutil.which("omarchy-font-current")
+            if cur_bin:
+                try:
+                    r = subprocess.run([cur_bin], capture_output=True, text=True, timeout=2.0)
+                    out = (r.stdout or "").strip()
+                    if r.returncode == 0 and out:
+                        return _ans(f"Current font is {out}.")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return _ans("Could not read current font.")
+        fonts = omarchy_fonts()
+        if op_n == "list":
+            if not fonts:
+                return _ans("No monospace fonts found.")
+            return _ans("Installed fonts: " + ", ".join(fonts[:8]) + ".")
+        if not val:
+            raise Problem("Tell me which font to set.")
+        chosen = find_omarchy_font(fonts, val, strict=False)
+        if not chosen:
+            raise Problem(f"No monospace font matching {val}.")
+        cmd = ["omarchy-font-set", chosen]
+        if not dry:
+            run_command(cmd)
+        return {"label": f"Font · {chosen}", "kind": "action", "command": cmd, "silent": True}
+
+    if tgt == "bar":
+        val_low = val.lower()
+        if op_n == "position" or val_low in ("top", "bottom", "left", "right"):
+            side = val_low if val_low in ("top", "bottom", "left", "right") else ""
+            if not side:
+                raise Problem("Tell me where to move the bar: top, bottom, left, or right.")
+            cmd = ["omarchy-bar", "position", side]
+            if not dry:
+                run_command(cmd)
+            return {"label": f"Bar · {side}", "kind": "action", "command": cmd, "silent": True}
+        if op_n == "background" or val_low in ("opaque", "glassy", "transparent", "none", "cycle"):
+            style = "glassy" if val_low == "transparent" else (val_low or "cycle")
+            if style not in ("opaque", "glassy", "none", "cycle"):
+                raise Problem("Bar background must be opaque, glassy, none, or cycle.")
+            cmd = ["omarchy-bar", "background", style]
+            if not dry:
+                run_command(cmd)
+            return {"label": f"Bar · {style}", "kind": "action", "command": cmd, "silent": True}
+        # Note: `omarchy-toggle-bar on` sets `bar-off` (hides bar); `off` shows bar.
+        if op_n in ("hide", "off"):
+            cmd, lbl = ["omarchy-toggle-bar", "on"], "Bar · hidden"
+        elif op_n in ("show", "on"):
+            cmd, lbl = ["omarchy-toggle-bar", "off"], "Bar · shown"
+        else:
+            cmd, lbl = ["omarchy-toggle-bar", "toggle"], "Bar · toggled"
+        if not dry:
+            run_command(cmd)
+        return {"label": lbl, "kind": "action", "command": cmd, "silent": True}
+
+    if tgt == "animations":
+        arg = "on" if op_n in ("on", "show") else ("off" if op_n in ("off", "hide") else "toggle")
+        cmd = ["omarchy-toggle-animations", arg]
+        if not dry:
+            run_command(cmd)
+        return {"label": f"Animations · {arg}", "kind": "action", "command": cmd, "silent": True}
+
+    if tgt == "idle":
+        if op_n == "status":
             try:
-                overlay("thinking", text=f"Applying · {summary or 'desktop change'}")
-            except Exception:
+                r = subprocess.run(["omarchy-toggle-idle", "status"], capture_output=True, text=True, timeout=2.0)
+                if r.returncode == 0 and r.stdout.strip():
+                    data = json.loads(r.stdout)
+                    return _ans("Stay awake is on." if data.get("enabled") else "Normal idle is on.")
+            except (OSError, ValueError, subprocess.SubprocessError):
                 pass
-            return _makase_apply_exec(cfg, binary, prop_id, ms["timeout_s"])
-        _makase_save_pending(cfg, prop_id, summary=summary, replaces=replaces, tier=tier)
-        prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=False)
-        return _ans(
-            prompt,
-            makase_event="proposal",
-            makase_plan_id=prop_id,
-            makase_confirm={
-                "plan_id": prop_id,
-                "summary": summary or f"Apply Makase plan {prop_id}",
-                "replaces": replaces,
-                "prompt": prompt,
-                "reason": "makase_confirm",
-            },
-        )
-    raise Problem(err or f"Unexpected Makase event: {ev_kind or 'empty'}")
+            return _ans("Could not read idle state.")
+        if op_n in ("on", "show") or val.lower() in ("stay-awake", "stay awake", "awake"):
+            cmd, lbl = ["omarchy-toggle-idle", "stay-awake"], "Stay awake · on"
+        elif op_n in ("off", "hide") or val.lower() in ("allow-idle", "allow idle", "idle"):
+            cmd, lbl = ["omarchy-toggle-idle", "allow-idle"], "Stay awake · off"
+        else:
+            cmd, lbl = ["omarchy-toggle-idle", "toggle"], "Idle · toggled"
+        if not dry:
+            run_command(cmd)
+        return {"label": lbl, "kind": "action", "command": cmd, "silent": True}
 
+    if tgt == "screensaver":
+        cmd = ["omarchy-toggle-screensaver"]
+        if not dry:
+            run_command(cmd)
+        return {"label": "Screensaver · toggled", "kind": "action", "command": cmd, "silent": True}
 
+    if tgt == "touchpad":
+        arg = "on" if op_n in ("on", "show") else ("off" if op_n in ("off", "hide") else "toggle")
+        tp_bin = "omarchy-device-touchpad" if shutil.which("omarchy-device-touchpad") else "omarchy-toggle-touchpad"
+        cmd = [tp_bin, arg]
+        if not dry:
+            run_command(cmd)
+        return {"label": f"Touchpad · {arg}", "kind": "action", "command": cmd, "silent": True}
 
+    raise Problem(f"Unknown desktop target: {target!r}")

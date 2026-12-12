@@ -3401,10 +3401,6 @@ def cmd_config(cfg, argv):
             if not harness_settings(load_config())["allow_bypass_permissions"]:
                 print("Note: bypassPermissions stays inactive until you also opt in with: "
                       "fogg config set harness.allow_bypass_permissions true")
-        if section == "makase" and key == "auto_apply_safe" and applied is True:
-            if not makase_settings(load_config())["allow_auto_apply"]:
-                print("Note: auto_apply_safe stays inactive until you also opt in with: "
-                      "fogg config set makase.allow_auto_apply true")
         return 0
     print("Usage: fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset", file=sys.stderr)
     return 1
@@ -4823,13 +4819,6 @@ HELP_SECTIONS = (
                 ("updates",),
             ),
             (
-                "makase",
-                "Optional local Makase desktop-config bridge (if installed)",
-                ("fogg makase [status | ask [-n] TEXT... | undo [-n] | apply PLAN_ID [-n]]",),
-                "Automatically registers the `makase` voice route when `makase` is installed (`fogg config set makase.enabled false` to disable).",
-                ("makase",),
-            ),
-            (
                 "check",
                 "Verify STT, TTS, model, and keybindings",
                 ("fogg check",),
@@ -5443,57 +5432,6 @@ def cmd_updates(cfg, argv):
     raise Problem(f"Unknown updates subcommand: {op!r}. Use status, check, on, or off.")
 
 
-def cmd_makase(cfg, argv):
-    """fogg makase [status | ask [-n] TEXT... | undo [-n] | apply PLAN_ID [-n]]"""
-    args = list(argv or [])
-    dry = "-n" in args or "--dry-run" in args
-    pos = [a for a in args if a not in ("-n", "--dry-run")]
-    op = pos[0].strip().lower() if pos else "status"
-    rest = pos[1:]
-
-    if op in ("status", "get", "show"):
-        ms = makase_settings(cfg)
-        binary = makase_binary()
-        active = makase_available(cfg)
-        mode_lbl = "auto" if ms["enabled"] == "auto" else ("on" if ms["enabled"] else "off")
-        if ms.get("auto_apply_blocked"):
-            auto_desc = (
-                f"auto_apply=off (auto_apply_safe=true requires makase.allow_auto_apply = true; "
-                f"allow_auto_apply={ms['allow_auto_apply']})"
-            )
-        else:
-            auto_desc = (
-                f"auto_apply={'on' if ms.get('auto_apply_effective') else 'off'} "
-                f"(auto_apply_safe={ms.get('requested_auto_apply_safe', ms['auto_apply_safe'])}, "
-                f"allow_auto_apply={ms['allow_auto_apply']})"
-            )
-        print(f"Makase bridge: {'active' if active else 'inactive'} (config={mode_lbl}, {auto_desc})")
-        print(f"Binary: {binary or 'not found on PATH'}")
-        return 0
-    if op == "undo":
-        res = makase_run(cfg, op="undo", dry=dry)
-        print(res.get("answer") or res.get("label") or "")
-        return 0
-    if op == "ask":
-        req = " ".join(rest).strip()
-        if not req:
-            raise Problem("Usage: fogg makase ask [-n] TEXT...")
-        res = makase_run(cfg, op="ask", request=req, dry=dry)
-        print(res.get("answer") or res.get("label") or "")
-        if res.get("makase_confirm") and res.get("makase_plan_id"):
-            print(f"Plan ID: {res['makase_plan_id']}")
-        return 0
-    if op == "apply":
-        if not rest:
-            raise Problem("Usage: fogg makase apply [-n] PLAN_ID")
-        res = makase_run(cfg, op="apply", plan_id=rest[0], dry=dry, confirmed=True, source="cli")
-        print(res.get("answer") or res.get("label") or "")
-        if res.get("makase_confirm") and res.get("makase_plan_id"):
-            print(f"Plan ID: {res['makase_plan_id']}")
-        return 0
-    raise Problem(f"Unknown makase subcommand: {op!r}. Use status, ask, apply, or undo.")
-
-
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         return cmd_help(argv[1:] if argv and argv[0] == "help" else [])
@@ -5567,7 +5505,6 @@ def main(argv):
         "check": lambda c, _: cmd_check(c),
         "status": cmd_status,
         "updates": cmd_updates,
-        "makase": cmd_makase,
         "show": cmd_show,
         "hide": lambda _c, _r: (overlay("idle"), 0)[1],
         "speak": cmd_speak,
