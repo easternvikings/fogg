@@ -2263,7 +2263,7 @@ def _replace_route_blocks(toml_text, replacements):
 def sync_config_defaults(src_toml_path, dst_toml_path):
     """Safely add any newly introduced scalar/list default keys and built-in [[route]]
     blocks from `src_toml_path` into `dst_toml_path` without overwriting existing user settings."""
-    import shutil
+    import tempfile
     import tomllib
 
     if not src_toml_path or not os.path.isfile(src_toml_path) or not dst_toml_path or not os.path.isfile(dst_toml_path):
@@ -2348,8 +2348,25 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
 
     if not missing and not missing_routes and not refresh_routes and not remove_routes and not remove_keys and not needs_brand_migration:
         return []
+
+    dst_parent = os.path.dirname(os.path.abspath(dst_toml_path)) or "."
+
+    def _write_owner_only(target_path, text, prefix):
+        fd, tmp_fp = tempfile.mkstemp(prefix=prefix, suffix=".toml.tmp", dir=dst_parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp_fp, 0o600)
+            os.replace(tmp_fp, target_path)
+        except Exception:
+            try:
+                os.unlink(tmp_fp)
+            except OSError:
+                pass
+            raise
+
     try:
-        shutil.copy2(dst_toml_path, dst_toml_path + ".bak")
+        _write_owner_only(dst_toml_path + ".bak", dst_text, ".config-bak-")
     except OSError:
         pass
 
@@ -2389,10 +2406,7 @@ def sync_config_defaults(src_toml_path, dst_toml_path):
                 new_text = new_text.rstrip() + sep + blocks_text
         if new_text != cur_text:
             tomllib.loads(new_text)
-            tmp_path = dst_toml_path + ".part"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(new_text)
-            os.replace(tmp_path, dst_toml_path)
+            _write_owner_only(dst_toml_path, new_text, ".config-sync-")
             if needs_brand_migration and _migrate_config_brand_casing(cur_text) != cur_text:
                 added.append("brand.Fogg")
             added.extend(stripped_items)

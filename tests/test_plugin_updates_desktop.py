@@ -320,20 +320,40 @@ class TestNativeOmarchyDesktopControls(unittest.TestCase):
         nxt = legacy_txt.index('[[route]]\nname = "notes"')
         legacy_txt = legacy_txt[:idx] + legacy_txt[nxt:]
 
-        legacy_path = os.path.join(self.tmp.name, "legacy.toml")
+        # Embed an inline provider API key and mark legacy config owner-only (0600) inside
+        # a traversable (0755) directory under a normal 022 umask to verify migration never
+        # widens permissions of either config.toml or config.toml.bak.
+        legacy_txt = legacy_txt.replace(
+            'api_key_env = "OPENAI_API_KEY"\n',
+            'api_key_env = "OPENAI_API_KEY"\napi_key = "sk-legacy-inline-secret"\n',
+            1,
+        )
+        trav_dir = os.path.join(self.tmp.name, "traversable-cfg")
+        os.makedirs(trav_dir, mode=0o755, exist_ok=True)
+        os.chmod(trav_dir, 0o755)
+        legacy_path = os.path.join(trav_dir, "legacy.toml")
         with open(legacy_path, "w", encoding="utf-8") as fh:
             fh.write(legacy_txt)
+        os.chmod(legacy_path, 0o600)
 
-        changes = fogg.sync_config_defaults(shipped_path, legacy_path)
+        old_umask = os.umask(0o022)
+        try:
+            changes = fogg.sync_config_defaults(shipped_path, legacy_path)
+        finally:
+            os.umask(old_umask)
         self.assertIn("-makase.enabled", changes)
         self.assertIn("-makase.auto_apply_safe", changes)
         self.assertIn("-makase.allow_auto_apply", changes)
         self.assertIn("-makase.timeout_s", changes)
         self.assertIn("route.desktop", changes)
+        self.assertEqual(stat.S_IMODE(os.stat(legacy_path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(legacy_path + ".bak").st_mode), 0o600)
+        self.assertFalse(os.path.exists(legacy_path + ".part"))
 
         with open(legacy_path, encoding="utf-8") as fh:
             cleaned = fh.read()
         self.assertNotIn("[makase]", cleaned)
+        self.assertIn('api_key = "sk-legacy-inline-secret"', cleaned)
         # Idempotent second sync.
         self.assertEqual(fogg.sync_config_defaults(shipped_path, legacy_path), [])
 

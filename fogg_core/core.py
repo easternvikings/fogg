@@ -148,14 +148,25 @@ def user_config_path(create=True):
         return os.environ["FOGG_CONFIG"]
     own = os.path.join(CONFIG_DIR, "config.toml")
     if create and not os.path.exists(own):
-        import shutil
+        import tempfile
         os.makedirs(CONFIG_DIR, exist_ok=True)
         src = os.path.join(HERE, "config.toml")
+        seed_text = ""
         if os.path.exists(src):
-            shutil.copyfile(src, own)
-        else:
-            with open(own, "w", encoding="utf-8") as f:
-                f.write("")
+            with open(src, "r", encoding="utf-8") as sf:
+                seed_text = sf.read()
+        fd, tmp_fp = tempfile.mkstemp(prefix=".config-init-", suffix=".toml.tmp", dir=CONFIG_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(seed_text)
+            os.chmod(tmp_fp, 0o600)
+            os.replace(tmp_fp, own)
+        except Exception:
+            try:
+                os.unlink(tmp_fp)
+            except OSError:
+                pass
+            raise
         # Never let a stale runtime mute toggle silently shadow a freshly created config.toml.
         try:
             os.unlink(os.path.join(STATE_DIR, "voice"))
@@ -606,6 +617,7 @@ def update_config(updates, path=None):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(new_text)
+        os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, target)
     except Exception:
         try:
