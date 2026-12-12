@@ -78,6 +78,15 @@
 //   {"state": "done", "mode": "dictate", "kind": "clipboard", "text": "Copied · Ctrl+V", "full_text": "...", "hold": 1400}
 //       text was placed on the clipboard instead of the textbox: tactile copy pop
 //
+// Voice auth while unlocked (sudo / polkit prompts) uses "mode": "unlock":
+//
+//   {"state": "listening", "mode": "unlock"}                                     ("Voice auth…")
+//   {"state": "thinking", "mode": "unlock"}                                      ("Checking…")
+//   {"state": "error", "mode": "unlock", "text": "Voice didn't match"}           (#de6145 accent)
+//   {"state": "error", "mode": "unlock", "text": "Didn't catch that", "quiet": true}  (muted/neutral)
+//
+// Privacy rule: "mode": "unlock" NEVER renders "partial" or "heard" text.
+//
 // Voice levels are streamed straight from fogg's native recorder over the socket.
 //
 // Running tasks are lobes of the one spark: the task in focus is the bead in
@@ -138,15 +147,20 @@ Item {
     property bool quietNotice: false // true for quiet status notices (e.g. Cancelled, Heard nothing)
     property bool lastTurnStateChanged: true // false when a completed turn signaled state_changed: false
     property string said: ""        // what the user said, kept above the caption
-    // Whose turn it is: "fogg", or "dictate" for words typed straight at the cursor.
+    // Whose turn it is: "fogg", "dictate" for words typed straight at the cursor,
+    // or "unlock" for sudo/polkit voice auth (status-only, never displays heard text).
     // It outlives the turn until the spark is off the screen, so a dictation never
     // goes out in fogg's colours.
     property string mode: "fogg"
     readonly property bool isDictate: mode === "dictate"
+    readonly property bool isUnlock: mode === "unlock"
+    property color unlockErrorColor: "#de6145"
+    readonly property bool isUnlockHardError: isUnlock && phase === "error" && !quietNotice
+    readonly property bool isUnlockSoftError: isUnlock && phase === "error" && quietNotice
     readonly property color ice: ui.ice      // dictation's one colour, as in spark.frag
     readonly property color core: ui.core    // the orb's bright centre, for the loading bar
     readonly property bool isCommand: caption.length > 0 && (phase !== "idle" || fadingOut)
-                                      && phase !== "error" && !quietNotice && !isDictate
+                                      && phase !== "error" && !quietNotice && !isDictate && !isUnlock
                                       && (kind === "command" || kind === "action")
     readonly property bool runningCommand: isCommand && kind === "command"
     // The rain is code's, and a plain command's. A search, a question, or a
@@ -562,7 +576,21 @@ Item {
     // sets the mode; one that only adds to it (partial, latched) leaves it.
     function adopt(m, turn) {
         if (turn)
-            mode = m.mode === "dictate" ? "dictate" : "fogg";
+            mode = m.mode === "dictate" ? "dictate" : (m.mode === "unlock" ? "unlock" : "fogg");
+    }
+
+    // Privacy guard for mode === "unlock": never render spoken/heard text, only concise status.
+    function unlockStatusText(state, m) {
+        const raw = (m && typeof m.text === "string" && m.kind !== "heard") ? m.text.trim() : "";
+        if (state === "listening")
+            return raw.length > 0 ? raw : "Voice auth…";
+        if (state === "thinking")
+            return raw.length > 0 ? raw : "Checking…";
+        if (state === "error")
+            return raw.length > 0 ? raw : (Boolean(m && m.quiet) ? "Didn't catch that" : "Voice didn't match");
+        if (state === "done")
+            return raw;
+        return "";
     }
 
     // The dictation bead ticks: a ring of light runs out through it (`tick` in
@@ -1489,7 +1517,7 @@ Item {
         b.aRich = has && !going ? [0, 0.6, 0.85, 1][Math.max(0, Math.min(3, b.queued))] : 0;
         // Dictation is the turn's, so the lens is the middle lobe's; a plain
         // task running beneath it keeps its ring going under the ice.
-        b.aLens = i === 0 && isDictate ? 1 : 0;
+        b.aLens = i === 0 && (isDictate || (isUnlock && !isUnlockHardError)) ? 1 : 0;
         b.aUnder = i === 0 && isDictate && has && b.state === "running" && v !== "scan" ? 1 : 0;
     }
 
@@ -1931,6 +1959,8 @@ Item {
             return close;
         }
         if (m.state === "partial") {
+            if (isUnlock || m.mode === "unlock")
+                return close;
             if (phase === "listening" && typeof m.text === "string") {
                 if (m.text.length > 0) {
                     if (warming)
@@ -1960,6 +1990,8 @@ Item {
             return close;
         }
         if (m.state === "latched") {
+            if (isUnlock || m.mode === "unlock")
+                return close;
             if (phase === "listening") {
                 const wasLatched = latched;
                 latched = Boolean(m.latched);
@@ -2017,6 +2049,8 @@ Item {
             return close;
         }
         if (m.state === "streaming") {
+            if (isUnlock || m.mode === "unlock")
+                return close;
             if (typeof m.text === "string" && m.text.length > 0 && phase !== "speaking") {
                 const wasIdleStream = phase === "idle";
                 adopt(m, true);
@@ -2063,7 +2097,7 @@ Item {
             } else {
                 feed(m.rms);
             }
-            if (typeof m.text === "string" && phase === "speaking") {
+            if (typeof m.text === "string" && phase === "speaking" && !isUnlock) {
                 caption = m.text;
                 fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
             }
@@ -2140,8 +2174,15 @@ Item {
             // Before the phase changes, so a spark that is only now appearing
             // comes up in its own look. Going idle keeps the mode for the fade.
             adopt(m, true);
-            said = m.state !== "thinking" && typeof m.heard === "string" && m.heard !== (m.text || "") ? m.heard : "";
-            fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
+            if (isUnlock) {
+                said = "";
+                fullCaption = "";
+                if (typeof m.error_color === "string" && /^#[0-9a-fA-F]{6}$/.test(m.error_color))
+                    unlockErrorColor = m.error_color;
+            } else {
+                said = m.state !== "thinking" && typeof m.heard === "string" && m.heard !== (m.text || "") ? m.heard : "";
+                fullCaption = (typeof m.full_text === "string" && m.full_text.length > 0) ? m.full_text : "";
+            }
             if (m.progress !== undefined)
                 applyProgress(m.progress);
             else if (m.state !== "speaking")
@@ -2169,15 +2210,21 @@ Item {
         switch (m.state) {
         case "listening":
             // With text: fogg has answered and is listening for a reply.
-            caption = m.text || "";
-            kind = m.text ? (m.kind || "answer") : "";
-            latched = Boolean(m.latched);
-            if (m.followup && m.followup_ms > 0) {
-                followup = true;
-                followupPaused = false;
-                followupTotalMs = m.followup_total_ms > 0 ? m.followup_total_ms : m.followup_ms;
-                followupRemainingMs = m.followup_ms;
-                followupEndAt = Date.now() + m.followup_ms;
+            if (isUnlock) {
+                caption = unlockStatusText("listening", m);
+                kind = "notice";
+                latched = false;
+            } else {
+                caption = m.text || "";
+                kind = m.text ? (m.kind || "answer") : "";
+                latched = Boolean(m.latched);
+                if (m.followup && m.followup_ms > 0) {
+                    followup = true;
+                    followupPaused = false;
+                    followupTotalMs = m.followup_total_ms > 0 ? m.followup_total_ms : m.followup_ms;
+                    followupRemainingMs = m.followup_ms;
+                    followupEndAt = Date.now() + m.followup_ms;
+                }
             }
             lastTurnStateChanged = true;
             phase = "listening";
@@ -2199,7 +2246,7 @@ Item {
             }
             stuckTimer.interval = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 15 * 60 * 1000);
             stuckTimer.restart();
-            if (m.text && m.clear > 0) {
+            if (!isUnlock && m.text && m.clear > 0) {
                 clearTimer.interval = m.clear;
                 clearTimer.restart();
             }
@@ -2207,8 +2254,8 @@ Item {
         case "speaking":
             // A voice is playing, or a program is showing a line. The level
             // comes from whoever sent this, not from the microphone.
-            caption = m.text || "";
-            kind = m.text ? (m.kind || "answer") : "";
+            caption = isUnlock ? "" : (m.text || "");
+            kind = isUnlock ? "" : (m.text ? (m.kind || "answer") : "");
             heard = 0;
             lastTurnStateChanged = true;
             phase = "speaking";
@@ -2227,8 +2274,13 @@ Item {
                     beginDictateSnap();
                 break;
             }
-            caption = m.text || "";
-            kind = m.kind || "heard";
+            if (isUnlock) {
+                caption = unlockStatusText("thinking", m);
+                kind = "notice";
+            } else {
+                caption = m.text || "";
+                kind = m.kind || "heard";
+            }
             if (wasPhase !== "thinking" || thinkingStartedAt <= 0) {
                 thinkingStartedAt = Date.now();
                 thinkingElapsedSec = 0;
@@ -2252,7 +2304,10 @@ Item {
                                            && (m.text.startsWith("Focus a window")
                                                || m.text.startsWith("Mic is muted")
                                                || m.text.startsWith("No microphone"))));
-            if (isLock && !(m.text && m.text.length > 0) && prevCaption.length > 0 && !prevWarmingCaption
+            if (isUnlock) {
+                caption = unlockStatusText(m.state, m);
+                kind = m.state === "error" ? "error" : "notice";
+            } else if (isLock && !(m.text && m.text.length > 0) && prevCaption.length > 0 && !prevWarmingCaption
                     && wasPhase !== "idle" && prevKind === "heard") {
                 // Bubble-mode delivery: keep upright writing style through the 100 ms bubble snap.
                 caption = prevCaption;
@@ -2728,6 +2783,7 @@ Item {
             root.snapOut = false;
             root.snapT = 0;
             root.mode = "fogg";
+            root.unlockErrorColor = "#de6145";
             root.lobesSettle();
         }
         screen: {
@@ -3060,7 +3116,7 @@ Item {
             property real thinkBias: 0
             property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias))
             property real flash: 0
-            property real alarm: root.phase === "error" ? 1 : 0
+            property real alarm: (root.phase === "error" && !root.isUnlockSoftError) ? 1 : 0
             property real voice: root.phase === "speaking" ? 1 : 0
             property real wane: 0    // driven each frame above
             property real dusk: 0
@@ -3096,7 +3152,7 @@ Item {
             // the bead is dark glass (0) or, on a light desktop, a pearl (1).
             property color bodyCol: root.look.body
             property color rainCol: root.look.rain
-            property color alarmCol: root.look.alarm
+            property color alarmCol: root.isUnlockHardError ? root.unlockErrorColor : root.look.alarm
             property color iceCol: root.look.frost
             property real lightMode: root.look.light
 
@@ -3232,8 +3288,8 @@ Item {
                                               && (root.caption === "Voice muted"
                                                   || root.caption === "Fogg muted"
                                                   || root.caption === "Voice off")
-            // Dictation never speaks, so there is no voice to show muted.
-            readonly property bool wanted: root.voiceMuted && !muteToast && !root.isDictate
+            // Dictation and voice unlock never speak, so there is no voice to show muted.
+            readonly property bool wanted: root.voiceMuted && !muteToast && !root.isDictate && !root.isUnlock
                                            && root.phase !== "idle" && win.visible
 
             x: Math.round((parent.width - width) / 2)
@@ -3318,8 +3374,8 @@ Item {
             readonly property string copyTarget: captionCopyable
                 ? (root.fullCaption.length > 0 ? root.fullCaption : displayCaption)
                 : root.said
-            readonly property bool canCopy: root.phase !== "idle" && copyTarget.length > 0
-            readonly property bool canCopySaid: root.said.length > 0 && !root.isCommand && root.phase !== "idle"
+            readonly property bool canCopy: !root.isUnlock && root.phase !== "idle" && copyTarget.length > 0
+            readonly property bool canCopySaid: !root.isUnlock && root.said.length > 0 && !root.isCommand && root.phase !== "idle"
             readonly property bool canReportBug: root.bugId.length > 0 && root.phase !== "idle"
             readonly property bool interactive: wanted && (canCopy || canCopySaid || canReportBug || gearRow.visible) && visible
             readonly property bool holdOpen: interactive
@@ -3351,12 +3407,14 @@ Item {
             border.color: root.copiedFeedback ? (root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.85)
                                                  : root.scanCommand ? ui.scanCopiedLine
                                                  : root.runningCommand ? ui.cmdCopiedLine : ui.copiedLine)
+                        : root.isUnlockHardError ? root.unlockErrorColor
+                        : root.isUnlockSoftError ? ui.line
                         : root.phase === "error" ? ui.errorLine
                         : root.confirm ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.55)
                         : root.scanCommand ? (bubble.holdOpen ? ui.scanLineHover : ui.scanLine)
                         : root.runningCommand ? (bubble.holdOpen ? ui.cmdLineHover : ui.cmdLine)
                         : root.kind === "clipboard" ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.78)
-                        : root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
+                        : (root.isDictate || root.isUnlock) ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
                         : bubble.holdOpen ? ui.lineHover
                         : root.followupEnding ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.30)
                         : ui.line
@@ -3418,7 +3476,7 @@ Item {
 
                     anchors.horizontalCenter: parent.horizontalCenter
                     spacing: 6
-                    visible: root.tourActive && root.tourTotal > 1 && root.phase !== "idle" && !root.isDictate
+                    visible: root.tourActive && root.tourTotal > 1 && root.phase !== "idle" && !root.isDictate && !root.isUnlock
 
                     Repeater {
                         model: root.tourTotal
@@ -3462,7 +3520,7 @@ Item {
                     id: saidLine
 
                     anchors.horizontalCenter: parent.horizontalCenter
-                    visible: root.said.length > 0 && !root.isCommand
+                    visible: root.said.length > 0 && !root.isCommand && !root.isUnlock
                     width: Math.min(implicitWidth, win.textWidth)
                     text: root.said
                     color: saidMouse.containsMouse ? ui.saidTextHover : ui.saidText
@@ -3562,7 +3620,9 @@ Item {
                                 : (bubble.writing && !root.polishing && !root.snapActive)
                                     ? root.plain(bubble.displayCaption) + '<font color="' + root.caretHex(root.reduceMotion ? 0.85 : bubble.caretAlpha) + '">▏</font>'
                                 : bubble.displayCaption
-                            color: root.phase === "error" ? ui.errorText
+                            color: root.isUnlockHardError ? root.unlockErrorColor
+                                 : root.isUnlockSoftError ? ui.heardText
+                                 : root.phase === "error" ? ui.errorText
                                  : root.scanCommand ? ui.scanText
                                  : root.runningCommand ? ui.cmdText
                                  : (root.kind === "clipboard" || root.kind === "lock" || bubble.writing) ? ui.writingText
@@ -3612,7 +3672,9 @@ Item {
                                 rightPadding: 0
                                 topPadding: 0
                                 bottomPadding: 0
-                                color: root.phase === "error" ? ui.errorText
+                                color: root.isUnlockHardError ? root.unlockErrorColor
+                                     : root.isUnlockSoftError ? ui.heardText
+                                     : root.phase === "error" ? ui.errorText
                                      : root.scanCommand ? ui.scanText
                                      : root.runningCommand ? ui.cmdText
                                      : (root.kind === "clipboard" || root.kind === "lock" || bubble.writing) ? ui.writingText
@@ -3784,7 +3846,7 @@ Item {
                     id: gearRow
 
                     anchors.horizontalCenter: parent.horizontalCenter
-                    visible: root.gearVisible && root.phase !== "idle" && !root.isDictate
+                    visible: root.gearVisible && root.phase !== "idle" && !root.isDictate && !root.isUnlock
                     topPadding: captionRow.visible ? 3 : 0
                     c1: spark.c1
                     c2: spark.c2

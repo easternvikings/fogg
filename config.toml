@@ -128,6 +128,17 @@ live_type = true            # stream words directly into the focused text box as
 trailing = ""               # optional text appended after each dictation (e.g. " " or "\n")
 max_seconds = 300           # safety cap for latched hands-free dictation
 
+[unlock]
+# Voice unlock for Omarchy lock screen and sudo/polkit prompts (hold-to-talk only).
+# Set up interactively with `fogg unlock enroll`.
+enabled = false
+sudo = true                 # allow voice auth at terminal sudo password prompts (ECHO=0)
+polkit = true               # allow voice auth at Omarchy pkexec / polkit prompts
+max_fails = 5               # consecutive voice misses before pausing until password unlock
+min_speech_ms = 350         # minimum speech duration (ignores taps/noise without counting a miss)
+max_hold_s = 8              # max hold duration for a voice-auth utterance
+error_color = "#de6145"     # readable error accent on dark lock themes
+
 [vocabulary]
 enabled = true
 include_apps = true         # include installed desktop app names in STT hotwords and Whisper hints
