@@ -2699,9 +2699,17 @@ def makase_settings(cfg=None):
         timeout_s = max(2, min(120, int(round(float(m.get("timeout_s", 12))))))
     except (TypeError, ValueError):
         timeout_s = 12
+    allow_auto_apply = m.get("allow_auto_apply") is True
+    requested_auto_apply = m.get("auto_apply_safe") is True
+    auto_apply_blocked = requested_auto_apply and not allow_auto_apply
+    auto_apply_effective = requested_auto_apply and allow_auto_apply
     return {
         "enabled": enabled,
-        "auto_apply_safe": bool(m.get("auto_apply_safe", False)),
+        "auto_apply_safe": auto_apply_effective,
+        "requested_auto_apply_safe": requested_auto_apply,
+        "allow_auto_apply": allow_auto_apply,
+        "auto_apply_blocked": auto_apply_blocked,
+        "auto_apply_effective": auto_apply_effective,
         "timeout_s": timeout_s,
     }
 
@@ -3168,7 +3176,8 @@ def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False,
         sensitive = _makase_is_sensitive_proposal(req, heard, ev)
         auto_ok = bool(
             tier == "apply"
-            and ms["auto_apply_safe"]
+            and ms["allow_auto_apply"] is True
+            and ms["auto_apply_safe"] is True
             and not replaces
             and not sensitive
         )

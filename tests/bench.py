@@ -656,6 +656,7 @@ def run_e2e_mock(fogg=None, sandbox=None):
         cfg.setdefault("audio", {})["pause_other"] = False
         cfg.setdefault("makase", {})["enabled"] = "auto"
         cfg.setdefault("makase", {})["auto_apply_safe"] = True
+        cfg.setdefault("makase", {})["allow_auto_apply"] = True
         win = {"class": "foot", "title": "user@host:~", "address": "0x1"}
 
         # 1) Mocked PTT fast-path finish() -> handle() -> run_command() timing.

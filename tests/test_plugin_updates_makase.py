@@ -247,9 +247,10 @@ class TestOptionalMakaseBridge(unittest.TestCase):
             self.assertTrue(res_default.get("makase_confirm"))
             self.assertEqual(len(calls_seen), 1)
 
-            # Opting into auto_apply_safe = True allows non-sensitive tier="apply" plans.
+            # Opting into both auto_apply_safe = True and allow_auto_apply = True allows non-sensitive tier="apply" plans.
             calls_seen.clear()
             cfg.setdefault("makase", {})["auto_apply_safe"] = True
+            cfg["makase"]["allow_auto_apply"] = True
             res = fogg.makase_run(cfg, op="ask", request="move the bar to the bottom")
             self.assertEqual(res["makase_event"], "applied")
             self.assertTrue(res["makase_undoable"])
@@ -507,6 +508,7 @@ class TestOptionalMakaseBridge(unittest.TestCase):
         cfg = fogg.load_config()
         cfg["voice"]["enabled"] = False
         cfg.setdefault("makase", {})["auto_apply_safe"] = True
+        cfg["makase"]["allow_auto_apply"] = True
         win = {"class": "foot", "title": "term"}
         apply_calls = []
 
@@ -549,6 +551,7 @@ class TestOptionalMakaseBridge(unittest.TestCase):
         cfg = fogg.load_config()
         self.assertFalse(fogg.makase_settings({})["auto_apply_safe"])
         cfg.setdefault("makase", {})["auto_apply_safe"] = True
+        cfg["makase"]["allow_auto_apply"] = True
 
         sensitive_cases = (
             ("bind super plus k to kitty", {"event": "proposal", "id": "s1", "tier": "apply", "summary": "Add keybinding Super+K -> kitty", "replaces": None}),
@@ -788,6 +791,7 @@ class TestOptionalMakaseBridge(unittest.TestCase):
     def test_sensitive_proposal_hyprland_bind_variants_snake_case_and_path_no_false_positives(self):
         cfg = fogg.load_config()
         cfg.setdefault("makase", {})["auto_apply_safe"] = True
+        cfg["makase"]["allow_auto_apply"] = True
 
         adv_cases = (
             ("set bindd shortcut", {"event": "proposal", "id": "a1", "tier": "apply", "summary": "Add bindd rule", "replaces": None}),
@@ -824,6 +828,288 @@ class TestOptionalMakaseBridge(unittest.TestCase):
         for req_text, ev in harmless_cases:
             self.assertFalse(fogg._makase_is_sensitive_proposal(req_text, req_text, ev), req_text)
 
+    def test_makase_shipped_defaults_normalize_setting_and_cli_opt_in_messaging(self):
+        import tomllib
+        from contextlib import redirect_stdout
+
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        self.assertIs(shipped["makase"]["auto_apply_safe"], False)
+        self.assertIs(shipped["makase"]["allow_auto_apply"], False)
+        ms_shipped = fogg.makase_settings(shipped)
+        self.assertFalse(ms_shipped["auto_apply_safe"])
+        self.assertFalse(ms_shipped["requested_auto_apply_safe"])
+        self.assertFalse(ms_shipped["allow_auto_apply"])
+        self.assertFalse(ms_shipped["auto_apply_blocked"])
+        self.assertFalse(ms_shipped["auto_apply_effective"])
+
+        self.assertIs(fogg.normalize_setting("makase", "allow_auto_apply", "true"), True)
+        self.assertIs(fogg.normalize_setting("makase", "allow_auto_apply", "false"), False)
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_setting("makase", "allow_auto_apply", "maybe")
+
+        # Blocked state in `fogg makase status`
+        buf_blocked = io.StringIO()
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             redirect_stdout(buf_blocked):
+            rc = fogg.cmd_makase({"makase": {"enabled": "auto", "auto_apply_safe": True, "allow_auto_apply": False}}, ["status"])
+        self.assertEqual(rc, 0)
+        out_blocked = buf_blocked.getvalue()
+        self.assertIn("auto_apply=off", out_blocked)
+        self.assertIn("auto_apply_safe=true requires makase.allow_auto_apply = true", out_blocked)
+        self.assertIn("allow_auto_apply=False", out_blocked)
+
+        # Opted-in state in `fogg makase status`
+        buf_on = io.StringIO()
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             redirect_stdout(buf_on):
+            rc = fogg.cmd_makase({"makase": {"enabled": "auto", "auto_apply_safe": True, "allow_auto_apply": True}}, ["status"])
+        self.assertEqual(rc, 0)
+        out_on = buf_on.getvalue()
+        self.assertIn("auto_apply=on", out_on)
+        self.assertIn("auto_apply_safe=True", out_on)
+        self.assertIn("allow_auto_apply=True", out_on)
+
+        # `fogg config set makase.auto_apply_safe true` warns until allow_auto_apply is true
+        buf_set1 = io.StringIO()
+        with redirect_stdout(buf_set1):
+            self.assertEqual(fogg.main(["config", "set", "makase.auto_apply_safe", "true"]), 0)
+        self.assertIn(
+            "Note: auto_apply_safe stays inactive until you also opt in with: fogg config set makase.allow_auto_apply true",
+            buf_set1.getvalue(),
+        )
+        self.assertEqual(fogg.main(["config", "set", "makase.allow_auto_apply", "true"]), 0)
+        buf_set2 = io.StringIO()
+        with redirect_stdout(buf_set2):
+            self.assertEqual(fogg.main(["config", "set", "makase.auto_apply_safe", "true"]), 0)
+        self.assertNotIn("stays inactive", buf_set2.getvalue())
+
+    def test_legacy_auto_apply_safe_without_allow_auto_apply_and_install_sh_upgrade_always_confirms(self):
+        import shutil
+        import socket
+        import tomllib
+
+        harmless_proposal = {
+            "event": "proposal",
+            "id": "leg123",
+            "tier": "apply",
+            "summary": "Move the bar to the bottom",
+            "detail": "omarchy bar position bottom",
+            "replaces": None,
+            "changed": False,
+        }
+
+        def _fake_ask_only(cmd, **kwargs):
+            if cmd[1] == "ask":
+                return mock.Mock(returncode=0, stdout=json.dumps(harmless_proposal) + "\n", stderr="")
+            raise AssertionError(f"Legacy/non-opted-in config must NEVER auto-apply: {cmd}")
+
+        # 1) Legacy config (auto_apply_safe=True, missing allow_auto_apply) and non-bool truthy values fail closed.
+        for bad_allow in (None, False, "true", "yes", 1):
+            m_cfg = {"enabled": "auto", "auto_apply_safe": True}
+            if bad_allow is not None:
+                m_cfg["allow_auto_apply"] = bad_allow
+            cfg_case = {"makase": m_cfg}
+            ms = fogg.makase_settings(cfg_case)
+            self.assertFalse(ms["allow_auto_apply"], repr(bad_allow))
+            self.assertFalse(ms["auto_apply_safe"], repr(bad_allow))
+            self.assertFalse(ms["auto_apply_effective"], repr(bad_allow))
+            self.assertTrue(ms["auto_apply_blocked"], repr(bad_allow))
+            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+                 mock.patch("subprocess.run", side_effect=_fake_ask_only):
+                res = fogg.makase_run(cfg_case, op="ask", request="move bar to bottom")
+            self.assertEqual(res["makase_event"], "proposal")
+            self.assertTrue(res.get("makase_confirm"))
+
+        for bad_safe in ("true", 1):
+            cfg_bad_safe = {"makase": {"enabled": "auto", "auto_apply_safe": bad_safe, "allow_auto_apply": True}}
+            ms = fogg.makase_settings(cfg_bad_safe)
+            self.assertFalse(ms["auto_apply_safe"], repr(bad_safe))
+            self.assertFalse(ms["auto_apply_effective"], repr(bad_safe))
+            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+                 mock.patch("subprocess.run", side_effect=_fake_ask_only):
+                res = fogg.makase_run(cfg_bad_safe, op="ask", request="move bar to bottom")
+            self.assertEqual(res["makase_event"], "proposal")
+            self.assertTrue(res.get("makase_confirm"))
+
+        # 2) Offline `install.sh --no-init` simulation with retained legacy v1.1.0 config.toml.
+        with tempfile.TemporaryDirectory(prefix="fogg-upg-") as td:
+            home = os.path.join(td, "home")
+            pkg_dir = os.path.join(td, "pkg-fogg")
+            fake_bin = os.path.join(td, "bin")
+            run_dir = os.path.join(td, "r")
+            plugin_parent = os.path.join(home, ".config", "omarchy", "plugins")
+            user_cfg_dir = os.path.join(home, ".config", "fogg")
+            user_cfg_path = os.path.join(user_cfg_dir, "config.toml")
+            os.makedirs(pkg_dir)
+            os.makedirs(fake_bin)
+            os.makedirs(os.path.join(run_dir, "fogg"))
+            os.makedirs(plugin_parent)
+            os.makedirs(user_cfg_dir)
+
+            shutil.copy2(os.path.join(HERE, "install.sh"), os.path.join(pkg_dir, "install.sh"))
+            shutil.copy2(os.path.join(HERE, "config.toml"), os.path.join(pkg_dir, "config.toml"))
+            with open(os.path.join(pkg_dir, "fogg"), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(os.path.join(pkg_dir, "fogg"), 0o755)
+            with open(os.path.join(pkg_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"id":"easternvikings.fogg"}\n')
+            with open(user_cfg_path, "w", encoding="utf-8") as fh:
+                fh.write('[model]\nprovider = "local"\n\n[makase]\nenabled = "auto"\nauto_apply_safe = true\ntimeout_s = 12\n')
+
+            for name, body in (
+                ("omarchy", "#!/bin/sh\nexit 0\n"),
+                ("omarchy-shell", "#!/bin/sh\nexit 0\n"),
+                ("omarchy-plugin-list", '#!/bin/sh\necho \'[{"id":"easternvikings.fogg","enabled":true}]\'\n'),
+                ("systemctl", "#!/bin/sh\nexit 1\n"),
+                ("wtype", "#!/bin/sh\nexit 0\n"),
+                ("jq", "#!/bin/sh\ncat >/dev/null\nexit 0\n"),
+            ):
+                p = os.path.join(fake_bin, name)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                os.chmod(p, 0o755)
+
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(os.path.join(run_dir, "fogg"))
+                sock.bind("overlay.sock")
+                os.chdir(prev_cwd)
+                r = subprocess.run(
+                    [os.path.join(pkg_dir, "install.sh"), "--no-init"],
+                    text=True,
+                    capture_output=True,
+                    env={
+                        "HOME": home,
+                        "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+                        "XDG_RUNTIME_DIR": run_dir,
+                        "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    },
+                    timeout=15,
+                )
+            finally:
+                os.chdir(prev_cwd)
+                sock.close()
+
+            self.assertEqual(r.returncode, 0, f"stderr:\n{r.stderr}\nstdout:\n{r.stdout}")
+            self.assertIn("Kept your config:", r.stdout)
+            with open(user_cfg_path, "rb") as fh:
+                retained = tomllib.load(fh)
+            self.assertIs(retained["makase"]["auto_apply_safe"], True)
+            self.assertNotIn("allow_auto_apply", retained["makase"])
+
+            with mock.patch.dict(os.environ, {"FOGG_CONFIG": user_cfg_path}, clear=False), \
+                 mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+                 mock.patch("subprocess.run", side_effect=_fake_ask_only):
+                loaded = fogg.load_config()
+                ms_loaded = fogg.makase_settings(loaded)
+                self.assertFalse(ms_loaded["allow_auto_apply"])
+                self.assertFalse(ms_loaded["auto_apply_safe"])
+                self.assertTrue(ms_loaded["auto_apply_blocked"])
+                res_upg = fogg.makase_run(loaded, op="ask", request="move bar to bottom")
+            self.assertEqual(res_upg["makase_event"], "proposal")
+            self.assertEqual(res_upg["makase_plan_id"], "leg123")
+            self.assertTrue(res_upg.get("makase_confirm"))
+
+    def test_makase_gating_matrix_and_sync_config_defaults_preservation(self):
+        import tomllib
+
+        harmless_proposal = {
+            "event": "proposal",
+            "id": "mat100",
+            "tier": "apply",
+            "summary": "Move the bar to the bottom",
+            "detail": "omarchy bar position bottom",
+            "replaces": None,
+            "changed": False,
+        }
+
+        def _fake_ask_only(cmd, **kwargs):
+            if cmd[1] == "ask":
+                return mock.Mock(returncode=0, stdout=json.dumps(harmless_proposal) + "\n", stderr="")
+            raise AssertionError(f"Must require confirmation and not auto-apply: {cmd}")
+
+        # (b1) auto_apply_safe=True AND allow_auto_apply=False -> requires confirmation
+        cfg_blocked = {"makase": {"enabled": "auto", "auto_apply_safe": True, "allow_auto_apply": False}}
+        self.assertTrue(fogg.makase_settings(cfg_blocked)["auto_apply_blocked"])
+        self.assertFalse(fogg.makase_settings(cfg_blocked)["auto_apply_effective"])
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_ask_only):
+            res_b = fogg.makase_run(cfg_blocked, op="ask", request="move bar to bottom")
+        self.assertTrue(res_b.get("makase_confirm"))
+
+        # (b2) allow_auto_apply=True alone (auto_apply_safe=False) -> requires confirmation
+        cfg_opt_only = {"makase": {"enabled": "auto", "auto_apply_safe": False, "allow_auto_apply": True}}
+        self.assertFalse(fogg.makase_settings(cfg_opt_only)["auto_apply_blocked"])
+        self.assertFalse(fogg.makase_settings(cfg_opt_only)["auto_apply_effective"])
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_ask_only):
+            res_o = fogg.makase_run(cfg_opt_only, op="ask", request="move bar to bottom")
+        self.assertTrue(res_o.get("makase_confirm"))
+
+        # (b3) sync_config_defaults() on legacy config inserts allow_auto_apply=false without flipping it true
+        legacy_path = os.path.join(self.cfg_dir, "legacy_sync.toml")
+        with open(legacy_path, "w", encoding="utf-8") as fh:
+            fh.write('[makase]\nenabled = "auto"\nauto_apply_safe = true\ntimeout_s = 12\n')
+        added = fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), legacy_path)
+        self.assertIn("makase.allow_auto_apply", added)
+        self.assertEqual(fogg.sync_config_defaults(os.path.join(HERE, "config.toml"), legacy_path), [])
+        with open(legacy_path, "rb") as fh:
+            synced = tomllib.load(fh)
+        self.assertIs(synced["makase"]["auto_apply_safe"], True)
+        self.assertIs(synced["makase"]["allow_auto_apply"], False)
+        with mock.patch.dict(os.environ, {"FOGG_CONFIG": legacy_path}, clear=False), \
+             mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_ask_only):
+            loaded_sync = fogg.load_config()
+            res_sync = fogg.makase_run(loaded_sync, op="ask", request="move bar to bottom")
+        self.assertTrue(res_sync.get("makase_confirm"))
+
+        # (c) Explicit dual opt-in allows harmless tier="apply" without replaces, but still enforces
+        #     replaces, non-apply tier, and _makase_is_sensitive_proposal().
+        cfg_opt_in = {"makase": {"enabled": "auto", "auto_apply_safe": True, "allow_auto_apply": True}}
+        self.assertTrue(fogg.makase_settings(cfg_opt_in)["auto_apply_effective"])
+        apply_seen = []
+
+        def _fake_opt_in_apply(cmd, **kwargs):
+            if cmd[1] == "ask":
+                return mock.Mock(returncode=0, stdout=json.dumps(harmless_proposal) + "\n", stderr="")
+            if cmd[1] == "apply":
+                apply_seen.append(cmd[2])
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"event": "applied", "summary": "Move the bar to the bottom", "undoable": True}) + "\n",
+                    stderr="",
+                )
+            raise AssertionError(cmd)
+
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_opt_in_apply):
+            res_ok = fogg.makase_run(cfg_opt_in, op="ask", request="move bar to bottom")
+        self.assertEqual(res_ok["makase_event"], "applied")
+        self.assertEqual(apply_seen, ["mat100"])
+
+        non_auto_cases = (
+            ("move bar to bottom", {"event": "proposal", "id": "rep1", "tier": "apply", "summary": "Move bar", "replaces": "Existing bar config"}),
+            ("move bar to bottom", {"event": "proposal", "id": "cnf1", "tier": "confirm", "summary": "Move bar", "replaces": None}),
+            ("add bindd shortcut", {"event": "proposal", "id": "sen1", "tier": "apply", "summary": "Add bindd rule", "replaces": None}),
+            ("edit hyprland", {"event": "proposal", "id": "sen2", "tier": "apply", "summary": "Tweak option", "path": "~/.config/hypr/hyprland.conf", "replaces": None}),
+            ("run on login", {"event": "proposal", "id": "sen3", "tier": "apply", "summary": "Add exec-once rule", "replaces": None}),
+            ("enable autostart", {"event": "proposal", "id": "sen4", "tier": "apply", "summary": "Enable autostart app", "replaces": None}),
+            ("tweak option", {"event": "proposal", "id": "sen5", "tier": "apply", "summary": "Tweak option", "sensitive": True, "replaces": None}),
+        )
+        for req_txt, payload in non_auto_cases:
+            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+                 mock.patch("subprocess.run", side_effect=lambda cmd, _p=payload, **kw: (
+                     mock.Mock(returncode=0, stdout=json.dumps(_p) + "\n", stderr="")
+                     if cmd[1] == "ask"
+                     else (_ for _ in ()).throw(AssertionError(f"Must require confirmation for {payload['id']}: {cmd}"))
+                 )):
+                res_no = fogg.makase_run(cfg_opt_in, op="ask", request=req_txt)
+            self.assertEqual(res_no["makase_event"], "proposal", payload["id"])
+            self.assertEqual(res_no["makase_plan_id"], payload["id"], payload["id"])
+            self.assertTrue(res_no.get("makase_confirm"), payload["id"])
 
 
 if __name__ == "__main__":

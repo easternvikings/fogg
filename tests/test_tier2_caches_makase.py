@@ -343,6 +343,7 @@ class TestMakaseOptimizationsAndFallback(unittest.TestCase):
     def test_makase_pre_apply_overlay_feedback_before_apply(self):
         cfg = fogg.load_config()
         cfg.setdefault("makase", {})["auto_apply_safe"] = True
+        cfg["makase"]["allow_auto_apply"] = True
         events_order = []
 
         def fake_overlay(state, **kwargs):

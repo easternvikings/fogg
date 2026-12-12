@@ -3398,6 +3398,10 @@ def cmd_config(cfg, argv):
             if not harness_settings(load_config())["allow_bypass_permissions"]:
                 print("Note: bypassPermissions stays inactive until you also opt in with: "
                       "fogg config set harness.allow_bypass_permissions true")
+        if section == "makase" and key == "auto_apply_safe" and applied is True:
+            if not makase_settings(load_config())["allow_auto_apply"]:
+                print("Note: auto_apply_safe stays inactive until you also opt in with: "
+                      "fogg config set makase.allow_auto_apply true")
         return 0
     print("Usage: fogg config path | get SECTION.KEY | set SECTION.KEY VALUE | sync | reset", file=sys.stderr)
     return 1
@@ -5449,7 +5453,18 @@ def cmd_makase(cfg, argv):
         binary = makase_binary()
         active = makase_available(cfg)
         mode_lbl = "auto" if ms["enabled"] == "auto" else ("on" if ms["enabled"] else "off")
-        print(f"Makase bridge: {'active' if active else 'inactive'} (config={mode_lbl}, auto_apply_safe={ms['auto_apply_safe']})")
+        if ms.get("auto_apply_blocked"):
+            auto_desc = (
+                f"auto_apply=off (auto_apply_safe=true requires makase.allow_auto_apply = true; "
+                f"allow_auto_apply={ms['allow_auto_apply']})"
+            )
+        else:
+            auto_desc = (
+                f"auto_apply={'on' if ms.get('auto_apply_effective') else 'off'} "
+                f"(auto_apply_safe={ms.get('requested_auto_apply_safe', ms['auto_apply_safe'])}, "
+                f"allow_auto_apply={ms['allow_auto_apply']})"
+            )
+        print(f"Makase bridge: {'active' if active else 'inactive'} (config={mode_lbl}, {auto_desc})")
         print(f"Binary: {binary or 'not found on PATH'}")
         return 0
     if op == "undo":

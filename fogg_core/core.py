@@ -289,6 +289,7 @@ SETTING_RULES = {
     ("updates", "check"): ("bool", None, None, None),
     ("makase", "enabled"): ("barge_in", None, None, None),
     ("makase", "auto_apply_safe"): ("bool", None, None, None),
+    ("makase", "allow_auto_apply"): ("bool", None, None, None),
     ("makase", "timeout_s"): ("int", 2, 120, None),
 }
 
