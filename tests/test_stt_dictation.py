@@ -88,14 +88,19 @@ class TestLiveSubtitles(unittest.TestCase):
         vad = os.path.join(self.tmp.name, "vad.bin")
         open(model, "wb").close()
         open(vad, "wb").close()
-        with mock.patch("shutil.which", return_value="/usr/bin/whisper-server"):
+        with mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
+             mock.patch.object(fogg, "has_ggml_gpu_backend", return_value=True):
             argv_gpu, _ = fogg._stt_server_argv({"subtitles": {"model": model, "vad_model": vad, "gpu": True}})
             argv_cpu, _ = fogg._stt_server_argv({"subtitles": {"model": model, "vad_model": vad, "gpu": False, "threads": 6}})
+        with mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
+             mock.patch.object(fogg, "has_ggml_gpu_backend", return_value=False):
+            argv_no_backend, _ = fogg._stt_server_argv({"subtitles": {"model": model, "vad_model": vad, "gpu": True}})
         self.assertNotIn("--no-gpu", argv_gpu)
         self.assertNotIn("-nf", argv_gpu)
         self.assertIn("-bs", argv_gpu)
         self.assertIn("--vad", argv_gpu)
         self.assertIn("--no-gpu", argv_cpu)
+        self.assertIn("--no-gpu", argv_no_backend)
         self.assertEqual(argv_cpu[argv_cpu.index("-t") + 1], "6")
 
     def test_live_subtitles_streams_partial_messages_while_recording(self):
@@ -570,6 +575,7 @@ class TestDictationMode(unittest.TestCase):
             # _stt_server_argv on a CPU-only machine with model='auto' automatically adds --no-gpu and -t.
             with mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
                  mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0), \
+                 mock.patch.object(fogg, "has_ggml_gpu_backend", return_value=True), \
                  mock.patch.object(fogg, "_stt_model_dirs", return_value=(mdir,)):
                 argv_cpu_auto, _ = fogg._stt_server_argv({"subtitles": {"model": "auto", "gpu": True}})
             self.assertIn("--no-gpu", argv_cpu_auto)
@@ -579,6 +585,7 @@ class TestDictationMode(unittest.TestCase):
             # On a high-VRAM GPU with model='auto', keeps GPU enabled and selects large-v3-turbo-q5_0.
             with mock.patch("shutil.which", return_value="/usr/bin/whisper-server"), \
                  mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=24564), \
+                 mock.patch.object(fogg, "has_ggml_gpu_backend", return_value=True), \
                  mock.patch.object(fogg, "_stt_model_dirs", return_value=(mdir,)):
                 argv_gpu_auto, _ = fogg._stt_server_argv({"subtitles": {"model": "auto", "gpu": True}})
             self.assertNotIn("--no-gpu", argv_gpu_auto)

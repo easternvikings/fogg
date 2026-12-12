@@ -2478,7 +2478,7 @@ def safety_settings(cfg):
         "confirm_destructive": bool(s.get("confirm_destructive", bool(h.get("confirm_destructive", True)))),
         "confirm_timeout_s": max(5, min(180, int(s.get("confirm_timeout_s", 30)))),
         "confirm_routes": _as_str_list(s.get("confirm_routes", ["lock"]), lower=True),
-        "confirm_actions": _as_str_list(s.get("confirm_actions", ["window:close"]), lower=True),
+        "confirm_actions": _as_str_list(s.get("confirm_actions", ["window:close", "desktop:idle"]), lower=True),
         "extra_patterns": _as_str_list(s.get("extra_patterns", [])),
     }
 
@@ -2538,6 +2538,22 @@ def classify_risky_action(cfg, route, raw_args, heard, window=None):
             summary = short(fill(lbl, raw_args, heard) if "{" in lbl else lbl)
         return {"reason": f"route:{name_low}", "summary": summary,
                 "prompt": f"{summary}? Say yes to confirm."}
+
+    # 1b) Stay Awake (`desktop` `idle`) suppresses automatic idle locking in Omarchy.
+    # Enforced whenever `confirm_destructive` is on (including legacy retained configs
+    # whose `confirm_actions` predates `desktop:idle`), while leaving read-only `status`,
+    # explicit `allow-idle`/`off`, and toggles that turn an already-active Stay Awake off unblocked.
+    if (action == "desktop" or name_low == "desktop") and str(raw_args.get("target") or "").strip().lower() == "idle":
+        mode, _cmd, _lbl, disables_idle_lock = _desktop_idle_plan(raw_args.get("op"), raw_args.get("value"))
+        if not disables_idle_lock:
+            return None
+        if mode == "toggle":
+            summary = "Toggle Stay Awake (may disable idle locking)"
+            prompt = "Toggle Stay Awake and possibly disable idle locking? Say yes to confirm."
+        else:
+            summary = "Enable Stay Awake (disable idle locking)"
+            prompt = "Enable Stay Awake and disable idle locking? Say yes to confirm."
+        return {"reason": "action:desktop:idle", "summary": summary, "prompt": prompt}
 
     # 2) Specific route:arg pairs in `[safety] confirm_actions` (e.g. `window:close`).
     for v in raw_args.values():
@@ -3043,7 +3059,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(setup_wizard_run(cfg, command=val("command"), target=val("target"),
                                        dry=dry, source="voice", window=window))
     elif action == "desktop":
-        result.update(desktop_run(cfg, target=val("target"), op=val("op"), value=val("value"), dry=dry))
+        result.update(desktop_run(cfg, target=val("target"), op=val("op"), value=val("value"),
+                                  dry=dry, confirmed=confirmed))
     elif action == "none":
         result["kind"] = "none"
     elif "run" in route:
@@ -3180,6 +3197,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                       dedupe_thinking=True)
 
     calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
+    exec_confirmed_explicit = bool(confirmed)
     confirm_pending, confirm_timeout_s = False, 0
     if not dry and not confirmed:
         pending = consume_pending_confirmation(cfg)
@@ -3206,6 +3224,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     exec_heard = str(pending.get("heard") or heard)
                     exec_window = pending.get("window") or window
                     exec_confirmed = True
+                    exec_confirmed_explicit = True
                     facts.update(confirmed_action=True, model_ms=0)
             elif reply_kind == "no":
                 if is_t3_offer:
@@ -3396,7 +3415,12 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                             else _t3_connect_route_spec() if name == "t3_connect"
                             else routes[name])
                     )
-                    if not exec_confirmed:
+                    is_desktop_idle = (
+                        (route_obj.get("action") == "desktop" or name == "desktop")
+                        and str(raw_args.get("target") or "").strip().lower() == "idle"
+                    )
+                    call_confirmed = exec_confirmed_explicit if is_desktop_idle else exec_confirmed
+                    if not call_confirmed:
                         risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
                         if risk:
                             entry.update(needs_confirmation=True, confirm_prompt=risk["prompt"], confirm_reason=risk["reason"])
@@ -3460,7 +3484,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
                                          window=exec_window, history=call_history, stop=_stop_or_barged,
                                          abort_check=abort_check, on_answer_delta=on_ans_delta,
-                                         confirmed=exec_confirmed, turn_facts=facts)
+                                         confirmed=call_confirmed, turn_facts=facts)
                         if txt_stream is not None and voice_stream is not None:
                             for piece in txt_stream.finish():
                                 voice_stream.push(piece, txt_stream.text)

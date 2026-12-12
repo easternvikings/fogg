@@ -701,7 +701,9 @@ class TestVoiceGuidedSetupWizard(unittest.TestCase):
         fake_client.check.return_value = (True, "local model", "")
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf), \
+             mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": ""}, clear=False), \
              mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \
              mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
              mock.patch("shutil.which", return_value="/usr/bin/wtype"), \
              mock.patch.object(fogg, "model_client", return_value=fake_client), \

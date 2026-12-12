@@ -1,6 +1,6 @@
 # Maintainer: Eastern Vikings <https://github.com/easternvikings>
 pkgname=fogg
-pkgver=1.2.0
+pkgver=1.2.1
 pkgrel=1
 pkgdesc="Voice layer and Omarchy shell plugin for Linux desktops"
 arch=('any')
@@ -35,9 +35,9 @@ _src_dir() {
 
 _manifest_ver() {
   local src="$1"
-  python3 - "$src/manifest.json" 2>/dev/null <<'PY' || printf '1.2.0'
+  python3 - "$src/manifest.json" 2>/dev/null <<'PY' || printf '1.2.1'
 import json, re, sys
-ver = str(json.load(open(sys.argv[1], encoding="utf-8")).get("version") or "1.2.0").strip()
+ver = str(json.load(open(sys.argv[1], encoding="utf-8")).get("version") or "1.2.1").strip()
 print(re.sub(r"[^0-9A-Za-z._+]+", ".", ver).strip(".") or "1.2.0")
 PY
 }

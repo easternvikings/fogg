@@ -973,7 +973,8 @@ class TestBackgroundMusicOptimization(unittest.TestCase):
                 return mock.MagicMock(returncode=0, stdout=fake_links)
             return mock.MagicMock(returncode=0, stdout="")
 
-        with mock.patch("subprocess.run", side_effect=fake_sub):
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp.name}), \
+             mock.patch("subprocess.run", side_effect=fake_sub):
             st = fogg.aec_status(config_home=tmp.name)
             self.assertTrue(st["aec_active"])
             self.assertTrue(st["stereo_ref"])

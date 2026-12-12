@@ -137,7 +137,7 @@ replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "amarchy" = "Oma
 confirm_destructive = true  # require spoken "yes" before risky/destructive commands
 confirm_timeout_s = 30
 confirm_routes = ["lock"]
-confirm_actions = ["window:close"]
+confirm_actions = ["window:close", "desktop:idle"]
 extra_patterns = []
 
 [subtitles]

@@ -2949,7 +2949,48 @@ def _desktop_read_prev_theme():
         return ""
 
 
-def desktop_run(cfg, *, target="", op="", value="", dry=False):
+def _desktop_stay_awake_enabled():
+    """Return True when Omarchy Stay Awake is active, False when idle locking is
+    enabled, or None when the state cannot be verified (callers must fail closed)."""
+    import json
+    import subprocess
+    try:
+        r = subprocess.run(["omarchy-toggle-idle", "status"], capture_output=True, text=True, timeout=2.0)
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout)
+            if isinstance(data, dict) and isinstance(data.get("enabled"), bool):
+                return data["enabled"]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _desktop_idle_plan(op="", value="", *, stay_awake=None):
+    """Resolve a `desktop` `idle` call to `(mode, cmd, label, disables_idle_lock)`.
+
+    Shared by `classify_risky_action()` and `desktop_run()`. Fails closed: any
+    explicit Stay Awake enablement or toggle whose current state is not confirmed
+    as already active (`stay_awake is True`) marks `disables_idle_lock=True`.
+    Toggling off an already-active Stay Awake pins the command to `allow-idle`
+    so a TOCTOU race cannot accidentally enable Stay Awake without confirmation.
+    """
+    op_n = str(op or "").strip().lower()
+    val_n = str(value or "").strip().lower()
+    if op_n == "status":
+        return "status", ["omarchy-toggle-idle", "status"], "Idle · status", False
+    if op_n in ("on", "show") or val_n in ("stay-awake", "stay awake", "awake"):
+        return "stay-awake", ["omarchy-toggle-idle", "stay-awake"], "Stay awake · on", True
+    if op_n in ("off", "hide") or val_n in ("allow-idle", "allow idle", "idle"):
+        return "allow-idle", ["omarchy-toggle-idle", "allow-idle"], "Stay awake · off", False
+    active = _desktop_stay_awake_enabled() if stay_awake is None else stay_awake
+    if active is True:
+        return "allow-idle", ["omarchy-toggle-idle", "allow-idle"], "Stay awake · off", False
+    if active is False:
+        return "stay-awake", ["omarchy-toggle-idle", "stay-awake"], "Stay awake · on", True
+    return "toggle", ["omarchy-toggle-idle", "toggle"], "Idle · toggled", True
+
+
+def desktop_run(cfg, *, target="", op="", value="", dry=False, confirmed=False):
     """Execute native Omarchy desktop controls (theme, wallpaper, font, bar, toggles)."""
     import json
     import random
@@ -3077,20 +3118,15 @@ def desktop_run(cfg, *, target="", op="", value="", dry=False):
 
     if tgt == "idle":
         if op_n == "status":
-            try:
-                r = subprocess.run(["omarchy-toggle-idle", "status"], capture_output=True, text=True, timeout=2.0)
-                if r.returncode == 0 and r.stdout.strip():
-                    data = json.loads(r.stdout)
-                    return _ans("Stay awake is on." if data.get("enabled") else "Normal idle is on.")
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
+            active = _desktop_stay_awake_enabled()
+            if active is True:
+                return _ans("Stay awake is on.")
+            if active is False:
+                return _ans("Normal idle is on.")
             return _ans("Could not read idle state.")
-        if op_n in ("on", "show") or val.lower() in ("stay-awake", "stay awake", "awake"):
-            cmd, lbl = ["omarchy-toggle-idle", "stay-awake"], "Stay awake · on"
-        elif op_n in ("off", "hide") or val.lower() in ("allow-idle", "allow idle", "idle"):
-            cmd, lbl = ["omarchy-toggle-idle", "allow-idle"], "Stay awake · off"
-        else:
-            cmd, lbl = ["omarchy-toggle-idle", "toggle"], "Idle · toggled"
+        _mode, cmd, lbl, disables_idle_lock = _desktop_idle_plan(op_n, val)
+        if disables_idle_lock and not dry and not confirmed and safety_settings(cfg)["confirm_destructive"]:
+            raise Problem("Enabling Stay Awake requires confirmation.")
         if not dry:
             run_command(cmd)
         return {"label": lbl, "kind": "action", "command": cmd, "silent": True}

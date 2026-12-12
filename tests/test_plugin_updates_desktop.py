@@ -286,8 +286,10 @@ class TestNativeOmarchyDesktopControls(unittest.TestCase):
                 fogg.desktop_run({}, target="animations", op="off")["command"],
                 ["omarchy-toggle-animations", "off"],
             )
+            with self.assertRaises(fogg.Problem):
+                fogg.desktop_run({}, target="idle", op="on")
             self.assertEqual(
-                fogg.desktop_run({}, target="idle", op="on")["command"],
+                fogg.desktop_run({}, target="idle", op="on", confirmed=True)["command"],
                 ["omarchy-toggle-idle", "stay-awake"],
             )
             self.assertEqual(
@@ -340,6 +342,146 @@ class TestNativeOmarchyDesktopControls(unittest.TestCase):
         self.assertIn("desktop", fogg.routes_of(min_cfg))
         off_cfg = {"route": [{"name": "device", "action": "device"}, {"name": "desktop", "enabled": False}]}
         self.assertNotIn("desktop", fogg.routes_of(off_cfg))
+
+    def test_desktop_idle_stay_awake_requires_confirmation_and_toggle_fails_closed(self):
+        state_dir = os.path.join(self.tmp.name, "fogg-state")
+        os.makedirs(state_dir, exist_ok=True)
+        shipped_cfg = fogg.load_config(os.path.join(HERE, "config.toml"))
+        shipped_cfg["voice"] = {"enabled": False}
+        self.assertIn("desktop:idle", fogg.safety_settings(shipped_cfg)["confirm_actions"])
+        self.assertIn("desktop:idle", fogg.safety_settings({})["confirm_actions"])
+
+        # Legacy retained config predating `desktop:idle` in confirm_actions MUST still require confirmation.
+        legacy_cfg = {
+            **shipped_cfg,
+            "safety": {
+                "confirm_destructive": True,
+                "confirm_timeout_s": 30,
+                "confirm_routes": ["lock"],
+                "confirm_actions": ["window:close"],
+            },
+        }
+        route = fogg.routes_of(shipped_cfg)["desktop"]
+
+        fake_on = mock.Mock(returncode=0, stdout='{"enabled":true}\n', stderr="")
+        fake_off = mock.Mock(returncode=0, stdout='{"enabled":false}\n', stderr="")
+
+        for cfg in (shipped_cfg, legacy_cfg):
+            # Explicit Stay Awake enablement always requires confirmation.
+            for args in (
+                {"target": "idle", "op": "on"},
+                {"target": "idle", "op": "show"},
+                {"target": "idle", "op": "set", "value": "stay-awake"},
+                {"target": "idle", "op": "off", "value": "stay-awake"},
+            ):
+                risk = fogg.classify_risky_action(cfg, route, args, "stay awake")
+                self.assertIsNotNone(risk, f"expected confirmation for {args!r}")
+                self.assertEqual(risk["reason"], "action:desktop:idle")
+
+            # Read-only status and explicit allow-idle never require confirmation.
+            self.assertIsNone(fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "status"}, "idle status"))
+            self.assertIsNone(fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "off"}, "allow idle"))
+            self.assertIsNone(fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "hide"}, "allow idle"))
+            self.assertIsNone(
+                fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "set", "value": "allow-idle"}, "allow idle")
+            )
+
+            # Toggle requires confirmation when Stay Awake is OFF or unreadable (fail closed),
+            # and does NOT require confirmation when Stay Awake is already ON.
+            with mock.patch("subprocess.run", return_value=fake_off):
+                risk_off = fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "toggle"}, "toggle idle")
+                self.assertIsNotNone(risk_off)
+                self.assertEqual(risk_off["reason"], "action:desktop:idle")
+                self.assertIsNotNone(fogg.classify_risky_action(cfg, route, {"target": "idle"}, "toggle idle"))
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError("no binary")):
+                risk_err = fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "toggle"}, "toggle idle")
+                self.assertIsNotNone(risk_err)
+                self.assertEqual(risk_err["reason"], "action:desktop:idle")
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="", stderr="err")):
+                self.assertIsNotNone(fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "toggle"}, "toggle idle"))
+            with mock.patch("subprocess.run", return_value=fake_on):
+                self.assertIsNone(fogg.classify_risky_action(cfg, route, {"target": "idle", "op": "toggle"}, "toggle idle"))
+
+        # Defense-in-depth in desktop_run(): fails closed unconfirmed; pins `allow-idle` when toggling off.
+        ran = []
+        with mock.patch.object(fogg, "run_command", side_effect=lambda argv: ran.append(argv)):
+            with mock.patch("subprocess.run", return_value=fake_off):
+                with self.assertRaises(fogg.Problem):
+                    fogg.desktop_run(legacy_cfg, target="idle", op="toggle")
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError("no binary")):
+                with self.assertRaises(fogg.Problem):
+                    fogg.desktop_run(legacy_cfg, target="idle", op="toggle")
+            self.assertEqual(ran, [])
+
+            # When Stay Awake is currently ON, unconfirmed toggle pins explicit `allow-idle` (no blind toggle).
+            with mock.patch("subprocess.run", return_value=fake_on):
+                res_off = fogg.desktop_run(legacy_cfg, target="idle", op="toggle")
+            self.assertEqual(res_off["command"], ["omarchy-toggle-idle", "allow-idle"])
+            self.assertEqual(ran, [["omarchy-toggle-idle", "allow-idle"]])
+
+            # Explicit opt-out (`confirm_destructive = false`) permits unconfirmed Stay Awake.
+            opt_out = {**legacy_cfg, "safety": {**legacy_cfg["safety"], "confirm_destructive": False}}
+            res_opt = fogg.desktop_run(opt_out, target="idle", op="on")
+            self.assertEqual(res_opt["command"], ["omarchy-toggle-idle", "stay-awake"])
+
+        # End-to-end handle() flow: fast-path "stay awake" -> pending confirmation -> "yes" executes.
+        ran.clear()
+        with mock.patch.multiple(
+            fogg,
+            STATE_DIR=state_dir,
+            LOG=os.path.join(state_dir, "log.jsonl"),
+            overlay=mock.MagicMock(),
+            run_command=mock.MagicMock(side_effect=lambda argv: ran.append(argv)),
+            model_client=mock.MagicMock(side_effect=AssertionError("LLM must not be called")),
+        ):
+            ev1 = fogg.handle(legacy_cfg, "stay awake", window={"class": "foot", "title": "~"})
+            self.assertTrue(ev1.get("confirmation_pending"))
+            self.assertTrue(ev1["did"][0].get("needs_confirmation"))
+            self.assertEqual(ev1["did"][0].get("confirm_reason"), "action:desktop:idle")
+            self.assertEqual(ran, [])
+
+            ev2 = fogg.handle(legacy_cfg, "yes", window={"class": "foot", "title": "~"})
+            self.assertTrue(ev2.get("confirmed_action"))
+            self.assertEqual(ran, [["omarchy-toggle-idle", "stay-awake"]])
+
+            # Fast-path "toggle stay awake" when OFF pauses for confirmation; "no" cancels cleanly.
+            ran.clear()
+            with mock.patch("subprocess.run", return_value=fake_off):
+                ev_tog_off = fogg.handle(legacy_cfg, "toggle stay awake", window={"class": "foot", "title": "~"})
+            self.assertTrue(ev_tog_off.get("confirmation_pending"))
+            self.assertEqual(ran, [])
+            ev_no = fogg.handle(legacy_cfg, "no cancel", window={"class": "foot", "title": "~"})
+            self.assertTrue(ev_no.get("confirmation_cancelled"))
+            self.assertEqual(ran, [])
+
+            # Fast-path "toggle stay awake" when ON turns Stay Awake off directly with explicit `allow-idle`.
+            with mock.patch("subprocess.run", return_value=fake_on):
+                ev_tog_on = fogg.handle(legacy_cfg, "toggle stay awake", window={"class": "foot", "title": "~"})
+            self.assertFalse(ev_tog_on.get("confirmation_pending"))
+            self.assertEqual(ran, [["omarchy-toggle-idle", "allow-idle"]])
+
+            # Fast-path "allow idle" executes directly without confirmation.
+            ran.clear()
+            ev_allow = fogg.handle(legacy_cfg, "allow idle", window={"class": "foot", "title": "~"})
+            self.assertFalse(ev_allow.get("confirmation_pending"))
+            self.assertEqual(ran, [["omarchy-toggle-idle", "allow-idle"]])
+
+            # An unrelated prior question + "yes" MUST NOT bypass desktop:idle confirmation.
+            ran.clear()
+            fogg.clear_pending_confirmation()
+            fogg.log_event(
+                heard="check calendar",
+                window={"class": "foot", "title": "~"},
+                did=[{"route": "answer", "args": {"text": "Want me to list tomorrow too?"}, "answer": "Want me to list tomorrow too?"}],
+            )
+            with mock.patch.object(
+                fogg,
+                "decide",
+                return_value=([("desktop", {"target": "idle", "op": "on"})], {"model_ms": 15}),
+            ):
+                ev_bypass = fogg.handle(legacy_cfg, "yes", window={"class": "foot", "title": "~"})
+            self.assertTrue(ev_bypass.get("confirmation_pending"))
+            self.assertEqual(ran, [])
 
 
 if __name__ == "__main__":
