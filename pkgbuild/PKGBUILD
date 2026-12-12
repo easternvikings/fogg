@@ -1,8 +1,8 @@
 # Maintainer: Eastern Vikings <https://github.com/easternvikings>
 pkgname=fogg
-pkgver=1.2.8
+pkgver=1.2.9
 pkgrel=1
-pkgdesc="Voice layer and Omarchy shell plugin for Linux desktops"
+pkgdesc="Offline voice dictation and AI voice commands for Omarchy"
 arch=('any')
 url="https://github.com/easternvikings/fogg"
 license=('MIT')

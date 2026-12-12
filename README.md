@@ -1,6 +1,6 @@
 # Fogg
 
-**Voice for Omarchy: live streaming dictation + a screen-aware agent that asks before it acts** (`easternvikings.fogg`).
+**Offline dictation & voice commands for Omarchy — straight from your bar, with one-click command approval** (`easternvikings.fogg`).
 
 ```bash
 omarchy plugin add https://github.com/easternvikings/fogg --enable
@@ -11,10 +11,10 @@ omarchy plugin add https://github.com/easternvikings/fogg --enable
 </p>
 <p align="center"><sub>The real orb, following <code>omarchy-theme-set</code> live — dark, monochrome, and light themes, with Matrix rain while a command runs.</sub></p>
 
-- **Dictate — `Left Alt`:** click **Dictate** (or hold/tap `Left Alt`) and your words stream live at the cursor via 100% local speech recognition (`sherpa-onnx` streaming Transducer, zero GPU required; `live_type = true` over `zwp_virtual_keyboard_v1`, `Instant Snap` on release). Zero LLM calls, never logged.
-- **Agent — `Right Alt`:** click **Speak** (or hold/tap `Right Alt`) for a multi-task agent that sees your active Hyprland window, screen, and clipboard — and asks via a **per-action approval card** before running risky commands.
-- **Native on every Omarchy theme:** `[overlay] theme = "omarchy"` (the default) recolors the orb and its captions live from your active theme — dark, monochrome (`solitude`), or a light pearl (`rose-pine`) — with falling Matrix rain while commands run.
-- **Zero friction:** one command, zero `sudo` on stock Omarchy, **no API key** — uses your signed-in **Claude Code**, **Codex**, **OpenCode**, or **Antigravity** CLI (or Gemini, Anthropic, OpenAI, OpenRouter, 100% local Ollama) with **automatic quota fallback**. Local streaming STT runs on **any CPU or GPU** (~212 MB peak RAM) and unloads models when idle.
+- **Offline live dictation:** click **Dictate** in the bar (or bind `Left Alt`) and your words stream directly into any focused window. 100% local (~75 MB CPU model, no GPU required), zero LLM calls, never logged.
+- **Voice commands with one-click approval:** click **Speak** (or bind `Right Alt`) to ask questions about your screen/clipboard or run Omarchy fixes — risky commands always pause on an approval card first.
+- **No API key required:** plugs straight into your signed-in **Claude Code**, **Codex**, **OpenCode**, or **Antigravity** CLI (or Gemini, Anthropic, OpenAI, OpenRouter, local **Ollama**) with automatic quota fallback.
+- **Follows your Omarchy theme live:** the orb and captions recolor automatically with `omarchy-theme-set` — dark, monochrome, or light.
 
 [Quick Start](#quick-start) · [Models & Fallback](#models-subscriptions-fallback-gemini--local) · [Two Modes](#two-modes-two-jobs) · [Hotkeys](#optional-setup-hotkeys-spoken-voice--cli) · [Real Workflows](#what-people-actually-use-it-for-on-omarchy) · [Architecture & Safety](#core-architecture--safety) · [CLI Reference](#cli-reference)
 
@@ -28,11 +28,12 @@ Install and enable the native Omarchy shell plugin:
 omarchy plugin add https://github.com/easternvikings/fogg --enable
 ```
 
-That's it for standard installation:
-- Mounts the reactive, self-molding multi-task orb directly inside `omarchy-shell` (no second Quickshell process) and adds the **Fogg** widget to your bar.
-- **Automatic user-space local STT (zero `sudo`, zero `pacman`, zero system services):** On first load, Fogg automatically provisions pinned `sherpa-onnx==2.0.4` + `numpy==2.2.6` into `~/.local/share/fogg/stt-transducer-venv` using stock Omarchy's `uv` (Python 3.12), downloads SHA-256-verified **Kroko Zipformer-EN INT8 (68 MB)** + **OnlinePunctuation INT8 (7 MB)** models, and starts the streaming Transducer server (`voice/stt_server.py --backend transducer`) on a private `0600` owner-only authenticated Unix socket (`$XDG_RUNTIME_DIR/fogg/stt-transducer.sock`). Optional 2-pass **Parakeet-TDT-0.6B-v2 INT8** (`subtitles.transducer_final_model = "auto"`) and Whisper fallback backends (`whisper-server` or `faster-whisper` on `stt.sock`) remain supported.
-- **CPU-light & laptop friendly:** Default streaming Transducer runs 31× faster than real time on 4 CPU cores (~212 MB peak RAM, zero GPU required), while optional Whisper (`ggml-cuda` / `ggml-vulkan` / CPU) and Kokoro TTS (`kokoro-onnx` on CPU or PyTorch on GPU) support NVIDIA, AMD, and Intel hardware — the ~75 MB CPU Kroko recognizer stays resident across `idle_unload_s` by default for instant response (manually unloadable via `fogg gpu-idle unload` / `fogg subtitles unload`), while the optional 2-pass `Parakeet-TDT` finalizer, GPU Whisper models, and Kokoro TTS auto-unload after 5 minutes idle (`fogg gpu-idle`).
-- **Both modes work straight from the Fogg bar widget** once local speech recognition finishes warming up: click **Dictate** (`D`) or **Speak** (`S`) — or right-click the Fogg bar icon to speak.
+That's all you need:
+- Adds the **Fogg** widget to your Omarchy bar and mounts the theme-matched orb directly inside `omarchy-shell` (zero `sudo`, no extra packages on stock Omarchy).
+- On first load, Fogg downloads its ~75 MB SHA-256-verified offline speech model into `~/.local/share/fogg/` in user space — runs on any CPU (~212 MB RAM, no GPU needed).
+- Click **Dictate** (`D`) or **Speak** (`S`) in the bar widget (or right-click the bar icon to speak). Optional global `Left Alt` / `Right Alt` hotkeys and spoken replies are one command away under [Optional Setup](#optional-setup-hotkeys-spoken-voice--cli).
+
+*(See [Core Architecture & Safety](#core-architecture--safety) and [External Dependencies](#external-dependencies) for exact runtime packages, SHA-256 verification, optional Whisper/Parakeet/Kokoro backends, and idle-unload details.)*
 
 ---
 
@@ -96,7 +97,7 @@ fogg model list                              # inspect all providers, keys, and 
 
 ## Two Modes, Two Jobs
 
-![Fogg on Omarchy: Left Alt dictates with live streaming STT, Right Alt runs a screen-aware agent that asks before risky actions, and the orb adapts to every Omarchy theme](preview.png)
+![Fogg on Omarchy: offline live dictation streaming into an editor, theme-matched orb with Dictating · Offline pill, and the native Omarchy bar popup with Dictate, Speak, and Claude ready status](preview.png)
 
 | Trigger | Mode | What it does |
 | :--- | :--- | :--- |
@@ -370,7 +371,7 @@ manifest.json        Omarchy shell plugin manifest (id: easternvikings.fogg)
 Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
 ui-a8e80181/         Content-hashed live-reload QML/shader bundle referenced by manifest.json
-preview.png          Marketplace preview (1600x900): two modes, approval card, and the orb across Omarchy themes
+preview.png          Marketplace preview (1600x900): live offline dictation, theme-matched orb, and Omarchy bar widget popup
 docs/themes-preview.gif       Animated README hero: the real orb following Omarchy themes live (800x450)
 docs/streaming-transducer.md  Streaming Transducer STT architecture, benchmarks, and mobile portability
 fogg                 Main CLI entry point (bytecode-cached loader for fogg_core/)
