@@ -57,6 +57,8 @@ _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _PAM_MARKER = "# fogg-voice-unlock"
+_PAM_BLOCK_BEGIN = "# fogg-voice-unlock:begin"
+_PAM_BLOCK_END = "# fogg-voice-unlock:end"
 _PAM_VERIFY_PROD_PATH = "/usr/lib/fogg/bin/fogg-pam-voice-verify"
 _VOICE_VAR_DIR = "/var/lib/fogg-voice"
 _SPEAKER_MODEL_NAME = "wespeaker_en_voxceleb_resnet34_LM.onnx"
@@ -1007,9 +1009,10 @@ def _send_lock_voice_state(payload: dict, *, fast: bool = False) -> bool:
     return rc == 0
 
 
-def _submit_lock_voice() -> bool:
-    rc, _ = _omarchy_shell_call("lock", "submitVoice", quiet=False, timeout=1.5, fast=False)
-    return rc == 0
+def _submit_lock_voice() -> tuple[bool, str]:
+    rc, out = _omarchy_shell_call("lock", "submitVoice", quiet=False, timeout=1.5, fast=False)
+    reply = (out or "").strip().lower()
+    return (rc == 0 and reply == "ok"), reply
 
 
 # --------------------------------------------------------------- context detection --
@@ -1960,11 +1963,24 @@ def _finish_lock_verify(cfg, transcript: str, embedding: list[float], *, max_fai
     voice_ok = bool(centroid and sim >= threshold)
 
     if phrase_ok and voice_ok:
-        _reset_fail_state()
-        _write_lock_nonce(_current_username(), ttl_s=_NONCE_TTL_S)
-        _submit_lock_voice()
-        _play_cue(cfg, "dictate_done")
-        return 0
+        nonce_path = _write_lock_nonce(_current_username(), ttl_s=_NONCE_TTL_S)
+        submit_res = _submit_lock_voice()
+        if isinstance(submit_res, tuple):
+            submitted_ok, reason = bool(submit_res[0]), str(submit_res[1] or "")
+        else:
+            submitted_ok, reason = bool(submit_res), ""
+        if submitted_ok:
+            _reset_fail_state()
+            _play_cue(cfg, "dictate_done")
+            return 0
+        try:
+            os.unlink(nonce_path)
+        except OSError:
+            pass
+        msg = "Voice unlock not configured" if reason == "unconfigured" else "Unlock unavailable"
+        _send_lock_voice_state({"state": "soft_error", "message": msg})
+        _play_cue(cfg, "error")
+        return 1
 
     st = _increment_fail_state(max_fails)
     fails = st["fails"]
@@ -1996,7 +2012,8 @@ def _finish_sudo_or_polkit_inject(cfg, context: str, transcript: str, embedding:
             os.unlink(emb_path)
         except OSError:
             pass
-        _emit_unlock_overlay("error", spark=spark, text=msg, quiet=quiet, hold=2200)
+        extra = {} if quiet else {"error_color": unlock_settings(cfg)["error_color"]}
+        _emit_unlock_overlay("error", spark=spark, text=msg, quiet=quiet, hold=2200, **extra)
         if not quiet:
             _play_cue(cfg, "error")
         return 0 if quiet else 1
@@ -2044,32 +2061,87 @@ def _finish_sudo_or_polkit_inject(cfg, context: str, transcript: str, embedding:
 # --------------------------------------------------------------- PAM helpers --
 
 def _pam_verify_bin() -> str:
-    if os.path.isfile(_PAM_VERIFY_PROD_PATH) and os.access(_PAM_VERIFY_PROD_PATH, os.X_OK):
-        return _PAM_VERIFY_PROD_PATH
-    local = os.path.join(_here_dir(), "bin", "fogg-pam-voice-verify")
-    return local if os.path.isfile(local) else _PAM_VERIFY_PROD_PATH
+    """Canonical root-owned PAM verifier path (never a user-writable repo checkout)."""
+    return _PAM_VERIFY_PROD_PATH
+
+
+def _verify_root_pam_helper(path: str = _PAM_VERIFY_PROD_PATH) -> tuple[bool, str]:
+    """Verify the PAM exec helper is a regular, root-owned, non-writable executable."""
+    if not path or not os.path.isabs(path):
+        return False, f"Invalid PAM helper path: {path!r}"
+    # Check parent directories (/usr/lib/fogg/bin, /usr/lib/fogg) are root-owned and not writable by group/other.
+    cur_dir = os.path.dirname(path)
+    for _ in range(2):
+        try:
+            dst = os.lstat(cur_dir)
+        except OSError:
+            return False, f"Missing root directory {cur_dir} — run `./bin/install` first"
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            return False, f"Refusing symlink/non-directory {cur_dir}"
+        if dst.st_uid != 0 or (dst.st_mode & 0o022) != 0:
+            return False, f"Refusing non-root or writable directory {cur_dir}"
+        cur_dir = os.path.dirname(cur_dir)
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False, f"Missing {path} — run `./bin/install` first to install Fogg to /usr/lib/fogg"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False, f"Refusing symlink or non-regular file {path}"
+    if st.st_uid != 0:
+        return False, f"Refusing non-root-owned PAM helper {path} (uid={st.st_uid}); run `./bin/install` first"
+    if (st.st_mode & 0o022) != 0:
+        return False, f"Refusing group/world-writable PAM helper {path} (mode={oct(stat.S_IMODE(st.st_mode))})"
+    if (st.st_mode & 0o111) == 0:
+        return False, f"PAM helper {path} is not executable"
+    return True, ""
 
 
 def _pam_lock_file_content(verify_bin: str = _PAM_VERIFY_PROD_PATH) -> str:
     return (
         "#%PAM-1.0\n"
-        f"{_PAM_MARKER}\n"
+        f"{_PAM_BLOCK_BEGIN}\n"
         f"auth       required     pam_exec.so quiet quiet_log {verify_bin} --service=lock\n"
+        f"{_PAM_BLOCK_END}\n"
         "account    include      system-local-login\n"
     )
 
 
 def _pam_service_line(service: str, verify_bin: str = _PAM_VERIFY_PROD_PATH) -> str:
+    """Return the PAM auth rule line (MUST contain zero `#` — pam.conf(5) has no inline comments)."""
     return (
         f"auth       sufficient   pam_exec.so seteuid quiet quiet_log expose_authtok "
-        f"{verify_bin} --service={service} {_PAM_MARKER}"
+        f"{verify_bin} --service={service}"
     )
 
 
+def _remove_pam_lines(text: str, marker: str = _PAM_MARKER) -> str:
+    """Remove any Fogg voice-unlock block (`:begin`..`:end`) or legacy marked lines cleanly."""
+    out: list[str] = []
+    in_block = False
+    begin_tag = f"{marker}:begin"
+    end_tag = f"{marker}:end"
+    for ln in text.splitlines(keepends=True):
+        stripped = ln.strip()
+        if stripped == begin_tag:
+            in_block = True
+            continue
+        if in_block:
+            if stripped == end_tag:
+                in_block = False
+            continue
+        if marker in ln:
+            continue
+        out.append(ln)
+    return "".join(out)
+
+
 def _patch_pam_content(text: str, auth_line: str, marker: str = _PAM_MARKER) -> str:
-    """Idempotently insert or update Fogg's PAM `auth sufficient` line at top of auth stack."""
-    lines = text.splitlines(keepends=True)
-    cleaned = [ln for ln in lines if marker not in ln]
+    """Idempotently insert or update Fogg's PAM auth rule wrapped in standalone comment markers."""
+    if "#" in auth_line:
+        raise ValueError("PAM auth rule line must not contain inline '#' comments (pam.conf(5))")
+    cleaned_text = _remove_pam_lines(text, marker=marker)
+    cleaned = cleaned_text.splitlines(keepends=True)
     insert_at = 0
     for idx, ln in enumerate(cleaned):
         stripped = ln.strip()
@@ -2077,16 +2149,16 @@ def _patch_pam_content(text: str, auth_line: str, marker: str = _PAM_MARKER) -> 
             insert_at = idx + 1
             continue
         break
-    cleaned.insert(insert_at, auth_line + "\n")
+    block = [
+        f"{marker}:begin\n",
+        f"{auth_line}\n",
+        f"{marker}:end\n",
+    ]
+    cleaned[insert_at:insert_at] = block
     out = "".join(cleaned)
     if out and not out.endswith("\n"):
         out += "\n"
     return out
-
-
-def _remove_pam_lines(text: str, marker: str = _PAM_MARKER) -> str:
-    """Remove all Fogg voice-unlock lines tagged with `marker` from a PAM file."""
-    return "".join(ln for ln in text.splitlines(keepends=True) if marker not in ln)
 
 
 def _pam_snippet_text(verify_bin: str = _PAM_VERIFY_PROD_PATH) -> str:
@@ -2100,11 +2172,15 @@ def _pam_snippet_text(verify_bin: str = _PAM_VERIFY_PROD_PATH) -> str:
         "# 2. /etc/pam.d/omarchy-lock-voice (lock screen voice unlock):",
         _pam_lock_file_content(verify_bin).rstrip(),
         "",
-        "# 3. Top auth line in /etc/pam.d/sudo (back up /etc/pam.d/sudo first!):",
+        "# 3. Top auth block in /etc/pam.d/sudo (back up /etc/pam.d/sudo first!):",
+        _PAM_BLOCK_BEGIN,
         _pam_service_line("sudo", verify_bin),
+        _PAM_BLOCK_END,
         "",
-        "# 4. Top auth line in /etc/pam.d/polkit-1 (optional, copy /usr/lib/pam.d/polkit-1 first if missing):",
+        "# 4. Top auth block in /etc/pam.d/polkit-1 (optional, copy /usr/lib/pam.d/polkit-1 first if missing):",
+        _PAM_BLOCK_BEGIN,
         _pam_service_line("polkit", verify_bin),
+        _PAM_BLOCK_END,
     ])
 
 
@@ -2483,6 +2559,7 @@ def _run_install_pam(cfg, argv: list[str], *, print_fn=print, input_fn=input) ->
     ts = time.strftime("%Y%m%d-%H%M%S")
 
     print_fn("PAM installation plan:")
+    print_fn(f"  - PAM helper binary: {verify_bin} (root:root, non-writable)")
     print_fn(f"  - Install root-owned profile: {_VOICE_VAR_DIR}/{user}.json (0600)")
     print_fn("  - Write /etc/pam.d/omarchy-lock-voice (0644)")
     if with_sudo:
@@ -2493,6 +2570,11 @@ def _run_install_pam(cfg, argv: list[str], *, print_fn=print, input_fn=input) ->
         print_fn("\n--dry-run: no system files modified.\n")
         print_fn(_pam_snippet_text(verify_bin))
         return 0
+
+    helper_ok, helper_err = _verify_root_pam_helper(verify_bin)
+    if not helper_ok:
+        print_fn(f"Error: {helper_err}")
+        return 1
 
     if not auto_yes:
         ans = (input_fn("Proceed with sudo to install PAM configuration? [y/N]: ") or "").strip().lower()
@@ -2505,7 +2587,8 @@ def _run_install_pam(cfg, argv: list[str], *, print_fn=print, input_fn=input) ->
     polkit_line = _pam_service_line("polkit", verify_bin)
 
     script = (
-        "import os, shutil, sys\n"
+        "import os, shutil, stat, sys\n"
+        f"verify_bin = {verify_bin!r}\n"
         f"voice_dir = {_VOICE_VAR_DIR!r}\n"
         f"user = {user!r}\n"
         f"profile_src = {profile_src!r}\n"
@@ -2516,14 +2599,30 @@ def _run_install_pam(cfg, argv: list[str], *, print_fn=print, input_fn=input) ->
         f"with_sudo = {with_sudo!r}\n"
         f"with_polkit = {with_polkit!r}\n"
         f"marker = {_PAM_MARKER!r}\n"
+        f"begin_tag = {_PAM_BLOCK_BEGIN!r}\n"
+        f"end_tag = {_PAM_BLOCK_END!r}\n"
+        "hst = os.lstat(verify_bin)\n"
+        "if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode) or hst.st_uid != 0 or (hst.st_mode & 0o022) != 0 or (hst.st_mode & 0o111) == 0:\n"
+        "    sys.exit('Refusing unsafe PAM helper binary')\n"
+        "def strip_block(text):\n"
+        "    out, inside = [], False\n"
+        "    for l in text.splitlines(keepends=True):\n"
+        "        s = l.strip()\n"
+        "        if s == begin_tag: inside = True; continue\n"
+        "        if inside:\n"
+        "            if s == end_tag: inside = False\n"
+        "            continue\n"
+        "        if marker in l: continue\n"
+        "        out.append(l)\n"
+        "    return out\n"
         "def patch(text, line):\n"
-        "    lines = [l for l in text.splitlines(keepends=True) if marker not in l]\n"
+        "    lines = strip_block(text)\n"
         "    idx = 0\n"
         "    for i, l in enumerate(lines):\n"
         "        s = l.strip()\n"
         "        if not s or s.startswith('#'): idx = i + 1; continue\n"
         "        break\n"
-        "    lines.insert(idx, line + '\\n')\n"
+        "    lines[idx:idx] = [begin_tag + '\\n', line + '\\n', end_tag + '\\n']\n"
         "    out = ''.join(lines)\n"
         "    return out if out.endswith('\\n') else out + '\\n'\n"
         "os.makedirs(voice_dir, mode=0o700, exist_ok=True)\n"
@@ -2602,12 +2701,25 @@ def _run_remove(cfg, argv: list[str], *, print_fn=print) -> int:
             f"user = {user!r}\n"
             f"ts = {ts!r}\n"
             f"marker = {_PAM_MARKER!r}\n"
+            f"begin_tag = {_PAM_BLOCK_BEGIN!r}\n"
+            f"end_tag = {_PAM_BLOCK_END!r}\n"
+            "def strip_block(text):\n"
+            "    out, inside = [], False\n"
+            "    for l in text.splitlines(keepends=True):\n"
+            "        s = l.strip()\n"
+            "        if s == begin_tag: inside = True; continue\n"
+            "        if inside:\n"
+            "            if s == end_tag: inside = False\n"
+            "            continue\n"
+            "        if marker in l: continue\n"
+            "        out.append(l)\n"
+            "    return ''.join(out)\n"
             "for p in ('/etc/pam.d/sudo', '/etc/pam.d/polkit-1'):\n"
             "    if os.path.isfile(p):\n"
             "        with open(p, encoding='utf-8') as f: old = f.read()\n"
-            "        if marker in old:\n"
+            "        cleaned = strip_block(old)\n"
+            "        if cleaned != old:\n"
             "            shutil.copy2(p, f'{p}.fogg-bak-{ts}')\n"
-            "            cleaned = ''.join(l for l in old.splitlines(keepends=True) if marker not in l)\n"
             "            with open(p + '.tmp', 'w', encoding='utf-8') as f: f.write(cleaned)\n"
             "            os.chmod(p + '.tmp', 0o644)\n"
             "            os.replace(p + '.tmp', p)\n"
@@ -2630,20 +2742,47 @@ def _run_reset_fails(argv: list[str], *, print_fn=print) -> int:
     _reset_fail_state()
     user = _current_username()
     root_state = os.path.join(_VOICE_VAR_DIR, f"{user}.state.json")
+    root_lock = os.path.join(_VOICE_VAR_DIR, f"{user}.state.lock")
     if os.geteuid() == 0 and os.path.isdir(_VOICE_VAR_DIR):
+        lfd = -1
         try:
+            lfd = os.open(root_lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.fchmod(lfd, 0o600)
+            fcntl.flock(lfd, fcntl.LOCK_EX)
             _write_private_json_atomic(root_state, {"fails": 0, "paused": False, "updated_at": time.time()}, mode=0o600)
         except OSError:
             pass
+        finally:
+            if lfd >= 0:
+                try:
+                    os.close(lfd)
+                except OSError:
+                    pass
     elif "--sudo" in argv:
         script = (
-            "import json, os, time\n"
+            "import fcntl, json, os, secrets, time\n"
             f"p = {root_state!r}\n"
+            f"lp = {root_lock!r}\n"
             "if os.path.isdir(os.path.dirname(p)):\n"
-            "    tmp = p + '.tmp'\n"
-            "    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-            "    with os.fdopen(fd, 'w') as f: json.dump({'fails': 0, 'paused': False, 'updated_at': time.time()}, f)\n"
-            "    os.replace(tmp, p)\n"
+            "    lfd = os.open(lp, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)\n"
+            "    try:\n"
+            "        os.fchown(lfd, 0, 0)\n"
+            "        os.fchmod(lfd, 0o600)\n"
+            "        fcntl.flock(lfd, fcntl.LOCK_EX)\n"
+            "        tmp = f'{p}.{os.getpid()}.{secrets.token_hex(6)}.part'\n"
+            "        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)\n"
+            "        try:\n"
+            "            os.fchown(fd, 0, 0)\n"
+            "            os.fchmod(fd, 0o600)\n"
+            "            with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
+            "                json.dump({'fails': 0, 'paused': False, 'updated_at': time.time()}, f)\n"
+            "        except BaseException:\n"
+            "            try: os.unlink(tmp)\n"
+            "            except OSError: pass\n"
+            "            raise\n"
+            "        os.replace(tmp, p)\n"
+            "    finally:\n"
+            "        os.close(lfd)\n"
         )
         subprocess.run(["sudo", "/usr/bin/python3", "-IS", "-c", script])
     if "--quiet" not in argv:

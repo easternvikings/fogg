@@ -1069,14 +1069,104 @@ class TestEnrollmentAndCLI(_SandboxMixin, unittest.TestCase):
             "account\t\tinclude\t\tsystem-auth\n"
         )
         line = unlock._pam_service_line("sudo")
+        # pam.conf(5) has NO inline comments: ZERO '#' allowed on any auth rule line!
+        self.assertNotIn("#", line)
+        self.assertNotIn("#", unlock._pam_service_line("polkit"))
+        for ln in unlock._pam_lock_file_content().splitlines():
+            if ln.lstrip().startswith("auth"):
+                self.assertNotIn("#", ln)
+        for ln in unlock._pam_snippet_text().splitlines():
+            if ln.lstrip().startswith("auth"):
+                self.assertNotIn("#", ln)
+
         patched1 = unlock._patch_pam_content(orig, line)
         patched2 = unlock._patch_pam_content(patched1, line)
         self.assertEqual(patched1, patched2)
+        self.assertIn("# fogg-voice-unlock:begin\n", patched1)
+        self.assertIn("# fogg-voice-unlock:end\n", patched1)
         self.assertEqual(patched1.count("fogg-pam-voice-verify"), 1)
         self.assertIn("seteuid", patched1)
         self.assertIn("expose_authtok", patched1)
+        # Verify auth lines inside patched PAM contain zero '#' and exact CLI args accepted by helper.
+        auth_lines = [ln for ln in patched1.splitlines() if ln.lstrip().startswith("auth") and "fogg-pam-voice-verify" in ln]
+        self.assertEqual(len(auth_lines), 1)
+        self.assertNotIn("#", auth_lines[0])
+        helper_args = auth_lines[0].split("fogg-pam-voice-verify", 1)[1].split()
+        self.assertEqual(helper_args, ["--service=sudo"])
+        # Reverts cleanly byte-for-byte (including stripping any legacy inline-marked lines).
         reverted = unlock._remove_pam_lines(patched1)
         self.assertEqual(reverted, orig)
+        legacy = "#%PAM-1.0\nauth sufficient pam_exec.so /usr/lib/fogg/bin/fogg-pam-voice-verify --service=sudo # fogg-voice-unlock\nauth\t\tinclude\t\tsystem-auth\naccount\t\tinclude\t\tsystem-auth\n"
+        self.assertEqual(unlock._remove_pam_lines(legacy), orig)
+        with self.assertRaises(ValueError):
+            unlock._patch_pam_content(orig, line + " # bad inline comment")
+
+    def test_pam_helper_root_ownership_guard_and_submit_voice_error_handling(self):
+        # _pam_verify_bin NEVER falls back to a user-owned repo path.
+        self.assertEqual(unlock._pam_verify_bin(), "/usr/lib/fogg/bin/fogg-pam-voice-verify")
+        # User-owned file in temp sandbox MUST be rejected by _verify_root_pam_helper.
+        user_bin = os.path.join(self.root, "fogg-pam-voice-verify")
+        with open(user_bin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(user_bin, 0o755)
+        ok, err = unlock._verify_root_pam_helper(user_bin)
+        self.assertFalse(ok)
+        self.assertTrue(err)
+
+        # install-pam (non-dry-run) MUST refuse and never invoke sudo when helper is unsafe/missing.
+        self._enroll_profile(phrases=("red cedar",))
+        out: list[str] = []
+        with mock.patch.object(unlock, "_verify_root_pam_helper", return_value=(False, "Missing /usr/lib/fogg/bin/fogg-pam-voice-verify")), \
+             mock.patch.object(subprocess, "run", side_effect=AssertionError("must not invoke sudo")):
+            rc = unlock._run_install_pam({}, ["--yes"], print_fn=out.append)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("Missing /usr/lib/fogg/bin/fogg-pam-voice-verify" in ln for ln in out))
+
+        # _submit_lock_voice checks rc == 0 AND exact "ok" reply.
+        with mock.patch.object(unlock, "_omarchy_shell_call", return_value=(0, "ok")):
+            self.assertEqual(unlock._submit_lock_voice(), (True, "ok"))
+        for bad_reply in ("unconfigured", "busy", "paused", "failed", ""):
+            with mock.patch.object(unlock, "_omarchy_shell_call", return_value=(0, bad_reply)):
+                ok_sub, reason = unlock._submit_lock_voice()
+                self.assertFalse(ok_sub)
+                self.assertEqual(reason, bad_reply)
+
+        # When submitVoice fails ("unconfigured"), _finish_lock_verify unlinks nonce, emits soft_error, and skips dictate_done!
+        emb = _make_emb([1.0, 0.2, 0.1, 0.05])
+        self._enroll_profile(phrases=("red cedar",), centroid=emb, threshold=0.70)
+        unlock._increment_fail_state(5)
+        lock_events: list[dict] = []
+        cues: list[str] = []
+        with mock.patch.object(unlock, "_omarchy_shell_call", return_value=(0, "unconfigured")), \
+             mock.patch.object(unlock, "_send_lock_voice_state", side_effect=lambda p, fast=False: lock_events.append(dict(p)) or True), \
+             mock.patch.object(unlock, "_play_cue", side_effect=lambda _c, n: cues.append(n)):
+            rc_v = unlock._finish_lock_verify({"unlock": {}}, "red cedar", emb, max_fails=5)
+        self.assertEqual(rc_v, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "unlock_nonce.json")))
+        self.assertEqual(lock_events[-1]["state"], "soft_error")
+        self.assertNotIn("dictate_done", cues)
+        self.assertIn("error", cues)
+        self.assertEqual(unlock._read_fail_state()["fails"], 1)
+
+        # Hard sudo typing error passes configured error_color, and reset-fails --sudo uses flock + O_EXCL.
+        ov_calls: list[tuple] = []
+        with mock.patch.object(unlock, "_wait_modifiers_released"), \
+             mock.patch.object(unlock, "_focused_window", return_value={"class": "Alacritty", "address": "0x1", "pid": 10}), \
+             mock.patch.object(unlock, "detect_sudo_prompt", return_value={"pid": 11, "tty": "/dev/pts/1"}), \
+             mock.patch.object(unlock, "_inject_virtual_keyboard", return_value=False), \
+             mock.patch.object(unlock, "_emit_unlock_overlay", side_effect=lambda s, **kw: ov_calls.append((s, kw)) or True), \
+             mock.patch.object(unlock, "_play_cue"):
+            rc_s = unlock._finish_sudo_or_polkit_inject({"unlock": {"error_color": "#de6145"}}, "sudo", "red cedar", emb)
+        self.assertEqual(rc_s, 1)
+        self.assertEqual(ov_calls[-1][1].get("error_color"), "#de6145")
+
+        captured_sudo_scripts: list[str] = []
+        with mock.patch.object(subprocess, "run", side_effect=lambda argv, **kw: captured_sudo_scripts.append(argv[-1]) or mock.Mock(returncode=0)):
+            unlock._run_reset_fails(["--sudo", "--quiet"])
+        self.assertEqual(len(captured_sudo_scripts), 1)
+        self.assertIn("fcntl.flock", captured_sudo_scripts[0])
+        self.assertIn("O_EXCL", captured_sudo_scripts[0])
+        self.assertIn("O_NOFOLLOW", captured_sudo_scripts[0])
 
     def test_cli_subcommands(self):
         cfg = {"unlock": {"enabled": False}}
