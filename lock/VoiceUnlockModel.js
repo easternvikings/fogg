@@ -112,6 +112,12 @@ function isVoiceActive(state) {
   return state === "listening" || state === "checking" || state === "unlocked"
 }
 
+// Keyboard input/Escape may cancel listening or checking, but NEVER an already-
+// succeeded unlock during its 150ms confirm pulse (after PAM consumed the nonce).
+function isVoiceCancellable(state) {
+  return state === "listening" || state === "checking"
+}
+
 function isHardError(state) {
   return state === "mismatch"
 }
@@ -547,6 +553,7 @@ if (typeof module !== "undefined") {
     isKnownState: isKnownState,
     normalizeState: normalizeState,
     isVoiceActive: isVoiceActive,
+    isVoiceCancellable: isVoiceCancellable,
     isHardError: isHardError,
     isSoftError: isSoftError,
     isPaused: isPaused,

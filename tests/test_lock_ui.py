@@ -75,6 +75,17 @@ class TestVoiceUnlockModelJs(unittest.TestCase):
             assert.strictEqual(M.confirmPulseMs(true), 0);
             assert.strictEqual(M.textDipHalfMs(false), 35);
             assert.strictEqual(M.textDipHalfMs(true), 0);
+
+            // Active vs cancellable: "unlocked" holds DPMS awake but is NEVER cancellable!
+            assert.strictEqual(M.isVoiceActive("listening"), true);
+            assert.strictEqual(M.isVoiceActive("checking"), true);
+            assert.strictEqual(M.isVoiceActive("unlocked"), true);
+            assert.strictEqual(M.isVoiceActive("idle"), false);
+            assert.strictEqual(M.isVoiceCancellable("listening"), true);
+            assert.strictEqual(M.isVoiceCancellable("checking"), true);
+            assert.strictEqual(M.isVoiceCancellable("unlocked"), false);
+            assert.strictEqual(M.isVoiceCancellable("idle"), false);
+            assert.strictEqual(M.isVoiceCancellable("paused"), false);
             """
         )
 
@@ -469,6 +480,37 @@ class TestPatchLockPlugin(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("Corrupted Fogg patch marker", r.stderr)
 
+    def test_drifted_upstream_fails_before_creating_target_dir(self):
+        drifted_src = self._copy_upstream("upstream-drifted")
+        lv_path = os.path.join(drifted_src, "LockView.qml")
+        with open(lv_path, encoding="utf-8") as fh:
+            drifted = fh.read().replace("fingerprintReserve", "upstreamChangedReserve")
+        with open(lv_path, "w", encoding="utf-8") as fh:
+            fh.write(drifted)
+
+        target = os.path.join(self.tmp.name, "teo.lock")
+        r = self._run_cli("--source-dir", drifted_src, "--target-dir", target, "--apply")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found in LockView.qml", r.stderr)
+        self.assertFalse(os.path.exists(target), "target_dir must not be created when upstream anchors fail")
+
+    def test_revert_restores_newest_pristine_backup(self):
+        target = self._copy_upstream("lock-multibak")
+        lv_path = os.path.join(target, "LockView.qml")
+        with open(lv_path, encoding="utf-8") as fh:
+            orig_lv = fh.read()
+
+        # Plant an older stale backup before --apply creates the newest pristine backup
+        old_bak = os.path.join(target, "LockView.qml.bak.20200101-000000")
+        with open(old_bak, "w", encoding="utf-8") as fh:
+            fh.write("// stale older backup\n")
+
+        self.assertEqual(self._run_cli("--target-dir", target, "--apply").returncode, 0)
+        r_rev = self._run_cli("--target-dir", target, "--revert")
+        self.assertEqual(r_rev.returncode, 0, r_rev.stderr)
+        with open(lv_path, encoding="utf-8") as fh:
+            self.assertEqual(orig_lv, fh.read(), "revert must restore newest pristine backup, not oldest")
+
     def test_patched_qml_hooks_and_qmllint(self):
         target = self._copy_upstream("lock-lint")
         r = self._run_cli("--target-dir", target, "--apply")
@@ -481,7 +523,7 @@ class TestPatchLockPlugin(unittest.TestCase):
         with open(os.path.join(target, "VoiceIndicator.qml"), encoding="utf-8") as fh:
             vi = fh.read()
 
-        # Verify LockView hooks
+        # Verify LockView hooks (including unlocked confirm-pulse cancel/readOnly guards)
         for needle in (
             "indicatorReserve",
             "VoiceIndicator",
@@ -489,20 +531,30 @@ class TestPatchLockPlugin(unittest.TestCase):
             "listeningBorderRing",
             "promptDipAnimation",
             "cancelVoiceRequested",
+            "voiceCancellable",
+            'readOnly: root.authenticatingPassword || root.voiceState === "unlocked"',
+            "if (root.voiceCancellable) root.cancelVoiceRequested()",
             "onVoiceShakeCountChanged",
             "NumberAnimation { to: -14; duration: Style.duration(45)",
             "Border.flat(root.resolvedVoiceErrorColor, root.outlineThickness)",
         ):
             self.assertIn(needle, lv, f"Missing expected LockView hook: {needle}")
+        self.assertNotIn("if (root.voiceActive) root.cancelVoiceRequested()", lv)
 
-        # Verify Service.qml hooks
+        # Verify Service.qml hooks (including one-shot PAM guard, DPMS runWake guard,
+        # unlocked cancel guard, and stdin-piped curl -K - warmup auth)
         for needle in (
             'config: "omarchy-lock-voice"',
             'path: "/etc/pam.d/omarchy-lock-voice"',
             "!root.authenticatingPassword && !root.voiceActive",
+            "if (lockRequested && !authenticatingPassword && !voiceActive) armBlankTimer(delayMs)",
+            "property bool voicePamAuthenticating: false",
+            "if (!voicePamAuthenticating) return",
+            'if (voiceState === "unlocked") return',
             "voiceUnlockConfirmTimer",
             "voiceSoftErrorTimer",
             "voiceWarmupProc",
+            "-K -",
             "http://127.0.0.1:8179/warmup",
             "fogg unlock cancel",
             "fogg unlock reset-fails",
@@ -511,6 +563,19 @@ class TestPatchLockPlugin(unittest.TestCase):
             "function voiceStatus(): string",
         ):
             self.assertIn(needle, sv, f"Missing expected Service hook: {needle}")
+
+        # Verify warmup never leaks bearer token on curl command line (-H)
+        self.assertNotIn('-H \\"Authorization: Bearer', sv)
+
+        # Verify applyVoiceState calls runWake() BEFORE setting voiceState = res.state
+        apply_fn_start = sv.index("function applyVoiceState(payload)")
+        apply_fn_end = sv.index("function submitVoiceAuth()")
+        apply_body = sv[apply_fn_start:apply_fn_end]
+        self.assertLess(
+            apply_body.index('if (res.state === "listening")'),
+            apply_body.index("voiceState = res.state"),
+            "runWake() on listening must run before voiceState = res.state",
+        )
 
         # Privacy: no spoken transcript rendering anywhere in QML
         for content in (lv, sv, vi):

@@ -89,6 +89,7 @@ LOCKVIEW_HUNKS: tuple[PatchHunk, ...] = (
             "  property int voiceShakeCount: 0\n"
             "  property string voiceErrorColor: VoiceUnlockModel.DEFAULT_ERROR_COLOR\n"
             "  readonly property bool voiceActive: VoiceUnlockModel.isVoiceActive(voiceState)\n"
+            "  readonly property bool voiceCancellable: VoiceUnlockModel.isVoiceCancellable(voiceState)\n"
             "  readonly property color resolvedVoiceErrorColor: VoiceUnlockModel.resolveErrorColor(voiceErrorColor)\n"
             "  readonly property string voiceSide: VoiceUnlockModel.voiceIndicatorSide(fingerprintConfigured, voiceConfigured)"
         ),
@@ -234,8 +235,15 @@ LOCKVIEW_HUNKS: tuple[PatchHunk, ...] = (
         ),
     ),
     PatchHunk(
+        hunk_id="lockview_input_readonly",
+        description="Make passwordInput readOnly during the 150ms voice unlock confirm pulse",
+        kind="replace",
+        anchor="        readOnly: root.authenticatingPassword",
+        body='        readOnly: root.authenticatingPassword || root.voiceState === "unlocked"',
+    ),
+    PatchHunk(
         hunk_id="lockview_input_cancel_hooks",
-        description="Cancel active voice auth on Escape or keyboard input",
+        description="Cancel active (listening/checking) voice auth on Escape or keyboard input",
         kind="replace",
         anchor=(
             "        onTextChanged: {\n"
@@ -269,14 +277,14 @@ LOCKVIEW_HUNKS: tuple[PatchHunk, ...] = (
             "          if (!root.syncingPasswordText) root.passwordTextEdited(text)\n"
             "          if (text.length > 0) {\n"
             "            root.wakeRequested()\n"
-            "            if (root.voiceActive) root.cancelVoiceRequested()\n"
+            "            if (root.voiceCancellable) root.cancelVoiceRequested()\n"
             '            if (root.voiceState === "soft_error" || root.voiceState === "mismatch") root.clearVoiceSoftErrorRequested()\n'
             "          }\n"
             "          if (text.length > 0 && root.failureMessage.length > 0) root.clearFailureRequested()\n"
             "        }\n"
             "\n"
             "        onAccepted: {\n"
-            "          if (root.voiceActive) root.cancelVoiceRequested()\n"
+            "          if (root.voiceCancellable) root.cancelVoiceRequested()\n"
             "          var submitted = root.passwordText\n"
             '          root.passwordTextEdited("")\n'
             "          if (submitted.length > 0) root.submitPassword(submitted)\n"
@@ -289,7 +297,7 @@ LOCKVIEW_HUNKS: tuple[PatchHunk, ...] = (
             "            return\n"
             "          }\n"
             "          if (VoiceUnlockModel.shouldCancelVoiceOnKey(event.key, event.text)) {\n"
-            "            if (root.voiceActive) root.cancelVoiceRequested()\n"
+            "            if (root.voiceCancellable) root.cancelVoiceRequested()\n"
             '            else if (root.voiceState === "soft_error" || root.voiceState === "mismatch") root.clearVoiceSoftErrorRequested()\n'
             "          }\n"
             "          if (event.key === Qt.Key_Escape || (event.modifiers & Qt.ControlModifier && event.key === Qt.Key_U)) {\n"
@@ -521,6 +529,7 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "  property int voiceMaxFails: VoiceUnlockModel.DEFAULT_MAX_FAILS\n"
             "  property int voiceShakeCount: 0\n"
             "  property string voiceErrorColor: VoiceUnlockModel.DEFAULT_ERROR_COLOR\n"
+            "  property bool voicePamAuthenticating: false\n"
             "  property bool voiceUnlockedThisAttempt: false\n"
             "  property double voiceLastWarmupMs: 0\n"
             "  readonly property bool voiceActive: VoiceUnlockModel.isVoiceActive(voiceState)"
@@ -550,6 +559,7 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             '    voiceMessage = ""\n'
             "    voiceFails = 0\n"
             "    voiceShakeCount = 0\n"
+            "    voicePamAuthenticating = false\n"
             "    voiceUnlockedThisAttempt = false\n"
             "    voiceUnlockConfirmTimer.stop()\n"
             "    voiceSoftErrorTimer.stop()\n"
@@ -600,14 +610,18 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
     ),
     PatchHunk(
         hunk_id="service_run_wake",
-        description="Fire rate-limited STT + speaker model warmup on screen wake",
+        description="Guard idleBlankTimer re-arm while authenticating/voiceActive and fire rate-limited warmup",
         kind="replace",
         anchor=(
+            "    if (!wakeProcess.running) wakeProcess.running = true\n"
+            "    if (lockRequested) armBlankTimer(delayMs)\n"
             "    resumeFingerprint()\n"
             "    nudgeFingerprint()\n"
             "  }"
         ),
         body=(
+            "    if (!wakeProcess.running) wakeProcess.running = true\n"
+            "    if (lockRequested && !authenticatingPassword && !voiceActive) armBlankTimer(delayMs)\n"
             "    resumeFingerprint()\n"
             "    nudgeFingerprint()\n"
             "    triggerVoiceWarmup()\n"
@@ -659,16 +673,18 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "    voiceSoftErrorTimer.stop()\n"
             '    if (res.state !== "unlocked") voiceUnlockConfirmTimer.stop()\n'
             "\n"
+            '    if (res.state === "listening") {\n'
+            '      failureMessage = ""\n'
+            "      runWake()\n"
+            "    }\n"
+            "\n"
             "    voiceFails = res.fails\n"
             "    voiceMaxFails = res.maxFails\n"
             "    voiceState = res.state\n"
             "    voiceLevel = res.level\n"
             "    voiceMessage = res.message\n"
             "\n"
-            '    if (res.state === "listening") {\n'
-            '      failureMessage = ""\n'
-            "      runWake()\n"
-            "    } else if (res.shouldWake) {\n"
+            '    if (res.state !== "listening" && res.shouldWake) {\n'
             "      runWake()\n"
             "    }\n"
             "\n"
@@ -680,7 +696,7 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "  function submitVoiceAuth() {\n"
             '    if (!root.currentlyLocked() || !root.lockRequested) return "unlocked"\n'
             '    if (!root.voiceConfigured) return "unconfigured"\n'
-            '    if (voicePam.active) return "busy"\n'
+            '    if (voicePam.active || voicePamAuthenticating) return "busy"\n'
             '    if (root.voiceState === "paused") return "paused"\n'
             "\n"
             "    voiceSoftErrorTimer.stop()\n"
@@ -688,6 +704,7 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "    voiceLevel = 0\n"
             '    voiceMessage = ""\n'
             '    voiceState = "checking"\n'
+            "    voicePamAuthenticating = true\n"
             "\n"
             "    if (!voicePam.start()) {\n"
             '      handleVoicePamError("start-failed")\n'
@@ -697,16 +714,18 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "  }\n"
             "\n"
             "  function cancelVoiceAuth() {\n"
+            '    if (voiceState === "unlocked") return\n'
             "    voiceUnlockConfirmTimer.stop()\n"
             "    voiceSoftErrorTimer.stop()\n"
+            "    voicePamAuthenticating = false\n"
             "    if (voicePam.active) voicePam.abort()\n"
-            "    var wasActive = voiceActive\n"
+            "    var wasCancellable = VoiceUnlockModel.isVoiceCancellable(voiceState)\n"
             '    if (voiceState !== "paused") {\n'
             '      voiceState = "idle"\n'
             '      voiceMessage = ""\n'
             "    }\n"
             "    voiceLevel = 0\n"
-            "    if (wasActive && !voiceCancelProc.running) {\n"
+            "    if (wasCancellable && !voiceCancelProc.running) {\n"
             "      voiceCancelProc.running = true\n"
             "    }\n"
             "  }\n"
@@ -719,9 +738,12 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "    }\n"
             "  }\n"
             "\n"
+            "  // onError and onCompleted can both fire; settle each voice PAM attempt once.\n"
             "  function handleVoicePamFinished(result) {\n"
             "    var pulseMs = 0\n"
             "    var nextFails = 0\n"
+            "    if (!voicePamAuthenticating) return\n"
+            "    voicePamAuthenticating = false\n"
             "    if (!lockRequested) return\n"
             "    if (result === PamResult.Success) {\n"
             "      voiceSoftErrorTimer.stop()\n"
@@ -758,7 +780,7 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             "  }\n"
             "\n"
             "  function handleVoicePamError(error) {\n"
-            "    if (!lockRequested) return\n"
+            "    if (!voicePamAuthenticating || !lockRequested) return\n"
             '    if (voiceState === "idle" || voiceState === "paused") return\n'
             '    logEvent("voice-pam-error: " + String(error || ""))\n'
             "    handleVoicePamFinished(PamResult.Error)\n"
@@ -874,13 +896,15 @@ SERVICE_HUNKS: tuple[PatchHunk, ...] = (
             '      "run=\\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fogg\\"; " +\n'
             '      "if [[ -S \\"$run/stt-transducer.sock\\" && -r \\"$run/stt-transducer.token\\" ]]; then " +\n'
             '      "  tok=$(tr -d \'\\\\r\\\\n\' < \\"$run/stt-transducer.token\\"); " +\n'
-            '      "  curl -sS --max-time 0.5 -X POST --unix-socket \\"$run/stt-transducer.sock\\" -H \\"Authorization: Bearer $tok\\" http://localhost/warmup >/dev/null 2>&1 || true; " +\n'
+            '      "  printf \'header = \\"Authorization: Bearer %s\\"\\\\n\' \\"$tok\\" | curl -sS --max-time 0.5 -X POST --unix-socket \\"$run/stt-transducer.sock\\" -K - http://localhost/warmup >/dev/null 2>&1 || true; " +\n'
             '      "elif [[ -S \\"$run/stt.sock\\" && -r \\"$run/stt.token\\" ]]; then " +\n'
             '      "  tok=$(tr -d \'\\\\r\\\\n\' < \\"$run/stt.token\\"); " +\n'
-            '      "  curl -sS --max-time 0.5 -X POST --unix-socket \\"$run/stt.sock\\" -H \\"Authorization: Bearer $tok\\" http://localhost/warmup >/dev/null 2>&1 || true; " +\n'
+            '      "  printf \'header = \\"Authorization: Bearer %s\\"\\\\n\' \\"$tok\\" | curl -sS --max-time 0.5 -X POST --unix-socket \\"$run/stt.sock\\" -K - http://localhost/warmup >/dev/null 2>&1 || true; " +\n'
+            '      "elif [[ -r \\"$run/stt.token\\" ]]; then " +\n'
+            '      "  tok=$(tr -d \'\\\\r\\\\n\' < \\"$run/stt.token\\"); " +\n'
+            '      "  printf \'header = \\"Authorization: Bearer %s\\"\\\\n\' \\"$tok\\" | curl -sS --max-time 0.5 -X POST -K - http://127.0.0.1:8179/warmup >/dev/null 2>&1 || true; " +\n'
             '      "else " +\n'
-            '      "  hdr=(); [[ -r \\"$run/stt.token\\" ]] && hdr=(-H \\"Authorization: Bearer $(tr -d \'\\\\r\\\\n\' < \\"$run/stt.token\\")\\"); " +\n'
-            '      "  curl -sS --max-time 0.5 -X POST \\"${hdr[@]}\\" http://127.0.0.1:8179/warmup >/dev/null 2>&1 || true; " +\n'
+            '      "  curl -sS --max-time 0.5 -X POST http://127.0.0.1:8179/warmup >/dev/null 2>&1 || true; " +\n'
             '      "fi"\n'
             "    ]\n"
             "  }\n"
@@ -1118,7 +1142,7 @@ def _find_pristine_backup(path: str) -> str | None:
         for name in os.listdir(parent)
         if name.startswith(prefix) and os.path.isfile(os.path.join(parent, name))
     )
-    for bak in backups:
+    for bak in reversed(backups):
         try:
             with open(bak, encoding="utf-8") as fh:
                 if MARKER_PREFIX not in fh.read():
@@ -1197,10 +1221,11 @@ def run_apply(
     messages: list[str] = []
 
     target_has_qml = all(os.path.isfile(os.path.join(target_dir, f)) for f in FILE_PATCHES)
-    if not target_has_qml:
-        messages.extend(_bootstrap_target_from_source(source_dir, target_dir, dry_run=dry_run))
+    if not target_has_qml and not os.path.isdir(source_dir):
+        raise PatchError(f"Source lock plugin directory not found: {source_dir}")
 
-    # Validate & prepare all QML patches before touching any file on disk.
+    # Validate & prepare all QML patches BEFORE creating target_dir or writing
+    # any file on disk, so a drifted upstream anchor leaves zero side effects.
     planned: dict[str, tuple[str, str]] = {}
     for filename, hunks in FILE_PATCHES.items():
         target_path = os.path.join(target_dir, filename)
@@ -1228,6 +1253,8 @@ def run_apply(
     changed_qml = [f for f, (orig, new) in planned.items() if orig != new]
 
     if dry_run:
+        if not target_has_qml:
+            messages.extend(_bootstrap_target_from_source(source_dir, target_dir, dry_run=True))
         if not asset_changes and not changed_qml:
             messages.append(f"up-to-date: {target_dir} (no changes needed)")
             return True, messages
@@ -1247,6 +1274,9 @@ def run_apply(
             )
             messages.append(f"would patch {filename} ({len(FILE_PATCHES[filename])} hunks, {len(diff)} diff lines)")
         return True, messages
+
+    if not target_has_qml:
+        messages.extend(_bootstrap_target_from_source(source_dir, target_dir, dry_run=False))
 
     os.makedirs(target_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
