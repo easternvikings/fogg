@@ -960,6 +960,87 @@ def _read_json(filepath, default=None):
         return {} if default is None else default
 
 
+def _ensure_private_dir(dir_path):
+    import stat
+    os.makedirs(dir_path, mode=0o700, exist_ok=True)
+    st = os.lstat(dir_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"Refusing non-directory/symlink runtime path: {dir_path}")
+    if st.st_uid != os.geteuid():
+        raise OSError(f"Refusing directory not owned by current user: {dir_path}")
+    if (st.st_mode & 0o777) != 0o700:
+        os.chmod(dir_path, 0o700)
+
+
+def _write_private_json_atomic(filepath, data, mode=0o600, indent=None):
+    import json
+    import secrets
+    abs_path = os.path.abspath(filepath)
+    _ensure_private_dir(os.path.dirname(abs_path))
+    tmp = f"{abs_path}.{os.getpid()}.{secrets.token_hex(6)}.part"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, abs_path)
+
+
+def _read_private_json_nofollow(filepath, default=None):
+    import json
+    import stat
+    try:
+        st = os.lstat(filepath)
+    except OSError:
+        return None if default is None else default
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None if default is None else default
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(filepath, flags)
+    except OSError:
+        return None if default is None else default
+    fobj = None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None if default is None else default
+        if fst.st_uid != os.geteuid():
+            return None if default is None else default
+        if (fst.st_mode & 0o077) != 0:
+            return None if default is None else default
+        fobj = os.fdopen(fd, "r", encoding="utf-8")
+        return json.load(fobj)
+    except (OSError, ValueError):
+        return None if default is None else default
+    finally:
+        if fobj is not None:
+            try:
+                fobj.close()
+            except OSError:
+                pass
+        else:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _write_json_atomic(filepath, data, mode=None, indent=None):
     import json
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
@@ -2556,15 +2637,44 @@ def pending_confirm_path():
 
 
 def clear_pending_confirmation():
-    try:
-        os.unlink(pending_confirm_path())
-    except OSError:
-        pass
+    for p in (pending_confirm_path(), os.path.join(RUN, "makase_pending.json")):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 def load_pending_confirmation(cfg=None):
     """Return active pending confirmation dict if unexpired, else None."""
-    data = _read_json(pending_confirm_path(), default=None)
+    p = pending_confirm_path()
+    try:
+        os.lstat(p)
+    except OSError:
+        return None
+    data = _read_private_json_nofollow(p, default=None)
+    if not isinstance(data, dict) or not data.get("calls") or time.time() > float(data.get("expires_at") or 0):
+        clear_pending_confirmation()
+        return None
+    return data
+
+
+def consume_pending_confirmation(cfg=None):
+    """Atomically read and consume active pending confirmation dict if unexpired, else None."""
+    p = pending_confirm_path()
+    try:
+        os.lstat(p)
+    except OSError:
+        return None
+    try:
+        _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    except OSError:
+        return None
+    with locked("pending_confirm.lock"):
+        data = _read_private_json_nofollow(p, default=None)
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
     if not isinstance(data, dict) or not data.get("calls") or time.time() > float(data.get("expires_at") or 0):
         clear_pending_confirmation()
         return None
@@ -2586,7 +2696,12 @@ def save_pending_confirmation(cfg, calls, heard, window, risk):
         "summary": risk["summary"],
         "reason": risk["reason"],
     }
-    _write_json_atomic(pending_confirm_path(), payload, mode=0o600)
+    if isinstance(risk, dict) and risk.get("plan_id"):
+        payload["plan_id"] = str(risk["plan_id"]).strip()
+    p = pending_confirm_path()
+    _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    with locked("pending_confirm.lock"):
+        _write_private_json_atomic(p, payload, mode=0o600)
     return payload
 
 
@@ -2596,7 +2711,7 @@ def _said_line(cfg, heard):
 
 def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             history="", stop=None, abort_check=None, on_answer_delta=None, confirmed=False,
-            turn_facts=None):
+            turn_facts=None, approved_makase_plan_id=""):
     """Carry out one decision. Returns {'label', 'kind'} for the spark."""
     name, action = route["name"], route.get("action")
     effective_args = _fill_action_arg_fallbacks(route, raw_args, heard)
@@ -2916,8 +3031,25 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(setup_wizard_run(cfg, command=val("command"), target=val("target"),
                                        dry=dry, source="voice", window=window))
     elif action == "makase":
-        result.update(makase_run(cfg, op=val("op"), request=val("request"),
-                                 plan_id=val("plan_id"), heard=heard, dry=dry, confirmed=confirmed))
+        op_v = val("op")
+        pid_v = val("plan_id")
+        is_approved_apply = (
+            op_v.lower() == "apply"
+            and confirmed is True
+            and bool(approved_makase_plan_id)
+            and approved_makase_plan_id == pid_v
+        )
+        result.update(makase_run(
+            cfg,
+            op=op_v,
+            request=val("request"),
+            plan_id=pid_v,
+            heard=heard,
+            dry=dry,
+            confirmed=is_approved_apply,
+            approved_plan_id=approved_makase_plan_id if is_approved_apply else "",
+            source="voice",
+        ))
     elif action == "none":
         result["kind"] = "none"
     elif "run" in route:
@@ -3050,17 +3182,18 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                       dedupe_thinking=True)
 
     calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
+    approved_makase_plan_id = ""
     confirm_pending, confirm_timeout_s = False, 0
     if not dry and not confirmed:
-        pending = load_pending_confirmation(cfg)
+        pending = consume_pending_confirmation(cfg)
         if pending:
             wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
             reply_kind = classify_confirmation_reply(heard, wake_words)
             is_bug_offer = pending.get("reason") == "bug_report"
             is_t3_offer = pending.get("reason") == "t3_connect"
+            is_makase_confirm = pending.get("reason") == "makase_confirm"
             if is_bug_offer and reply_kind == "other":
                 reply_kind = _classify_bug_offer_reply(heard, wake_words)
-            clear_pending_confirmation()
             if reply_kind in ("yes", "no", "t3") and brain:
                 _close_brain_safe(brain, wait=False)
                 brain = None
@@ -3070,14 +3203,35 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     bid = str((p_args if isinstance(p_args, dict) else {}).get("bug_id") or "")
                     calls = [("bug_report", {"op": "t3", "bug_id": bid})]
                 else:
+                    allowed_extra = ("bug_report", "t3_connect") + (("makase",) if is_makase_confirm else ())
                     calls = [(c[0], c[1] if isinstance(c[1], dict) else {})
                              for c in pending.get("calls") or ()
-                             if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect", "makase"))]
-                exec_heard = str(pending.get("heard") or heard)
-                exec_window = pending.get("window") or window
-                exec_confirmed = True
-                facts.update(confirmed_action=True, model_ms=0)
+                             if c and (c[0] in routes or c[0] in allowed_extra)
+                             and not (not is_makase_confirm and c[0] == "makase")] or None
+                    if is_makase_confirm:
+                        if reply_kind != "yes":
+                            valid_calls = []
+                        else:
+                            cand_pid = str(pending.get("plan_id") or "").strip()
+                            valid_calls = []
+                            for cname, cargs in calls:
+                                if cname == "makase":
+                                    cop = str(cargs.get("op") or "").strip().lower()
+                                    cpid = str(cargs.get("plan_id") or "").strip()
+                                    if cop == "apply" and cpid and (not cand_pid or cand_pid == cpid):
+                                        approved_makase_plan_id = cpid
+                                        valid_calls.append((cname, {"op": "apply", "plan_id": cpid}))
+                        calls = valid_calls or None
+                if calls:
+                    exec_heard = str(pending.get("heard") or heard)
+                    exec_window = pending.get("window") or window
+                    exec_confirmed = True
+                    facts.update(confirmed_action=True, model_ms=0)
             elif reply_kind == "no":
+                try:
+                    os.unlink(os.path.join(RUN, "makase_pending.json"))
+                except OSError:
+                    pass
                 if is_t3_offer:
                     _t3_mark_offer_state("declined", offered=True)
                 event = {"heard": heard, "window": window, "did": [], "confirmation_cancelled": True,
@@ -3094,6 +3248,11 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 return event
             else:
                 facts["confirmation_abandoned"] = True
+            if not approved_makase_plan_id:
+                try:
+                    os.unlink(os.path.join(RUN, "makase_pending.json"))
+                except OSError:
+                    pass
 
     voice_stream, committed = None, False
     want_voice_stream = (not dry) and voice_enabled(cfg) and voice_is_streaming(cfg)
@@ -3271,11 +3430,17 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 )
                 try:
                     route_obj = (
-                        routes.get(name)
-                        or (_bug_report_route_spec() if name == "bug_report"
-                            else _t3_connect_route_spec() if name == "t3_connect"
-                            else makase_route_spec() if name == "makase"
-                            else routes[name])
+                        _makase_internal_apply_route_spec()
+                        if (name == "makase" and approved_makase_plan_id
+                            and str((raw_args or {}).get("op") or "").strip().lower() == "apply"
+                            and str((raw_args or {}).get("plan_id") or "").strip() == approved_makase_plan_id)
+                        else (
+                            routes.get(name)
+                            or (_bug_report_route_spec() if name == "bug_report"
+                                else _t3_connect_route_spec() if name == "t3_connect"
+                                else makase_route_spec() if name == "makase"
+                                else routes[name])
+                        )
                     )
                     if not exec_confirmed:
                         risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
@@ -3341,7 +3506,10 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
                                          window=exec_window, history=call_history, stop=_stop_or_barged,
                                          abort_check=abort_check, on_answer_delta=on_ans_delta,
-                                         confirmed=exec_confirmed, turn_facts=facts)
+                                         confirmed=exec_confirmed, turn_facts=facts,
+                                         approved_makase_plan_id=approved_makase_plan_id)
+                        if name == "makase":
+                            approved_makase_plan_id = ""
                         if is_direct_makase_ask and result.get("_makase_fallback_eligible"):
                             makase_fallback_retry = True
                             break

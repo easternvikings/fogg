@@ -328,7 +328,7 @@ check = true                # check once a day for newer Fogg plugin releases vi
 
 [makase]
 enabled = "auto"            # "auto" (enable local Makase desktop-config bridge when `makase` is on PATH), true, or false
-auto_apply_safe = true      # auto-apply low-risk reversible plans (`tier = "apply"`); risky (`tier = "confirm"`) or replacing plans always ask first
+auto_apply_safe = false     # require explicit user confirmation by default; set true to auto-apply non-sensitive reversible plans (`tier = "apply"`, never keybindings/autostart)
 timeout_s = 12              # seconds to wait for `makase ask|apply|undo`
 
 

@@ -194,6 +194,7 @@ class TestOptionalMakaseBridge(unittest.TestCase):
 
     def test_safe_apply_uses_stdin_records_undo_and_enables_fast_path_undo(self):
         cfg = fogg.load_config()
+        self.assertFalse(fogg.makase_settings(cfg)["auto_apply_safe"])
         calls_seen = []
 
         def _fake_run(cmd, **kwargs):
@@ -239,6 +240,16 @@ class TestOptionalMakaseBridge(unittest.TestCase):
             # Before any Makase apply, bare "undo" does NOT match fast-path
             self.assertIsNone(fogg.match_local_fast_path(cfg, routes, "undo that"))
 
+            # Default config (auto_apply_safe = False) requires confirmation even for tier="apply".
+            res_default = fogg.makase_run(cfg, op="ask", request="move the bar to the bottom")
+            self.assertEqual(res_default["makase_event"], "proposal")
+            self.assertEqual(res_default["makase_plan_id"], "abc12345")
+            self.assertTrue(res_default.get("makase_confirm"))
+            self.assertEqual(len(calls_seen), 1)
+
+            # Opting into auto_apply_safe = True allows non-sensitive tier="apply" plans.
+            calls_seen.clear()
+            cfg.setdefault("makase", {})["auto_apply_safe"] = True
             res = fogg.makase_run(cfg, op="ask", request="move the bar to the bottom")
             self.assertEqual(res["makase_event"], "applied")
             self.assertTrue(res["makase_undoable"])
@@ -355,6 +366,402 @@ class TestOptionalMakaseBridge(unittest.TestCase):
              mock.patch("sys.stdout", new=buf):
             self.assertEqual(fogg.main(["makase", "status"]), 0)
         self.assertIn("inactive", buf.getvalue())
+
+    def test_makase_route_spec_excludes_apply_and_plan_id_and_keeps_prompt_budget(self):
+        spec = fogg.makase_route_spec()
+        self.assertEqual(spec["args"]["op"]["map"], {"ask": "ask", "undo": "undo"})
+        self.assertNotIn("apply", spec["args"]["op"]["map"])
+        self.assertNotIn("plan_id", spec["args"])
+
+        cfg = fogg.load_config()
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"):
+            routes = fogg.routes_of(cfg)
+            self.assertIn("makase", routes)
+            self.assertNotIn("apply", routes["makase"]["args"]["op"]["map"])
+            self.assertNotIn("plan_id", routes["makase"]["args"])
+            prompt = fogg.instructions(cfg, routes)
+            self.assertLessEqual(len(prompt), 9600)
+
+    def test_router_parse_reply_drops_makase_apply_and_strips_plan_id(self):
+        cfg = fogg.load_config()
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"):
+            routes = fogg.routes_of(cfg)
+
+        self.assertEqual(
+            fogg.parse_reply(json.dumps({"route": "makase", "args": {"op": "apply", "plan_id": "evil1"}}), routes),
+            [],
+        )
+        self.assertEqual(
+            fogg.parse_reply(json.dumps({"route": "makase", "args": {"op": "APPLY", "plan_id": "evil2"}}), routes),
+            [],
+        )
+        self.assertEqual(
+            fogg.parse_reply(
+                json.dumps({"route": "makase", "args": {"op": "ask", "request": "dark theme", "plan_id": "forged"}}),
+                routes,
+            ),
+            [("makase", {"op": "ask", "request": "dark theme"})],
+        )
+        self.assertEqual(
+            fogg.parse_reply(json.dumps({"route": "makase", "args": {"plan_id": "forged"}}), routes),
+            [("makase", {})],
+        )
+
+    def test_handle_and_perform_reject_router_injected_makase_apply(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        win = {"class": "foot", "title": "term"}
+
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")), \
+             mock.patch.object(fogg, "decide", return_value=([("makase", {"op": "apply", "plan_id": "evil9"})], {"model_ms": 5})), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            ev = fogg.handle(cfg, "apply evil plan", window=win)
+        self.assertTrue(ev["did"][0].get("error"))
+
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
+            with self.assertRaises(fogg.Problem):
+                fogg.perform(cfg, fogg.makase_route_spec(), {"op": "apply", "plan_id": "evil9"}, "do", confirmed=False)
+            with self.assertRaises(fogg.Problem):
+                fogg.perform(
+                    cfg,
+                    fogg._makase_internal_apply_route_spec(),
+                    {"op": "apply", "plan_id": "evil9"},
+                    "do",
+                    confirmed=True,
+                )
+            with mock.patch.object(fogg, "load_config", return_value=cfg):
+                with self.assertRaises(fogg.Problem):
+                    fogg.cmd_do(cfg, ["makase", "op=apply", "plan_id=evil9"])
+
+    def test_makase_run_apply_fail_closed_and_single_use_replay_protection(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        win = {"class": "foot", "title": "term"}
+
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
+            # Missing confirmation
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="p1", confirmed=False)
+            # Missing approved_plan_id
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="p1", confirmed=True)
+            # Mismatched approved_plan_id
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="p1", confirmed=True, approved_plan_id="p2")
+            # Missing makase_pending.json even when approved_plan_id matches
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="p1", confirmed=True, approved_plan_id="p1")
+            # Empty op with plan_id must NEVER infer "apply"
+            with self.assertRaises(fogg.Problem) as ctx:
+                fogg.makase_run(cfg, op="", plan_id="p1")
+            self.assertIn("Tell me what desktop setting to change", str(ctx.exception))
+
+        # Valid 2-turn approval consumes pending plan atomically; replay fails.
+        apply_calls = []
+
+        def _fake_run(cmd, **kwargs):
+            if cmd[1] == "ask":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "event": "proposal",
+                        "id": "once123",
+                        "tier": "confirm",
+                        "summary": "Bind Super+K to kitty",
+                        "replaces": None,
+                    }) + "\n",
+                    stderr="",
+                )
+            if cmd[1] == "apply":
+                apply_calls.append(cmd[2])
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"event": "applied", "summary": "Bind Super+K to kitty", "undoable": True}) + "\n",
+                    stderr="",
+                )
+            raise AssertionError(cmd)
+
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_run), \
+             mock.patch.object(fogg, "decide", return_value=([("makase", {"op": "ask", "request": "bind super k to kitty"})], {"model_ms": 5})), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            ev1 = fogg.handle(cfg, "bind super k to kitty", window=win)
+            self.assertTrue(ev1.get("confirmation_pending"))
+            ev2 = fogg.handle(cfg, "yes", window=win)
+            self.assertEqual(ev2["did"][0]["makase_event"], "applied")
+            self.assertEqual(apply_calls, ["once123"])
+            # Replay of makase_run(op="apply") or second "yes" must not re-apply
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="once123", confirmed=True, approved_plan_id="once123")
+            self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+            self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
+
+    def test_history_question_and_confirmed_flag_do_not_bypass_makase_confirmation(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        cfg.setdefault("makase", {})["auto_apply_safe"] = True
+        win = {"class": "foot", "title": "term"}
+        apply_calls = []
+
+        def _fake_run(cmd, **kwargs):
+            if cmd[1] == "ask":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "event": "proposal",
+                        "id": "kb777",
+                        "tier": "confirm",
+                        "summary": "Change keybinding for terminal",
+                        "replaces": None,
+                    }) + "\n",
+                    stderr="",
+                )
+            if cmd[1] == "apply":
+                apply_calls.append(cmd[2])
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        hist_with_q = "- [2026-12-12 00:00:00] (window: foot) heard: \"change theme\" | you said: \"Which theme?\""
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_run), \
+             mock.patch.object(fogg, "recent_exchanges", return_value=hist_with_q), \
+             mock.patch.object(fogg, "decide", return_value=([("makase", {"op": "ask", "request": "change keybinding"})], {"model_ms": 5})), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            ev = fogg.handle(cfg, "yes", window=win)
+            self.assertTrue(ev.get("confirmation_pending"))
+            self.assertEqual(apply_calls, [])
+
+            # Even handle(..., confirmed=True) must NOT auto-apply a new proposal.
+            fogg.clear_pending_confirmation()
+            ev_conf = fogg.handle(cfg, "change keybinding", window=win, confirmed=True)
+            self.assertTrue(ev_conf.get("confirmation_pending"))
+            self.assertEqual(apply_calls, [])
+
+    def test_sensitive_keybinding_and_autostart_proposals_always_confirm_even_with_auto_apply_safe(self):
+        cfg = fogg.load_config()
+        self.assertFalse(fogg.makase_settings({})["auto_apply_safe"])
+        cfg.setdefault("makase", {})["auto_apply_safe"] = True
+
+        sensitive_cases = (
+            ("bind super plus k to kitty", {"event": "proposal", "id": "s1", "tier": "apply", "summary": "Add keybinding Super+K -> kitty", "replaces": None}),
+            ("add slack to autostart", {"event": "proposal", "id": "s2", "tier": "apply", "summary": "Enable autostart for Slack", "replaces": None}),
+            ("tweak workspace switcher", {"event": "proposal", "id": "s3", "tier": "apply", "summary": "Update config", "file": "~/.config/hypr/bindings.conf", "replaces": None}),
+            ("run helper on login", {"event": "proposal", "id": "s4", "tier": "apply", "summary": "Add exec-once entry in autostart.conf", "replaces": None}),
+            ("adjust desktop setting", {"event": "proposal", "id": "s5", "tier": "apply", "summary": "Update desktop option", "sensitive": True, "replaces": None}),
+        )
+        for req_text, payload in sensitive_cases:
+            seen_cmds = []
+
+            def _fake_run(cmd, _p=payload, _seen=seen_cmds, **kwargs):
+                _seen.append(list(cmd))
+                if cmd[1] == "ask":
+                    return mock.Mock(returncode=0, stdout=json.dumps(_p) + "\n", stderr="")
+                raise AssertionError(f"Sensitive proposal must NOT auto-apply: {cmd}")
+
+            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+                 mock.patch("subprocess.run", side_effect=_fake_run):
+                res = fogg.makase_run(cfg, op="ask", request=req_text)
+            self.assertEqual(res["makase_event"], "proposal", req_text)
+            self.assertEqual(res["makase_plan_id"], payload["id"], req_text)
+            self.assertTrue(res.get("makase_confirm"), req_text)
+            self.assertEqual(len(seen_cmds), 1, req_text)
+
+    def test_pending_files_permissions_nofollow_expiry_and_cancel_cleanup(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        win = {"class": "foot", "title": "term"}
+
+        # Save proposal -> verify 0o700 dir and 0o600 files
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", return_value=mock.Mock(
+                 returncode=0,
+                 stdout=json.dumps({"event": "proposal", "id": "perm1", "tier": "confirm", "summary": "Bind Super+T"}) + "\n",
+                 stderr="",
+             )), \
+             mock.patch.object(fogg, "decide", return_value=([("makase", {"op": "ask", "request": "bind super t"})], {"model_ms": 5})), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            fogg.handle(cfg, "bind super t", window=win)
+
+        self.assertEqual(stat.S_IMODE(os.lstat(self.run_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(fogg.pending_confirm_path()).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(fogg.makase_pending_path()).st_mode), 0o600)
+
+        # Saying "no" clears both pending files
+        with mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            ev_no = fogg.handle(cfg, "no", window=win)
+        self.assertTrue(ev_no.get("confirmation_cancelled"))
+        self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
+        self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+
+        # Unrelated reply ("other") also clears both pending files
+        fogg._makase_save_pending(cfg, "perm2", summary="Bind Super+U")
+        fogg.save_pending_confirmation(
+            cfg,
+            [("makase", {"op": "apply", "plan_id": "perm2"})],
+            "bind super u",
+            win,
+            {"plan_id": "perm2", "summary": "Bind Super+U", "prompt": "Say yes", "reason": "makase_confirm"},
+        )
+        with mock.patch.object(fogg, "decide", return_value=([("answer", {"text": "3 PM"})], {"model_ms": 5})), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            ev_other = fogg.handle(cfg, "what time is it", window=win)
+        self.assertTrue(ev_other.get("confirmation_abandoned"))
+        self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
+        self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+
+        # Symlinked pending_confirm.json and makase_pending.json are rejected (O_NOFOLLOW)
+        decoy = os.path.join(self.tmp.name, "decoy.json")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            json.dump({
+                "plan_id": "sym1",
+                "calls": [["makase", {"op": "apply", "plan_id": "sym1"}]],
+                "expires_at": time.time() + 120,
+                "reason": "makase_confirm",
+                "prompt": "p",
+                "summary": "s",
+            }, fh)
+        os.chmod(decoy, 0o600)
+        os.symlink(decoy, fogg.pending_confirm_path())
+        self.assertIsNone(fogg.load_pending_confirmation(cfg))
+        os.symlink(decoy, fogg.makase_pending_path())
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"):
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="sym1", confirmed=True, approved_plan_id="sym1")
+        try:
+            os.unlink(fogg.makase_pending_path())
+        except OSError:
+            pass
+
+        # Expired makase_pending.json is rejected
+        fogg._makase_save_pending(cfg, "exp1", summary="Expired")
+        with open(fogg.makase_pending_path(), "r+", encoding="utf-8") as fh:
+            d = json.load(fh)
+            d["expires_at"] = time.time() - 5
+            fh.seek(0)
+            json.dump(d, fh)
+            fh.truncate()
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"):
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="exp1", confirmed=True, approved_plan_id="exp1")
+
+        # clear_pending_confirmation() and expired pending_confirm.json clear both files
+        fogg._makase_save_pending(cfg, "clr1", summary="Bind")
+        fogg.save_pending_confirmation(
+            cfg,
+            [("makase", {"op": "apply", "plan_id": "clr1"})],
+            "bind",
+            win,
+            {"plan_id": "clr1", "summary": "Bind", "prompt": "Say yes", "reason": "makase_confirm"},
+        )
+        fogg.clear_pending_confirmation()
+        self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
+        self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+
+        fogg._makase_save_pending(cfg, "exp_pc", summary="Bind")
+        fogg.save_pending_confirmation(
+            cfg,
+            [("makase", {"op": "apply", "plan_id": "exp_pc"})],
+            "bind",
+            win,
+            {"plan_id": "exp_pc", "summary": "Bind", "prompt": "Say yes", "reason": "makase_confirm"},
+        )
+        with open(fogg.pending_confirm_path(), "r+", encoding="utf-8") as fh:
+            d = json.load(fh)
+            d["expires_at"] = time.time() - 5
+            fh.seek(0)
+            json.dump(d, fh)
+            fh.truncate()
+        self.assertIsNone(fogg.load_pending_confirmation(cfg))
+        self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
+        self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+
+        # Forged pending_confirm.json with non-makase_confirm reason cannot trigger makase apply
+        fogg._makase_save_pending(cfg, "forge1", summary="Bind")
+        fogg.save_pending_confirmation(
+            cfg,
+            [("makase", {"op": "apply", "plan_id": "forge1"})],
+            "lock",
+            win,
+            {"summary": "Lock", "prompt": "Lock?", "reason": "route:lock"},
+        )
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("Forged reason must not apply")), \
+             mock.patch.object(fogg, "decide", return_value=([("ignore", {})], {"model_ms": 1})), \
+             mock.patch.object(fogg, "overlay"), \
+             mock.patch.object(fogg, "log_event"), \
+             mock.patch.object(fogg, "record_last_reply"):
+            ev_forge = fogg.handle(cfg, "yes", window=win)
+        self.assertEqual(ev_forge["did"][0]["route"], "ignore")
+        self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+
+    def test_cli_makase_apply_succeeds_and_clears_matching_voice_pending(self):
+        cfg = fogg.load_config()
+        cfg["voice"]["enabled"] = False
+        win = {"class": "foot", "title": "term"}
+        run_cmds = []
+
+        def _fake_run(cmd, **kwargs):
+            run_cmds.append(list(cmd))
+            if cmd[1] == "ask":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"event": "proposal", "id": "cli123", "tier": "confirm", "summary": "Bind Super+B"}) + "\n",
+                    stderr="",
+                )
+            if cmd[1] == "apply":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"event": "applied", "summary": "Bind Super+B", "undoable": True}) + "\n",
+                    stderr="",
+                )
+            raise AssertionError(cmd)
+
+        with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=_fake_run):
+            # Dry-run CLI apply must not invoke subprocess
+            buf_dry = io.StringIO()
+            with mock.patch("sys.stdout", new=buf_dry):
+                self.assertEqual(fogg.main(["makase", "apply", "-n", "cli123"]), 0)
+            self.assertIn("Would apply Makase plan cli123", buf_dry.getvalue())
+            self.assertEqual(run_cmds, [])
+
+            # CLI ask prints Plan ID for proposals
+            buf_ask = io.StringIO()
+            with mock.patch("sys.stdout", new=buf_ask):
+                self.assertEqual(fogg.main(["makase", "ask", "bind super b"]), 0)
+            self.assertIn("Plan ID: cli123", buf_ask.getvalue())
+
+            # Voice handle creates pending_confirm + makase_pending for cli123
+            with mock.patch.object(fogg, "decide", return_value=([("makase", {"op": "ask", "request": "bind super b"})], {"model_ms": 5})), \
+                 mock.patch.object(fogg, "overlay"), \
+                 mock.patch.object(fogg, "log_event"), \
+                 mock.patch.object(fogg, "record_last_reply"):
+                fogg.handle(cfg, "bind super b", window=win)
+            self.assertTrue(os.path.exists(fogg.pending_confirm_path()))
+            self.assertTrue(os.path.exists(fogg.makase_pending_path()))
+
+            # CLI apply applies directly and clears matching voice pending files
+            buf_apply = io.StringIO()
+            with mock.patch("sys.stdout", new=buf_apply):
+                self.assertEqual(fogg.main(["makase", "apply", "cli123"]), 0)
+            self.assertIn("Bind Super+B", buf_apply.getvalue())
+            self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
+            self.assertFalse(os.path.exists(fogg.makase_pending_path()))
+
 
 
 if __name__ == "__main__":

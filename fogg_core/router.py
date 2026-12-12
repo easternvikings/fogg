@@ -997,6 +997,9 @@ def _extract_route_args(item, route):
                 args[key] = top_val.strip()
                 break
 
+    if action == "makase":
+        args.pop("plan_id", None)
+
     return args
 
 
@@ -1061,7 +1064,14 @@ def parse_reply(text, routes):
         for item in items:
             if isinstance(item, dict) and item.get("route") in routes:
                 rname = item["route"]
-                calls.append((rname, _extract_route_args(item, routes[rname])))
+                route = routes[rname]
+                rargs = _extract_route_args(item, route)
+                if str((route or {}).get("action") or "").strip().lower() == "makase":
+                    rargs.pop("plan_id", None)
+                    op_val = str(rargs.get("op") or "").strip().lower()
+                    if op_val not in ("", "ask", "undo"):
+                        continue
+                calls.append((rname, rargs))
         if calls:
             if not _calls_missing_required_args(calls, routes):
                 return calls

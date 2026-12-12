@@ -2701,7 +2701,7 @@ def makase_settings(cfg=None):
         timeout_s = 12
     return {
         "enabled": enabled,
-        "auto_apply_safe": bool(m.get("auto_apply_safe", True)),
+        "auto_apply_safe": bool(m.get("auto_apply_safe", False)),
         "timeout_s": timeout_s,
     }
 
@@ -2722,32 +2722,45 @@ def makase_route_spec():
     return {
         "name": "makase",
         "description": (
-            "Change Omarchy/Hyprland desktop settings locally via Makase "
+            "Propose local Omarchy/Hyprland desktop changes via Makase "
             "(themes, fonts, wallpapers, bar/dock position, gaps, borders, corners, blur, opacity, "
             "mouse/touchpad/keyboard settings, keybindings, autostart, Omarchy menu entries, "
-            "or 'undo' last desktop change). Never use for volume, brightness, Bluetooth, "
-            "night light, lock, reminders, screenshots, windows, apps, vision, clipboard, or coding tasks."
+            "or 'undo' last desktop change; applying changes requires explicit user confirmation). "
+            "Never use for volume, brightness, Bluetooth, night light, lock, reminders, "
+            "screenshots, windows, apps, vision, clipboard, or coding tasks."
         ),
         "action": "makase",
         "args": {
             "op": {
-                "map": {"ask": "ask", "undo": "undo", "apply": "apply"},
+                "map": {"ask": "ask", "undo": "undo"},
                 "optional": True,
             },
             "request": {
                 "description": "plain-English desktop change request",
                 "optional": True,
             },
-            "plan_id": {
-                "description": "saved Makase plan id (internal)",
-                "optional": True,
-            },
+        },
+    }
+
+
+def _makase_internal_apply_route_spec():
+    """Internal-only route spec used exclusively by `handle()` for user-confirmed pending Makase plans."""
+    return {
+        "name": "makase",
+        "action": "makase",
+        "args": {
+            "op": {"map": {"apply": "apply"}, "optional": False},
+            "plan_id": {"description": "approved Makase plan id", "optional": False},
         },
     }
 
 
 def makase_last_path():
     return os.path.join(RUN, "makase_last.json")
+
+
+def makase_pending_path():
+    return os.path.join(RUN, "makase_pending.json")
 
 
 def makase_warm_ts_path():
@@ -2838,8 +2851,7 @@ def _makase_record_applied(summary, undoable):
     p = makase_last_path()
     if undoable:
         try:
-            os.makedirs(RUN, mode=0o700, exist_ok=True)
-            _write_json_atomic(p, {"ts": time.time(), "summary": str(summary or ""), "undoable": True}, mode=0o600)
+            _write_private_json_atomic(p, {"ts": time.time(), "summary": str(summary or ""), "undoable": True}, mode=0o600)
         except OSError:
             pass
     else:
@@ -2850,11 +2862,109 @@ def _makase_record_applied(summary, undoable):
 
 
 def makase_has_recent_undo(max_age_s=300):
-    data = _read_json(makase_last_path(), default=None)
+    data = _read_private_json_nofollow(makase_last_path(), default=None)
     if not isinstance(data, dict) or not data.get("undoable"):
         return False
     ts = float(data.get("ts") or 0)
     return ts > 0 and (time.time() - ts) <= float(max_age_s)
+
+
+def _makase_clear_pending(plan_id=None):
+    """Remove pending Makase proposal record (optionally only if matching `plan_id`)."""
+    p = makase_pending_path()
+    try:
+        os.lstat(p)
+    except OSError:
+        return
+    with locked("makase_pending.lock"):
+        if plan_id:
+            data = _read_private_json_nofollow(p, default=None)
+            if isinstance(data, dict) and str(data.get("plan_id") or "").strip() not in ("", str(plan_id).strip()):
+                return
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def _makase_save_pending(cfg, plan_id, *, summary="", replaces="", tier="confirm"):
+    pid = str(plan_id or "").strip()
+    if not pid:
+        return None
+    ttl_s = max(10, int(safety_settings(cfg).get("confirm_timeout_s", 45)))
+    now_t = time.time()
+    payload = {
+        "plan_id": pid,
+        "summary": str(summary or "").strip(),
+        "replaces": str(replaces or "").strip(),
+        "tier": str(tier or "confirm").strip().lower(),
+        "created_at": now_t,
+        "expires_at": now_t + ttl_s,
+    }
+    p = makase_pending_path()
+    _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    with locked("makase_pending.lock"):
+        _write_private_json_atomic(p, payload, mode=0o600)
+    return payload
+
+
+def _makase_consume_pending(plan_id):
+    """Atomically read, validate, and consume `makase_pending.json` for `plan_id`."""
+    pid = str(plan_id or "").strip()
+    if not pid:
+        return None
+    p = makase_pending_path()
+    try:
+        os.lstat(p)
+    except OSError:
+        return None
+    with locked("makase_pending.lock"):
+        data = _read_private_json_nofollow(p, default=None)
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    if not isinstance(data, dict):
+        return None
+    stored_pid = str(data.get("plan_id") or "").strip()
+    if not stored_pid or stored_pid != pid:
+        return None
+    try:
+        exp = float(data.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() > exp:
+        return None
+    return data
+
+
+_MAKASE_SENSITIVE_RE = None
+
+
+def _makase_is_sensitive_proposal(request, heard, ev):
+    """True when a Makase request or proposal targets sensitive config (keybindings, autostart, exec, scripts, auth)."""
+    global _MAKASE_SENSITIVE_RE
+    if isinstance(ev, dict) and ev.get("sensitive"):
+        return True
+    if _MAKASE_SENSITIVE_RE is None:
+        import re
+        _MAKASE_SENSITIVE_RE = re.compile(
+            r"(?:"
+            r"\b(?:keybinds?|keybindings?|keymaps?|bindings?(?:\.(?:conf|lua))?|bind|unbind|hotkeys?|shortcuts?|"
+            r"autostart(?:\.conf)?|exec(?:[-_ ]?once)?|startup|systemd|services?|sudo|pkexec|doas|"
+            r"env(?:ironment)?|scripts?|shell|cron(?:tab)?|hyprland\.conf)\b"
+            r"|bindings\.(?:conf|lua)|autostart\.conf|hyprland\.conf"
+            r")",
+            re.IGNORECASE,
+        )
+    parts = [request, heard]
+    if isinstance(ev, dict):
+        for k in ("summary", "detail", "target", "replaces", "category", "domain", "file", "files", "changes", "paths"):
+            v = ev.get(k)
+            if v:
+                parts.append(v if isinstance(v, str) else repr(v))
+    blob = "\n".join(str(p or "") for p in parts if p)
+    return bool(_MAKASE_SENSITIVE_RE.search(blob))
 
 
 def _makase_exec(binary, args, *, stdin_text=None, timeout_s=12):
@@ -2903,7 +3013,44 @@ def _makase_applied_reply(summary, undoable):
     return f"{clean}. Say undo to revert." if undoable else f"{clean}."
 
 
-def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, confirmed=False):
+def _makase_apply_exec(cfg, binary, pid, timeout_s):
+    """Internal helper to run `makase apply <pid>` and handle applied / TOCTOU proposal events."""
+    rc, ev, err = _makase_exec(binary, ["apply", pid], timeout_s=timeout_s)
+    if isinstance(ev, dict) and ev.get("event") == "applied":
+        summary = str(ev.get("summary") or "").strip()
+        undoable = bool(ev.get("undoable"))
+        _makase_record_applied(summary, undoable)
+        return _ans(
+            _makase_applied_reply(summary, undoable),
+            makase_event="applied",
+            makase_plan_id=pid,
+            makase_undoable=undoable,
+        )
+    if isinstance(ev, dict) and ev.get("event") == "proposal":
+        new_pid = str(ev.get("id") or pid).strip()
+        summary = str(ev.get("summary") or "").strip()
+        replaces = str(ev.get("replaces") or "").strip()
+        tier = str(ev.get("tier") or "confirm").strip().lower()
+        _makase_save_pending(cfg, new_pid, summary=summary, replaces=replaces, tier=tier)
+        prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=bool(ev.get("changed")))
+        return _ans(
+            prompt,
+            makase_event="proposal",
+            makase_plan_id=new_pid,
+            makase_confirm={
+                "plan_id": new_pid,
+                "summary": summary or f"Apply Makase plan {new_pid}",
+                "replaces": replaces,
+                "prompt": prompt,
+                "reason": "makase_confirm",
+            },
+        )
+    msg = (ev.get("message") if isinstance(ev, dict) else "") or err or f"Makase apply failed (exit {rc})."
+    raise Problem(str(msg).strip())
+
+
+def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False,
+               confirmed=False, approved_plan_id="", source="voice"):
     """Execute a local Omarchy/Hyprland desktop change or undo via optional `makase` CLI."""
     ms = makase_settings(cfg)
     if ms["enabled"] is False:
@@ -2915,7 +3062,7 @@ def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, co
     op_norm = str(op or "").strip().lower()
     pid = str(plan_id or "").strip()
     if not op_norm:
-        op_norm = "apply" if pid else "ask"
+        op_norm = "ask"
     if op_norm not in ("ask", "apply", "undo"):
         raise Problem(f"Unknown makase operation: {op!r}")
 
@@ -2934,38 +3081,31 @@ def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, co
     if op_norm == "apply":
         if not pid:
             raise Problem("Missing Makase plan id to apply.")
+        if confirmed is not True:
+            raise Problem("Makase apply requires explicit user confirmation.")
+        src_norm = str(source or "voice").strip().lower()
+        if src_norm != "cli":
+            approved_pid = str(approved_plan_id or "").strip()
+            if not approved_pid or approved_pid != pid:
+                raise Problem("Makase apply requires user approval of that exact plan.")
+            pending_plan = _makase_consume_pending(pid)
+            if not pending_plan:
+                raise Problem("Makase pending plan is missing, expired, or does not match.")
         if dry:
             return _ans(f"Would apply Makase plan {pid}.", makase_op="apply", makase_plan_id=pid)
-        rc, ev, err = _makase_exec(binary, ["apply", pid], timeout_s=ms["timeout_s"])
-        if isinstance(ev, dict) and ev.get("event") == "applied":
-            summary = str(ev.get("summary") or "").strip()
-            undoable = bool(ev.get("undoable"))
-            _makase_record_applied(summary, undoable)
-            return _ans(
-                _makase_applied_reply(summary, undoable),
-                makase_event="applied",
-                makase_plan_id=pid,
-                makase_undoable=undoable,
-            )
-        if isinstance(ev, dict) and ev.get("event") == "proposal":
-            new_pid = str(ev.get("id") or pid).strip()
-            summary = str(ev.get("summary") or "").strip()
-            replaces = str(ev.get("replaces") or "").strip()
-            prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=bool(ev.get("changed")))
-            return _ans(
-                prompt,
-                makase_event="proposal",
-                makase_plan_id=new_pid,
-                makase_confirm={
-                    "plan_id": new_pid,
-                    "summary": summary or f"Apply Makase plan {new_pid}",
-                    "replaces": replaces,
-                    "prompt": prompt,
-                    "reason": "makase_confirm",
-                },
-            )
-        msg = (ev.get("message") if isinstance(ev, dict) else "") or err or f"Makase apply failed (exit {rc})."
-        raise Problem(str(msg).strip())
+        if src_norm == "cli":
+            _makase_clear_pending(pid)
+            pc = _read_private_json_nofollow(pending_confirm_path(), default=None)
+            if isinstance(pc, dict) and pc.get("reason") == "makase_confirm":
+                pc_pid = str(pc.get("plan_id") or "").strip()
+                if not pc_pid:
+                    for c in pc.get("calls") or ():
+                        if c and c[0] == "makase" and isinstance(c[1], dict):
+                            pc_pid = str(c[1].get("plan_id") or "").strip()
+                            break
+                if pc_pid == pid:
+                    clear_pending_confirmation()
+        return _makase_apply_exec(cfg, binary, pid, ms["timeout_s"])
 
     # op == "ask"
     req = str(request or heard or "").strip()
@@ -3008,13 +3148,20 @@ def makase_run(cfg, *, op="ask", request="", plan_id="", heard="", dry=False, co
         replaces = str(ev.get("replaces") or "").strip()
         if not prop_id:
             raise Problem("Makase returned a proposal without a plan id.")
-        auto_ok = confirmed or (tier == "apply" and ms["auto_apply_safe"] and not replaces)
+        sensitive = _makase_is_sensitive_proposal(req, heard, ev)
+        auto_ok = bool(
+            tier == "apply"
+            and ms["auto_apply_safe"]
+            and not replaces
+            and not sensitive
+        )
         if auto_ok:
             try:
                 overlay("thinking", text=f"Applying · {summary or 'desktop change'}")
             except Exception:
                 pass
-            return makase_run(cfg, op="apply", plan_id=prop_id, heard=heard, dry=False, confirmed=True)
+            return _makase_apply_exec(cfg, binary, prop_id, ms["timeout_s"])
+        _makase_save_pending(cfg, prop_id, summary=summary, replaces=replaces, tier=tier)
         prompt = _makase_confirm_prompt(summary, replaces=replaces, changed=False)
         return _ans(
             prompt,

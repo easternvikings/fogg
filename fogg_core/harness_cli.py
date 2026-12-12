@@ -4818,7 +4818,7 @@ HELP_SECTIONS = (
             (
                 "makase",
                 "Optional local Makase desktop-config bridge (if installed)",
-                ("fogg makase [status | ask TEXT... | undo]",),
+                ("fogg makase [status | ask [-n] TEXT... | undo [-n] | apply PLAN_ID [-n]]",),
                 "Automatically registers the `makase` voice route when `makase` is installed (`fogg config set makase.enabled false` to disable).",
                 ("makase",),
             ),
@@ -5437,7 +5437,7 @@ def cmd_updates(cfg, argv):
 
 
 def cmd_makase(cfg, argv):
-    """fogg makase [status | ask [-n] TEXT... | undo [-n]]"""
+    """fogg makase [status | ask [-n] TEXT... | undo [-n] | apply PLAN_ID [-n]]"""
     args = list(argv or [])
     dry = "-n" in args or "--dry-run" in args
     pos = [a for a in args if a not in ("-n", "--dry-run")]
@@ -5462,12 +5462,18 @@ def cmd_makase(cfg, argv):
             raise Problem("Usage: fogg makase ask [-n] TEXT...")
         res = makase_run(cfg, op="ask", request=req, dry=dry)
         print(res.get("answer") or res.get("label") or "")
+        if res.get("makase_confirm") and res.get("makase_plan_id"):
+            print(f"Plan ID: {res['makase_plan_id']}")
         return 0
-    if op == "apply" and rest:
-        res = makase_run(cfg, op="apply", plan_id=rest[0], dry=dry, confirmed=True)
+    if op == "apply":
+        if not rest:
+            raise Problem("Usage: fogg makase apply [-n] PLAN_ID")
+        res = makase_run(cfg, op="apply", plan_id=rest[0], dry=dry, confirmed=True, source="cli")
         print(res.get("answer") or res.get("label") or "")
+        if res.get("makase_confirm") and res.get("makase_plan_id"):
+            print(f"Plan ID: {res['makase_plan_id']}")
         return 0
-    raise Problem(f"Unknown makase subcommand: {op!r}. Use status, ask, or undo.")
+    raise Problem(f"Unknown makase subcommand: {op!r}. Use status, ask, apply, or undo.")
 
 
 def main(argv):
