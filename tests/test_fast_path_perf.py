@@ -681,13 +681,14 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
 
             # Strict boolean opt-in: quoted strings (e.g. `send_folder_names = "false"`, `"true"`)
             # and non-bool truthy values loaded from manually edited TOML MUST NOT send folder names.
-            for bad_raw in ("false", "true", "no", "0", 1, ["true"], None):
-                bad_cfg = {**self.cfg, "model": {**self.cfg.get("model", {}), "send_folder_names": bad_raw}}
-                self.assertFalse(fogg._send_folder_names_enabled(bad_cfg), f"must reject {bad_raw!r}")
-                q_bad = fogg.question("what time is it?", {"class": "foot", "title": "~"}, cfg=bad_cfg)
-                self.assertNotIn("User folders:", q_bad)
-                self.assertNotIn("Vaizdo įrašai", q_bad)
-                self.assertNotIn("My Clips", q_bad)
+            with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir):
+                for bad_raw in ("false", "true", "no", "0", 1, ["true"], None):
+                    bad_cfg = {**self.cfg, "model": {**self.cfg.get("model", {}), "send_folder_names": bad_raw}}
+                    self.assertFalse(fogg._send_folder_names_enabled(bad_cfg), f"must reject {bad_raw!r}")
+                    q_bad = fogg.question("what time is it?", {"class": "foot", "title": "~"}, cfg=bad_cfg)
+                    self.assertNotIn("User folders:", q_bad)
+                    self.assertNotIn("Vaizdo įrašai", q_bad)
+                    self.assertNotIn("My Clips", q_bad)
 
             # End-to-end TOML load_config() + decide() with quoted `send_folder_names = "false"`.
             quoted_toml = os.path.join(td, "quoted.toml")
