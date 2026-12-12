@@ -2456,9 +2456,16 @@ SPEAKER_MODEL_URL = (
 SPEAKER_MODEL_MIN_BYTES = 1_000_000
 
 
+def _is_regular_speaker_model_file(path):
+    """Return True iff `path` is an existing regular file (never following symlinks)."""
+    if not path or os.path.islink(path):
+        return False
+    return os.path.isfile(path)
+
+
 def _is_valid_speaker_model_file(path, *, min_bytes=SPEAKER_MODEL_MIN_BYTES):
     """Return True if `path` is a regular ONNX ModelProto file meeting size & header sanity checks."""
-    if not path or os.path.islink(path) or not os.path.isfile(path):
+    if not _is_regular_speaker_model_file(path):
         return False
     try:
         st = os.stat(path)
@@ -2497,13 +2504,13 @@ def speaker_model_path(cfg=None):
             os.path.join(root, "speaker", SPEAKER_MODEL_FILENAME),
             os.path.join(root, SPEAKER_MODEL_FILENAME),
         ):
-            if os.path.isfile(cand):
+            if _is_regular_speaker_model_file(cand):
                 return cand
         return default_path
     primary = os.path.join(DATA_DIR, "models", "sherpa-onnx", "speaker", SPEAKER_MODEL_FILENAME)
     fallback = os.path.expanduser(f"~/.local/share/fogg/models/sherpa-onnx/speaker/{SPEAKER_MODEL_FILENAME}")
     for cand in (primary, fallback):
-        if os.path.isfile(cand):
+        if _is_regular_speaker_model_file(cand):
             return cand
     return primary
 
@@ -2777,6 +2784,10 @@ def _stt_unix_health_info(sock_path=None, *, timeout=0.35, token_path=None):
                 "two_pass": bool(data.get("two_pass", False)),
                 "model": str(data.get("model") or ""),
                 "final_model": str(data.get("final_model") or ""),
+                "speaker_ready": bool(data.get("speaker_ready", False)),
+                "speaker_loaded": bool(data.get("speaker_loaded", False)),
+                "speaker_warming": bool(data.get("speaker_warming", False)),
+                "speaker_model": str(data.get("speaker_model") or ""),
                 "provider": str(data.get("provider") or "cpu"),
                 "idle_unload_s": float(data.get("idle_unload_s") or 0.0),
             }
@@ -4849,7 +4860,7 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
             "--cache-dir", cache_dir,
         ]
         spk_model = speaker_model_path(cfg)
-        if spk_model and os.path.isfile(spk_model):
+        if _is_regular_speaker_model_file(spk_model):
             argv.extend(["--speaker-model", spk_model])
         try:
             log_fh = open(log_path, "ab")
@@ -5103,7 +5114,7 @@ def _transducer_server_argv(cfg):
             raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
         argv.extend(["--final-model-dir", ss["transducer_final_model"]])
     spk_model = speaker_model_path(cfg)
-    if spk_model and os.path.isfile(spk_model):
+    if _is_regular_speaker_model_file(spk_model):
         argv.extend(["--speaker-model", spk_model])
     return argv, shlex.join(argv)
 
@@ -5143,7 +5154,7 @@ def _stt_server_argv(cfg):
             "--log-file", os.path.join(STATE_DIR, "models.log"),
         ]
         spk_model = speaker_model_path(cfg)
-        if spk_model and os.path.isfile(spk_model):
+        if _is_regular_speaker_model_file(spk_model):
             argv.extend(["--speaker-model", spk_model])
         argv.extend(["--", *whisper_argv])
     else:
@@ -5548,7 +5559,7 @@ def start_transducer_stt(cfg, *, wait_s=45.0):
                 raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
             argv.extend(["--final-model-dir", ss["transducer_final_model"]])
         spk_model = speaker_model_path(cfg)
-        if spk_model and os.path.isfile(spk_model):
+        if _is_regular_speaker_model_file(spk_model):
             argv.extend(["--speaker-model", spk_model])
         try:
             log_fh = open(log_path, "ab")

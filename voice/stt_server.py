@@ -280,12 +280,23 @@ def _parse_unlock_audio(
     return raw_buf, sr
 
 
+def _is_regular_file(path: str) -> bool:
+    """Return True iff `path` is an existing regular file and NOT a symlink."""
+    if not path:
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _discover_default_speaker_model(config_path: str = "") -> str:
     """Locate a configured or installed WeSpeaker ONNX file on demand (never downloads)."""
     env_spk = os.environ.get("FOGG_SPEAKER_MODEL", "").strip()
     if env_spk:
-        return os.path.expanduser(env_spk)
-    if config_path and os.path.isfile(config_path):
+        cand = os.path.expanduser(env_spk)
+        return cand if _is_regular_file(cand) else ""
+    if config_path and _is_regular_file(config_path):
         try:
             with open(config_path, "rb") as fh:
                 cfg = tomllib.load(fh)
@@ -295,7 +306,8 @@ def _discover_default_speaker_model(config_path: str = "") -> str:
                     raw = str(tbl.get("speaker_model") or "").strip()
                     if raw and raw.lower() != "auto":
                         p = os.path.expanduser(raw)
-                        return os.path.join(p, _DEFAULT_SPEAKER_MODEL_FILENAME) if os.path.isdir(p) else p
+                        cand = os.path.join(p, _DEFAULT_SPEAKER_MODEL_FILENAME) if os.path.isdir(p) else p
+                        return cand if _is_regular_file(cand) else ""
         except (OSError, tomllib.TOMLDecodeError):
             pass
     env_models = os.environ.get("FOGG_MODELS_DIR", "").strip()
@@ -306,7 +318,7 @@ def _discover_default_speaker_model(config_path: str = "") -> str:
             os.path.join(root, "speaker", _DEFAULT_SPEAKER_MODEL_FILENAME),
             os.path.join(root, _DEFAULT_SPEAKER_MODEL_FILENAME),
         ):
-            if os.path.isfile(cand):
+            if _is_regular_file(cand):
                 return cand
         return ""
     candidates: list[str] = []
@@ -315,7 +327,7 @@ def _discover_default_speaker_model(config_path: str = "") -> str:
         candidates.append(os.path.join(os.path.expanduser(env_data), "models", "sherpa-onnx", "speaker", _DEFAULT_SPEAKER_MODEL_FILENAME))
     candidates.append(os.path.expanduser(f"~/.local/share/fogg/models/sherpa-onnx/speaker/{_DEFAULT_SPEAKER_MODEL_FILENAME}"))
     for cand in candidates:
-        if os.path.isfile(cand):
+        if _is_regular_file(cand):
             return cand
     return ""
 
@@ -360,7 +372,7 @@ class _SpeakerExtractor:
         if self._factory is not None:
             return True
         p = self.resolve_path()
-        return bool(p and os.path.isfile(p) and sherpa_onnx is not None)
+        return bool(_is_regular_file(p) and sherpa_onnx is not None)
 
     def is_loaded(self) -> bool:
         with self._cond:
@@ -379,7 +391,7 @@ class _SpeakerExtractor:
             model_name = "speaker-custom"
         else:
             model_name = ""
-        available = loaded or (self._factory is not None) or bool(p and os.path.isfile(p) and sherpa_onnx is not None)
+        available = loaded or (self._factory is not None) or bool(_is_regular_file(p) and sherpa_onnx is not None)
         return {
             "speaker_ready": bool(available and not err),
             "speaker_loaded": loaded,
@@ -390,7 +402,9 @@ class _SpeakerExtractor:
     def _build_default_extractor(self, model_path: str):
         if sherpa_onnx is None:
             raise LookupError("sherpa-onnx is required for speaker embedding extraction")
-        if not model_path or not os.path.isfile(model_path):
+        if model_path and os.path.islink(model_path):
+            raise LookupError("refusing symlink speaker model")
+        if not _is_regular_file(model_path):
             raise LookupError("speaker model not found")
         cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
             model=model_path,
@@ -430,7 +444,9 @@ class _SpeakerExtractor:
                 model_path = self.resolve_path()
                 if not model_path:
                     raise LookupError("speaker model not configured")
-                if not os.path.isfile(model_path):
+                if os.path.islink(model_path):
+                    raise LookupError("refusing symlink speaker model")
+                if not _is_regular_file(model_path):
                     raise LookupError("speaker model not found")
                 ext = self._build_default_extractor(model_path)
             elapsed = time.monotonic() - t0
@@ -695,6 +711,8 @@ class _STTState:
                 raise ValueError("empty audio")
             if not self._speaker.is_configured():
                 p = self._speaker.resolve_path()
+                if p and os.path.islink(p):
+                    raise LookupError("refusing symlink speaker model")
                 raise LookupError("speaker model not found" if p else "speaker model not configured")
             if not self.ready or self.model is None:
                 raise LookupError(self.error or "STT model still loading")
@@ -2545,6 +2563,8 @@ class _TransducerState:
                 raise ValueError("empty audio")
             if not self._speaker.is_configured():
                 p = self._speaker.resolve_path()
+                if p and os.path.islink(p):
+                    raise LookupError("refusing symlink speaker model")
                 raise LookupError("speaker model not found" if p else "speaker model not configured")
             samples = _pcm16_to_float32(pcm_buf)
             _zero_bytearray(pcm_buf)

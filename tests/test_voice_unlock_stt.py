@@ -939,6 +939,117 @@ class TestSpeakerModelDiscoveryAndSpawn(unittest.TestCase):
             httpd.server_close()
             state.stop()
 
+    def test_unix_health_info_preserves_speaker_fields(self):
+        srv = _load_stt_server_module()
+        run_dir = os.path.join(self.tmp.name, "run")
+        os.makedirs(run_dir, mode=0o700)
+        tok = "unix-health-speaker-tok"
+        spk_ext = _FakeSpeakerExtractor()
+        state = srv._TransducerState(
+            model_dir="/fake/kroko",
+            speaker_model="/fake/wespeaker_en_voxceleb_resnet34_LM.onnx",
+            auth_token=tok,
+            recognizer_factory=lambda _st: (_FakeOnlineRecognizer(), {"name": "fake-kroko"}),
+            speaker_factory=lambda _sp: spk_ext,
+        )
+        state.start(eager=False)
+        state.load(reason="test")
+        with mock.patch.object(fogg, "RUN", run_dir):
+            sock_fp = fogg._stt_transducer_socket_path()
+            fogg._write_stt_token(tok, token_path=fogg._stt_transducer_token_path())
+            httpd = srv._ThreadingUnixHTTPServer(sock_fp, srv._make_transducer_handler(state))
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True)
+            th.start()
+            try:
+                info0 = fogg._stt_transducer_health_info(timeout=2.0)
+                self.assertIsNotNone(info0)
+                self.assertTrue(info0["speaker_ready"])
+                self.assertFalse(info0["speaker_loaded"])
+                self.assertFalse(info0["speaker_warming"])
+                self.assertEqual(info0["speaker_model"], "wespeaker_en_voxceleb_resnet34_LM.onnx")
+
+                # Warm speaker and confirm speaker_loaded transitions to True via _stt_unix_health_info
+                state.trigger_warmup(reason="warmup")
+                deadline = time.monotonic() + 2.0
+                info1 = info0
+                while time.monotonic() < deadline:
+                    info1 = fogg._stt_transducer_health_info(timeout=2.0)
+                    if info1 and info1["speaker_loaded"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(info1["speaker_loaded"])
+                self.assertTrue(info1["speaker_ready"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.stop()
+
+    def test_symlink_speaker_model_rejected_in_spawn_discovery_and_server(self):
+        srv = _load_stt_server_module()
+        real_onnx = os.path.join(self.tmp.name, "real_model.onnx")
+        with open(real_onnx, "wb") as fh:
+            fh.write(self._valid_onnx_bytes(64))
+
+        models_dir = os.path.join(self.tmp.name, "models")
+        sym_spk = os.path.join(models_dir, "sherpa-onnx", "speaker", "wespeaker_en_voxceleb_resnet34_LM.onnx")
+        os.makedirs(os.path.dirname(sym_spk), exist_ok=True)
+        os.symlink(real_onnx, sym_spk)
+
+        py_fake = os.path.join(self.tmp.name, "python")
+        open(py_fake, "w").close()
+        kdir = os.path.join(self.tmp.name, "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06")
+        os.makedirs(kdir)
+        for name in ("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"):
+            open(os.path.join(kdir, name), "wb").close()
+
+        cfg = {
+            "subtitles": {
+                "backend": "transducer",
+                "transducer_model": kdir,
+                "transducer_punct_model": "off",
+                "transducer_final_model": "off",
+            }
+        }
+        # 1. Spawn argv must NOT pass symlinked speaker model
+        with mock.patch.dict(os.environ, {"FOGG_MODELS_DIR": models_dir}), \
+             mock.patch.object(fogg, "stt_transducer_python", return_value=py_fake):
+            argv, _ = fogg._stt_server_argv(cfg)
+            self.assertNotIn("--speaker-model", argv)
+
+        # 2. stt_server discovery & _SpeakerExtractor must reject symlinks
+        with mock.patch.dict(os.environ, {"FOGG_MODELS_DIR": models_dir}), \
+             mock.patch.object(srv, "sherpa_onnx", object()):
+            os.environ.pop("FOGG_SPEAKER_MODEL", None)
+            self.assertEqual(srv._discover_default_speaker_model(), "")
+            spk_explicit = srv._SpeakerExtractor(sym_spk)
+            self.assertFalse(spk_explicit.is_configured())
+            self.assertFalse(spk_explicit.health_fields()["speaker_ready"])
+            with self.assertRaises(LookupError):
+                spk_explicit.ensure_loaded(reason="test")
+            with self.assertRaises(LookupError):
+                spk_explicit._build_default_extractor(sym_spk)
+
+            # 3. /unlock/extract with symlinked --speaker-model fails closed with 503
+            state = srv._TransducerState(
+                model_dir="/fake/kroko",
+                speaker_model=sym_spk,
+                recognizer_factory=lambda _st: (_FakeOnlineRecognizer(), {"name": "fake-kroko"}),
+            )
+            state.start(eager=False)
+            state.load(reason="test")
+            httpd = srv._ReusableThreadingHTTPServer(("127.0.0.1", 0), srv._make_transducer_handler(state))
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True).start()
+            try:
+                code, res = _http_post(port, "/unlock/extract", _make_tone_pcm(0.5), headers={"Content-Type": "audio/pcm"})
+                self.assertEqual(code, 503)
+                self.assertFalse(res["ok"])
+                self.assertIn("symlink", res["error"].lower())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
