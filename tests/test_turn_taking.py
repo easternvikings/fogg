@@ -1763,6 +1763,7 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
         try:
             with mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
                  mock.patch.object(fogg, "_endpoint_supports_streaming", return_value=False), \
+                 mock.patch.object(fogg, "_effective_stt_interval_ms", return_value=60), \
                  mock.patch.object(fogg, "best_mic_device", return_value="@DEFAULT_SOURCE@"), \
                  mock.patch("shutil.which", return_value="/usr/bin/parec"), \
                  mock.patch("subprocess.Popen", return_value=fake_proc), \
@@ -1788,7 +1789,13 @@ class TestHybridLatchAndSlidingWindow(unittest.TestCase):
                 while live.silence_seconds() < 34.0 and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertGreaterEqual(live.silence_seconds(), 34.0)
-                time.sleep(0.25)
+                # Wait for the single trailing flush + pause-commit to settle before asserting idle silence.
+                settle_deadline = time.monotonic() + 2.0
+                while time.monotonic() < settle_deadline:
+                    with live._lock:
+                        if live._committed_text == "Switch T3 Code back to Ocean":
+                            break
+                    time.sleep(0.02)
                 calls_after_settle = len(infer_calls)
                 time.sleep(0.25)
                 # Zero extra Whisper calls while silent, and buffer stayed capped (~2s speech + 1.6s silence).
