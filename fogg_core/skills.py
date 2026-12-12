@@ -2876,7 +2876,15 @@ def _makase_clear_pending(plan_id=None):
         os.lstat(p)
     except OSError:
         return
+    try:
+        _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    except OSError:
+        return
     with locked("makase_pending.lock"):
+        try:
+            _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+        except OSError:
+            return
         if plan_id:
             data = _read_private_json_nofollow(p, default=None)
             if isinstance(data, dict) and str(data.get("plan_id") or "").strip() not in ("", str(plan_id).strip()):
@@ -2918,7 +2926,15 @@ def _makase_consume_pending(plan_id):
         os.lstat(p)
     except OSError:
         return None
+    try:
+        _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+    except OSError:
+        return None
     with locked("makase_pending.lock"):
+        try:
+            _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
+        except OSError:
+            return None
         data = _read_private_json_nofollow(p, default=None)
         try:
             os.unlink(p)
@@ -2950,16 +2966,17 @@ def _makase_is_sensitive_proposal(request, heard, ev):
         import re
         _MAKASE_SENSITIVE_RE = re.compile(
             r"(?:"
-            r"\b(?:keybinds?|keybindings?|keymaps?|bindings?(?:\.(?:conf|lua))?|bind|unbind|hotkeys?|shortcuts?|"
+            r"(?<![a-z0-9])(?:key[_-]?binds?|key[_-]?bindings?|key[_-]?maps?|bindings?(?:\.(?:conf|lua))?|"
+            r"(?:un)?bind[delmrsc]?|hot[_-]?keys?|shortcuts?|"
             r"autostart(?:\.conf)?|exec(?:[-_ ]?once)?|startup|systemd|services?|sudo|pkexec|doas|"
-            r"env(?:ironment)?|scripts?|shell|cron(?:tab)?|hyprland\.conf)\b"
+            r"env(?:ironment)?|scripts?|shell|cron(?:tab)?|hyprland\.conf)(?![a-z0-9])"
             r"|bindings\.(?:conf|lua)|autostart\.conf|hyprland\.conf"
             r")",
             re.IGNORECASE,
         )
     parts = [request, heard]
     if isinstance(ev, dict):
-        for k in ("summary", "detail", "target", "replaces", "category", "domain", "file", "files", "changes", "paths"):
+        for k in ("summary", "detail", "target", "replaces", "category", "domain", "path", "file", "files", "changes", "paths"):
             v = ev.get(k)
             if v:
                 parts.append(v if isinstance(v, str) else repr(v))

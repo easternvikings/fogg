@@ -762,6 +762,68 @@ class TestOptionalMakaseBridge(unittest.TestCase):
             self.assertFalse(os.path.exists(fogg.pending_confirm_path()))
             self.assertFalse(os.path.exists(fogg.makase_pending_path()))
 
+    def test_makase_consume_pending_rejects_symlinked_run_dir(self):
+        cfg = fogg.load_config()
+        real_run = os.path.join(self.tmp.name, "real_run")
+        os.makedirs(real_run, mode=0o700, exist_ok=True)
+        sym_run = os.path.join(self.tmp.name, "sym_run")
+        os.symlink(real_run, sym_run)
+
+        with mock.patch.object(fogg, "RUN", real_run):
+            fogg._makase_save_pending(cfg, "symdir1", summary="Move bar")
+        target_pending = os.path.join(real_run, "makase_pending.json")
+        self.assertTrue(os.path.exists(target_pending))
+
+        with mock.patch.object(fogg, "RUN", sym_run), \
+             mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("Must not invoke makase through symlinked RUN")):
+            self.assertIsNone(fogg._makase_consume_pending("symdir1"))
+            self.assertTrue(os.path.exists(target_pending))
+            with self.assertRaises(fogg.Problem):
+                fogg.makase_run(cfg, op="apply", plan_id="symdir1", confirmed=True, approved_plan_id="symdir1")
+            self.assertTrue(os.path.exists(target_pending))
+            fogg._makase_clear_pending("symdir1")
+            self.assertTrue(os.path.exists(target_pending))
+
+    def test_sensitive_proposal_hyprland_bind_variants_snake_case_and_path_no_false_positives(self):
+        cfg = fogg.load_config()
+        cfg.setdefault("makase", {})["auto_apply_safe"] = True
+
+        adv_cases = (
+            ("set bindd shortcut", {"event": "proposal", "id": "a1", "tier": "apply", "summary": "Add bindd rule", "replaces": None}),
+            ("add bindm drag", {"event": "proposal", "id": "a2", "tier": "apply", "summary": "Configure bindm mouse drag", "replaces": None}),
+            ("add bindl lock action", {"event": "proposal", "id": "a3", "tier": "apply", "summary": "Set bindl on lid close", "replaces": None}),
+            ("update binde repeat", {"event": "proposal", "id": "a4", "tier": "apply", "summary": "Add binde volume key", "replaces": None}),
+            ("update bindr release", {"event": "proposal", "id": "a5", "tier": "apply", "summary": "Add bindr trigger", "replaces": None}),
+            ("adjust key_binding", {"event": "proposal", "id": "a6", "tier": "apply", "category": "key_binding", "summary": "Update setting", "replaces": None}),
+            ("enable autostart_app", {"event": "proposal", "id": "a7", "tier": "apply", "category": "autostart_app", "summary": "Enable app", "replaces": None}),
+            ("tweak desktop", {"event": "proposal", "id": "a8", "tier": "apply", "summary": "Edit config", "path": "~/.config/hypr/bindings.conf", "replaces": None}),
+            ("tweak login", {"event": "proposal", "id": "a9", "tier": "apply", "summary": "Edit config", "path": "~/.config/hypr/autostart.conf", "replaces": None}),
+        )
+        for req_text, payload in adv_cases:
+            self.assertTrue(fogg._makase_is_sensitive_proposal(req_text, req_text, payload), req_text)
+            with mock.patch.object(fogg, "makase_binary", return_value="/usr/local/bin/makase"), \
+                 mock.patch("subprocess.run", side_effect=lambda cmd, _p=payload, **kw: (
+                     mock.Mock(returncode=0, stdout=json.dumps(_p) + "\n", stderr="")
+                     if cmd[1] == "ask"
+                     else (_ for _ in ()).throw(AssertionError(f"Sensitive proposal must NOT auto-apply: {cmd}"))
+                 )):
+                res = fogg.makase_run(cfg, op="ask", request=req_text)
+            self.assertEqual(res["makase_event"], "proposal", req_text)
+            self.assertEqual(res["makase_plan_id"], payload["id"], req_text)
+            self.assertTrue(res.get("makase_confirm"), req_text)
+
+        harmless_cases = (
+            ("switch theme to tokyo night", {"summary": "Set theme to Tokyo Night", "detail": "omarchy theme set tokyo-night", "path": "~/.config/omarchy/current/theme"}),
+            ("set font to jetbrains mono", {"summary": "Change font size and family", "category": "font"}),
+            ("next wallpaper", {"summary": "Cycle wallpaper", "category": "wallpaper"}),
+            ("set gaps to 8", {"summary": "Adjust window gaps and border", "category": "gaps"}),
+            ("move bar to bottom", {"summary": "Move bar and dock position", "category": "bar"}),
+            ("adjust blur opacity rounding", {"summary": "Enable blur, opacity 0.95, rounding 10", "category": "appearance"}),
+        )
+        for req_text, ev in harmless_cases:
+            self.assertFalse(fogg._makase_is_sensitive_proposal(req_text, req_text, ev), req_text)
+
 
 
 if __name__ == "__main__":
