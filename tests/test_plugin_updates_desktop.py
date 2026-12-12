@@ -573,9 +573,11 @@ class TestNativeOmarchyDesktopControls(unittest.TestCase):
                 fogg.handle(cfg, "yes", window=win)
             self.assertEqual(ran, [])
 
-            # 4) History-question "yes" only scopes to head harness action, never a trailing desktop:idle.
+            # 4) Generic "yes" after a chat-history question (with no saved pending confirmation)
+            #    MUST NOT bypass risk checks for ANY newly selected action (neither head harness nor trailing desktop:idle).
             ran.clear()
             harness_calls = []
+            fogg.clear_pending_confirmation()
             fogg.log_event(
                 heard="clean Downloads",
                 window=win,
@@ -594,9 +596,21 @@ class TestNativeOmarchyDesktopControls(unittest.TestCase):
                 ),
             ):
                 ev_hist = fogg.handle(cfg, "yes", window=win)
-            self.assertEqual(harness_calls, [True])
             self.assertTrue(ev_hist.get("confirmation_pending"))
-            self.assertEqual(ev_hist["did"][-1].get("confirm_reason"), "action:desktop:idle")
+            self.assertEqual(ev_hist["did"][0].get("confirm_reason"), "destructive_harness")
+            self.assertEqual(harness_calls, [])
+            self.assertEqual(ran, [])
+
+            # Confirming that saved pending harness action executes ONLY harness and prompts independently for desktop:idle.
+            with mock.patch.object(
+                fogg,
+                "harness_run",
+                side_effect=lambda *a, **kw: (harness_calls.append(kw.get("confirmed")), {"answer": "Deleted.", "silent": False, "tools": [], "session_id": "s1"})[1],
+            ), mock.patch.object(fogg, "decide", side_effect=AssertionError("should not re-route on 'yes'")):
+                ev_hist_confirm = fogg.handle(cfg, "yes", window=win)
+            self.assertEqual(harness_calls, [True])
+            self.assertTrue(ev_hist_confirm.get("confirmation_pending"))
+            self.assertEqual(ev_hist_confirm["did"][-1].get("confirm_reason"), "action:desktop:idle")
             self.assertEqual(ran, [])
 
 

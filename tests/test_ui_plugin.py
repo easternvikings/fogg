@@ -703,8 +703,8 @@ class TestPluginReadinessUX(unittest.TestCase):
         self.assertEqual(len(harness_calls), 1)
         self.assertTrue(harness_calls[0]["confirmed"])
 
-        # End-to-end 2: confirmation asked by the harness model directly (no pending_confirm.json) ->
-        # user replies "Yes" -> executes with confirmed=True without a second "Confirm: ..." prompt.
+        # End-to-end 2: a generic "yes" to a chat-history question (with no saved pending_confirm.json)
+        # MUST NOT bypass risk checks for a newly selected action; consent must bind to the exact saved action.
         harness_calls.clear()
         fogg.clear_pending_confirmation()
         fogg.log_event(
@@ -717,9 +717,16 @@ class TestPluginReadinessUX(unittest.TestCase):
             }],
         )
         with mock.patch.object(fogg, "harness_run", side_effect=fake_harness), \
-             mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "Confirmed by user: delete the 3 files in Downloads", "new_session": "no"})], {"model_ms": 20})):
+             mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "Delete the 3 files in Downloads", "new_session": "no"})], {"model_ms": 20})):
             ev3 = fogg.handle(cfg, "Yes, delete them.", window={"class": "foot", "title": "~"})
-        self.assertFalse(ev3.get("confirmation_pending"))
+        self.assertTrue(ev3.get("confirmation_pending"))
+        self.assertEqual(harness_calls, [])
+
+        with mock.patch.object(fogg, "harness_run", side_effect=fake_harness), \
+             mock.patch.object(fogg, "decide", side_effect=AssertionError("should not re-route on pending confirmation")):
+            ev4 = fogg.handle(cfg, "yes", window={"class": "foot", "title": "~"})
+        self.assertTrue(ev4.get("confirmed_action"))
+        self.assertFalse(ev4.get("confirmation_pending"))
         self.assertEqual(len(harness_calls), 1)
         self.assertTrue(harness_calls[0]["confirmed"])
 

@@ -2630,21 +2630,6 @@ def classify_confirmation_reply(text, wake_words=None):
     return "other"
 
 
-def _history_last_asked_question(history):
-    """True when the most recent exchange in `history` ended with fogg asking a question."""
-    if not history:
-        return False
-    blocks = [b.strip() for b in str(history).split("\n- ") if b.strip()]
-    if not blocks:
-        return False
-    last_block = blocks[-1]
-    idx = last_block.rfind("you said:")
-    if idx < 0:
-        return False
-    spoken = last_block[idx + len("you said:"):].strip()
-    return "?" in spoken
-
-
 def pending_confirm_path():
     return os.path.join(RUN, "pending_confirm.json")
 
@@ -3199,7 +3184,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     calls, exec_heard, exec_window = None, heard, window
     confirmed_all = bool(confirmed)
     confirmed_head_only = False
-    confirmed_history = False
     confirm_pending, confirm_timeout_s = False, 0
     if not dry and not confirmed:
         pending = consume_pending_confirmation(cfg)
@@ -3224,14 +3208,18 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     # Confirmation only covers index 0 (the exact action described by the
                     # prompt); refuse to shift confirmation onto a later call if head vanished.
                     first_ok = bool(
-                        raw_pending and raw_pending[0]
+                        raw_pending
+                        and isinstance(raw_pending[0], (list, tuple))
+                        and len(raw_pending[0]) >= 2
+                        and isinstance(raw_pending[0][0], str)
                         and (raw_pending[0][0] in routes or raw_pending[0][0] in ("bug_report", "t3_connect"))
                     )
                     if first_ok:
                         calls = [
                             (c[0], c[1] if isinstance(c[1], dict) else {})
                             for c in raw_pending
-                            if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))
+                            if isinstance(c, (list, tuple)) and len(c) >= 2 and isinstance(c[0], str)
+                            and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))
                         ]
                         confirmed_head_only = True
                 if calls:
@@ -3393,10 +3381,6 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
 
         if calls is None:
             history = _get_history()
-            if not dry and not confirmed_all:
-                wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
-                if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
-                    confirmed_history = True
             try:
                 calls, model_facts = decide(
                     cfg, routes, heard, window, brain, history,
@@ -3427,15 +3411,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                             else _t3_connect_route_spec() if name == "t3_connect"
                             else routes[name])
                     )
-                    is_desktop_idle = (
-                        (route_obj.get("action") == "desktop" or name == "desktop")
-                        and str(raw_args.get("target") or "").strip().lower() == "idle"
-                    )
-                    call_confirmed = (
-                        confirmed_all
-                        or (confirmed_head_only and idx == 0)
-                        or (confirmed_history and idx == 0 and not is_desktop_idle)
-                    )
+                    call_confirmed = confirmed_all or (confirmed_head_only and idx == 0)
                     if not call_confirmed:
                         risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
                         if risk:

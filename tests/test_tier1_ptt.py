@@ -577,13 +577,15 @@ class TestTier1PttOptimizations(unittest.TestCase):
             ev = fogg.handle(cfg, "volume up")
         self.assertTrue(ev.get("fast_path"))
 
-        # "yes" after a recent assistant question DOES load recent_exchanges() and sets confirmed=True.
+        # "yes" after a recent assistant question loads recent_exchanges() for routing,
+        # but MUST NOT bypass risk checks for a newly selected action without a saved pending confirmation.
         seen_confirmed = []
         with mock.patch.object(fogg, "focused_window", return_value={}), \
              mock.patch.object(fogg, "decide", return_value=([("lock", {})], {"model_ms": 5})) as m_dec, \
              mock.patch.object(fogg, "perform", side_effect=lambda *a, **kw: (seen_confirmed.append(kw.get("confirmed")), {"kind": "action", "label": "Locked"})[1]):
-            fogg.handle(cfg, "yes")
-        self.assertEqual(seen_confirmed, [True])
+            ev_q = fogg.handle(cfg, "yes")
+        self.assertTrue(ev_q.get("confirmation_pending"))
+        self.assertEqual(seen_confirmed, [])
         self.assertIn("Should I delete the temp file?", m_dec.call_args[0][5])
 
     # 7. `run_command(argv)` `_hypr_ipc` & launcher fast-poll ------------------
