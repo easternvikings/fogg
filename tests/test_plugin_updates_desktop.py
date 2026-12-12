@@ -483,6 +483,122 @@ class TestNativeOmarchyDesktopControls(unittest.TestCase):
             self.assertTrue(ev_bypass.get("confirmation_pending"))
             self.assertEqual(ran, [])
 
+    def test_mixed_action_batch_scopes_confirmation_to_shown_action_only(self):
+        state_dir = os.path.join(self.tmp.name, "fogg-state-mixed")
+        os.makedirs(state_dir, exist_ok=True)
+        cfg = fogg.load_config(os.path.join(HERE, "config.toml"))
+        cfg["voice"] = {"enabled": False}
+        cfg["harness"] = {"enabled": True, "cwd": self.tmp.name, "confirm_destructive": True}
+        win = {"class": "firefox", "title": "Docs"}
+        fake_off = mock.Mock(returncode=0, stdout='{"enabled":false}\n', stderr="")
+
+        ran = []
+        with mock.patch.multiple(
+            fogg,
+            STATE_DIR=state_dir,
+            LOG=os.path.join(state_dir, "log.jsonl"),
+            overlay=mock.MagicMock(),
+            run_command=mock.MagicMock(side_effect=lambda argv: ran.append(argv)),
+        ):
+            # 1) Mixed batch [window:close, desktop:idle(on)]:
+            #    Turn 1 prompts ONLY for window:close; nothing executes.
+            mixed = [("window", {"action": "close"}), ("desktop", {"target": "idle", "op": "on"})]
+            with mock.patch.object(fogg, "decide", return_value=(mixed, {"model_ms": 20})):
+                ev1 = fogg.handle(cfg, "close window and stay awake", window=win)
+            self.assertTrue(ev1.get("confirmation_pending"))
+            self.assertEqual(ev1["did"][0].get("confirm_reason"), "action:window:close")
+            self.assertEqual(ran, [])
+
+            #    Turn 2 ("yes") executes ONLY window:close, then independently rechecks
+            #    desktop:idle and prompts for Stay Awake without executing it.
+            with mock.patch.object(fogg, "decide", side_effect=AssertionError("should not re-route on 'yes'")):
+                ev2 = fogg.handle(cfg, "yes", window=win)
+            self.assertEqual(len(ran), 1)
+            self.assertNotIn("omarchy-toggle-idle", ran[0])
+            self.assertTrue(ev2.get("confirmation_pending"))
+            self.assertEqual(len(ev2["did"]), 2)
+            self.assertEqual(ev2["did"][0]["route"], "window")
+            self.assertEqual(ev2["did"][1]["route"], "desktop")
+            self.assertTrue(ev2["did"][1].get("needs_confirmation"))
+            self.assertEqual(ev2["did"][1].get("confirm_reason"), "action:desktop:idle")
+            fo2 = fogg.followup_outcome(cfg, ev2)
+            self.assertEqual(fo2["mode"], "confirm")
+            self.assertIn("stay awake", fo2["text"].lower())
+
+            #    Turn 3 ("no") cancels the remaining Stay Awake action; idle locking stays enabled.
+            ev3_no = fogg.handle(cfg, "no cancel", window=win)
+            self.assertTrue(ev3_no.get("confirmation_cancelled"))
+            self.assertEqual(len(ran), 1)
+            self.assertIsNone(fogg.load_pending_confirmation(cfg))
+
+            #    Repeating Turn 1 -> "yes" -> "yes" runs Stay Awake only after its own confirmation.
+            ran.clear()
+            with mock.patch.object(fogg, "decide", return_value=(mixed, {"model_ms": 20})):
+                fogg.handle(cfg, "close window and stay awake", window=win)
+            fogg.handle(cfg, "yes", window=win)
+            self.assertEqual(len(ran), 1)
+            ev3_yes = fogg.handle(cfg, "yes", window=win)
+            self.assertTrue(ev3_yes.get("confirmed_action"))
+            self.assertFalse(ev3_yes.get("confirmation_pending"))
+            self.assertEqual(ran[-1], ["omarchy-toggle-idle", "stay-awake"])
+
+            # 2) Mixed batch with safe intermediate action: [window:close, bar:hide, idle:toggle(off)].
+            #    Confirming window:close runs window:close + safe bar:hide, then stops before idle:toggle.
+            ran.clear()
+            three_step = [
+                ("window", {"action": "close"}),
+                ("desktop", {"target": "bar", "op": "hide"}),
+                ("desktop", {"target": "idle", "op": "toggle"}),
+            ]
+            with mock.patch.object(fogg, "decide", return_value=(three_step, {"model_ms": 20})):
+                fogg.handle(cfg, "close window hide bar and toggle idle", window=win)
+            with mock.patch("subprocess.run", return_value=fake_off):
+                ev_mid = fogg.handle(cfg, "yes", window=win)
+            self.assertTrue(ev_mid.get("confirmation_pending"))
+            self.assertEqual(ev_mid["did"][-1].get("confirm_reason"), "action:desktop:idle")
+            self.assertEqual(ran[-1], ["omarchy-toggle-bar", "on"])
+            self.assertFalse(any(cmd[0] == "omarchy-toggle-idle" for cmd in ran))
+            fogg.clear_pending_confirmation()
+
+            # 3) If pending head route disappeared before reply, confirmation must NOT shift to index 1.
+            ran.clear()
+            fogg.save_pending_confirmation(
+                cfg,
+                [("removed_route", {}), ("desktop", {"target": "idle", "op": "on"})],
+                "removed then stay awake",
+                win,
+                {"reason": "route:removed_route", "summary": "Removed", "prompt": "Removed? Say yes."},
+            )
+            with mock.patch.object(fogg, "decide", return_value=([("answer", {"text": "Nothing to confirm."})], {"model_ms": 5})):
+                fogg.handle(cfg, "yes", window=win)
+            self.assertEqual(ran, [])
+
+            # 4) History-question "yes" only scopes to head harness action, never a trailing desktop:idle.
+            ran.clear()
+            harness_calls = []
+            fogg.log_event(
+                heard="clean Downloads",
+                window=win,
+                did=[{"route": "harness", "args": {"task": "Clean Downloads"}, "answer": "Delete 2 files. Want me to go ahead?"}],
+            )
+            with mock.patch.object(
+                fogg,
+                "harness_run",
+                side_effect=lambda *a, **kw: (harness_calls.append(kw.get("confirmed")), {"answer": "Deleted.", "silent": False, "tools": [], "session_id": "s1"})[1],
+            ), mock.patch.object(
+                fogg,
+                "decide",
+                return_value=(
+                    [("harness", {"task": "Delete 2 files in Downloads"}), ("desktop", {"target": "idle", "op": "on"})],
+                    {"model_ms": 15},
+                ),
+            ):
+                ev_hist = fogg.handle(cfg, "yes", window=win)
+            self.assertEqual(harness_calls, [True])
+            self.assertTrue(ev_hist.get("confirmation_pending"))
+            self.assertEqual(ev_hist["did"][-1].get("confirm_reason"), "action:desktop:idle")
+            self.assertEqual(ran, [])
+
 
 if __name__ == "__main__":
     unittest.main()

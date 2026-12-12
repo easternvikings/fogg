@@ -3196,8 +3196,10 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         _emit_overlay("thinking", spark=spark, text=heard if o.get("show_heard", True) else "",
                       dedupe_thinking=True)
 
-    calls, exec_heard, exec_window, exec_confirmed = None, heard, window, bool(confirmed)
-    exec_confirmed_explicit = bool(confirmed)
+    calls, exec_heard, exec_window = None, heard, window
+    confirmed_all = bool(confirmed)
+    confirmed_head_only = False
+    confirmed_history = False
     confirm_pending, confirm_timeout_s = False, 0
     if not dry and not confirmed:
         pending = consume_pending_confirmation(cfg)
@@ -3216,15 +3218,25 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     p_args = (pending.get("calls") or [["bug_report", {}]])[0][1]
                     bid = str((p_args if isinstance(p_args, dict) else {}).get("bug_id") or "")
                     calls = [("bug_report", {"op": "t3", "bug_id": bid})]
+                    confirmed_head_only = True
                 else:
-                    calls = [(c[0], c[1] if isinstance(c[1], dict) else {})
-                             for c in pending.get("calls") or ()
-                             if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))] or None
+                    raw_pending = list(pending.get("calls") or ())
+                    # Confirmation only covers index 0 (the exact action described by the
+                    # prompt); refuse to shift confirmation onto a later call if head vanished.
+                    first_ok = bool(
+                        raw_pending and raw_pending[0]
+                        and (raw_pending[0][0] in routes or raw_pending[0][0] in ("bug_report", "t3_connect"))
+                    )
+                    if first_ok:
+                        calls = [
+                            (c[0], c[1] if isinstance(c[1], dict) else {})
+                            for c in raw_pending
+                            if c and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))
+                        ]
+                        confirmed_head_only = True
                 if calls:
                     exec_heard = str(pending.get("heard") or heard)
                     exec_window = pending.get("window") or window
-                    exec_confirmed = True
-                    exec_confirmed_explicit = True
                     facts.update(confirmed_action=True, model_ms=0)
             elif reply_kind == "no":
                 if is_t3_offer:
@@ -3381,10 +3393,10 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
 
         if calls is None:
             history = _get_history()
-            if not dry and not exec_confirmed:
+            if not dry and not confirmed_all:
                 wake_words = cfg.get("wake", {}).get("words", ["fogg", "fog"])
                 if classify_confirmation_reply(heard, wake_words) == "yes" and _history_last_asked_question(history):
-                    exec_confirmed = True
+                    confirmed_history = True
             try:
                 calls, model_facts = decide(
                     cfg, routes, heard, window, brain, history,
@@ -3419,7 +3431,11 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         (route_obj.get("action") == "desktop" or name == "desktop")
                         and str(raw_args.get("target") or "").strip().lower() == "idle"
                     )
-                    call_confirmed = exec_confirmed_explicit if is_desktop_idle else exec_confirmed
+                    call_confirmed = (
+                        confirmed_all
+                        or (confirmed_head_only and idx == 0)
+                        or (confirmed_history and idx == 0 and not is_desktop_idle)
+                    )
                     if not call_confirmed:
                         risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
                         if risk:
