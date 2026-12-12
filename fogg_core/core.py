@@ -293,6 +293,7 @@ SETTING_RULES = {
     ("unlock", "max_fails"): ("int", 1, 20, None),
     ("unlock", "min_speech_ms"): ("int", 100, 3000, None),
     ("unlock", "max_hold_s"): ("float", 1.0, 30.0, 1),
+    ("unlock", "error_color"): ("hex_color", None, None, None),
     ("unlock", "threshold_min"): ("float", 0.3, 0.95, 2),
     ("unlock", "threshold_max"): ("float", 0.4, 0.99, 2),
     ("memory", "enabled"): ("bool", None, None, None),
@@ -368,6 +369,12 @@ def normalize_setting(section, key, value):
         if isinstance(value, dict):
             return {str(k).strip(): str(v).strip() for k, v in value.items() if str(k).strip() and str(v).strip()}
         raise Problem(f"Invalid mapping for {section}.{key}: {value!r}")
+    if kind == "hex_color":
+        import re
+        s = str(value or "").strip()
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", s):
+            raise Problem(f"Invalid hex color for {section}.{key}: {value!r} (expected '#RRGGBB').")
+        return s.lower()
     if kind == "barge_in":
         if isinstance(value, bool):
             return value
@@ -5190,7 +5197,7 @@ def cmd_up(cfg):
     with locked("lock"):
         now = now_ms()
         write("up_at", now)
-        if read("rec_kind") in ("dictate", "unlock"):
+        if read("rec_kind") == "dictate" or (read("rec_kind") == "unlock" and read("recording")):
             return 0
         mode = read("mode")
         remove("mode")
@@ -5345,10 +5352,12 @@ def cmd_unlock_worker(cfg, session, context=""):
 
 def cmd_cancel(cfg):
     cur_kind = read("rec_kind")
-    if cur_kind == "unlock" or (cur_kind == "dictate" and read("recording")):
+    if cur_kind in ("dictate", "unlock") and read("recording"):
         fn = globals().get("cmd_dictate_cancel")
         if callable(fn):
             return fn(cfg)
+    if cur_kind == "unlock" and not read("recording"):
+        remove("rec_kind")
     with locked("lock"):
         now = now_ms()
         ours = bool(read("recording"))

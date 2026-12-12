@@ -38,6 +38,9 @@ def _make_fake_unlock(
     *,
     ctx=None,
     is_locked=None,
+    start_recording=True,
+    down_exc=None,
+    clear_on_up=False,
     down_rc=0,
     up_rc=0,
     cancel_rc=0,
@@ -55,14 +58,24 @@ def _make_fake_unlock(
 
     def cmd_unlock_down(cfg, context, target_win=None):
         calls.append(("cmd_unlock_down", context, target_win))
+        if down_exc is not None:
+            raise down_exc
+        if start_recording:
+            fogg.write("recording", "unlock-sess-1")
+            fogg.write("rec_kind", "unlock")
         return down_rc
 
     def cmd_unlock_up(cfg):
         calls.append(("cmd_unlock_up",))
+        if clear_on_up:
+            fogg.remove("recording")
+            fogg.remove("rec_kind")
         return up_rc
 
     def cmd_unlock_cancel(cfg):
         calls.append(("cmd_unlock_cancel",))
+        fogg.remove("recording")
+        fogg.remove("rec_kind")
         return cancel_rc
 
     def cmd_unlock_worker(cfg, session, context):
@@ -319,26 +332,93 @@ class TestDictationUnlockRouting(unittest.TestCase):
                     self.assertEqual(fogg.cmd_up(cfg), 0)
                     self.assertEqual(fogg.read("rec_kind"), "unlock")
 
-                    # Releasing the dictation key (`cmd_dictate_up`) routes straight to cmd_unlock_up.
+                    # Releasing the dictation key (`cmd_dictate_up`) routes straight to cmd_unlock_up
+                    # and keeps rec_kind="unlock" intact while recording is still active for _unlock_worker.
                     clock[0] += 300
                     self.assertEqual(fogg.cmd_dictate_up(cfg), 0)
                     self.assertEqual(fogg.read_ms("dictate_up_at"), 500_400)
+                    self.assertEqual(fogg.read("rec_kind"), "unlock")
 
                     # `cmd_dictate_cancel` routes straight to cmd_unlock_cancel and clears rec_kind.
-                    fogg.write("rec_kind", "unlock")
                     self.assertEqual(fogg.cmd_dictate_cancel(cfg), 0)
                     self.assertEqual(fogg.read("rec_kind"), "")
 
-                    # Top-level `cmd_cancel` (Escape keybind) also routes unlock to cmd_unlock_cancel.
+                    # Top-level `cmd_cancel` (Escape keybind) routes active unlock recording to cmd_unlock_cancel.
+                    fogg.write("recording", "unlock-sess-2")
                     fogg.write("rec_kind", "unlock")
                     self.assertEqual(fogg.cmd_cancel(cfg), 0)
                     self.assertEqual(fogg.read("rec_kind"), "")
+                    self.assertEqual(fogg.read("recording"), "")
 
                 self.assertEqual(
                     [c[0] for c in fake.calls],
                     ["voice_auth_context", "cmd_unlock_down", "cmd_unlock_up", "cmd_unlock_cancel", "cmd_unlock_cancel"],
                 )
                 self.assertEqual(fake.calls[1], ("cmd_unlock_down", ctx_name, win))
+
+    def test_stale_rec_kind_unlock_never_wedges_hotkeys_or_early_returns(self):
+        cfg = {
+            "dictation": {"enabled": True, "output": "type", "trailing": ""},
+            "unlock": {"enabled": True},
+            "keys": {"tap_ms": 250, "double_ms": 400},
+        }
+        win = {"address": "0x55", "class": "foot", "title": "sudo", "pid": 7777}
+
+        # 1. Early return from cmd_unlock_down (paused / mic muted — no recording written) clears rec_kind.
+        fake_paused = _make_fake_unlock(ctx="lock", start_recording=False)
+        with mock.patch.dict(sys.modules, {"fogg_core.unlock": fake_paused}), \
+             mock.patch.object(fogg, "focused_window", return_value=win):
+            self.assertEqual(fogg.cmd_dictate_down(cfg), 0)
+        self.assertEqual(fogg.read("rec_kind"), "")
+        self.assertEqual(fogg.read("recording"), "")
+
+        # 2. Exception from cmd_unlock_down clears rec_kind instead of leaving a wedge.
+        fake_boom = _make_fake_unlock(ctx="sudo", start_recording=False, down_exc=RuntimeError("boom"))
+        with mock.patch.dict(sys.modules, {"fogg_core.unlock": fake_boom}), \
+             mock.patch.object(fogg, "focused_window", return_value=win):
+            with self.assertRaises(RuntimeError):
+                fogg.cmd_dictate_down(cfg)
+        self.assertEqual(fogg.read("rec_kind"), "")
+
+        # 3. Stale rec_kind="unlock" (with no active recording) is cleaned up by cmd_dictate_up.
+        fake_stale = _make_fake_unlock(ctx=None, start_recording=False)
+        fogg.write("rec_kind", "unlock")
+        with mock.patch.dict(sys.modules, {"fogg_core.unlock": fake_stale}):
+            self.assertEqual(fogg.cmd_dictate_up(cfg), 0)
+        self.assertEqual(fogg.read("rec_kind"), "")
+
+        # 4. Stale rec_kind="unlock" (no recording) must NOT wedge cmd_dictate_toggle, cmd_cancel, or cmd_up.
+        fogg.write("rec_kind", "unlock")
+        fake_unlocked = _make_fake_unlock(ctx=None, is_locked=False)
+        with mock.patch.dict(sys.modules, {"fogg_core.unlock": fake_unlocked}), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "focused_window", return_value=win), \
+             mock.patch.object(fogg, "spawn") as m_spawn, \
+             mock.patch.object(fogg, "cue"):
+            self.assertEqual(fogg.cmd_dictate_toggle(cfg), 0)
+        self.assertEqual(fogg.read("rec_kind"), "dictate")
+        m_spawn.assert_called_once()
+        fogg.remove("recording")
+        fogg.remove("rec_kind")
+
+        # Stale rec_kind="unlock" with no recording does NOT hijack cmd_cancel or cmd_up.
+        fogg.write("rec_kind", "unlock")
+        fake_cancel = _make_fake_unlock(ctx=None)
+        with mock.patch.dict(sys.modules, {"fogg_core.unlock": fake_cancel}), \
+             mock.patch.object(fogg, "_deactivate_post") as m_deact:
+            self.assertEqual(fogg.cmd_cancel(cfg), 0)
+        self.assertEqual(fogg.read("rec_kind"), "")
+        self.assertEqual(fake_cancel.calls, [])
+        m_deact.assert_called_once()
+
+        fogg.write("rec_kind", "unlock")
+        fogg.write("mode", "started")
+        fogg.write("pressed", 0)
+        with mock.patch.object(fogg, "release") as m_rel:
+            self.assertEqual(fogg.cmd_up(cfg), 0)
+        m_rel.assert_called_once()
+        fogg.remove("rec_kind")
 
     def test_dictate_toggle_refuses_to_dictate_when_locked_or_auth_context(self):
         cfg = {
@@ -568,6 +648,9 @@ class TestConfigInstallAndCheckWiring(unittest.TestCase):
         self.assertEqual(fogg.normalize_setting("unlock", "max_fails", 50), 20)
         self.assertEqual(fogg.normalize_setting("unlock", "min_speech_ms", 350), 350)
         self.assertEqual(fogg.normalize_setting("unlock", "max_hold_s", 8), 8.0)
+        self.assertEqual(fogg.normalize_setting("unlock", "error_color", "#DE6145"), "#de6145")
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_setting("unlock", "error_color", "not-a-color")
 
     def test_bin_install_and_pkgbuild_syntax_and_unlock_assets(self):
         for rel in (os.path.join("bin", "install"), os.path.join("pkgbuild", "PKGBUILD")):

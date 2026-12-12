@@ -1591,7 +1591,15 @@ def cmd_dictate_down(cfg):
             if ctx:
                 write("dictate_down_at", now_ms())
                 write("rec_kind", "unlock")
-                return unlock_mod.cmd_unlock_down(cfg, ctx, target_win=target)
+                try:
+                    rc = unlock_mod.cmd_unlock_down(cfg, ctx, target_win=target)
+                except BaseException:
+                    if read("rec_kind") == "unlock" and not read("recording"):
+                        remove("rec_kind")
+                    raise
+                if read("rec_kind") == "unlock" and not read("recording"):
+                    remove("rec_kind")
+                return rc
     ds = dictation_settings(cfg)
     if not ds["enabled"]:
         return 0
@@ -1649,10 +1657,13 @@ def cmd_dictate_up(cfg):
     if read("rec_kind") == "unlock":
         write("dictate_up_at", now_ms())
         unlock_mod = _load_unlock_module()
-        if unlock_mod is not None and callable(getattr(unlock_mod, "cmd_unlock_up", None)):
-            return unlock_mod.cmd_unlock_up(cfg)
-        remove("rec_kind")
-        return 0
+        try:
+            if unlock_mod is not None and callable(getattr(unlock_mod, "cmd_unlock_up", None)):
+                return unlock_mod.cmd_unlock_up(cfg)
+            return 0
+        finally:
+            if read("rec_kind") == "unlock" and not read("recording"):
+                remove("rec_kind")
     ks = keys_settings(cfg)
     cancelled = False
     with locked("lock"):
@@ -1695,7 +1706,9 @@ def cmd_dictate_up(cfg):
 def cmd_dictate_toggle(cfg):
     # Voice unlock is hold-to-talk only: never trigger unlock or dictate into a locked session.
     if read("rec_kind") == "unlock":
-        return 0
+        if read("recording"):
+            return 0
+        remove("rec_kind")
     if _unlock_enabled(cfg):
         unlock_mod = _load_unlock_module()
         if unlock_mod is not None:

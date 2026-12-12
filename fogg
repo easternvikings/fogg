@@ -123,7 +123,7 @@ def _fogg_hot_main(argv):
         with locked("lock"):
             now = now_ms()
             write("up_at", now)
-            if read("rec_kind") in ("dictate", "unlock"):
+            if read("rec_kind") == "dictate" or (read("rec_kind") == "unlock" and read("recording")):
                 return 0
             mode = read("mode")
             if mode not in ("started", "barge_hold", "deactivated"):
