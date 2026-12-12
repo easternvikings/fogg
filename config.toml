@@ -359,6 +359,14 @@ label = "Opening {name}"
 silent = true
 
 [[route]]
+name = "open_folder"
+description = "Open a folder in the file manager (user XDG/home/bookmarked folder, path, or 'current')."
+args = { path = "folder or path" }
+action = "open_folder"
+label = "Opening {name}"
+silent = true
+
+[[route]]
 name = "open_url"
 description = "Open a named website (not for searching)."
 args = { url = "https://..." }

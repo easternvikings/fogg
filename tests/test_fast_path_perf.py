@@ -367,21 +367,27 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
             '{"route":"answer","args":{"text":"Handled by LLM."}}',
             {"provider": "claude", "model": "opus"},
         )
-        with mock.patch.object(fogg, "makase_available", return_value=True), \
-             mock.patch.object(fogg, "model_client", return_value=fake_client):
-            # Default skip_fast_path=False hits fast-path and skips LLM.
-            calls_fp, facts_fp = fogg.decide(self.cfg, self.routes, "move top bar to bottom", {})
-            self.assertEqual(calls_fp, [("makase", {"op": "ask", "request": "move top bar to bottom"})])
-            self.assertTrue(facts_fp["fast_path"])
-            fake_client.route.assert_not_called()
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+            with mock.patch.multiple(fogg, RUN=run_dir, STATE_DIR=state_dir), \
+                 mock.patch.object(fogg, "makase_available", return_value=True), \
+                 mock.patch.object(fogg, "model_client", return_value=fake_client):
+                # Default skip_fast_path=False hits fast-path and skips LLM.
+                calls_fp, facts_fp = fogg.decide(self.cfg, self.routes, "move top bar to bottom", {})
+                self.assertEqual(calls_fp, [("makase", {"op": "ask", "request": "move top bar to bottom"})])
+                self.assertTrue(facts_fp["fast_path"])
+                fake_client.route.assert_not_called()
 
-            # skip_fast_path=True bypasses match_local_fast_path() and goes to LLM router.
-            calls_llm, facts_llm = fogg.decide(
-                self.cfg, self.routes, "move top bar to bottom", {}, skip_fast_path=True
-            )
-            self.assertEqual(calls_llm, [("answer", {"text": "Handled by LLM."})])
-            self.assertFalse(facts_llm.get("fast_path", False))
-            fake_client.route.assert_called_once()
+                # skip_fast_path=True bypasses match_local_fast_path() and goes to LLM router.
+                calls_llm, facts_llm = fogg.decide(
+                    self.cfg, self.routes, "move top bar to bottom", {}, skip_fast_path=True
+                )
+                self.assertEqual(calls_llm, [("answer", {"text": "Handled by LLM."})])
+                self.assertFalse(facts_llm.get("fast_path", False))
+                fake_client.route.assert_called_once()
 
     def test_fast_path_never_imports_onboarding_wizard_and_stays_sub_millisecond(self):
         sys.modules.pop("ui.onboarding_wizard", None)
@@ -457,6 +463,218 @@ class TestPromptDietAndConfigDefaults(unittest.TestCase):
         self.assertEqual(routes["task"]["args"]["op"]["map"], orig_task_map)
         vals, _ = fogg.resolve_args(routes["task"], {"op": "stop", "target": "1"})
         self.assertEqual(vals["op"], "cancel")
+
+
+class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.routes = fogg.routes_of(self.cfg)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, "home")
+        self.xdg_cfg = os.path.join(self.home, ".config")
+        self.ext_dir = os.path.join(self.tmp.name, "external", "Screen Clips")
+        for d in (
+            os.path.join(self.home, "Downloads"),
+            os.path.join(self.home, "Vaizdo įrašai"),
+            os.path.join(self.home, "Pictures", "Screenshots"),
+            os.path.join(self.home, "Documents", "Obsidian Vault"),
+            os.path.join(self.home, "Work", "fogg"),
+            os.path.join(self.home, "Work", "pola"),
+            os.path.join(self.home, "models", "pola"),
+            os.path.join(self.home, "Work", "node_modules"),
+            os.path.join(self.home, ".secret"),
+            os.path.join(self.xdg_cfg, "gtk-3.0"),
+            self.ext_dir,
+        ):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(self.xdg_cfg, "user-dirs.dirs"), "w", encoding="utf-8") as fh:
+            fh.write(
+                'XDG_DESKTOP_DIR="$HOME/"\n'
+                'XDG_DOWNLOAD_DIR="$HOME/Downloads"\n'
+                'XDG_VIDEOS_DIR="$HOME/Vaizdo įrašai"\n'
+                'XDG_PICTURES_DIR="$HOME/Pictures"\n'
+                'XDG_DOCUMENTS_DIR="$HOME/Documents"\n'
+            )
+        with open(os.path.join(self.xdg_cfg, "gtk-3.0", "bookmarks"), "w", encoding="utf-8") as fh:
+            fh.write(f"file://{self.ext_dir.replace(' ', '%20')} My Clips\n")
+        self._env = mock.patch.dict(os.environ, {"HOME": self.home, "XDG_CONFIG_HOME": self.xdg_cfg})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        fogg._USER_FOLDERS_CACHE.update(key=None, top_dirs=(), folders=None)
+
+    def test_user_folders_discovers_xdg_locale_bookmarks_home_and_invalidates_cache(self):
+        folders = fogg.user_folders()
+        by_path = {f["path"]: f for f in folders}
+        self.assertIn(self.home, by_path)
+        self.assertIn(os.path.join(self.home, "Vaizdo įrašai"), by_path)
+        self.assertIn(os.path.join(self.home, "Downloads"), by_path)
+        self.assertIn(os.path.join(self.home, "Work", "fogg"), by_path)
+        self.assertIn(os.path.join(self.home, "Pictures", "Screenshots"), by_path)
+        self.assertIn(self.ext_dir, by_path)
+        # Hidden dirs and noisy build dirs are skipped.
+        self.assertNotIn(os.path.join(self.home, ".secret"), by_path)
+        self.assertNotIn(os.path.join(self.home, "Work", "node_modules"), by_path)
+        # Disabled XDG_DESKTOP_DIR="$HOME/" must NOT alias "desktop" to $HOME.
+        self.assertNotIn("desktop", by_path[self.home]["aliases"])
+        # Localized XDG dir carries both its actual name and XDG role aliases.
+        v_entry = by_path[os.path.join(self.home, "Vaizdo įrašai")]
+        self.assertIn("vaizdo įrašai", v_entry["aliases"])
+        self.assertIn("videos", v_entry["aliases"])
+        self.assertIn("video", v_entry["aliases"])
+        # Bookmark custom label is preserved.
+        self.assertIn("my clips", by_path[self.ext_dir]["aliases"])
+
+        # Adding a brand-new folder in $HOME invalidates the stat cache automatically.
+        new_dir = os.path.join(self.home, "Podcasts")
+        os.makedirs(new_dir)
+        os.utime(self.home, (time.time() + 2, time.time() + 2))
+        refreshed = {f["path"]: f for f in fogg.user_folders()}
+        self.assertIn(new_dir, refreshed)
+
+    def test_fast_path_folder_matching_precedence_and_negatives(self):
+        videos_p = os.path.join(self.home, "Vaizdo įrašai")
+        downloads_p = os.path.join(self.home, "Downloads")
+        work_p = os.path.join(self.home, "Work")
+        fogg_p = os.path.join(self.home, "Work", "fogg")
+        shots_p = os.path.join(self.home, "Pictures", "Screenshots")
+        vault_p = os.path.join(self.home, "Documents", "Obsidian Vault")
+
+        positives = (
+            ("Open the videos folder.", videos_p),
+            ("Hey Fogg, open my video folder", videos_p),
+            ("open vaizdo įrašai folder", videos_p),
+            ("open folder downloads", downloads_p),
+            ("go to the downloads directory", downloads_p),
+            ("show me the screenshots folder", shots_p),
+            ("open screenshot folder", shots_p),
+            ("open the fogg folder", fogg_p),
+            ("open obsidian vault folder", vault_p),
+            ("open my clips folder", self.ext_dir),
+            ("open home folder", self.home),
+            ("open current folder", "current"),
+            ("open this folder", "current"),
+            ("open ~/Downloads", downloads_p),
+            ("open ~/downloads", downloads_p),
+            ("open ~", self.home),
+            # Bare top-level/XDG/bookmark names (when no desktop app matches).
+            ("open videos", videos_p),
+            ("open the videos", videos_p),
+            ("open my downloads", downloads_p),
+            ("open work", work_p),
+            ("open work/fogg", fogg_p),
+        )
+        with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
+             mock.patch.object(fogg, "makase_available", return_value=False):
+            for phrase, expected_path in positives:
+                hit = fogg.match_local_fast_path(self.cfg, self.routes, phrase)
+                self.assertEqual(hit, [("open_folder", {"path": expected_path})], f"failed for {phrase!r}")
+
+            # Desktop apps still win on bare `open <app>` even when a folder has a similar name.
+            self.assertEqual(
+                fogg.match_local_fast_path(self.cfg, self.routes, "open obsidian"),
+                [("open_app", {"name": "Obsidian"})],
+            )
+
+            # Ambiguous depth-2 (`pola` in both Work and models), bare depth-2 (`open fogg`),
+            # bare `open home`, unknown folders, and excluded phrases must NOT fast-path.
+            for neg in (
+                "open the pola folder",
+                "open fogg",
+                "open home",
+                "open the nonexistent folder",
+                "open tutorial",
+                "open this file",
+                "open https://example.com",
+            ):
+                self.assertIsNone(
+                    fogg.match_local_fast_path(self.cfg, self.routes, neg),
+                    f"unexpected fast-path match for {neg!r}",
+                )
+
+    def test_open_folder_command_mimeapps_and_fallbacks(self):
+        fake_mime = os.path.join(self.xdg_cfg, "mimeapps.list")
+        with open(fake_mime, "w", encoding="utf-8") as fh:
+            fh.write("[Default Applications]\ninode/directory=folio.desktop\n")
+        fake_apps = [{"id": "folio.desktop", "name": "Files", "generic": "File Manager", "extra": ""}]
+        with mock.patch.object(fogg, "desktop_apps", return_value=fake_apps), \
+             mock.patch("shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("uwsm-app", "folio") else None):
+            cmd = fogg.open_folder_command(self.home)
+        self.assertEqual(cmd, ["uwsm-app", "--", "folio.desktop", self.home])
+
+        # Without uwsm-app, falls back cleanly to xdg-open.
+        with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None):
+            self.assertEqual(fogg.open_folder_command(self.home), ["xdg-open", self.home])
+
+    def test_handle_open_folder_fast_path_legacy_routes_question_and_harness_prompt(self):
+        videos_p = os.path.join(self.home, "Vaizdo įrašai")
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+            with mock.patch.multiple(
+                fogg,
+                RUN=run_dir,
+                STATE_DIR=state_dir,
+                LOG=os.path.join(state_dir, "log.jsonl"),
+                overlay=mock.MagicMock(),
+                model_client=mock.MagicMock(side_effect=AssertionError("LLM must not be called")),
+            ), mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+                 mock.patch.object(fogg, "open_folder_command", return_value=["uwsm-app", "--", "folio.desktop", videos_p]):
+                res = fogg.handle(self.cfg, "Open the videos folder.", dry=True, window={"class": "foot", "title": "~"})
+                # Router question() dynamically reflects the user's folder names.
+                q = fogg.question("can you open my stuff?", {"class": "foot", "title": "~"}, cfg=self.cfg)
+            self.assertTrue(res["fast_path"])
+            self.assertEqual(res["model_ms"], 0)
+            self.assertEqual(res["did"][0]["route"], "open_folder")
+            self.assertEqual(res["did"][0]["command"], ["uwsm-app", "--", "folio.desktop", videos_p])
+            self.assertTrue(res["did"][0]["silent"])
+            self.assertIn("User folders:", q)
+            self.assertIn("Vaizdo įrašai", q)
+            self.assertIn("My Clips", q)
+
+        # Ambiguous depth-2 raises a clear spoken Problem when LLM routes open_folder.
+        with self.assertRaises(fogg.Problem) as ctx:
+            fogg.find_folder(fogg.user_folders(), "pola", strict=False)
+        self.assertIn("Work/pola", str(ctx.exception))
+        self.assertIn("models/pola", str(ctx.exception))
+
+        # Legacy config lacking `open_folder` auto-registers it when `open_app` is present,
+        # and respects explicit `enabled = false`.
+        legacy_cfg = {"route": [{"name": "open_app", "action": "launch", "args": {"name": "app"}}]}
+        self.assertIn("open_folder", fogg.routes_of(legacy_cfg))
+        disabled_cfg = {
+            "route": [
+                {"name": "open_app", "action": "launch", "args": {"name": "app"}},
+                {"name": "open_folder", "enabled": False},
+            ]
+        }
+        self.assertNotIn("open_folder", fogg.routes_of(disabled_cfg))
+
+        # sync_config_defaults adds `route.open_folder` to legacy configs on upgrade.
+        shipped_path = os.path.join(HERE, "config.toml")
+        with open(shipped_path, encoding="utf-8") as fh:
+            shipped_txt = fh.read()
+        legacy_txt = shipped_txt.replace(
+            '[[route]]\nname = "open_folder"\n'
+            'description = "Open a folder in the file manager (user XDG/home/bookmarked folder, path, or \'current\')."\n'
+            'args = { path = "folder or path" }\n'
+            'action = "open_folder"\n'
+            'label = "Opening {name}"\n'
+            'silent = true\n\n',
+            "",
+        )
+        legacy_path = os.path.join(self.tmp.name, "legacy.toml")
+        with open(legacy_path, "w", encoding="utf-8") as fh:
+            fh.write(legacy_txt)
+        added = fogg.sync_config_defaults(shipped_path, legacy_path)
+        self.assertIn("route.open_folder", added)
+
+        # Harness prompt explicitly guards against the `nautilus` + `setsid -f cmd1 || cmd2` trap.
+        self.assertIn("folio", fogg.HARNESS_BASE_PROMPT)
+        self.assertIn("setsid -f", fogg.HARNESS_BASE_PROMPT)
 
 
 if __name__ == "__main__":

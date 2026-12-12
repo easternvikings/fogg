@@ -1394,7 +1394,7 @@ with tempfile.TemporaryDirectory() as td:
         self.assertEqual(cfg_light.get("route", []), [])
         self.assertIn("speech", cfg_light)
         self.assertIn("voice", cfg_light)
-        self.assertEqual(len(fogg.routes_of(fogg.load_config(include_routes=True))), 46)
+        self.assertEqual(len(fogg.routes_of(fogg.load_config(include_routes=True))), 47)
 
         # 3. Importing `fogg` as a module loads all _FOGG_PARTS.
         self.assertEqual(set(fogg._FOGG_LOADED_PARTS), set(fogg._FOGG_PARTS))

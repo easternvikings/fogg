@@ -804,6 +804,8 @@ def routes_of(cfg):
             name = r["name"]
             if name not in out and name not in disabled:
                 out[name] = r
+    if "open_app" in out and "open_folder" not in out and "open_folder" not in disabled and "_open_folder_route_spec" in globals():
+        out["open_folder"] = _open_folder_route_spec()
     if "makase_available" in globals() and makase_available(cfg):
         mr = makase_route_spec()
         if mr["name"] not in out and mr["name"] not in disabled:
@@ -2985,6 +2987,22 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             result.update(label=fill(route.get("label", "Opening {name}"), {"name": app["name"]}, heard), command=open_command(app))
             if not dry:
                 run_command(result["command"])
+    elif action == "open_folder":
+        target_q = val("path")
+        folder = find_folder(user_folders(), target_q, window=win)
+        if not folder:
+            raise Problem(f"No folder found for {target_q}")
+        result.update(
+            label=fill(
+                route.get("label", "Opening {name}"),
+                {"name": folder["name"], "path": folder["path"]},
+                heard,
+            ),
+            command=open_folder_command(folder["path"]),
+            folder=folder["path"],
+        )
+        if not dry:
+            run_command(result["command"])
     elif action == "stay":
         if values.get("state", "on") == "on":
             if not dry:
@@ -3068,6 +3086,7 @@ _STATELESS_ROUTES = frozenset((
     "answer",
     "type",
     "open_app",
+    "open_folder",
     "open_url",
     "web_search",
     "agent",
@@ -3092,6 +3111,7 @@ _STATELESS_ACTIONS = frozenset((
     "answer",
     "type",
     "launch",
+    "open_folder",
     "windows",
     "device",
     "clipboard",

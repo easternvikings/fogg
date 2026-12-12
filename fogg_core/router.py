@@ -200,8 +200,9 @@ def question(heard, window, history="", cfg=None):
     noted = f"Going on: {noted}\n" if noted else ""
     running_tasks = running_tasks_context()
     active_mem = memory_router_context(cfg) if callable(globals().get("memory_router_context")) else ""
+    folders_ctx = _user_folders_prompt_line() if callable(globals().get("_user_folders_prompt_line")) else ""
     tour_ctx = active_orb_tour_context()
-    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{active_mem}{tour_ctx}"
+    return (f"{earlier}Now: {time.strftime('%A %d %B %Y, %H:%M')}\n{staying}{noted}{running_tasks}{active_mem}{folders_ctx}{tour_ctx}"
             f"Focused window: {where}\nHeard: {heard}")
 
 
@@ -931,6 +932,7 @@ _ACTION_ARG_SYNONYMS = {
     ("harness", "task"): ("prompt", "instruction", "command", "request", "description", "query", "text"),
     ("evolve", "request"): ("task", "prompt", "instruction", "description", "change", "text"),
     ("web_answer", "query"): ("question", "search", "q", "text"),
+    ("open_folder", "path"): ("folder", "dir", "directory", "name", "target"),
 }
 
 _ACTION_HEARD_FALLBACK_ARG = {
@@ -1507,6 +1509,635 @@ def _fp_match_live_window(clients, wanted):
     return False
 
 
+# ----------------------------------------------------------- user folders --
+
+_USER_FOLDERS_CACHE = {"key": None, "top_dirs": (), "folders": None}
+_USER_FOLDERS_SKIP_SUBDIRS = frozenset((
+    "node_modules", "__pycache__", "venv", "target", "dist", "build", "site-packages",
+))
+_USER_FOLDERS_CURRENT_TERMS = frozenset((
+    "current", "here", "cwd", "this",
+    "this folder", "current folder", "this directory", "current directory",
+))
+
+
+def _open_folder_route_spec():
+    return {
+        "name": "open_folder",
+        "description": "Open a folder in the file manager (user XDG/home/bookmarked folder, path, or 'current').",
+        "args": {"path": "folder or path"},
+        "action": "open_folder",
+        "label": "Opening {name}",
+        "silent": True,
+    }
+
+
+def _folder_norm(text):
+    """Normalize a folder name or spoken phrase for matching (Unicode-safe)."""
+    import re
+    s = str(text or "").strip().lower()
+    if not s:
+        return ""
+    s = re.sub(r"[-_/\\]+", " ", s)
+    s = re.sub(r"[^\w\s]", "", s, flags=re.UNICODE)
+    return " ".join(s.split())
+
+
+def _folder_xdg_role_aliases(key):
+    """Derive spoken aliases algorithmically from an XDG_<KEY>_DIR variable name."""
+    role = str(key or "").strip().lower().replace("_", " ")
+    if not role:
+        return ()
+    out = [role]
+    if role == "publicshare":
+        out.append("public")
+    elif role.endswith("s") and len(role) > 3:
+        out.append(role[:-1])
+    elif role not in ("music", "desktop"):
+        out.append(role + "s")
+    return tuple(dict.fromkeys(_folder_norm(x) for x in out if _folder_norm(x)))
+
+
+def _parse_xdg_user_dirs(user_dirs_file, home, home_real):
+    """Parse XDG user-dirs.dirs without shell execution. Skips disabled ($HOME) entries."""
+    import re
+    out = []
+    try:
+        with open(user_dirs_file, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return out
+    pat = re.compile(r'^\s*XDG_([A-Z0-9_]+)_DIR\s*=\s*(?:"((?:[^"\\]|\\.)*)"|\'([^\']*)\'|([^\s#]+))\s*$')
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = pat.match(s)
+        if not m:
+            continue
+        key = m.group(1)
+        if m.group(2) is not None:
+            raw_val = re.sub(r'\\(["\\$`])', r"\1", m.group(2))
+        else:
+            raw_val = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+        raw_val = raw_val.strip()
+        if not raw_val:
+            continue
+        if raw_val in ("$HOME", "$HOME/", "${HOME}", "${HOME}/"):
+            continue
+        if raw_val.startswith("$HOME/"):
+            p = os.path.join(home, raw_val[len("$HOME/"):])
+        elif raw_val.startswith("${HOME}/"):
+            p = os.path.join(home, raw_val[len("${HOME}/"):])
+        elif raw_val.startswith("~/"):
+            p = os.path.join(home, raw_val[2:])
+        else:
+            p = raw_val
+        p = os.path.normpath(os.path.abspath(p))
+        if not os.path.isdir(p):
+            continue
+        if os.path.realpath(p) == home_real:
+            continue
+        base = os.path.basename(p)
+        aliases = list(_folder_xdg_role_aliases(key))
+        nb = _folder_norm(base)
+        if nb and nb not in aliases:
+            aliases.insert(0, nb)
+        out.append((p, base or p, tuple(aliases)))
+    return out
+
+
+def _parse_gtk_bookmarks(bookmarks_file):
+    """Parse GTK/Folio bookmarks (`file:///path [optional label]`)."""
+    import urllib.parse
+    out = []
+    try:
+        with open(bookmarks_file, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return out
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split(None, 1)
+        uri = parts[0]
+        label = parts[1].strip() if len(parts) > 1 else ""
+        if not uri.startswith("file://"):
+            continue
+        parsed = urllib.parse.urlparse(uri)
+        p = urllib.parse.unquote(parsed.path or "")
+        if not p:
+            continue
+        p = os.path.normpath(os.path.abspath(p))
+        if not os.path.isdir(p):
+            continue
+        base = os.path.basename(p) or p
+        name = label or base
+        aliases = []
+        for cand in (label, base):
+            nc = _folder_norm(cand)
+            if nc and nc not in aliases:
+                aliases.append(nc)
+        out.append((p, name, tuple(aliases)))
+    return out
+
+
+def _stat_sig(p):
+    try:
+        st = os.stat(p)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def user_folders():
+    """Dynamically discover the user's folders (XDG user-dirs, GTK/Folio bookmarks,
+    visible ~/ dirs, and bounded 1-level subdirs), stat-cached like `desktop_apps()`."""
+    home = os.path.normpath(os.path.abspath(os.path.expanduser("~")))
+    home_real = os.path.realpath(home)
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    user_dirs_file = os.path.join(xdg_cfg, "user-dirs.dirs")
+    bookmarks_file = os.path.join(xdg_cfg, "gtk-3.0", "bookmarks")
+
+    base_sig = (home, _stat_sig(home), _stat_sig(user_dirs_file), _stat_sig(bookmarks_file))
+    cached = _USER_FOLDERS_CACHE
+    if cached["key"] is not None and cached["folders"] is not None and cached["key"][0] == base_sig:
+        top_sig = tuple((d, _stat_sig(d)) for d in cached["top_dirs"])
+        if cached["key"][1] == top_sig:
+            return list(cached["folders"])
+
+    by_real = {}
+
+    def _add(p, name, aliases, *, depth, source):
+        norm_p = os.path.normpath(os.path.abspath(p))
+        rp = os.path.realpath(norm_p)
+        try:
+            rel = os.path.relpath(norm_p, home)
+        except ValueError:
+            rel = ""
+        if rel == "." or rel.startswith(".."):
+            rel = ""
+        clean_aliases = []
+        for a in aliases:
+            na = _folder_norm(a)
+            if na and na not in clean_aliases:
+                clean_aliases.append(na)
+        existing = by_real.get(rp)
+        if existing is None:
+            by_real[rp] = {
+                "name": name or os.path.basename(norm_p) or norm_p,
+                "path": norm_p,
+                "rel": rel,
+                "depth": depth,
+                "aliases": list(clean_aliases),
+                "source": source,
+            }
+        else:
+            if depth < existing["depth"]:
+                existing["depth"] = depth
+                existing["source"] = source
+                if name:
+                    existing["name"] = name
+            elif source == "bookmark" and name and existing["source"] != "home":
+                existing["name"] = name
+            for a in clean_aliases:
+                if a not in existing["aliases"]:
+                    existing["aliases"].append(a)
+
+    # 1. Home directory itself.
+    if os.path.isdir(home):
+        _add(home, "Home", ("home",), depth=0, source="home")
+
+    # 2. XDG user-dirs.dirs (locale-aware names + semantic role aliases).
+    for p, base, aliases in _parse_xdg_user_dirs(user_dirs_file, home, home_real):
+        _add(p, base, aliases, depth=0, source="xdg")
+
+    # 3. GTK / Folio bookmarks (arbitrary paths & custom labels).
+    for p, name, aliases in _parse_gtk_bookmarks(bookmarks_file):
+        _add(p, name, aliases, depth=0, source="bookmark")
+
+    # 4. Live visible top-level directories in $HOME + bounded 1-level subdirs.
+    top_dirs = []
+    top_entries = []
+    try:
+        with os.scandir(home) as it:
+            for e in it:
+                if e.name.startswith("."):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=True):
+                        top_entries.append((e.name, os.path.normpath(e.path)))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    top_entries.sort(key=lambda x: x[0].lower())
+    for tname, tpath in top_entries:
+        top_dirs.append(tpath)
+        _add(tpath, tname, (tname,), depth=1, source="home_dir")
+        try:
+            with os.scandir(tpath) as sit:
+                seen_n = 0
+                for se in sit:
+                    seen_n += 1
+                    if seen_n > 200:
+                        break
+                    if se.name.startswith(".") or se.name in _USER_FOLDERS_SKIP_SUBDIRS:
+                        continue
+                    try:
+                        if se.is_dir(follow_symlinks=True):
+                            spath = os.path.normpath(se.path)
+                            _add(
+                                spath,
+                                se.name,
+                                (se.name, f"{tname}/{se.name}", f"{tname} {se.name}"),
+                                depth=2,
+                                source="subdir",
+                            )
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    folders = []
+    for entry in by_real.values():
+        entry["aliases"] = tuple(entry["aliases"])
+        folders.append(entry)
+    folders.sort(key=lambda f: (f["depth"], f["name"].lower(), f["path"]))
+
+    top_tuple = tuple(top_dirs)
+    top_sig = tuple((d, _stat_sig(d)) for d in top_tuple)
+    _USER_FOLDERS_CACHE["key"] = (base_sig, top_sig)
+    _USER_FOLDERS_CACHE["top_dirs"] = top_tuple
+    _USER_FOLDERS_CACHE["folders"] = tuple(folders)
+    return folders
+
+
+def _user_folders_prompt_line(folders=None, *, max_items=20, max_chars=180):
+    """Compact one-line summary of the user's top-level/XDG/bookmarked folders for router context."""
+    try:
+        items = user_folders() if folders is None else folders
+    except Exception:
+        return ""
+    names, seen = [], set()
+    for f in items:
+        if not isinstance(f, dict) or f.get("depth", 9) > 1 or f.get("source") == "home":
+            continue
+        nm = str(f.get("name") or "").strip()
+        low = nm.lower()
+        if not nm or low in seen:
+            continue
+        seen.add(low)
+        names.append(nm)
+        if len(names) >= max_items:
+            break
+    if not names:
+        return ""
+    prefix = "User folders: "
+    chosen, used = [], len(prefix)
+    for nm in names:
+        extra = (2 if chosen else 0) + len(nm)
+        if used + extra > max_chars:
+            break
+        chosen.append(nm)
+        used += extra
+    return (prefix + ", ".join(chosen) + "\n") if chosen else ""
+
+
+def _resolve_existing_folder_path(raw_query, home):
+    """Resolve an explicit directory path (absolute, `~/...`, or case-insensitive `~/a/b`)."""
+    q = str(raw_query or "").strip().strip("\"'")
+    if not q or "://" in q or q.lower().startswith("www."):
+        return ""
+    if q == "~":
+        return home if os.path.isdir(home) else ""
+    if q.startswith("~/"):
+        cand = os.path.normpath(os.path.join(home, q[2:]))
+        if os.path.isdir(cand):
+            return cand
+        rel_parts = [seg for seg in q[2:].split("/") if seg]
+    elif q.startswith("/"):
+        cand = os.path.normpath(q)
+        return cand if os.path.isdir(cand) else ""
+    elif "/" in q and not q.startswith((".", "..")):
+        cand = os.path.normpath(os.path.join(home, q))
+        if os.path.isdir(cand):
+            return cand
+        rel_parts = [seg for seg in q.split("/") if seg]
+    else:
+        return ""
+    if not rel_parts or len(rel_parts) > 4 or any(seg in (".", "..") for seg in rel_parts):
+        return ""
+    cur = home
+    for seg in rel_parts:
+        seg_low = seg.lower()
+        seg_norm = _folder_norm(seg)
+        hit = None
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if not e.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    if e.name.lower() == seg_low or (seg_norm and _folder_norm(e.name) == seg_norm):
+                        if hit is not None:
+                            return ""  # ambiguous
+                        hit = e.path
+        except OSError:
+            return ""
+        if hit is None:
+            return ""
+        cur = hit
+    return os.path.normpath(cur) if os.path.isdir(cur) else ""
+
+
+def _current_folder_path(window=None):
+    """Return the active terminal/file-manager CWD when available, else `$HOME`."""
+    import re
+    import shutil
+    import subprocess
+    home = os.path.normpath(os.path.abspath(os.path.expanduser("~")))
+    cwd_bin = shutil.which("omarchy-cmd-terminal-cwd")
+    if cwd_bin:
+        try:
+            r = subprocess.run([cwd_bin], capture_output=True, text=True, timeout=1.0)
+            out = (r.stdout or "").strip()
+            if r.returncode == 0 and out and os.path.isdir(out):
+                return os.path.normpath(out)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    title = str((window or {}).get("title") or "").strip() if isinstance(window, dict) else ""
+    if title:
+        for m in re.finditer(r"(?:~(?:/[^\s|:;\"']*)?|/(?:[^\s|:;\"']+/)*[^\s|:;\"']+)", title):
+            cand = os.path.normpath(os.path.expanduser(m.group(0)))
+            if os.path.isdir(cand):
+                return cand
+    return home
+
+
+def find_folder(folders, wanted, *, strict=False, allow_depth2=True, allow_home_bare=True, window=None):
+    """Resolve a spoken folder name or path against discovered `user_folders()`.
+
+    When `strict=True` (used by `match_local_fast_path`), requires exact unambiguous matches
+    and returns `None` on ambiguity instead of raising `Problem`.
+    """
+    import difflib
+    import re
+    raw = str(wanted or "").strip().strip("\"'")
+    if not raw:
+        return None
+    home = os.path.normpath(os.path.abspath(os.path.expanduser("~")))
+    raw_low = " ".join(raw.lower().split())
+
+    if raw_low in _USER_FOLDERS_CURRENT_TERMS:
+        if strict and raw_low in ("here", "this"):
+            return None
+        cur = _current_folder_path(window=window)
+        name = "Home" if os.path.realpath(cur) == os.path.realpath(home) else (os.path.basename(cur) or cur)
+        return {"name": name, "path": cur, "rel": "", "depth": 0, "aliases": (), "source": "current"}
+
+    explicit = _resolve_existing_folder_path(raw, home)
+    if explicit:
+        name = "Home" if os.path.realpath(explicit) == os.path.realpath(home) else (os.path.basename(explicit) or explicit)
+        return {"name": name, "path": explicit, "rel": "", "depth": 0, "aliases": (), "source": "path"}
+
+    for f in folders or ():
+        if f.get("path") == raw:
+            return f
+
+    candidates = [raw]
+    if not strict:
+        stripped = re.sub(r"\s+(?:folder|directory|dir)$", "", raw, flags=re.I).strip()
+        stripped = re.sub(r"^(?:folder|directory|dir)\s+", "", stripped, flags=re.I).strip()
+        no_det = re.sub(r"^(?:the|my)\s+", "", stripped, flags=re.I).strip()
+        candidates = [c for c in dict.fromkeys((no_det, stripped)) if c]
+
+    def _hits(match_set, *, min_depth, max_depth):
+        out = []
+        seen = set()
+        for f in folders or ():
+            d = f.get("depth", 9)
+            if d < min_depth or d > max_depth:
+                continue
+            p = f.get("path") or ""
+            if p in seen:
+                continue
+            if any(a in match_set for a in (f.get("aliases") or ())):
+                seen.add(p)
+                out.append(f)
+        return out
+
+    for clean in candidates:
+        q = _folder_norm(clean)
+        if not q:
+            continue
+        if q == "home" and not allow_home_bare:
+            continue
+
+        # 1. Exact alias match: depth <= 1 first, then depth == 2.
+        for lo, hi in ((0, 1), (2, 2)):
+            if lo == 2 and not allow_depth2:
+                continue
+            hits = _hits({q}, min_depth=lo, max_depth=hi)
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                if strict:
+                    return None
+                choices = ", ".join((h.get("rel") or h.get("path") or h.get("name")) for h in hits[:3])
+                raise Problem(f"Multiple folders match {clean}: {choices}.")
+
+        # 2. Simple singular/plural exact alias match (e.g. "video" <-> "videos", "screenshot" <-> "screenshots").
+        alt = set()
+        if len(q) >= 3:
+            if q.endswith("s"):
+                alt.add(q[:-1])
+            else:
+                alt.add(q + "s")
+        if alt:
+            for lo, hi in ((0, 1), (2, 2)):
+                if lo == 2 and not allow_depth2:
+                    continue
+                hits = _hits(alt, min_depth=lo, max_depth=hi)
+                if len(hits) == 1:
+                    return hits[0]
+                if len(hits) > 1 and not strict:
+                    choices = ", ".join((h.get("rel") or h.get("path") or h.get("name")) for h in hits[:3])
+                    raise Problem(f"Multiple folders match {clean}: {choices}.")
+
+    if strict:
+        return None
+
+    # 3. Unambiguous word-prefix or close fuzzy match (LLM-routed `open_folder` only).
+    q = _folder_norm(candidates[0]) if candidates else ""
+    if not q:
+        return None
+    max_d = 2 if allow_depth2 else 1
+    for lo, hi in ((0, 1), (2, max_d)):
+        if lo > hi:
+            continue
+        pref_hits = [
+            f for f in (folders or ())
+            if lo <= f.get("depth", 9) <= hi
+            and any(a.startswith(q + " ") for a in (f.get("aliases") or ()))
+        ]
+        if len(pref_hits) == 1:
+            return pref_hits[0]
+        alias_map = {}
+        for f in (folders or ()):
+            if lo <= f.get("depth", 9) <= hi:
+                for a in (f.get("aliases") or ()):
+                    alias_map.setdefault(a, []).append(f)
+        close = difflib.get_close_matches(q, list(alias_map), n=1, cutoff=0.75)
+        if close and len(alias_map[close[0]]) == 1:
+            return alias_map[close[0]][0]
+    return None
+
+
+def _default_folder_desktop_id():
+    """Return the default `inode/directory` `.desktop` ID from XDG `mimeapps.list` if installed."""
+    home = os.path.expanduser("~")
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share")
+    data_dirs = [xdg_data] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    candidates = [
+        os.path.join(xdg_cfg, "mimeapps.list"),
+        "/etc/xdg/mimeapps.list",
+    ] + [os.path.join(d, "applications", "mimeapps.list") for d in data_dirs if d]
+
+    known_ids = None
+    for path_cfg in candidates:
+        try:
+            with open(path_cfg, encoding="utf-8", errors="replace") as fh:
+                section = ""
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith("["):
+                        section = s
+                        continue
+                    if section != "[Default Applications]" or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() != "inode/directory":
+                        continue
+                    for entry in v.split(";"):
+                        did = entry.strip()
+                        if not did or not did.endswith(".desktop"):
+                            continue
+                        if known_ids is None:
+                            known_ids = {str(a.get("id") or "") for a in desktop_apps()}
+                        if did in known_ids or any(
+                            os.path.isfile(os.path.join(d, "applications", did)) for d in data_dirs if d
+                        ):
+                            return did
+        except OSError:
+            continue
+    return ""
+
+
+def open_folder_command(folder_path):
+    """Build the command to open `folder_path` in the system's default file manager."""
+    import shutil
+    target = os.path.normpath(os.path.abspath(os.path.expanduser(str(folder_path))))
+    uwsm = shutil.which("uwsm-app")
+    if uwsm:
+        desktop_id = _default_folder_desktop_id()
+        if desktop_id:
+            return ["uwsm-app", "--", desktop_id, target]
+        if shutil.which("folio"):
+            return ["uwsm-app", "--", "folio", target]
+        if shutil.which("xdg-open"):
+            return ["uwsm-app", "--", "xdg-open", target]
+    if shutil.which("xdg-open"):
+        return ["xdg-open", target]
+    if shutil.which("gio"):
+        return ["gio", "open", target]
+    if shutil.which("folio"):
+        return ["folio", target]
+    raise Problem("No file manager or xdg-open found.")
+
+
+def _fp_match_folder_explicit(raw_trim):
+    """Match explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`)."""
+    import re
+    if not callable(globals().get("user_folders")) or not callable(globals().get("find_folder")):
+        return None
+    m_path = re.fullmatch(r"open\s+((?:~(?:/[^\s]*)?|/[^\s]+))", raw_trim, flags=re.I)
+    if m_path:
+        hit = find_folder(user_folders(), m_path.group(1).strip(), strict=True, allow_depth2=True, allow_home_bare=True)
+        return hit["path"] if hit else None
+
+    det, cand = "", ""
+    m_tail = re.fullmatch(
+        r"(?:open|show(?:\s+me)?|go\s+to)\s+(?:(the|my)\s+)?(.+?)\s+(?:folder|directory|dir)",
+        raw_trim,
+        flags=re.I,
+    )
+    if m_tail:
+        det = (m_tail.group(1) or "").strip()
+        cand = m_tail.group(2).strip()
+    else:
+        m_head = re.fullmatch(
+            r"(?:open|show(?:\s+me)?|go\s+to)\s+(?:the\s+)?(?:folder|directory)\s+(.+)",
+            raw_trim,
+            flags=re.I,
+        )
+        if m_head:
+            cand = m_head.group(1).strip()
+    if not cand:
+        return None
+    cand_low = " ".join(cand.lower().split())
+    if cand_low in ("current", "this"):
+        return "current"
+    if cand_low.startswith(("a ", "an ", "that ")) or "://" in cand_low or "www." in cand_low:
+        return None
+    folders = user_folders()
+    tries = [cand]
+    if det.lower() == "my":
+        tries.append(f"{det} {cand}")
+    for q in tries:
+        hit = find_folder(folders, q, strict=True, allow_depth2=True, allow_home_bare=True)
+        if hit:
+            return hit["path"]
+    return None
+
+
+def _fp_match_folder_bare(raw_trim):
+    """Match bare `open [the|my] <top-level/XDG/bookmarked folder>` after desktop apps fail to match."""
+    import re
+    if not callable(globals().get("user_folders")) or not callable(globals().get("find_folder")):
+        return None
+    m_bare = re.fullmatch(r"open\s+(?:(the|my)\s+)?(.+)", raw_trim, flags=re.I)
+    if not m_bare:
+        return None
+    det = (m_bare.group(1) or "").strip()
+    cand = m_bare.group(2).strip()
+    cand_low = cand.lower()
+    if (
+        not cand
+        or cand_low in _FAST_PATH_OPEN_APP_EXCLUDE
+        or cand_low.startswith(("a ", "an ", "this ", "that ", "task "))
+        or "://" in cand_low
+        or "www." in cand_low
+        or " in " in cand_low
+    ):
+        return None
+    folders = user_folders()
+    tries = [cand]
+    if det.lower() == "my":
+        tries.append(f"{det} {cand}")
+    for q in tries:
+        hit = find_folder(folders, q, strict=True, allow_depth2=False, allow_home_bare=False)
+        if hit:
+            return hit["path"]
+    return None
+
+
 def _fp_match_makase(raw_trim, phrase):
     import re
     m_pref = re.match(r"^makase[\s,.:;-]+(.+)$", raw_trim, flags=re.I)
@@ -1753,7 +2384,13 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
                 if app is not None:
                     return [("windows", {"op": "focus", "query": app["name"]})]
 
-    # 9. Installed desktop apps (exact or unambiguous prefix match only; strict exclusions).
+    # 9. Explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`).
+    if "open_folder" in routes:
+        folder_hit = _fp_match_folder_explicit(raw_trim)
+        if folder_hit is not None:
+            return [("open_folder", {"path": folder_hit})]
+
+    # 10. Installed desktop apps (exact or unambiguous prefix match only; strict exclusions).
     if "open_app" in routes:
         m_app = re.fullmatch(r"(?:open|launch|start)\s+(.+)", raw_trim, flags=re.I)
         if m_app:
@@ -1770,6 +2407,12 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
                 app = _fp_match_desktop_app(desktop_apps(), cand, allow_prefix=True)
                 if app is not None:
                     return [("open_app", {"name": app["name"]})]
+
+    # 11. Bare user folders (`open downloads`, `open my videos`, `open work/fogg`) when no app matched.
+    if "open_folder" in routes:
+        bare_folder = _fp_match_folder_bare(raw_trim)
+        if bare_folder is not None:
+            return [("open_folder", {"path": bare_folder})]
 
     return None
 

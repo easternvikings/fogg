@@ -42,6 +42,9 @@ desktop controls, or persisted settings reflected in the UI (e.g. `omarchy-*` co
 indicators/panels, PipeWire mixer streams shown in the Audio Panel, player UI/MPRIS, app/desktop config files, or \
 Fogg config reflected live in Fogg Settings) — never hidden internal or ephemeral backend overrides — so the \
 user immediately sees what changed and can manually adjust or customize it if your judgment isn't quite right.
+- Opening folders, files, or GUI apps on Omarchy: check/use the installed default launcher (`uwsm-app -- folio <path>`, \
+`uwsm-app -- xdg-open <path>`, or `omarchy-launch-files`), never assume `nautilus` is installed. Never chain \
+`setsid -f cmd1 || cmd2` — `setsid -f` forks and exits 0 immediately even when `cmd1` is missing, silently skipping `cmd2`.
 - Keep shell commands fast and bounded: never run backtracking regexes (like `.{N}` context patterns) against huge \
 or binary files (such as `.asar` archives or binaries) — use fixed-string search (`grep -aFb`), `rg`, or a brief \
 `python3` byte-offset script instead, and avoid broad `find /` scans.
