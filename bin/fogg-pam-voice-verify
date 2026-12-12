@@ -1,0 +1,536 @@
+#!/usr/bin/python3 -IS
+"""Root-safe PAM exec verifier for Fogg Voice Unlock (lock, sudo, polkit).
+
+Stdlib-only Python 3. Designed for <15ms fast-path exit on normal passwords
+(any stdin authtok not starting with `foggv1:` exits 1 immediately without
+importing heavy modules or touching the filesystem).
+
+Usage (from pam_exec.so):
+    fogg-pam-voice-verify --service=lock
+    fogg-pam-voice-verify --service=sudo
+    fogg-pam-voice-verify --service=polkit
+
+Optional sandbox/testing flags (never read from environment variables):
+    --voice-dir <dir>       Override profile directory (default: /var/lib/fogg-voice)
+    --runtime-dir <dir>     Override user runtime directory (default: /run/user/<uid>/fogg)
+    --profile-uid <uid>     Expected profile owner UID (ignored/rejected if euid == 0 and uid != 0)
+"""
+
+import os
+import sys
+
+DEFAULT_VOICE_DIR = "/var/lib/fogg-voice"
+TOKEN_PREFIX = b"foggv1:"
+MAX_STDIN_BYTES = 4096
+MAX_JSON_BYTES = 262144
+MAX_TTL_S = 30.0
+
+
+def _parse_args(argv):
+    service = ""
+    voice_dir = DEFAULT_VOICE_DIR
+    runtime_dir = ""
+    profile_uid = 0
+    profile_uid_set = False
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            sys.stdout.write(
+                "Usage: fogg-pam-voice-verify --service=lock|sudo|polkit "
+                "[--voice-dir DIR] [--runtime-dir DIR] [--profile-uid UID]\n"
+            )
+            sys.exit(0)
+        if arg.startswith("--service="):
+            service = arg.split("=", 1)[1]
+        elif arg == "--service" and i + 1 < n:
+            i += 1
+            service = argv[i]
+        elif arg.startswith("--voice-dir="):
+            voice_dir = arg.split("=", 1)[1]
+        elif arg == "--voice-dir" and i + 1 < n:
+            i += 1
+            voice_dir = argv[i]
+        elif arg.startswith("--runtime-dir="):
+            runtime_dir = arg.split("=", 1)[1]
+        elif arg == "--runtime-dir" and i + 1 < n:
+            i += 1
+            runtime_dir = argv[i]
+        elif arg.startswith("--profile-uid="):
+            try:
+                profile_uid = int(arg.split("=", 1)[1])
+            except ValueError:
+                return None
+            profile_uid_set = True
+        elif arg == "--profile-uid" and i + 1 < n:
+            i += 1
+            try:
+                profile_uid = int(argv[i])
+            except ValueError:
+                return None
+            profile_uid_set = True
+        else:
+            return None
+        i += 1
+    if service not in ("lock", "sudo", "polkit"):
+        return None
+    if not voice_dir:
+        return None
+    # Root MUST ALWAYS enforce root-owned (UID 0) profiles regardless of CLI flags.
+    if os.geteuid() == 0 and profile_uid_set and profile_uid != 0:
+        return None
+    if profile_uid < 0:
+        return None
+    return service, voice_dir, runtime_dir, (0 if os.geteuid() == 0 else profile_uid)
+
+
+def _fast_read_authtok():
+    try:
+        raw = sys.stdin.buffer.read(MAX_STDIN_BYTES)
+    except OSError:
+        return b""
+    return raw.rstrip(b"\r\n\x00")
+
+
+def _normalize_passphrase(text):
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    out = []
+    for ch in s:
+        cat = unicodedata.category(ch)
+        if ch in ("-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "/"):
+            out.append(" ")
+        elif cat.startswith("P") or cat.startswith("C"):
+            continue
+        elif cat.startswith("Z") or ch.isspace():
+            out.append(" ")
+        else:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def _verify_passphrase(normalized, hashes):
+    import hashlib
+    import hmac
+    norm = _normalize_passphrase(normalized)
+    if not norm or not isinstance(hashes, list) or not hashes:
+        return False
+    raw = norm.encode("utf-8")
+    matched = False
+    for entry in hashes[:8]:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("alg", "scrypt") != "scrypt":
+            continue
+        try:
+            n = int(entry.get("n", 16384))
+            r = int(entry.get("r", 8))
+            p = int(entry.get("p", 1))
+            dklen = int(entry.get("dklen", 32))
+            if n < 1024 or n > 131072 or (n & (n - 1)) != 0:
+                continue
+            if not (1 <= r <= 32 and 1 <= p <= 16 and 16 <= dklen <= 64):
+                continue
+            salt = bytes.fromhex(str(entry.get("salt") or ""))
+            expected = bytes.fromhex(str(entry.get("hash") or ""))
+            if len(salt) < 8 or len(expected) != dklen:
+                continue
+            maxmem = max(64 * 1024 * 1024, 256 * n * r)
+            if maxmem > 256 * 1024 * 1024:
+                continue
+            derived = hashlib.scrypt(raw, salt=salt, n=n, r=r, p=p, maxmem=maxmem, dklen=dklen)
+            if hmac.compare_digest(derived, expected):
+                matched = True
+        except (TypeError, ValueError):
+            continue
+    return matched
+
+
+def _cosine_similarity(a, b):
+    import math
+    if not isinstance(a, list) or not isinstance(b, list) or not a or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for xa, xb in zip(a, b):
+        try:
+            fa = float(xa)
+            fb = float(xb)
+        except (TypeError, ValueError):
+            return 0.0
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return 0.0
+        dot += fa * fb
+        na += fa * fa
+        nb += fb * fb
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0
+    sim = dot / (math.sqrt(na) * math.sqrt(nb))
+    if not math.isfinite(sim):
+        return 0.0
+    return max(-1.0, min(1.0, sim))
+
+
+def _check_dir_security(dir_path, expected_uid, *, strict_private=True):
+    import stat
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid != expected_uid:
+        return False
+    mask = 0o077 if strict_private else 0o022
+    if (st.st_mode & mask) != 0:
+        return False
+    return True
+
+
+def _read_private_json(file_path, expected_uid, *, max_bytes=MAX_JSON_BYTES):
+    import json
+    import stat
+    try:
+        st = os.lstat(file_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid != expected_uid or (st.st_mode & 0o077) != 0:
+        return None
+    if st.st_size <= 0 or st.st_size > max_bytes:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except OSError:
+        return None
+    fobj = None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != expected_uid or (fst.st_mode & 0o077) != 0:
+            return None
+        if fst.st_size <= 0 or fst.st_size > max_bytes:
+            return None
+        fobj = os.fdopen(fd, "r", encoding="utf-8")
+        data = json.load(fobj)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fobj is not None:
+            try:
+                fobj.close()
+            except OSError:
+                pass
+        else:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _consume_private_json(file_path, expected_uid, *, max_bytes=MAX_JSON_BYTES):
+    """Validate, atomically claim (preventing replay races), read, and unlink a private JSON file."""
+    import json
+    import secrets
+    import stat
+    try:
+        st = os.lstat(file_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid != expected_uid or (st.st_mode & 0o077) != 0:
+        return None
+    if st.st_size <= 0 or st.st_size > max_bytes:
+        return None
+
+    claimed = f"{file_path}.claim.{os.getpid()}.{secrets.token_hex(6)}"
+    try:
+        os.rename(file_path, claimed)
+    except OSError:
+        return None
+
+    fd = -1
+    fobj = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(claimed, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != expected_uid or (fst.st_mode & 0o077) != 0:
+            return None
+        if fst.st_size <= 0 or fst.st_size > max_bytes:
+            return None
+        fobj = os.fdopen(fd, "r", encoding="utf-8")
+        fd = -1
+        data = json.load(fobj)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fobj is not None:
+            try:
+                fobj.close()
+            except OSError:
+                pass
+        elif fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(claimed)
+        except OSError:
+            pass
+
+
+def _write_private_json_atomic(file_path, data):
+    import json
+    import secrets
+    abs_path = os.path.abspath(file_path)
+    tmp = f"{abs_path}.{os.getpid()}.{secrets.token_hex(6)}.part"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, abs_path)
+
+
+def _resolve_pam_user():
+    import pwd
+    import re
+    pam_user = os.environ.get("PAM_USER") or ""
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", pam_user):
+        return None, None
+    try:
+        pw = pwd.getpwnam(pam_user)
+    except KeyError:
+        return None, None
+    return pam_user, pw.pw_uid
+
+
+def _valid_expiry(raw_exp, now):
+    import math
+    try:
+        exp = float(raw_exp)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(exp):
+        return False
+    return now <= exp <= (now + MAX_TTL_S)
+
+
+def _verify_lock(runtime_dir_override):
+    import re
+    import time
+    pam_user, target_uid = _resolve_pam_user()
+    if not pam_user or target_uid is None:
+        return 1
+    runtime_dir = runtime_dir_override or f"/run/user/{target_uid}/fogg"
+    if not _check_dir_security(runtime_dir, target_uid, strict_private=True):
+        return 1
+    nonce_path = os.path.join(runtime_dir, "unlock_nonce.json")
+    data = _consume_private_json(nonce_path, target_uid, max_bytes=8192)
+    if not data:
+        return 1
+    nonce = data.get("nonce")
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-fA-F]{32,128}", nonce):
+        return 1
+    if data.get("service") != "lock":
+        return 1
+    if data.get("user") != pam_user:
+        return 1
+    if not _valid_expiry(data.get("expires_at"), time.time()):
+        return 1
+    return 0
+
+
+def _check_local_tty_and_no_ssh(service):
+    import re
+    for env_key in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "PAM_RHOST"):
+        if (os.environ.get(env_key) or "").strip():
+            return False
+    if service == "sudo":
+        pam_tty = (os.environ.get("PAM_TTY") or "").strip()
+        if not pam_tty:
+            return False
+        if not re.fullmatch(r"(?:/dev/)?(?:pts/[0-9]+|tty[0-9]+)", pam_tty):
+            return False
+    return True
+
+
+def _verify_sudo_or_polkit(service, raw_token, voice_dir, runtime_dir_override, profile_uid):
+    import fcntl
+    import math
+    import re
+    import stat
+    import time
+
+    if not _check_local_tty_and_no_ssh(service):
+        return 1
+
+    try:
+        decoded = raw_token.decode("utf-8")
+    except UnicodeDecodeError:
+        return 1
+    parts = decoded.split(":", 2)
+    if len(parts) != 3 or parts[0] != "foggv1":
+        return 1
+    emb_id, transcript_raw = parts[1], parts[2]
+    if not re.fullmatch(r"[0-9a-f]{16,64}", emb_id):
+        return 1
+    norm_transcript = _normalize_passphrase(transcript_raw)
+    if not norm_transcript:
+        return 1
+
+    pam_user, target_uid = _resolve_pam_user()
+    if not pam_user or target_uid is None:
+        return 1
+
+    if not _check_dir_security(voice_dir, profile_uid, strict_private=False):
+        return 1
+    profile_path = os.path.join(voice_dir, f"{pam_user}.json")
+    profile = _read_private_json(profile_path, profile_uid)
+    if not profile:
+        return 1
+    if profile.get("user") != pam_user or profile.get("paused") is True:
+        return 1
+    hashes = profile.get("passphrase_hashes")
+    centroid = profile.get("centroid")
+    if not isinstance(hashes, list) or not hashes or not isinstance(centroid, list) or not centroid:
+        return 1
+    try:
+        threshold = float(profile.get("threshold"))
+        max_fails = max(1, min(20, int(profile.get("max_fails", 5))))
+    except (TypeError, ValueError):
+        return 1
+    if not (math.isfinite(threshold) and 0.30 <= threshold <= 0.99):
+        return 1
+
+    lock_path = os.path.join(voice_dir, f"{pam_user}.state.lock")
+    state_path = os.path.join(voice_dir, f"{pam_user}.state.json")
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
+    except OSError:
+        return 1
+    try:
+        lst = os.fstat(lock_fd)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_uid != profile_uid or (lst.st_mode & 0o077) != 0:
+            return 1
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        fails = 0
+        paused = False
+        if os.path.lexists(state_path):
+            state = _read_private_json(state_path, profile_uid, max_bytes=8192)
+            if state is None:
+                return 1
+            try:
+                fails = max(0, int(state.get("fails", 0)))
+            except (TypeError, ValueError):
+                return 1
+            paused = bool(state.get("paused", False))
+
+        if paused or fails >= max_fails:
+            return 1
+
+        def _record_fail():
+            new_fails = fails + 1
+            try:
+                _write_private_json_atomic(state_path, {
+                    "fails": new_fails,
+                    "paused": bool(new_fails >= max_fails),
+                    "updated_at": time.time(),
+                })
+            except OSError:
+                pass
+
+        runtime_dir = runtime_dir_override or f"/run/user/{target_uid}/fogg"
+        if not _check_dir_security(runtime_dir, target_uid, strict_private=True):
+            _record_fail()
+            return 1
+
+        emb_path = os.path.join(runtime_dir, f"sudo_emb_{emb_id}.json")
+        if os.path.dirname(os.path.abspath(emb_path)) != os.path.abspath(runtime_dir):
+            _record_fail()
+            return 1
+        emb_data = _consume_private_json(emb_path, target_uid)
+        if not emb_data:
+            _record_fail()
+            return 1
+        if emb_data.get("user") != pam_user or emb_data.get("service") != service:
+            _record_fail()
+            return 1
+        if not _valid_expiry(emb_data.get("expires_at"), time.time()):
+            _record_fail()
+            return 1
+        embedding = emb_data.get("embedding")
+        if not isinstance(embedding, list) or len(embedding) != len(centroid):
+            _record_fail()
+            return 1
+
+        phrase_ok = _verify_passphrase(norm_transcript, hashes)
+        sim = _cosine_similarity(embedding, centroid)
+        voice_ok = sim >= threshold
+
+        if phrase_ok and voice_ok:
+            try:
+                _write_private_json_atomic(state_path, {
+                    "fails": 0,
+                    "paused": False,
+                    "updated_at": time.time(),
+                })
+            except OSError:
+                return 1
+            return 0
+
+        _record_fail()
+        return 1
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def main(argv):
+    parsed = _parse_args(argv)
+    if parsed is None:
+        return 1
+    service, voice_dir, runtime_dir, profile_uid = parsed
+    if service == "lock":
+        return _verify_lock(runtime_dir)
+    # Fast-path exit for normal passwords (zero extra imports, zero disk I/O).
+    raw = _fast_read_authtok()
+    if not raw.startswith(TOKEN_PREFIX) or b"\x00" in raw:
+        return 1
+    return _verify_sudo_or_polkit(service, raw, voice_dir, runtime_dir, profile_uid)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except BaseException:
+        sys.exit(1)
