@@ -2518,6 +2518,25 @@ def run_app(argv: list[str]) -> int:
             talk_keys = self._system_hotkeys.get("talk") or []
 
             g_main = Adw.PreferencesGroup(title="Spark &amp; Captions")
+            overlay_style_opts = [
+                ("Nestled Cradle (Fog Ribbon + Orb)", "cradle"),
+                ("Silk Ribbon (Full Color)", "silk"),
+                ("Original Orb (Classic)", "orb"),
+            ]
+            cur_overlay_style = str(self._get("overlay", "style", "cradle") or "cradle").strip().lower()
+            try:
+                cur_overlay_style = self.fogg.normalize_setting("overlay", "style", cur_overlay_style)
+            except Exception:
+                cur_overlay_style = "cradle"
+            overlay_style_row = self._combo_row(
+                "Overlay Style",
+                "Nestled Cradle uses a full-color fog ribbon for dictation and seats the orb in mist",
+                "overlay", "style",
+                overlay_style_opts,
+                cur_overlay_style,
+                shortcut="Alt+Y",
+            )
+            g_main.add(overlay_style_row)
             orb_theme_opts = [
                 ("Omarchy Theme (Auto)", "omarchy"),
                 ("Classic Prism", "classic"),

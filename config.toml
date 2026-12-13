@@ -314,6 +314,7 @@ route = ""
 [overlay]
 size = 180
 bottom = 56
+style = "cradle"            # "cradle" (Nestled Cradle: full-color fog ribbon for dictation + seated orb), "silk" (full-color Silk Ribbon), or "orb" (Original Orb)
 theme = "omarchy"           # "omarchy" (adapts live to Omarchy theme), "classic" (original prism), or "custom" (uses colors below)
 colors = ["#2fd5ff", "#7a5cff", "#ff4d9d", "#ffb347"]
 sensitivity = 1.0

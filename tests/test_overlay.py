@@ -1973,5 +1973,63 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertIn("bubble.writing ? Text.ElideNone : Text.ElideRight", qml)
         self.assertIn("clip: bubble.writing && !label.useEdit", qml)
 
+    def test_overlay_styles_cradle_silk_and_orb(self):
+        import tomllib
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            defaults = tomllib.load(fh)
+        self.assertEqual(defaults["overlay"]["style"], "cradle")
+
+        # Canonical values, aliases, and invalid rejection.
+        for raw, want in (
+            ("cradle", "cradle"),
+            ("nestled-cradle", "cradle"),
+            ("fog", "cradle"),
+            ("silk", "silk"),
+            ("silk-ribbon", "silk"),
+            ("ribbon", "silk"),
+            ("orb", "orb"),
+            ("original", "orb"),
+            ("original-orb", "orb"),
+        ):
+            self.assertEqual(fogg.normalize_setting("overlay", "style", raw), want)
+        with self.assertRaises(fogg.Problem):
+            fogg.normalize_setting("overlay", "style", "wireframe-cube")
+
+        # style_of(cfg) forwards normalized overlay.style and falls back safely.
+        self.assertEqual(fogg.style_of({"overlay": {"style": "nestled-cradle"}})["style"], "cradle")
+        self.assertEqual(fogg.style_of({"overlay": {"style": "ribbon"}})["style"], "silk")
+        self.assertEqual(fogg.style_of({"overlay": {"style": "original"}})["style"], "orb")
+        self.assertEqual(fogg.style_of({"overlay": {"style": "bogus"}})["style"], "cradle")
+
+        # QML wires all three styles, speech-gated flow, and all three compiled shaders.
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        self.assertIn('property string overlayStyle: "cradle"', qml)
+        self.assertIn('Qt.resolvedUrl("spark.frag.qsb")', qml)
+        self.assertIn('Qt.resolvedUrl("fogg_ribbon.frag.qsb")', qml)
+        self.assertIn('Qt.resolvedUrl("silk_ribbon.frag.qsb")', qml)
+        self.assertIn("property real voiceFlow: 0", qml)
+        self.assertIn("function syncCradleState(", qml)
+        self.assertIn("b.aLens = i === 0 && isDictate && !isCradleStyle ? 1 : 0;", qml)
+
+        # Clean-room MIT ribbon shaders keep full colour (no monochrome iceCol) and honour qt_Opacity.
+        for name in ("fogg_ribbon.frag", "silk_ribbon.frag"):
+            p = os.path.join(HERE, "overlay", name)
+            self.assertTrue(os.path.isfile(p + ".qsb"), f"Missing compiled {name}.qsb")
+            with open(p, encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("SPDX-License-Identifier: MIT", src)
+            self.assertIn("* qt_Opacity;", src)
+            self.assertIn("float lightMode;", src)
+            self.assertNotIn("iceCol", src)
+
+        # Settings UI exposes Overlay Style with all three choices.
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            settings_src = fh.read()
+        self.assertIn('"Overlay Style"', settings_src)
+        self.assertIn('"Nestled Cradle (Fog Ribbon + Orb)"', settings_src)
+        self.assertIn('"Silk Ribbon (Full Color)"', settings_src)
+        self.assertIn('"Original Orb (Classic)"', settings_src)
+
 if __name__ == "__main__":
     unittest.main()

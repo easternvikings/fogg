@@ -58,6 +58,8 @@ class TestLiveQmlBundleAndUpdates(unittest.TestCase):
             "overlay/HudOverlay.qml",
             "overlay/Soundcheck.qml",
             "overlay/spark.frag.qsb",
+            "overlay/fogg_ribbon.frag.qsb",
+            "overlay/silk_ribbon.frag.qsb",
         ):
             src = os.path.join(HERE, rel)
             dst = os.path.join(HERE, bundle, rel)

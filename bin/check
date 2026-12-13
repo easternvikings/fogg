@@ -8,7 +8,7 @@ Options:
     --quick        Skip omarchy plugin validate and qmllint checks
     --skip-tests   Run static/syntax/shader/manifest/plugin checks only
     --serial       Run unittest discover serially instead of parallel workers
-    --fix-shader   Rebuild overlay/spark.frag.qsb if overlay/spark.frag is newer
+    --fix-shader   Rebuild stale overlay/*.frag.qsb binaries if their .frag source is newer
     --fix-qml      Rebuild content-hashed ui-<hash>/ QML bundle & manifest.json entryPoints
     -h, --help     Show this help message
 """
@@ -93,33 +93,43 @@ def check_python_syntax():
 
 
 def check_shader_freshness(fix=False):
-    frag = os.path.join(REPO_ROOT, "overlay", "spark.frag")
-    qsb = os.path.join(REPO_ROOT, "overlay", "spark.frag.qsb")
-    if not os.path.isfile(frag):
+    ov_dir = os.path.join(REPO_ROOT, "overlay")
+    spark_frag = os.path.join(ov_dir, "spark.frag")
+    if not os.path.isfile(spark_frag):
         ui_fail("Missing overlay/spark.frag")
         return False
-    stale = (not os.path.isfile(qsb)) or (os.path.getmtime(frag) > os.path.getmtime(qsb) + 0.001)
-    if stale and fix:
-        qsb_bin = _find_qsb()
-        if not qsb_bin:
-            ui_fail("overlay/spark.frag.qsb is stale and qsb (/usr/lib/qt6/bin/qsb) was not found")
+    frags = sorted(glob.glob(os.path.join(ov_dir, "*.frag")))
+    rebuilt = []
+    for frag in frags:
+        rel_frag = os.path.relpath(frag, REPO_ROOT)
+        qsb = frag + ".qsb"
+        rel_qsb = rel_frag + ".qsb"
+        stale = (not os.path.isfile(qsb)) or (os.path.getmtime(frag) > os.path.getmtime(qsb) + 0.001)
+        if stale and fix:
+            qsb_bin = _find_qsb()
+            if not qsb_bin:
+                ui_fail(f"{rel_qsb} is stale and qsb (/usr/lib/qt6/bin/qsb) was not found")
+                return False
+            r = subprocess.run([qsb_bin, "--qt6", "-o", qsb, frag], capture_output=True, text=True)
+            if r.returncode != 0:
+                ui_fail(f"Shader rebuild failed ({rel_frag}):\n{(r.stderr or r.stdout).strip()}")
+                return False
+            rebuilt.append(rel_qsb)
+            continue
+        if not os.path.isfile(qsb):
+            ui_fail(f"Missing {rel_qsb} — run `./bin/dev shader` (or `./bin/check --fix-shader`)")
             return False
-        r = subprocess.run([qsb_bin, "--qt6", "-o", qsb, frag], capture_output=True, text=True)
-        if r.returncode != 0:
-            ui_fail(f"Shader rebuild failed:\n{(r.stderr or r.stdout).strip()}")
+        if stale:
+            ui_fail(
+                f"Stale shader binary: {rel_frag} is newer than {rel_qsb} — "
+                "run `./bin/dev shader` (or `./bin/check --fix-shader`)"
+            )
             return False
-        ui_ok("Rebuilt overlay/spark.frag.qsb from overlay/spark.frag")
-        return True
-    if not os.path.isfile(qsb):
-        ui_fail("Missing overlay/spark.frag.qsb — run `./bin/dev shader` (or `./bin/check --fix-shader`)")
-        return False
-    if stale:
-        ui_fail(
-            "Stale shader binary: overlay/spark.frag is newer than overlay/spark.frag.qsb — "
-            "run `./bin/dev shader` (or `./bin/check --fix-shader`)"
-        )
-        return False
-    ui_ok("Shader binary fresh (overlay/spark.frag.qsb)")
+    if rebuilt:
+        ui_ok("Rebuilt shader binaries (" + ", ".join(rebuilt) + ")")
+    else:
+        names = ", ".join(os.path.relpath(f + ".qsb", REPO_ROOT) for f in frags)
+        ui_ok(f"Shader binaries fresh ({names})")
     return True
 
 
@@ -134,6 +144,8 @@ QML_BUNDLE_FILES = (
     "overlay/HudOverlay.qml",
     "overlay/Soundcheck.qml",
     "overlay/spark.frag.qsb",
+    "overlay/fogg_ribbon.frag.qsb",
+    "overlay/silk_ribbon.frag.qsb",
 )
 
 

@@ -252,6 +252,7 @@ SETTING_RULES = {
     ("overlay", "done_ms"): ("int", 200, 30000, None),
     ("overlay", "answer_ms_per_char"): ("int", 0, 500, None),
     ("overlay", "theme"): ("overlay_theme", None, None, None),
+    ("overlay", "style"): ("overlay_style", None, None, None),
     ("overlay", "tray_icon"): ("tray_icon", None, None, None),
     ("wake", "loudness"): ("float", 0.5, 10.0, 2),
     ("wake", "min_level"): ("float", 0.00005, 0.1, 5),
@@ -325,6 +326,18 @@ def _parse_overlay_theme(raw):
     raise Problem(f"Invalid overlay theme: {raw!r} (expected 'omarchy', 'classic', or 'custom').")
 
 
+def _parse_overlay_style(raw):
+    """Normalize overlay.style to 'cradle', 'silk', or 'orb'."""
+    s = str(raw if raw is not None else "cradle").strip().lower()
+    if s in ("cradle", "nestled-cradle", "nestled_cradle", "nestled", "fog", "fogg", "hybrid", "default"):
+        return "cradle"
+    if s in ("silk", "silk-ribbon", "silk_ribbon", "ribbon"):
+        return "silk"
+    if s in ("orb", "original", "original-orb", "original_orb", "spark", "bead", "classic"):
+        return "orb"
+    raise Problem(f"Invalid overlay style: {raw!r} (expected 'cradle', 'silk', or 'orb').")
+
+
 def _as_str_list(value, lower=False):
     raw = value.split(",") if isinstance(value, str) else (value or ())
     out = [str(x).strip() for x in raw if str(x).strip()]
@@ -372,6 +385,8 @@ def normalize_setting(section, key, value):
         return normalize_music_player(value, default="")
     if kind == "overlay_theme":
         return _parse_overlay_theme(value)
+    if kind == "overlay_style":
+        return _parse_overlay_style(value)
     if kind == "tray_icon":
         return _parse_tray_icon(value)
     if kind == "active_press":
@@ -1759,12 +1774,17 @@ def overlay_start():
 
 def style_of(cfg):
     o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
-    s = {k: o[k] for k in ("size", "bottom", "theme", "colors", "sensitivity") if k in o}
+    s = {k: o[k] for k in ("size", "bottom", "theme", "style", "colors", "sensitivity") if k in o}
     if "theme" in s:
         try:
             s["theme"] = _parse_overlay_theme(s["theme"])
         except Problem:
             s["theme"] = "omarchy"
+    if "style" in s:
+        try:
+            s["style"] = _parse_overlay_style(s["style"])
+        except Problem:
+            s["style"] = "cradle"
     if isinstance(cfg, dict) and ("voice" in cfg or os.path.exists(voice_state_path())):
         s["voice_muted"] = not voice_enabled(cfg)
     return s

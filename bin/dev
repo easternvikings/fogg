@@ -3,7 +3,7 @@
 #
 # Usage:
 #   ./bin/dev status                        Show checkout, sandbox paths/ports, prod drift, and worktree count
-#   ./bin/dev shader                        Compile overlay/spark.frag -> overlay/spark.frag.qsb via Qt6 qsb
+#   ./bin/dev shader                        Compile overlay/*.frag -> overlay/*.frag.qsb via Qt6 qsb
 #   ./bin/dev qml                           Rebuild content-hashed ui-<hash>/ live-reload QML bundle & manifest.json
 #   ./bin/dev overlay [STATE]               Rebuild stale shader, start sandboxed orb, optionally send demo state
 #   ./bin/dev look [OUT.png] [--set K=V..]  Headless render of BarWidget.qml via `omarchy agent look plugin`
@@ -41,14 +41,17 @@ find_qsb() {
 }
 
 cmd_shader() {
-  local qsb
+  local qsb frag
   qsb="$(find_qsb)"
   if [[ -z "$qsb" ]]; then
     echo "ERROR: Qt6 qsb not found (expected /usr/lib/qt6/bin/qsb)" >&2
     exit 1
   fi
-  "$qsb" --qt6 -o "$REPO_ROOT/overlay/spark.frag.qsb" "$REPO_ROOT/overlay/spark.frag"
-  ui_ok "Compiled overlay/spark.frag -> overlay/spark.frag.qsb"
+  for frag in "$REPO_ROOT"/overlay/*.frag; do
+    [[ -f "$frag" ]] || continue
+    "$qsb" --qt6 -o "${frag}.qsb" "$frag"
+    ui_ok "Compiled overlay/$(basename "$frag") -> overlay/$(basename "$frag").qsb"
+  done
   cmd_qml
 }
 
@@ -115,9 +118,13 @@ if os.path.isdir("/usr/lib/fogg"):
                     diff_cnt += 1
     drift = "in sync" if diff_cnt == 0 else f"{diff_cnt} runtime file(s) differ"
 
-frag = os.path.join(repo, "overlay", "spark.frag")
-qsb = os.path.join(repo, "overlay", "spark.frag.qsb")
-shader_st = "fresh" if (os.path.isfile(qsb) and os.path.getmtime(qsb) >= os.path.getmtime(frag) - 0.001) else "STALE (run ./bin/dev shader)"
+import glob as _glob
+stale_shaders = []
+for frag in sorted(_glob.glob(os.path.join(repo, "overlay", "*.frag"))):
+    qsb = frag + ".qsb"
+    if not (os.path.isfile(qsb) and os.path.getmtime(qsb) >= os.path.getmtime(frag) - 0.001):
+        stale_shaders.append(os.path.basename(frag))
+shader_st = "fresh" if not stale_shaders else f"STALE: {', '.join(stale_shaders)} (run ./bin/dev shader)"
 
 wt_raw = git("worktree", "list", "--porcelain")
 wt_count = sum(1 for ln in wt_raw.splitlines() if ln.startswith("worktree "))
@@ -137,9 +144,16 @@ PY
 }
 
 cmd_overlay() {
-  local state="${1:-}"
-  if [[ "$REPO_ROOT/overlay/spark.frag" -nt "$REPO_ROOT/overlay/spark.frag.qsb" ]]; then
-    ui_step "Shader source changed; rebuilding overlay/spark.frag.qsb…"
+  local state="${1:-}" frag need_shader=0
+  for frag in "$REPO_ROOT"/overlay/*.frag; do
+    [[ -f "$frag" ]] || continue
+    if [[ ! -f "${frag}.qsb" || "$frag" -nt "${frag}.qsb" ]]; then
+      need_shader=1
+      break
+    fi
+  done
+  if (( need_shader )); then
+    ui_step "Shader source changed; rebuilding overlay/*.frag.qsb…"
     cmd_shader
   fi
   if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then

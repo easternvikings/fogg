@@ -5,10 +5,12 @@
 // It draws only what it is told. `fogg` sends one JSON object per line to
 // $XDG_RUNTIME_DIR/fogg/overlay.sock:
 //
-//   {"state": "listening", "style": {"size": 180, "theme": "omarchy", "colors": ["#..", ...]}}
+//   {"state": "listening", "style": {"size": 180, "theme": "omarchy", "style": "cradle", "colors": ["#..", ...]}}
 //       "theme" is whose colours the spark wears: "omarchy", the desktop theme's,
 //       followed live (the default); "classic", fogg's own; or "custom", the
-//       four "colors"
+//       four "colors". "style" chooses the visual form: "cradle" (Nestled Cradle:
+//       full-colour fog ribbon for dictation + seated orb, the default), "silk"
+//       (full-colour Silk Ribbon for all states), or "orb" (Original Orb).
 //   {"state": "listening", "text": "an answer", "kind": "answer", "hold": 15000}
 //       with "clear": 9000, the text goes after that long and the spark stays
 //       (omit "clear" or pass 0 to keep the text visible until fogg hides)
@@ -290,6 +292,30 @@ Item {
     property real orbSize: 180
     property real bottomGap: 56
     property real sensitivity: 1.0
+    // Visual form: "cradle" (Nestled Cradle: full-colour fog ribbon for dictation
+    // + seated orb), "silk" (full-colour Silk Ribbon for all states), or "orb"
+    // (Original Orb).
+    property string overlayStyle: "cradle"
+    readonly property bool isCradleStyle: overlayStyle === "cradle"
+    readonly property bool isSilkStyle: overlayStyle === "silk"
+    readonly property bool isOrbStyle: overlayStyle === "orb"
+    readonly property bool hasLiveTask: {
+        if (liveTasks && liveTasks.length > 0)
+            return true;
+        if (!lobes || lobes.length === 0)
+            return false;
+        return lobes[0].id !== "" && lobes[0].lingerT < 0;
+    }
+    // Speech-gated flow envelope for ribbon shaders (380 ms attack, 1.6 s hang, 580 ms release).
+    property real voiceFlow: 0
+    property real voiceFlowHang: 0
+    property real ribbonTime: 0
+    // Nestled Cradle blend state (glides smoothly between dictation, seated agent, and combined).
+    property real cradleOrbVis: 1
+    property real cradleWake: 0
+    property real cradleOrbScale: 1
+    property real cradleOrbLift: 0
+    property real cradleHorizonY: 0.42
     // Whose colours the spark wears: "omarchy", the desktop theme's, followed as
     // it changes; "classic", fogg's own prism; "custom", the four in
     // customPalette. With no theme to read, "omarchy" is the classic look.
@@ -1488,9 +1514,36 @@ Item {
         b.aFail = going && b.lingerKind === "failed" ? 1 : 0;
         b.aRich = has && !going ? [0, 0.6, 0.85, 1][Math.max(0, Math.min(3, b.queued))] : 0;
         // Dictation is the turn's, so the lens is the middle lobe's; a plain
-        // task running beneath it keeps its ring going under the ice.
-        b.aLens = i === 0 && isDictate ? 1 : 0;
+        // task running beneath it keeps its ring going under the ice. In
+        // Nestled Cradle the ribbon owns dictation in full colour, so the
+        // seated orb keeps its full palette too.
+        b.aLens = i === 0 && isDictate && !isCradleStyle ? 1 : 0;
         b.aUnder = i === 0 && isDictate && has && b.state === "running" && v !== "scan" ? 1 : 0;
+    }
+
+    function syncCradleState(vdt, instant) {
+        const dictating = isDictate && (phase !== "idle" || snapOut || fadingOut);
+        const live = hasLiveTask;
+        const wantOrb = !dictating || live;
+        const tOrbVis = wantOrb ? 1 : 0;
+        const tWake = dictating ? 1 : 0;
+        const tScale = (dictating && live) ? 0.62 : 1.0;
+        const tLift = (dictating && live) ? -0.14 : 0.0;
+        const tHorizon = dictating ? (live ? 0.24 : 0.14) : 0.42;
+        if (instant || reduceMotion || vdt <= 0) {
+            cradleOrbVis = tOrbVis;
+            cradleWake = tWake;
+            cradleOrbScale = tScale;
+            cradleOrbLift = tLift;
+            cradleHorizonY = tHorizon;
+            return;
+        }
+        const k = 1 - Math.exp(-vdt * 9.0);
+        cradleOrbVis += (tOrbVis - cradleOrbVis) * k;
+        cradleWake += (tWake - cradleWake) * k;
+        cradleOrbScale += (tScale - cradleOrbScale) * k;
+        cradleOrbLift += (tLift - cradleOrbLift) * k;
+        cradleHorizonY += (tHorizon - cradleHorizonY) * k;
     }
 
     // Everything at rest where it belongs: for a spark that is off the screen,
@@ -1734,7 +1787,9 @@ Item {
                 x += to * 0.46 * tc * tc;
                 reachX += to * 0.26 * ease(0, 0.7, tc);
             }
-            spark["lobe" + names[i]] = Qt.vector4d(x, -0.02 * tq, Math.max(0, b.r * size), b.rich);
+            const cScale = isCradleStyle ? cradleOrbScale : 1.0;
+            const cLift = isCradleStyle ? cradleOrbLift : 0.0;
+            spark["lobe" + names[i]] = Qt.vector4d(x * cScale, -0.02 * tq + cLift, Math.max(0, b.r * size * cScale), b.rich);
             spark["vibe" + names[i]] = Qt.vector4d(b.code, b.scan, b.ask, b.lens);
             spark["flow" + names[i]] = Qt.vector4d(b.phase, b.wind, bloom, gulp);
             spark["pose" + names[i]] = Qt.vector4d(reachX, reachY, i === 0 ? b.under : b.think, b.fail);
@@ -2096,6 +2151,7 @@ Item {
             if (s.bottom >= 0) bottomGap = s.bottom;
             if (s.sensitivity > 0) sensitivity = s.sensitivity;
             if (s.theme === "omarchy" || s.theme === "classic" || s.theme === "custom") orbTheme = s.theme;
+            if (s.style === "cradle" || s.style === "silk" || s.style === "orb") overlayStyle = s.style;
             if (s.colors && s.colors.length === 4) customPalette = s.colors;
             if (typeof s.software === "boolean" && s.software) softwareRender = true;
             if (typeof s.reduce_motion === "boolean") reduceMotion = s.reduce_motion;
@@ -2326,6 +2382,10 @@ Item {
             fadeOut = 0;
             snapOut = false;
             snapT = 0;
+            if (wasHidden) {
+                syncCradleState(0, true);
+                lobesSettle();
+            }
             if (wasIdle) {
                 spark.wane = 0;
                 spark.dusk = 0;
@@ -2731,7 +2791,10 @@ Item {
             root.fadeOut = 0;
             root.snapOut = false;
             root.snapT = 0;
+            root.voiceFlow = 0;
+            root.voiceFlowHang = 0;
             root.mode = "fogg";
+            root.syncCradleState(0, true);
             root.lobesSettle();
         }
         screen: {
@@ -2795,9 +2858,26 @@ Item {
                     root.level += (goal - root.level) * Math.min(1, vdt * (goal > root.level ? 18 : fallRate));
                     if (!reduced && !root.snapOut) {
                         spark.time += vdt * (0.9 + 2.3 * root.level * (1.0 - 0.6 * spark.poise) + 0.7 * spark.think + 0.5 * spark.gather);
+                        root.ribbonTime += vdt * (0.85 + 0.85 * root.voiceFlow + 0.35 * spark.think);
                         const gSpin = 1.0 * spark.gather + 4.2 * spark.gather * spark.gather;
                         spark.spin += vdt * (0.22 * spark.poise * (1.0 - spark.gather) + gSpin);
                     }
+                    // Speech-gated flow envelope for ribbon shaders (380 ms attack, 1.6 s hang, 580 ms release).
+                    if ((root.phase === "listening" || root.phase === "speaking") && !root.snapOut && !root.fadingOut) {
+                        const voiceOn = root.phase === "speaking" ? (root.level >= 0.05) : (root.level >= 0.11);
+                        if (voiceOn)
+                            root.voiceFlowHang = 1.6;
+                        else
+                            root.voiceFlowHang = Math.max(0, root.voiceFlowHang - vdt);
+                        const flowGoal = root.voiceFlowHang > 0 ? 1 : 0;
+                        const flowTau = flowGoal > root.voiceFlow ? 0.38 : 0.58;
+                        root.voiceFlow += (flowGoal - root.voiceFlow) * (1 - Math.exp(-vdt / flowTau));
+                    } else {
+                        root.voiceFlowHang = 0;
+                        root.voiceFlow += (0 - root.voiceFlow) * (1 - Math.exp(-vdt / 0.30));
+                    }
+                    if (root.isCradleStyle)
+                        root.syncCradleState(vdt, root.presence <= 0.05 && !root.snapOut && !root.fadingOut);
                     if (spark.tick > 0)
                         spark.tick = reduced ? 0 : Math.max(0, spark.tick - vdt / 0.26);
                     // The lobes: dividing, pouring, melting back, and whatever each one's work looks like.
@@ -3000,7 +3080,9 @@ Item {
                             const outerT = Math.max(0, Math.min(1, (1.0 - ell) / 0.36));
                             const outerFade = outerT * outerT * (3 - 2 * outerT);
 
-                            const dist = Math.hypot(cxPos - ocx, cyPos - ocy);
+                            const dist = root.isSilkStyle
+                                         ? Math.hypot((cxPos - ocx) / 1.45, (cyPos - ocy) / 0.34)
+                                         : Math.hypot(cxPos - ocx, cyPos - ocy);
                             if (dist < orbR * 0.82)
                                 continue;
                             const innerT = Math.max(0, Math.min(1, (dist - orbR * 0.82) / (orbR * 0.28)));
@@ -3045,8 +3127,10 @@ Item {
             height: win.effectiveOrbSize * 2.2
             x: (parent.width - width) / 2
             y: win.orbCenterY - height / 2
-            opacity: root.presence * root.fadeAlpha * root.snapAlpha * countdownAlpha
-            scale: (root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)) * root.snapScale
+            readonly property real styleAlpha: root.isOrbStyle ? 1 : (root.isCradleStyle ? root.cradleOrbVis : 0)
+            opacity: root.presence * root.fadeAlpha * root.snapAlpha * countdownAlpha * styleAlpha
+            visible: opacity > 0.004 && (root.isOrbStyle || root.isCradleStyle)
+            scale: (root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)) * (root.isOrbStyle ? root.snapScale : 1)
 
             property real countdownFade: 0 // 0 solid -> 1 faded (75%..100% of follow-up countdown)
             readonly property real countdownAlpha: {
@@ -3062,7 +3146,8 @@ Item {
             // Dictation's polish is the pinwheel alone (`gather`), not the thinking ring.
             property real thinkPhase: root.phase === "thinking" && !root.polishing ? 1 : 0
             property real thinkBias: 0
-            property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias))
+            readonly property real cradleTaskThink: (root.isCradleStyle && root.isDictate && root.hasLiveTask) ? 1 : 0
+            property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias + cradleTaskThink))
             property real flash: 0
             property real alarm: root.phase === "error" ? 1 : 0
             property real voice: root.phase === "speaking" ? 1 : 0
@@ -3152,6 +3237,97 @@ Item {
             fragmentShader: Qt.resolvedUrl("spark.frag.qsb")
         }
 
+        // Nestled Cradle: full-colour Silk-in-Fog dictation ribbon and reactive mist
+        // bed under the seated orb (drawn over the orb so far mist sits behind its
+        // foot and near wisps drift in front).
+        ShaderEffect {
+            id: fogRibbon
+
+            width: win.effectiveOrbSize * 4
+            height: win.effectiveOrbSize * 2.2
+            x: (parent.width - width) / 2
+            y: win.orbCenterY - height / 2
+            opacity: root.isCradleStyle
+                     ? (root.presence * root.fadeAlpha * spark.countdownAlpha * (1 - 0.85 * root.snapProgress * root.snapProgress))
+                     : 0
+            visible: root.isCradleStyle && opacity > 0.004
+
+            property real time: root.ribbonTime
+            property real level: root.level
+            property real flow: root.voiceFlow
+            property real poise: spark.poise
+            property real tick: spark.tick
+            property real snap: root.snapProgress
+            property real lightMode: spark.lightMode
+            property real silkMix: 0.55
+            property real density: 0.0
+            property real wake: root.cradleWake
+            property real condense: 0.0
+            property real veil: 0.0
+            property real code: matrixRain.mixSmooth
+            property vector4d frame: Qt.vector4d(width / Math.max(1, win.effectiveOrbSize),
+                                                 height / Math.max(1, win.effectiveOrbSize),
+                                                 root.cradleHorizonY,
+                                                 root.cradleOrbVis > 0.004 ? 1.0 : 0.0)
+            property vector4d orbGlow: Qt.vector4d(spark.lobeA.x, spark.lobeA.y, spark.lobeA.z, root.cradleOrbVis)
+            property vector4d orbB: Qt.vector4d(spark.lobeB.x, spark.lobeB.y, spark.lobeB.z, root.cradleOrbVis)
+            property vector4d orbC: Qt.vector4d(spark.lobeC.x, spark.lobeC.y, spark.lobeC.z, root.cradleOrbVis)
+            property color c1: spark.c1
+            property color c2: spark.c2
+            property color c3: spark.c3
+            property color c4: spark.c4
+            property color bodyCol: spark.bodyCol
+            property color rainCol: spark.rainCol
+
+            fragmentShader: Qt.resolvedUrl("fogg_ribbon.frag.qsb")
+        }
+
+        // Full-colour Silk Ribbon: all dictation and agent states rendered along a
+        // calligraphic four-filament horizon (no monochrome desaturation).
+        ShaderEffect {
+            id: silkRibbon
+
+            width: win.effectiveOrbSize * 4
+            height: win.effectiveOrbSize * 2.2
+            x: (parent.width - width) / 2
+            y: win.orbCenterY - height / 2
+            opacity: root.isSilkStyle
+                     ? (root.presence * root.fadeAlpha * spark.countdownAlpha * (1 - 0.70 * root.snapProgress * root.snapProgress))
+                     : 0
+            visible: root.isSilkStyle && opacity > 0.004
+
+            property real time: root.ribbonTime
+            property real level: root.level
+            property real flow: root.voiceFlow
+            property real think: spark.think
+            property real flash: spark.flash
+            property real alarm: spark.alarm
+            property real voice: spark.voice
+            property real wane: spark.wane
+            property real dusk: spark.dusk
+            property real ask: spark.ask
+            property real poise: spark.poise
+            property real lightMode: spark.lightMode
+            property real tick: spark.tick
+            property real snap: root.snapProgress
+            property vector4d frame: spark.frame
+            property vector4d lobeA: spark.lobeA
+            property vector4d vibeA: spark.vibeA
+            property vector4d poseA: spark.poseA
+            property vector4d lobeB: spark.lobeB
+            property vector4d poseB: spark.poseB
+            property vector4d lobeC: spark.lobeC
+            property vector4d poseC: spark.poseC
+            property color c1: spark.c1
+            property color c2: spark.c2
+            property color c3: spark.c3
+            property color c4: spark.c4
+            property color bodyCol: spark.bodyCol
+            property color alarmCol: spark.alarmCol
+
+            fragmentShader: Qt.resolvedUrl("silk_ribbon.frag.qsb")
+        }
+
         // Circular click target over the orb bead to open Fogg settings.
         Item {
             id: orbSettingsHit
@@ -3175,6 +3351,10 @@ Item {
                 acceptedButtons: Qt.LeftButton
                 cursorShape: Qt.PointingHandCursor
                 onClicked: function(mouse) {
+                    if (root.isSilkStyle || (root.isCradleStyle && root.cradleOrbVis < 0.2)) {
+                        root.openSettings();
+                        return;
+                    }
                     const dx = mouse.x - width * 0.5;
                     const dy = mouse.y - height * 0.5;
                     if (dx * dx + dy * dy <= (width * 0.5) * (width * 0.5))
@@ -3352,15 +3532,18 @@ Item {
                    ? (bubble.holdOpen ? ui.cmdSurfaceHover : ui.cmdSurface)
                    : (bubble.canCopy && bubble.holdOpen ? ui.surfaceHover : ui.surface)
             border.width: 1
-            border.color: root.copiedFeedback ? (root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.85)
+            border.color: root.copiedFeedback ? (root.isDictate ? (root.isOrbStyle ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.85)
+                                                                                   : Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.85))
                                                  : root.scanCommand ? ui.scanCopiedLine
                                                  : root.runningCommand ? ui.cmdCopiedLine : ui.copiedLine)
                         : root.phase === "error" ? ui.errorLine
                         : root.confirm ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.55)
                         : root.scanCommand ? (bubble.holdOpen ? ui.scanLineHover : ui.scanLine)
                         : root.runningCommand ? (bubble.holdOpen ? ui.cmdLineHover : ui.cmdLine)
-                        : root.kind === "clipboard" ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.78)
-                        : root.isDictate ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
+                        : root.kind === "clipboard" ? (root.isOrbStyle ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, 0.78)
+                                                                       : Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, 0.78))
+                        : root.isDictate ? (root.isOrbStyle ? Qt.rgba(root.ice.r, root.ice.g, root.ice.b, bubble.holdOpen ? 0.50 : 0.32)
+                                                            : Qt.rgba(spark.c1.r, spark.c1.g, spark.c1.b, bubble.holdOpen ? 0.50 : 0.32))
                         : bubble.holdOpen ? ui.lineHover
                         : root.followupEnding ? Qt.rgba(spark.c4.r, spark.c4.g, spark.c4.b, 0.30)
                         : ui.line

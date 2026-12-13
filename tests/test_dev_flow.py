@@ -217,6 +217,21 @@ class TestDevFlowScriptsAndGuards(unittest.TestCase):
                  mock.patch("sys.stdout", out):
                 self.assertTrue(chk.check_shader_freshness(fix=False))
 
+            # Stale additional shader (e.g. fogg_ribbon.frag) is also caught.
+            rib = os.path.join(ov, "fogg_ribbon.frag")
+            rib_qsb = rib + ".qsb"
+            with open(rib_qsb, "wb") as fh:
+                fh.write(b"old-rib-qsb")
+            with open(rib, "w", encoding="utf-8") as fh:
+                fh.write("// newer ribbon\n")
+            os.utime(rib_qsb, (1000, 1000))
+            os.utime(rib, (2000, 2000))
+            err2 = io.StringIO()
+            with mock.patch.object(chk, "REPO_ROOT", td), \
+                 mock.patch("sys.stderr", err2):
+                self.assertFalse(chk.check_shader_freshness(fix=False))
+            self.assertIn("fogg_ribbon.frag", err2.getvalue())
+
     def test_bin_install_guards_branch_dirty_and_rollback_dry_run(self):
         install_bin = os.path.join(HERE, "bin", "install")
         self.assertTrue(os.access(install_bin, os.X_OK))
