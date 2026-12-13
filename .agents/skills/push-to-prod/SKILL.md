@@ -72,9 +72,10 @@ sudo -n true 2>/dev/null
 - To revert prod to the previous cached package (`~/.cache/fogg/pkg`), run `/home/teo/Work/fogg/bin/install --rollback` (with `--sudo-pass-file "$SECRET_FILE"` if needed).
 - If the user cancels `request_secret`, leave prod untouched, note whether `dev` was updated, and finish cleanly.
 
-## Step 3: Verify & Report
+## Step 3: Verify, Settle Thread & Report
 
 - Confirm `./bin/install` exited `0`.
+- **Settle the thread:** Once the install succeeds cleanly (not on failure, cancellation, or `--allow-branch`), settle the current T3 Code thread via `t3_thread_organize({ action: "settle" })` (omit `threadId` for the active thread; takes effect at turn end).
 - Report:
   - The commit(s) landed on `dev` (short SHA + subject).
   - The installed prod version (`/usr/lib/fogg/VERSION`).
