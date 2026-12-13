@@ -7,9 +7,9 @@ omarchy plugin add https://github.com/easternvikings/fogg --enable
 ```
 
 <p align="center">
-  <img src="docs/themes-preview.gif" width="800" alt="The Fogg orb recoloring itself live as the Omarchy theme changes: tokyo-night, gruvbox, matte-black, rose-pine, hackerman, solitude">
+  <img src="docs/fast-paths-demo.gif" width="800" alt="Fogg executing local voice fast-paths in under a millisecond with zero LLM tokens: opening ~/Videos in Folio, launching Discord, switching Omarchy themes live from Solitude to Tokyo Night, focusing T3 Code, adjusting volume, toggling Do Not Disturb, and setting a coffee timer">
 </p>
-<p align="center"><sub>The real orb, following <code>omarchy-theme-set</code> live — dark, monochrome, and light themes, with Matrix rain while a command runs.</sub></p>
+<p align="center"><sub>Deterministic local fast-paths (<code>0.01–0.16 ms</code>, <code>0 LLM tokens</code>): open folders and apps, focus Hyprland windows, adjust volume/DND, set timers, and recolor the desktop and orb live with <code>omarchy-theme-set</code>.</sub></p>
 
 - **Offline live dictation:** click **Dictate** in the bar (or bind `Left Alt`) and your words stream directly into any focused window. 100% local (~75 MB CPU model, no GPU required), zero LLM calls, never logged.
 - **Voice commands with one-click approval:** click **Speak** (or bind `Right Alt`) to ask questions about your screen/clipboard or run Omarchy fixes — risky commands always pause on an approval card first.
@@ -373,7 +373,7 @@ Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
 ui-ecf96d82/         Content-hashed live-reload QML/shader bundle referenced by manifest.json
 preview.png          Marketplace preview (1600x900): live offline dictation, theme-matched orb, and Omarchy bar widget popup
-docs/themes-preview.gif       Animated README hero: the real orb following Omarchy themes live (800x450)
+docs/fast-paths-demo.gif      Animated README hero: local fast-paths (<1 ms, 0 LLM tokens) & live Omarchy theme switching (720x405)
 docs/streaming-transducer.md  Streaming Transducer STT architecture, benchmarks, and mobile portability
 fogg                 Main CLI entry point (bytecode-cached loader for fogg_core/)
 fogg_core/           Modular Python implementation (core, router, wake, voice, audio, dictation, memory, t3_connect, tasks, evolve_logs, skills, harness_cli)
