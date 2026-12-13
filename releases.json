@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "releases": {
+    "1.2.3": {
+      "hook": "Faster local streaming dictation with instant punctuation and live Omarchy theme colors."
+    }
+  }
+}

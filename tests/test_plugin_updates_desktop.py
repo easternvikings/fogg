@@ -70,11 +70,16 @@ class TestLiveQmlBundleAndUpdates(unittest.TestCase):
         self.assertIn("ui-[0-9a-f]{6,}", svc_txt)
         self.assertIn("updateCheckProcess", svc_txt)
         self.assertIn('"updates", "check", "--quiet", "--if-due"', svc_txt)
+        self.assertIn("function runPluginUpdate()", svc_txt)
+        self.assertIn("function dismissPluginUpdate()", svc_txt)
 
         with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
             bar_txt = fh.read()
         self.assertIn("pluginAssetPrefix", bar_txt)
         self.assertIn('root.pluginAssetPrefix + "assets/icons/"', bar_txt)
+        self.assertIn("updateAvailable", bar_txt)
+        self.assertIn("triggerPluginUpdate", bar_txt)
+        self.assertIn("triggerDismissUpdate", bar_txt)
 
     def test_parse_semver_and_daily_update_check_notifies_once(self):
         self.assertEqual(fogg._parse_semver("v1.2.3"), (1, 2, 3))
@@ -100,9 +105,13 @@ class TestLiveQmlBundleAndUpdates(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="https://github.com/easternvikings/fogg\n", stderr="")
 
         env_clean = {k: v for k, v in os.environ.items() if k != "FOGG_DEV_PROFILE"}
+        def _which_notify_only(name):
+            return "/usr/bin/notify-send" if name == "notify-send" else None
+
         with mock.patch.dict(os.environ, env_clean, clear=True), \
              mock.patch("subprocess.run", side_effect=_fake_run) as m_run, \
-             mock.patch("shutil.which", return_value="/usr/bin/notify-send"):
+             mock.patch.object(fogg, "_fetch_remote_releases", return_value=None), \
+             mock.patch("shutil.which", side_effect=_which_notify_only):
             res1 = fogg.check_plugin_updates(cfg, force=False, notify=True, if_due=True)
             self.assertTrue(res1["checked"])
             self.assertTrue(res1["ok"])
@@ -125,6 +134,183 @@ class TestLiveQmlBundleAndUpdates(unittest.TestCase):
             self.assertFalse(res3["notified_now"])
             notify_calls = [c for c in m_run.call_args_list if "notify-send" in c.args[0][0]]
             self.assertEqual(len(notify_calls), 1)
+
+    def test_release_hooks_omarchy_action_quiet_and_skipped_versions(self):
+        # 1. Slug & hook sanitization helpers
+        self.assertEqual(fogg._github_repo_slug("https://github.com/easternvikings/fogg"), "easternvikings/fogg")
+        self.assertEqual(fogg._github_repo_slug("https://github.com/easternvikings/fogg.git"), "easternvikings/fogg")
+        self.assertEqual(fogg._github_repo_slug("git@github.com:easternvikings/fogg.git"), "easternvikings/fogg")
+        self.assertEqual(fogg._github_repo_slug("ssh://git@github.com/easternvikings/fogg.git"), "easternvikings/fogg")
+        self.assertEqual(fogg._github_repo_slug("https://gitlab.com/easternvikings/fogg"), "")
+        self.assertEqual(fogg._github_repo_slug("https://github.com/a/.."), "")
+        self.assertEqual(
+            fogg._sanitize_release_hook("  <b>Unlock</b> your PC\n\twith your voice!  "),
+            "bUnlock/b your PC with your voice!",
+        )
+        self.assertTrue(fogg._sanitize_release_hook("x" * 240).endswith("…"))
+        self.assertLessEqual(len(fogg._sanitize_release_hook("x" * 240)), fogg._UPDATE_HOOK_MAX_LEN)
+
+        # 2. _fetch_remote_releases fetches exact raw.githubusercontent.com tag URL & caps size
+        payload = json.dumps({
+            "schemaVersion": 1,
+            "releases": {
+                "9.4.0": {"hook": "Unlock your PC with your voice."},
+                "9.4.1": {"hook": "", "notify": False},
+            },
+        }).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, data):
+                self._data = data
+            def read(self, n=-1):
+                return self._data if n < 0 else self._data[:n]
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        seen_urls = []
+        def _fake_urlopen(req, timeout=5):
+            seen_urls.append(req.full_url)
+            return _FakeResp(payload)
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            rels = fogg._fetch_remote_releases("git@github.com:easternvikings/fogg.git", "v9.4.1")
+        self.assertEqual(
+            seen_urls,
+            ["https://raw.githubusercontent.com/easternvikings/fogg/refs/tags/v9.4.1/releases.json"],
+        )
+        self.assertEqual(rels["9.4.0"], {"hook": "Unlock your PC with your voice.", "notify": True})
+        self.assertEqual(rels["9.4.1"], {"hook": "", "notify": False})
+
+        # 3. Skipped feature release + quiet hotfix still notifies once with the feature hook via Omarchy action button
+        cfg = fogg.load_config()
+        ls_out = "aaa\trefs/tags/v9.4.0\nbbb\trefs/tags/v9.4.1\n"
+        captured_cmds = []
+
+        def _fake_run(cmd, **kwargs):
+            captured_cmds.append(cmd)
+            if cmd[0] == "git" and "ls-remote" in cmd:
+                return mock.Mock(returncode=0, stdout=ls_out, stderr="")
+            if cmd[0] == "git" and "get-url" in cmd:
+                return mock.Mock(returncode=0, stdout="https://github.com/easternvikings/fogg\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        def _which_omarchy(name):
+            if name == "omarchy-notification-send":
+                return "/usr/bin/omarchy-notification-send"
+            if name == "omarchy-launch-floating-terminal-with-presentation":
+                return "/usr/bin/omarchy-launch-floating-terminal-with-presentation"
+            return None
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "FOGG_DEV_PROFILE"}
+        with mock.patch.dict(os.environ, env_clean, clear=True), \
+             mock.patch("subprocess.run", side_effect=_fake_run), \
+             mock.patch("shutil.which", side_effect=_which_omarchy), \
+             mock.patch.object(fogg, "_fetch_remote_releases", return_value=rels):
+            res = fogg.check_plugin_updates(cfg, force=True, notify=True, if_due=False)
+            self.assertTrue(res["available"])
+            self.assertEqual(res["latest"], "9.4.1")
+            self.assertEqual(res["hook"], "Unlock your PC with your voice.")
+            self.assertEqual(res["hook_version"], "9.4.0")
+            self.assertTrue(res["notified_now"])
+            self.assertFalse(res["quiet_release"])
+
+            notify_cmds = [c for c in captured_cmds if c[0] == "/usr/bin/omarchy-notification-send"]
+            self.assertEqual(len(notify_cmds), 1)
+            nc = notify_cmds[0]
+            self.assertIn("Fogg v9.4.1 is out", nc)
+            self.assertTrue(any("Unlock your PC with your voice." in a for a in nc))
+            self.assertIn("--action", nc)
+            self.assertIn("Update now", nc)
+            self.assertIn("omarchy-launch-floating-terminal-with-presentation", nc)
+            self.assertEqual(nc[-4:], ["omarchy", "plugin", "update", "easternvikings.fogg"])
+
+            # Cached summary exposes update + hook without network
+            summary = fogg.cached_plugin_update_summary()
+            self.assertTrue(summary["update_available"])
+            self.assertEqual(summary["update_latest"], "9.4.1")
+            self.assertEqual(summary["update_hook"], "Unlock your PC with your voice.")
+
+            # Dismiss hides the widget banner until a newer hooked version ships
+            buf_dis = io.StringIO()
+            with mock.patch("sys.stdout", new=buf_dis):
+                self.assertEqual(fogg.main(["updates", "dismiss"]), 0)
+            self.assertIn("Dismissed update banner", buf_dis.getvalue())
+            summary_dis = fogg.cached_plugin_update_summary()
+            self.assertFalse(summary_dis["update_available"])
+            self.assertEqual(summary_dis["update_hook"], "")
+
+            # Subsequent quiet patch 9.4.2 does NOT re-nag or un-dismiss since 9.4.0 hook was already shown
+            ls_out = "aaa\trefs/tags/v9.4.0\nbbb\trefs/tags/v9.4.1\nccc\trefs/tags/v9.4.2\n"
+            res_patch = fogg.check_plugin_updates(cfg, force=True, notify=True, if_due=False)
+            self.assertTrue(res_patch["available"])
+            self.assertFalse(res_patch["notified_now"])
+            self.assertFalse(fogg.cached_plugin_update_summary()["update_available"])
+
+            # A newer hooked release (9.5.0) brings the widget banner back automatically
+            ls_out = "aaa\trefs/tags/v9.4.0\nbbb\trefs/tags/v9.5.0\n"
+            rels_next = dict(rels)
+            rels_next["9.5.0"] = {"hook": "Voice barge-in over speakers.", "notify": True}
+            with mock.patch.object(fogg, "_fetch_remote_releases", return_value=rels_next):
+                res_next = fogg.check_plugin_updates(cfg, force=True, notify=True, if_due=False)
+            self.assertTrue(res_next["notified_now"])
+            summary_next = fogg.cached_plugin_update_summary()
+            self.assertTrue(summary_next["update_available"])
+            self.assertEqual(summary_next["update_latest"], "9.5.0")
+            self.assertEqual(summary_next["update_hook"], "Voice barge-in over speakers.")
+
+            # CLI status & preview display the hook
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", new=buf):
+                self.assertEqual(fogg.main(["updates", "status"]), 0)
+                self.assertEqual(fogg.main(["updates", "preview", "--version", "9.5.0", "Voice", "unlock", "demo"]), 0)
+            out = buf.getvalue()
+            self.assertIn("What's new: Voice barge-in over speakers.", out)
+            self.assertIn("Sent preview notification for Fogg v9.5.0.", out)
+            self.assertIn("Hook: Voice unlock demo", out)
+
+        # 4. Pure quiet maintenance release (no hooked versions in (current, latest]) stays silent in toast AND widget
+        os.remove(fogg.updates_state_path())
+        quiet_only = {"9.4.1": {"hook": "", "notify": False}}
+        captured_cmds.clear()
+        with mock.patch.dict(os.environ, env_clean, clear=True), \
+             mock.patch("subprocess.run", side_effect=_fake_run), \
+             mock.patch("shutil.which", side_effect=_which_omarchy), \
+             mock.patch.object(fogg, "_fetch_remote_releases", return_value=quiet_only):
+            res_q = fogg.check_plugin_updates(cfg, force=True, notify=True, if_due=False)
+            self.assertTrue(res_q["available"])
+            self.assertTrue(res_q["quiet_release"])
+            self.assertFalse(res_q["notified_now"])
+            self.assertEqual([c for c in captured_cmds if c[0] == "/usr/bin/omarchy-notification-send"], [])
+            self.assertFalse(fogg.cached_plugin_update_summary()["update_available"])
+
+    def test_bin_release_hook_authoring_and_validation(self):
+        import importlib.machinery
+        import importlib.util
+
+        rel_script = os.path.join(HERE, "bin", "release")
+        loader = importlib.machinery.SourceFileLoader("fogg_bin_release", rel_script)
+        spec = importlib.util.spec_from_loader("fogg_bin_release", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        self.assertEqual(mod.parse_args(["--hook", "Unlock your PC with your voice."])["hook"], "Unlock your PC with your voice.")
+        self.assertTrue(mod.parse_args(["--quiet-release", "--skip-check"])["quiet_release"])
+        with self.assertRaises(ValueError):
+            mod.parse_args(["--hook", "Hi", "--quiet-release"])
+
+        rel_file = os.path.join(self.tmp.name, "releases.json")
+        data = mod.load_releases_file(rel_file)
+        data["releases"]["1.2.3"] = {"hook": "Older"}
+        data["releases"]["1.3.0"] = {"hook": "Unlock your PC with your voice."}
+        data["releases"]["1.2.4"] = {"hook": "", "notify": False}
+        mod.save_releases_file(rel_file, data)
+
+        with open(rel_file, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["schemaVersion"], 1)
+        self.assertEqual(list(saved["releases"].keys()), ["1.3.0", "1.2.4", "1.2.3"])
 
     def test_updates_opt_out_and_dev_sandbox_skip_and_cli(self):
         cfg = fogg.load_config()

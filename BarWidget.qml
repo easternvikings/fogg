@@ -96,6 +96,17 @@ BarWidget {
   readonly property string activeTaskProgress: foggService && foggService.activeTaskProgress ? String(foggService.activeTaskProgress) : ""
   readonly property int activeTaskElapsedSec: foggService ? Number(foggService.activeTaskElapsedSec) || 0 : 0
   readonly property bool harnessPermissionless: foggService ? Boolean(foggService.harnessPermissionless) : false
+  // A newer release with a reason to update (never a quiet or dismissed one).
+  readonly property bool updateAvailable: foggService ? Boolean(foggService.updateAvailable) : false
+  readonly property string updateLatest: foggService && foggService.updateLatest ? String(foggService.updateLatest) : ""
+  readonly property string updateHook: foggService && foggService.updateHook ? String(foggService.updateHook) : ""
+  readonly property string updateCmd: foggService && foggService.updateCmd ? String(foggService.updateCmd) : ""
+  // Setup comes first: the update card waits until Fogg works.
+  readonly property bool updateCardVisible: updateAvailable && updateLatest !== "" && !setupNeeded
+  // The bar dot yields to anything live on the icon: a turn, an error, running tasks.
+  readonly property bool updateDotVisible: updateCardVisible && !isActivePhase && !isError && runningTaskCount === 0
+  // Only a marketplace install updates in one click; a repo install is told what to run.
+  readonly property bool updateOneClick: updateCmd === "omarchy plugin update easternvikings.fogg"
 
   readonly property var speedPresets: [0.75, 1.0, 1.1, 1.25, 1.5, 2.0]
   readonly property var commandPermissionOptions: [
@@ -193,6 +204,11 @@ BarWidget {
       tip += " (" + modelLabel + ")"
     if (runningTaskCount > 0 && activeTaskLabel !== "")
       tip += "\n" + activeTaskLabel
+    if (updateDotVisible) {
+      tip += " · Update v" + updateLatest
+      if (updateHook !== "")
+        tip += "\n" + (updateHook.length > 96 ? updateHook.slice(0, 95).trim() + "…" : updateHook)
+    }
     return tip
   }
 
@@ -547,6 +563,17 @@ BarWidget {
     ])
   }
 
+  function triggerPluginUpdate() {
+    if (!root.updateOneClick || !root.foggService) return
+    root.close()
+    root.foggService.runPluginUpdate()
+  }
+
+  function triggerDismissUpdate() {
+    if (root.foggService) root.foggService.dismissPluginUpdate()
+    else root.runFallback(["updates", "dismiss"])
+  }
+
   function triggerOpenBugReport() {
     root.close()
     if (root.foggService) root.foggService.openBugReport()
@@ -598,6 +625,11 @@ BarWidget {
     // Main view
     rows.push([{ kind: "hero", id: "dictate" }, { kind: "hero", id: "speak" }, { kind: "hero", id: "mute" }])
     if (setupNeeded) rows.push([{ kind: "setup", id: "init" }])
+    if (updateCardVisible) {
+      rows.push(updateOneClick
+        ? [{ kind: "update", id: "install" }, { kind: "update", id: "dismiss" }]
+        : [{ kind: "update", id: "dismiss" }])
+    }
     if (modelLabel !== "") rows.push([{ kind: "model", id: "model" }])
     rows.push([{ kind: "keys", id: "keys" }])
     rows.push([{ kind: "tile", id: "wake" }, { kind: "tile", id: "voice" }])
@@ -691,6 +723,9 @@ BarWidget {
       else if (t.id === "mute") triggerToggleVoice()
     } else if (t.kind === "setup") {
       triggerRunInit()
+    } else if (t.kind === "update") {
+      if (t.id === "dismiss") triggerDismissUpdate()
+      else triggerPluginUpdate()
     } else if (t.kind === "model") {
       enterModelView()
     } else if (t.kind === "keys") {
@@ -836,6 +871,26 @@ BarWidget {
     }
   }
 
+  // Quiet "update available" dot at the icon's top-right corner. It lives outside
+  // the icon component, so the bar's ink-bounds centering of the logo never shifts.
+  Rectangle {
+    id: updateDot
+    readonly property real iconExtent: button.visualIconSize
+    width: Math.max(4, Math.round(iconExtent / 3))
+    height: width
+    radius: width / 2
+    x: Math.round(button.x + (button.width + iconExtent) / 2 - width / 2)
+    y: Math.round(button.y + (button.height - iconExtent) / 2 - height / 2)
+    color: root.contrast(Commons.Color.accent, Commons.Color.background) >= 3 ? Commons.Color.accent : root.baseForeground
+    visible: opacity > 0
+    opacity: root.updateDotVisible ? 1 : 0
+
+    Behavior on opacity {
+      enabled: !Style.reduceMotion
+      NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic }
+    }
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -861,6 +916,7 @@ BarWidget {
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onDeleteRequested: if (root.keyTarget && root.keyTarget.kind === "update") root.triggerDismissUpdate()
       onTextKey: function(t) {
         if (root.viewMode !== "main") {
           if (t === "r" || t === "R") {
@@ -1159,6 +1215,169 @@ BarWidget {
                 font.pixelSize: Style.font.caption
                 font.bold: true
               }
+            }
+          }
+        }
+
+        // ---------- Update card: why the new release is worth it · 1-click update · dismiss ----------
+        // Quieter than the setup banner: a neutral surface, and the accent only on the
+        // dot (the same one the bar icon carries) and the Update pill.
+        CursorSurface {
+          id: updateCard
+          visible: root.updateCardVisible
+          width: parent.width
+          implicitHeight: updateCardCol.implicitHeight + Style.space(20)
+          hasCursor: root.hasKey("update", "install")
+          foreground: root.popupForeground
+          accent: Commons.Color.accent
+          color: hasCursor
+            ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+            : root.alpha(root.popupForeground, 0.04)
+
+          MouseArea {
+            id: updateCardMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: root.updateOneClick
+            cursorShape: Qt.PointingHandCursor
+            onEntered: root.pointAt("update", "install")
+            onClicked: root.triggerPluginUpdate()
+          }
+
+          PanelToolTip {
+            visible: updateCardMouse.containsMouse && !updateDismissMouse.containsMouse
+            text: "Update Fogg to v" + root.updateLatest + " in a terminal (Enter)"
+            fontFamily: root.widgetFontFamily
+          }
+
+          Column {
+            id: updateCardCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(11)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(5)
+
+            Item {
+              width: parent.width
+              implicitHeight: updateDismiss.height
+
+              Rectangle {
+                id: updateCardDot
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(6)
+                height: Style.space(6)
+                radius: height / 2
+                color: Commons.Color.accent
+              }
+
+              Text {
+                anchors.left: updateCardDot.right
+                anchors.leftMargin: Style.space(7)
+                anchors.right: updateCardActions.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: "UPDATE · v" + root.updateLatest
+                color: root.dimForeground
+                font.family: root.widgetFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.1
+                elide: Text.ElideRight
+              }
+
+              Row {
+                id: updateCardActions
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(4)
+
+                Rectangle {
+                  id: updateCardPill
+                  visible: root.updateOneClick
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: updateCardPillLbl.implicitWidth + Style.space(18)
+                  height: Style.space(22)
+                  radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                  color: Commons.Color.accent
+
+                  Text {
+                    id: updateCardPillLbl
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: "Update"
+                    color: root.inkOn(Commons.Color.accent)
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+
+                // Quiet dismiss: hides this version, never updates.
+                CursorSurface {
+                  id: updateDismiss
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(22)
+                  height: Style.space(22)
+                  radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                  hasCursor: root.hasKey("update", "dismiss")
+                  foreground: root.popupForeground
+                  accent: Commons.Color.accent
+
+                  Text {
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: "󰅖"
+                    color: updateDismiss.hasCursor ? root.popupForeground : root.dimForeground
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+
+                  MouseArea {
+                    id: updateDismissMouse
+                    anchors.fill: parent
+                    anchors.margins: -Style.space(3)
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: root.pointAt("update", "dismiss")
+                    onExited: if (updateCardMouse.containsMouse) root.pointAt("update", "install")
+                    onClicked: root.triggerDismissUpdate()
+                  }
+
+                  PanelToolTip {
+                    visible: updateDismissMouse.containsMouse
+                    text: "Hide until the next release (X)"
+                    fontFamily: root.widgetFontFamily
+                  }
+                }
+              }
+            }
+
+            // The reason to update is the message: up to two lines, then an ellipsis.
+            Text {
+              width: parent.width - Style.space(3)
+              textFormat: Text.PlainText
+              text: root.updateHook !== "" ? root.updateHook : ("Fogg v" + root.updateLatest + " is available.")
+              color: root.popupForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+              maximumLineCount: 2
+              elide: Text.ElideRight
+            }
+
+            Text {
+              visible: !root.updateOneClick && root.updateCmd !== ""
+              width: parent.width - Style.space(3)
+              textFormat: Text.PlainText
+              text: "Run " + root.updateCmd
+              color: root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Math.max(10, Style.font.caption)
+              elide: Text.ElideRight
             }
           }
         }

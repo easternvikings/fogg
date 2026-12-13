@@ -123,6 +123,15 @@ Item {
   property bool historyLoaded: false
   // A view the next widget open() should land on (set by `fogg history`).
   property string requestedView: ""
+  // A newer release worth updating for, from the cached daily check. All four are
+  // empty for quiet maintenance releases and once the user dismisses the version.
+  property bool updateAvailable: false
+  property string updateLatest: ""
+  property string updateHook: ""
+  property string updateCmd: ""
+  // The version dismissed in this session. A status poll already running when the
+  // user dismisses still reports it, and must not bring the card back.
+  property string updateDismissed: ""
 
   function refreshHistory() {
     if (historyProcess.running) return
@@ -412,6 +421,33 @@ Item {
     ])
   }
 
+  // One-click plugin update in Omarchy's floating terminal. The command is a fixed
+  // literal: nothing from the release feed (version, hook, update_cmd) reaches a shell.
+  function runPluginUpdate() {
+    Quickshell.execDetached([
+      "bash", "-c",
+      'if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then ' +
+      '  exec omarchy-launch-floating-terminal-with-presentation "omarchy plugin update easternvikings.fogg"; ' +
+      'elif command -v xdg-terminal-exec >/dev/null 2>&1; then ' +
+      '  exec xdg-terminal-exec --app-id=org.omarchy.terminal --title="Fogg Update" -e omarchy plugin update easternvikings.fogg; ' +
+      'else ' +
+      '  exec foot -e omarchy plugin update easternvikings.fogg; ' +
+      'fi',
+      "fogg-update"
+    ])
+  }
+
+  // Hide the update card now; `fogg updates dismiss` keeps this version hidden
+  // until a newer release with a reason to update arrives.
+  function dismissPluginUpdate() {
+    if (root.updateLatest !== "") root.updateDismissed = root.updateLatest
+    root.updateAvailable = false
+    root.updateLatest = ""
+    root.updateHook = ""
+    root.updateCmd = ""
+    runAction(["updates", "dismiss"])
+  }
+
   function openBugReport() {
     if (root.bugId !== "") {
       sparkOverlay.openBugReport()
@@ -690,6 +726,12 @@ Item {
         root.applyTasks(boundedTasks, statusFocused)
         root.harnessPermissionMode = String(data.harness_permission_mode || "manual").slice(0, 24)
         root.harnessPermissionless = Boolean(data.harness_permissionless)
+        const parsedUpdateLatest = String(data.update_latest || "").trim().slice(0, 24)
+        root.updateAvailable = Boolean(data.update_available) && parsedUpdateLatest !== ""
+          && parsedUpdateLatest !== root.updateDismissed
+        root.updateLatest = root.updateAvailable ? parsedUpdateLatest : ""
+        root.updateHook = root.updateAvailable ? String(data.update_hook || "").trim().slice(0, 180) : ""
+        root.updateCmd = root.updateAvailable ? String(data.update_cmd || "").trim().slice(0, 120) : ""
         root.statusLoaded = true
       } catch (e) {
         console.warn("easternvikings.fogg: failed to parse status json:", e)
@@ -753,6 +795,8 @@ Item {
     stdout: SplitParser {
       onRead: function(_line) {}
     }
+    // A release found just now shows in the bar widget straight away.
+    onExited: root.refreshStatus(false)
   }
 
   function maybeCheckUpdates() {

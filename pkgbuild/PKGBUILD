@@ -76,6 +76,7 @@ package() {
   install -Dm644 "$src/providers.py" "$dest/providers.py"
   install -Dm644 "$src/config.toml" "$dest/config.toml"
   install -Dm644 "$src/manifest.json" "$dest/manifest.json"
+  [[ -f "$src/releases.json" ]] && install -Dm644 "$src/releases.json" "$dest/releases.json"
   install -Dm644 "$src/BarWidget.qml" "$dest/BarWidget.qml"
   install -Dm644 "$src/Service.qml" "$dest/Service.qml"
   printf '%s\n' "$pkgver" > "$dest/VERSION"

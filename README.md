@@ -157,7 +157,7 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
 
 ## Core Architecture & Safety
 
-- **Native Omarchy shell integration & live Wayland typing**: theme-aware `BarWidget.qml` (horizontal & vertical bars, live provider/fallback switcher, task controls) + `Service.qml` hosting the reactive, self-molding multi-task orb (`SparkOverlay.qml`, `Soundcheck.qml`, content-hashed `ui-a8e80181/` live-reload QML bundle for zero-restart `omarchy plugin update`). `live_type` streams words over a persistent `zwp_virtual_keyboard_v1` session (rotating virtual keyboards cleanly on new characters so `fcitx5` IMEs stay in sync) with `Instant Snap` on release.
+- **Native Omarchy shell integration & live Wayland typing**: theme-aware `BarWidget.qml` (horizontal & vertical bars, live provider/fallback switcher, task controls) + `Service.qml` hosting the reactive, self-molding multi-task orb (`SparkOverlay.qml`, `Soundcheck.qml`, content-hashed `ui-ecf96d82/` live-reload QML bundle for zero-restart `omarchy plugin update`). `live_type` streams words over a persistent `zwp_virtual_keyboard_v1` session (rotating virtual keyboards cleanly on new characters so `fcitx5` IMEs stay in sync) with `Instant Snap` on release.
 - **Zero-sudo local STT + SHA-256-verified models**: auto-provisions pinned `sherpa-onnx==2.0.4` + `numpy==2.2.6` into `~/.local/share/fogg/stt-transducer-venv` via `uv`, downloads SHA-256-pinned **Kroko Zipformer-EN INT8 (68 MB)** + **OnlinePunctuation INT8 (7 MB)** (hardened tar extraction; opt-in 2-pass **Parakeet-TDT-0.6B-v2 INT8**), and runs `voice/stt_server.py --backend transducer` over `0600` `stt-transducer.sock`. Optional/fallback Whisper (`whisper-server` CUDA/`ggml-vulkan`/CPU, or user-space `faster-whisper==1.2.1` in `stt-venv`) and SHA-256-verified **Kokoro-ONNX** / PyTorch TTS remain supported.
 - **Zero idle VRAM / heavy-model drain**: the ~75 MB CPU Kroko recognizer stays resident across `idle_unload_s` by default (`_keep_primary_resident = True`; manually unloadable via `fogg gpu-idle unload` / `fogg subtitles unload`), while the optional 2-pass `Parakeet-TDT` finalizer, GPU Whisper models, and Kokoro TTS automatically unload models from RAM/VRAM after 5 minutes of inactivity (`idle_unload_s = 300`, configurable via `fogg gpu-idle`) so desktop GPUs drop to P8 idle power and laptops stay cool, reloading automatically on your next press.
 - **Subscription CLIs, automatic fallback & local fast-path**: uses your signed-in `claude` CLI by default (no API key required), plus first-class `codex`, `opencode`, and `agy` (Antigravity) CLI subscriptions, native Google Gemini (JSON routing, vision, Google Search grounding), Anthropic, OpenAI, OpenRouter, or a 100% local server — with automatic quota/error failover (`model.fallback = "auto"`) and a `<20ms` zero-token local fast-path.
@@ -181,7 +181,7 @@ o.bind_hold("ALT + Alt_L", "Fogg: Left Alt dictation (hold: PTT, tap: latch)",
 | `web_answer` | Live spoken weather (Open-Meteo / Omarchy) and factual web lookup |
 | `notes` / `timer` / `watch` | Scratchpad notes, spoken countdown timers, and background process/port/file watchers (`fogg announce`) |
 | `open_folder` / `desktop` | Instant `<20 ms` OS controls: open your live XDG/home/bookmarked folders (`folio`/`xdg-open`), switch/cycle/undo Omarchy themes, cycle wallpapers, set system fonts, move/toggle the bar, animations, stay-awake, screensaver, and touchpad |
-| `updates` | Zero-telemetry daily release tag check via `git ls-remote --tags --refs` (`fogg updates [status\|check\|on\|off]`, `[updates] check = true`) |
+| `updates` | Zero-telemetry daily release tag check via `git ls-remote --tags --refs` + per-version release hooks from `releases.json` with 1-click Omarchy update toast & bar-widget card (`fogg updates [status\|check\|preview\|dismiss\|on\|off]`, `[updates] check = true`) |
 | **Hands-free wake word** | Optional `fogg-listen.service` (off by default, `fogg wake on`) with PipeWire echo cancellation (`pipewire/99-fogg-echo-cancel.conf`) and follow-up listening window (`converse_s`) |
 
 </details>
@@ -207,7 +207,7 @@ No root privileges are required to install, enable, or use Fogg. Standard instal
 **Permissions & Capabilities:**
 - **Package manager / `sudo` (optional & fallback only):** `./install.sh` invokes `omarchy-pkg-add` / `sudo pacman -S` only if `wtype` is missing (included on stock Omarchy); `fogg subtitles install` (when explicitly switched to `backend = "whisper"`) and `fogg evolve` can install optional Arch packages (`whisper-cpp`, `ggml-vulkan`, `t3code-bin`); `./bin/install` promotes `/usr/lib/fogg` via `makepkg` + `sudo pacman -U`.
 - **User services & IPC:** Manages optional `systemctl --user` units (`fogg-{overlay,tray,listen,voice,stt}.service`, `fogg-voice-install.service`) and private `0600` Unix sockets + bearer tokens under `$XDG_RUNTIME_DIR/fogg/` (plus optional `127.0.0.1:8177`/`8179`).
-- **Network downloads:** First-run STT/TTS setup uses `uv` and downloads into `~/.local/share/fogg/`; GitHub Transducer (`sherpa-onnx`) and `kokoro-onnx` model downloads are SHA-256-verified, while optional Hugging Face downloads (Whisper GGML, Silero VAD, and PyTorch `Kokoro-82M`) do not use pinned SHA-256 verification. `[updates] check = true` runs `git ls-remote --tags --refs` once daily (zero telemetry; disable with `fogg updates off`).
+- **Network downloads:** First-run STT/TTS setup uses `uv` and downloads into `~/.local/share/fogg/`; GitHub Transducer (`sherpa-onnx`) and `kokoro-onnx` model downloads are SHA-256-verified, while optional Hugging Face downloads (Whisper GGML, Silero VAD, and PyTorch `Kokoro-82M`) do not use pinned SHA-256 verification. `[updates] check = true` runs `git ls-remote --tags --refs` once daily and, only when a newer release tag exists, reads `releases.json` at that tag from `raw.githubusercontent.com` to display the one-line release highlight (zero telemetry; disable with `fogg updates off`).
 
 ### Required (all included on stock Omarchy)
 
@@ -281,7 +281,7 @@ fogg tutorial [--window | --cli | --reset | --status]
 fogg settings [--page NAME]
 fogg check
 fogg status [--json]
-fogg updates [status | check [--quiet] [--if-due] | on | off]
+fogg updates [status | check [--quiet] [--if-due] | preview [HOOK...] | dismiss | on | off]
 
 # Voice, subtitles, wake word, power & audio
 fogg wake on | off | status | heard
@@ -361,16 +361,17 @@ Build and install Fogg as an immutable system package in `/usr/lib/fogg` + `/usr
 
 ```bash
 ./bin/install [--build-only] [--rollback] [--allow-branch] [--allow-dirty] [--no-init]
-./bin/release                              # dry-run marketplace release preflight & verification commands
+./bin/release [--hook "Why users should update"] [--quiet-release] [--preview]  # dry-run marketplace release preflight, hook editor & verification commands
 ```
 
 ### Project Layout
 
 ```text
 manifest.json        Omarchy shell plugin manifest (id: easternvikings.fogg)
+releases.json        Per-version one-line release hooks shown in update notifications
 Service.qml          Omarchy shell service hosting SparkOverlay & live status
 BarWidget.qml        Native Omarchy bar widget and quick-control popup
-ui-a8e80181/         Content-hashed live-reload QML/shader bundle referenced by manifest.json
+ui-ecf96d82/         Content-hashed live-reload QML/shader bundle referenced by manifest.json
 preview.png          Marketplace preview (1600x900): live offline dictation, theme-matched orb, and Omarchy bar widget popup
 docs/themes-preview.gif       Animated README hero: the real orb following Omarchy themes live (800x450)
 docs/streaming-transducer.md  Streaming Transducer STT architecture, benchmarks, and mobile portability
@@ -435,7 +436,7 @@ rm -rf ~/.config/fogg ~/.local/state/fogg ~/.local/share/fogg/stt-transducer-ven
 
 ## Privacy
 
-Speech recognition (`voice/stt_server.py` or `whisper-server`) and TTS (`voice/server.py`) run locally. Local folder and GTK bookmark discovery (`open_folder`) resolves folder names on-device and does **not** send local folder or bookmark names to model providers by default (`[model] send_folder_names = false`). With a cloud or CLI subscription provider (`claude`, `codex`, `opencode`, `antigravity`, `gemini`, `anthropic`, `openai`, `openrouter`), only the transcribed text, focused window title, recent memory, and explicitly requested screen/clipboard/log context are sent to your chosen provider — plus up to 20 top-level XDG/home/bookmarked folder names **only** if you explicitly enable the opt-in `[model] send_folder_names = true` setting (in `fogg settings --page model` or `fogg config set model.send_folder_names true`). With `provider = "local"` (Ollama, llama.cpp, vLLM, LM Studio), nothing leaves the machine. Daily release tag checks (`[updates] check = true`) run `git ls-remote --tags --refs` against GitHub with zero telemetry (`fogg updates off` to disable).
+Speech recognition (`voice/stt_server.py` or `whisper-server`) and TTS (`voice/server.py`) run locally. Local folder and GTK bookmark discovery (`open_folder`) resolves folder names on-device and does **not** send local folder or bookmark names to model providers by default (`[model] send_folder_names = false`). With a cloud or CLI subscription provider (`claude`, `codex`, `opencode`, `antigravity`, `gemini`, `anthropic`, `openai`, `openrouter`), only the transcribed text, focused window title, recent memory, and explicitly requested screen/clipboard/log context are sent to your chosen provider — plus up to 20 top-level XDG/home/bookmarked folder names **only** if you explicitly enable the opt-in `[model] send_folder_names = true` setting (in `fogg settings --page model` or `fogg config set model.send_folder_names true`). With `provider = "local"` (Ollama, llama.cpp, vLLM, LM Studio), nothing leaves the machine. Daily release tag checks (`[updates] check = true`) run `git ls-remote --tags --refs` against GitHub and fetch `releases.json` only when a newer tag is detected, with zero telemetry (`fogg updates off` to disable).
 
 ## License
 

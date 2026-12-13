@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Safe, dry-by-default Omarchy Plugin Marketplace release preflight for Fogg.
 
-Verifies release readiness and prints the exact ordered commands to fast-forward
-`master`, push `origin/master`, wait for green CI, open `[Verify]: easternvikings.fogg`,
-and tag/publish `v<ver>` ONLY after `approved-and-verified`. Never pushes, tags,
-or files issues automatically.
+Verifies release readiness, manages per-version user update hooks in `releases.json`,
+and prints the exact ordered commands to fast-forward `master`, push `origin/master`,
+wait for green CI, open `[Verify]: easternvikings.fogg`, and tag/publish `v<ver>`
+ONLY after `approved-and-verified`. Never pushes, tags, or files issues automatically.
 
 Usage:
-    ./bin/release [--skip-check]
+    ./bin/release [--hook "Why users should update"] [--quiet-release] [--preview] [--no-prompt] [--skip-check]
 """
 
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+HOOK_RECOMMENDED_MAX = 140
+HOOK_HARD_MAX = 180
 
 
 def git(*args):
@@ -23,17 +27,94 @@ def git(*args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
-def main(argv):
-    skip_check = False
-    for arg in argv:
+def sanitize_hook(raw):
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or ""))
+    s = s.replace("<", "").replace(">", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def load_releases_file(path):
+    if not os.path.isfile(path):
+        return {"schemaVersion": 1, "releases": {}}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("releases.json must be a JSON object")
+    releases = data.get("releases")
+    if not isinstance(releases, dict):
+        raise ValueError("releases.json must contain a 'releases' object")
+    return {"schemaVersion": 1, "releases": dict(releases)}
+
+
+def _semver_sort_key(ver):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(ver or "").strip())
+    if not m:
+        return (-1, -1, -1)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def save_releases_file(path, data):
+    releases = data.get("releases") or {}
+    ordered = {
+        k: releases[k]
+        for k in sorted(releases.keys(), key=_semver_sort_key, reverse=True)
+    }
+    payload = {"schemaVersion": 1, "releases": ordered}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def parse_args(argv):
+    opts = {
+        "skip_check": False,
+        "hook": None,
+        "quiet_release": False,
+        "preview": False,
+        "no_prompt": False,
+        "help": False,
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
         if arg in ("-h", "--help"):
-            print(__doc__.strip())
-            return 0
+            opts["help"] = True
+            return opts
         if arg == "--skip-check":
-            skip_check = True
+            opts["skip_check"] = True
+        elif arg == "--quiet-release":
+            opts["quiet_release"] = True
+        elif arg == "--preview":
+            opts["preview"] = True
+        elif arg == "--no-prompt":
+            opts["no_prompt"] = True
+        elif arg == "--hook":
+            if i + 1 >= len(argv):
+                raise ValueError("--hook requires a value")
+            opts["hook"] = argv[i + 1]
+            i += 1
+        elif arg.startswith("--hook="):
+            opts["hook"] = arg.split("=", 1)[1]
         else:
-            print(f"Unknown option: {arg}", file=sys.stderr)
-            return 2
+            raise ValueError(f"Unknown option: {arg}")
+        i += 1
+    if opts["hook"] is not None and opts["quiet_release"]:
+        raise ValueError("Cannot combine --hook and --quiet-release")
+    return opts
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if opts["help"]:
+        print(__doc__.strip())
+        return 0
 
     issues = []
     warnings = []
@@ -42,10 +123,6 @@ def main(argv):
     branch = branch or "(detached)"
     _, head_sha, _ = git("rev-parse", "HEAD")
     _, short_sha, _ = git("rev-parse", "--short", "HEAD")
-    _, dirty_out, _ = git("status", "--porcelain")
-    dirty_lines = [ln for ln in dirty_out.splitlines() if ln.strip()]
-    if dirty_lines:
-        warnings.append(f"Working tree has {len(dirty_lines)} uncommitted change(s) — commit before releasing.")
 
     manifest_path = os.path.join(REPO_ROOT, "manifest.json")
     try:
@@ -64,6 +141,80 @@ def main(argv):
     if not desc or len(desc) > 500:
         issues.append(f"manifest.json description must be 1..500 chars (got {len(desc)})")
 
+    releases_path = os.path.join(REPO_ROOT, "releases.json")
+    try:
+        rel_data = load_releases_file(releases_path)
+    except Exception as exc:
+        issues.append(f"Invalid releases.json: {exc}")
+        rel_data = {"schemaVersion": 1, "releases": {}}
+
+    hook_updated = False
+    if ver:
+        if opts["hook"] is not None:
+            clean = sanitize_hook(opts["hook"])
+            if not clean:
+                issues.append("--hook cannot be empty (use --quiet-release for a silent release)")
+            elif len(clean) > HOOK_HARD_MAX:
+                issues.append(f"Update hook exceeds {HOOK_HARD_MAX} chars ({len(clean)} chars)")
+            else:
+                rel_data["releases"][ver] = {"hook": clean}
+                save_releases_file(releases_path, rel_data)
+                hook_updated = True
+        elif opts["quiet_release"]:
+            rel_data["releases"][ver] = {"hook": "", "notify": False}
+            save_releases_file(releases_path, rel_data)
+            hook_updated = True
+        elif (
+            ver not in rel_data["releases"]
+            and not opts["no_prompt"]
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
+        ):
+            try:
+                entered = input(
+                    f"Update hook for v{ver} (1 sentence why users should update; Enter for quiet release): "
+                )
+            except EOFError:
+                entered = ""
+            clean = sanitize_hook(entered)
+            if clean:
+                if len(clean) > HOOK_HARD_MAX:
+                    issues.append(f"Update hook exceeds {HOOK_HARD_MAX} chars ({len(clean)} chars)")
+                else:
+                    rel_data["releases"][ver] = {"hook": clean}
+                    save_releases_file(releases_path, rel_data)
+                    hook_updated = True
+            else:
+                rel_data["releases"][ver] = {"hook": "", "notify": False}
+                save_releases_file(releases_path, rel_data)
+                hook_updated = True
+
+    entry = rel_data["releases"].get(ver) if ver else None
+    hook_text = ""
+    hook_notify = True
+    if isinstance(entry, str):
+        hook_text = sanitize_hook(entry)
+        hook_notify = bool(hook_text)
+    elif isinstance(entry, dict):
+        hook_text = sanitize_hook(entry.get("hook") or "")
+        hook_notify = bool(entry.get("notify", bool(hook_text)))
+    elif ver:
+        warnings.append(
+            f"No entry for v{ver} in releases.json — run `./bin/release --hook \"...\"` "
+            f"to show users why to update, or `--quiet-release` to ship silently."
+        )
+
+    if hook_text and len(hook_text) > HOOK_RECOMMENDED_MAX:
+        warnings.append(
+            f"Update hook is {len(hook_text)} chars (<= {HOOK_RECOMMENDED_MAX} chars reads best on a toast)."
+        )
+
+    _, dirty_out, _ = git("status", "--porcelain")
+    dirty_lines = [ln for ln in dirty_out.splitlines() if ln.strip()]
+    if dirty_lines:
+        extra = " (including updated releases.json)" if hook_updated else ""
+        warnings.append(f"Working tree has {len(dirty_lines)} uncommitted change(s){extra} — commit before releasing.")
+
     for req in ("README.md", "LICENSE", "preview.png"):
         p = os.path.join(REPO_ROOT, req)
         if not os.path.isfile(p):
@@ -72,10 +223,18 @@ def main(argv):
     if os.path.isfile(preview) and os.path.getsize(preview) > 50 * 1024 * 1024:
         issues.append("preview.png exceeds 50 MB marketplace limit")
 
-    if not skip_check:
+    if not opts["skip_check"]:
         r_chk = subprocess.run([os.path.join(REPO_ROOT, "bin", "check")], cwd=REPO_ROOT)
         if r_chk.returncode != 0:
             issues.append("./bin/check failed")
+
+    if opts["preview"] and ver:
+        preview_cmd = [os.path.join(REPO_ROOT, "fogg"), "updates", "preview", "--version", ver]
+        if hook_text:
+            preview_cmd.append(hook_text)
+        r_prev = subprocess.run(preview_cmd, cwd=REPO_ROOT)
+        if r_prev.returncode != 0:
+            warnings.append("Could not send desktop notification preview.")
 
     _, log_out, _ = git("log", "--oneline", "origin/master..HEAD")
     _, stat_out, _ = git("diff", "--shortstat", "origin/master..HEAD")
@@ -85,6 +244,12 @@ def main(argv):
     print(f"Fogg Marketplace Release Preflight (v{ver or '?'} · {branch} @ {short_sha})")
     print("=" * 68)
     print(f"Target SHA:      {head_sha}")
+    if hook_text:
+        print(f"Update hook:     {hook_text}")
+    elif entry is not None and not hook_notify:
+        print("Update hook:     (quiet release — no push notification)")
+    else:
+        print("Update hook:     (not set)")
     print(f"Commits ahead:   {len(commits)} since origin/master ({stat_out or 'no diff'})")
     if commits:
         for ln in commits[:12]:
@@ -102,6 +267,7 @@ def main(argv):
             print(f"  ✗ {e}")
         return 1
 
+    tag_msg = f"Fogg v{ver} — {hook_text}" if hook_text else f"Fogg v{ver}"
     print("\nNext commands (dry-run — run explicitly when ready to publish):")
     print("  1. Push master WITHOUT tagging yet, then wait for green GitHub Actions CI:")
     if branch != "master":
@@ -144,9 +310,10 @@ EOF
     print()
     print("  3. ONLY AFTER the marketplace labels the commit `approved-and-verified`,")
     print("     create the single git tag and GitHub Release on the verified SHA:")
-    print(f'     SHA="$(git rev-parse origin/master)"')
-    print(f'     git tag -a v{ver} "$SHA" -m "Fogg v{ver}" && git push origin v{ver}')
-    print(f'     gh release create v{ver} --title "Fogg v{ver}" --notes "..."')
+    print('     SHA="$(git rev-parse origin/master)"')
+    print(f'     git tag -a v{ver} "$SHA" -m {shlex.quote(tag_msg)} && git push origin v{ver}')
+    notes_arg = shlex.quote(hook_text) if hook_text else '"..."'
+    print(f"     gh release create v{ver} --title {shlex.quote(f'Fogg v{ver}')} --notes {notes_arg}")
     return 0
 
 

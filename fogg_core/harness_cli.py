@@ -4464,6 +4464,7 @@ def status_snapshot(cfg, *, light=False):
         "t3_connected": t3_connected(cfg),
         "t3_project": t3_settings(cfg)["project"],
         "t3_project_title": t3_settings(cfg)["project_title"],
+        **cached_plugin_update_summary(),
         "env": RUNTIME_ENV,
         "is_dev_sandbox": IS_DEV_SANDBOX,
         "profile": PROFILE,
@@ -4824,9 +4825,9 @@ HELP_SECTIONS = (
             ),
             (
                 "updates",
-                "Check or toggle daily plugin release notifications",
-                ("fogg updates [status | check | on | off]",),
-                "Checks release tags via `git ls-remote --tags` once a day (zero telemetry; opt-out with `fogg updates off`).",
+                "Check, preview, or toggle release update alerts",
+                ("fogg updates [status | check | preview [HOOK...] | dismiss | on | off]",),
+                "Checks release tags via `git ls-remote --tags` once a day and shows the release hook from `releases.json` (zero telemetry; opt-out with `fogg updates off`).",
                 ("updates",),
             ),
             (
@@ -5172,6 +5173,10 @@ def cmd_gpu_idle(cfg, argv):
     return 0
 
 
+_UPDATE_HOOK_MAX_LEN = 180
+_REMOTE_RELEASES_MAX_BYTES = 65536
+
+
 def updates_settings(cfg=None):
     u = (cfg or {}).get("updates", {}) if isinstance(cfg, dict) else {}
     return {
@@ -5190,6 +5195,168 @@ def _parse_semver(raw):
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _sanitize_release_hook(raw, max_len=_UPDATE_HOOK_MAX_LEN):
+    """Normalize a single-line plain-text update hook safe for desktop notifications."""
+    import re
+    s = str(raw or "")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    s = s.replace("<", "").replace(">", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 1)].rstrip() + "…"
+    return s
+
+
+def _github_repo_slug(remote):
+    """Extract validated `owner/repo` from a GitHub HTTPS or SSH remote URL."""
+    import re
+    s = str(remote or "").strip()
+    if not s:
+        return ""
+    m = re.fullmatch(
+        r"(?:https?://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?",
+        s,
+    )
+    if not m:
+        return ""
+    slug = m.group(1)
+    if ".." in slug:
+        return ""
+    return slug
+
+
+def _parse_releases_manifest(data):
+    """Parse `releases.json` into `{ 'X.Y.Z': {'hook': str, 'notify': bool} }`."""
+    if not isinstance(data, dict):
+        return {}
+    raw_map = data.get("releases") if isinstance(data.get("releases"), dict) else data
+    out = {}
+    for k, v in raw_map.items():
+        sv = _parse_semver(k)
+        if sv is None:
+            continue
+        ver = f"{sv[0]}.{sv[1]}.{sv[2]}"
+        if isinstance(v, str):
+            hook = _sanitize_release_hook(v)
+            notify = bool(hook)
+        elif isinstance(v, dict):
+            hook = _sanitize_release_hook(v.get("hook") or "")
+            notify = bool(v.get("notify", bool(hook)))
+        else:
+            continue
+        out[ver] = {"hook": hook, "notify": notify}
+    return out
+
+
+def _load_local_releases(repo_dir=None):
+    """Read local `releases.json` next to `manifest.json` (used for preview/fallback)."""
+    import json
+    base = repo_dir or HERE
+    path = os.path.join(base, "releases.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return _parse_releases_manifest(json.load(fh))
+    except (OSError, ValueError):
+        return {}
+
+
+def _fetch_remote_releases(remote, tag_name, timeout_s=5):
+    """Fetch `releases.json` at `tag_name` from raw.githubusercontent.com.
+
+    Returns parsed releases dict on success, or `None` if unavailable/non-GitHub
+    (so callers can gracefully fall back to generic update notifications).
+    """
+    import json
+    import re
+    import urllib.error
+    import urllib.request
+
+    slug = _github_repo_slug(remote)
+    tag = str(tag_name or "").strip()
+    if not slug or not tag or ".." in tag or not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+        return None
+    url = f"https://raw.githubusercontent.com/{slug}/refs/tags/{tag}/releases.json"
+    req = urllib.request.Request(url, headers={"User-Agent": "fogg-updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read(_REMOTE_RELEASES_MAX_BYTES + 1)
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    if len(raw) > _REMOTE_RELEASES_MAX_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return _parse_releases_manifest(parsed)
+
+
+def _resolve_release_hook(releases, current, latest, *, notified=""):
+    """Decide whether to notify and which release hook applies across `(current, latest]`.
+
+    Returns `(should_notify, hook, hook_version)`:
+    - When `releases` is `None` (no `releases.json` / offline / non-GitHub), falls
+      back to notifying once per `latest` version with an empty hook.
+    - When `releases` is a dict, picks the newest notifiable entry with
+      `current < ver <= latest` so users who skipped a feature release before a
+      quiet hotfix still see the feature hook, while maintenance-only releases
+      stay silent.
+    """
+    cur_sv = _parse_semver(current)
+    lat_sv = _parse_semver(latest)
+    if not (cur_sv and lat_sv and lat_sv > cur_sv):
+        return False, "", ""
+
+    if releases is None:
+        return (str(notified or "") != str(latest)), "", str(latest)
+
+    candidates = []
+    for ver, entry in releases.items():
+        sv = _parse_semver(ver)
+        if sv is None or not (cur_sv < sv <= lat_sv):
+            continue
+        if entry.get("notify"):
+            candidates.append((sv, ver, str(entry.get("hook") or "")))
+    if not candidates:
+        return False, "", ""
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    best_sv, best_ver, best_hook = candidates[0]
+    not_sv = _parse_semver(notified)
+    should_notify = (not_sv is None) or (best_sv > not_sv)
+    return should_notify, best_hook, best_ver
+
+
+def cached_plugin_update_summary():
+    """Zero-network summary of cached plugin update state for `fogg status --json` and BarWidget."""
+    current = _current_plugin_version()
+    state = _read_json(updates_state_path(), default={})
+    if not isinstance(state, dict):
+        state = {}
+    latest = str(state.get("latest") or "").strip()
+    cur_sv, lat_sv = _parse_semver(current), _parse_semver(latest)
+    avail = bool(cur_sv and lat_sv and lat_sv > cur_sv)
+    quiet = bool(state.get("quiet_release"))
+    hook_ver = str(state.get("hook_version") or latest).strip()
+    dismissed = str(state.get("dismissed") or "").strip()
+    dis_sv, mrk_sv = _parse_semver(dismissed), _parse_semver(hook_ver)
+    is_dismissed = bool(
+        dismissed and (
+            (dis_sv is not None and mrk_sv is not None and dis_sv >= mrk_sv)
+            or dismissed == latest
+        )
+    )
+    show = avail and not quiet and not is_dismissed
+    return {
+        "update_available": show,
+        "update_latest": latest if show else "",
+        "update_hook": _sanitize_release_hook(state.get("hook") or "") if show else "",
+        "update_cmd": str(state.get("update_cmd") or "") if show else "",
+    }
 
 
 def _current_plugin_version():
@@ -5241,8 +5408,12 @@ def _plugin_update_source():
     return remote, update_cmd
 
 
-def _fetch_latest_release_tag(remote, timeout_s=8):
-    """Query git tags on `remote` with zero telemetry and return highest vX.Y.Z version string."""
+def _fetch_latest_release_tag_info(remote, timeout_s=8):
+    """Query git tags on `remote` with zero telemetry.
+
+    Returns `(version_str, raw_tag_name)` (e.g. `("1.2.4", "v1.2.4")`),
+    `("", "")` when reachable with no semver tags, or `None` on error.
+    """
     import subprocess
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -5258,6 +5429,7 @@ def _fetch_latest_release_tag(remote, timeout_s=8):
         return None
     best_tuple = None
     best_ver = ""
+    best_tag = ""
     for line in (r.stdout or "").splitlines():
         parts = line.split("\t", 1)
         if len(parts) != 2:
@@ -5270,18 +5442,63 @@ def _fetch_latest_release_tag(remote, timeout_s=8):
         if sv is not None and (best_tuple is None or sv > best_tuple):
             best_tuple = sv
             best_ver = f"{sv[0]}.{sv[1]}.{sv[2]}"
-    return best_ver
+            best_tag = tag
+    return best_ver, best_tag
 
 
-def _notify_plugin_update(latest, update_cmd):
+def _fetch_latest_release_tag(remote, timeout_s=8):
+    """Query git tags on `remote` with zero telemetry and return highest vX.Y.Z version string."""
+    info = _fetch_latest_release_tag_info(remote, timeout_s=timeout_s)
+    if info is None:
+        return None
+    return info[0]
+
+
+def _notify_plugin_update(latest, update_cmd, hook=""):
+    """Send a desktop update notification (with 1-click Update action on Omarchy)."""
     import shutil
     import subprocess
+
+    clean_hook = _sanitize_release_hook(hook)
+    title = f"Fogg v{latest} is out" if clean_hook else f"Fogg v{latest} is available"
+
+    omarchy_notify = shutil.which("omarchy-notification-send")
+    if omarchy_notify:
+        can_launch_update = (
+            update_cmd == "omarchy plugin update easternvikings.fogg"
+            and bool(shutil.which("omarchy-launch-floating-terminal-with-presentation"))
+        )
+        if clean_hook:
+            body = f"{clean_hook}\n{update_cmd}" if can_launch_update else f"{clean_hook}\nRun: {update_cmd}"
+        else:
+            body = update_cmd if can_launch_update else f"Run: {update_cmd}"
+        cmd = [
+            omarchy_notify,
+            "--app-name", "Fogg",
+            "-u", "normal",
+            title,
+            body,
+        ]
+        if can_launch_update:
+            cmd.extend([
+                "--action", "Update now",
+                "omarchy-launch-floating-terminal-with-presentation",
+                "omarchy", "plugin", "update", "easternvikings.fogg",
+            ])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     notify_bin = shutil.which("notify-send")
     if not notify_bin:
         return False
+    body = f"{clean_hook}\nRun: {update_cmd}" if clean_hook else f"Run: {update_cmd}"
     try:
         r = subprocess.run(
-            [notify_bin, "--app-name=Fogg", f"Fogg v{latest} is available", f"Run: {update_cmd}"],
+            [notify_bin, "--app-name=Fogg", title, body],
             capture_output=True, text=True, timeout=5,
         )
         return r.returncode == 0
@@ -5311,13 +5528,15 @@ def check_plugin_updates(cfg=None, *, force=False, notify=True, if_due=False):
     if if_due and not force:
         if not enabled or os.environ.get("FOGG_DEV_PROFILE"):
             latest_cached = str(state.get("latest") or "")
+            avail_cached = _is_newer(latest_cached)
             return {
                 "checked": False,
                 "skipped": "dev_sandbox" if os.environ.get("FOGG_DEV_PROFILE") else "disabled",
                 "enabled": enabled,
                 "current": current,
                 "latest": latest_cached,
-                "available": _is_newer(latest_cached),
+                "hook": _sanitize_release_hook(state.get("hook") or "") if avail_cached else "",
+                "available": avail_cached,
                 "update_cmd": update_cmd,
                 "remote": remote,
                 "checked_at": checked_at,
@@ -5325,36 +5544,55 @@ def check_plugin_updates(cfg=None, *, force=False, notify=True, if_due=False):
             }
         if checked_at > 0 and (now_t - checked_at) < cooldown:
             latest_cached = str(state.get("latest") or "")
+            avail_cached = _is_newer(latest_cached)
             return {
                 "checked": False,
                 "skipped": "fresh",
                 "enabled": enabled,
                 "current": current,
                 "latest": latest_cached,
-                "available": _is_newer(latest_cached),
+                "hook": _sanitize_release_hook(state.get("hook") or "") if avail_cached else "",
+                "available": avail_cached,
                 "update_cmd": update_cmd,
                 "remote": remote,
                 "checked_at": checked_at,
                 "notified": str(state.get("notified") or ""),
             }
 
-    latest_res = _fetch_latest_release_tag(remote)
-    ok = latest_res is not None
-    latest = latest_res if ok else str(state.get("latest") or "")
+    tag_info = _fetch_latest_release_tag_info(remote)
+    ok = tag_info is not None
+    latest = tag_info[0] if ok else str(state.get("latest") or "")
+    latest_tag = tag_info[1] if ok else ""
     available = _is_newer(latest)
     notified = str(state.get("notified") or "")
+    hook = _sanitize_release_hook(state.get("hook") or "") if available else ""
+    hook_version = str(state.get("hook_version") or "") if available else ""
     sent_now = False
-    if ok and available and notify and notified != latest:
-        if _notify_plugin_update(latest, update_cmd):
-            notified = latest
-            sent_now = True
+    quiet_release = False
+
+    if ok and available:
+        releases = _fetch_remote_releases(remote, latest_tag or f"v{latest}")
+        should_notify, resolved_hook, resolved_hook_ver = _resolve_release_hook(
+            releases, current, latest, notified=notified,
+        )
+        hook = resolved_hook
+        hook_version = resolved_hook_ver
+        quiet_release = (releases is not None) and (not resolved_hook_ver)
+        if notify and should_notify:
+            if _notify_plugin_update(latest, update_cmd, hook=hook):
+                notified = hook_version or latest
+                sent_now = True
 
     new_state = {
         "checked_at": int(now_t),
         "ok": ok,
         "current": current,
         "latest": latest,
+        "hook": hook,
+        "hook_version": hook_version,
+        "quiet_release": quiet_release,
         "notified": notified,
+        "dismissed": str(state.get("dismissed") or ""),
         "remote": remote,
         "update_cmd": update_cmd,
     }
@@ -5369,6 +5607,9 @@ def check_plugin_updates(cfg=None, *, force=False, notify=True, if_due=False):
         "enabled": enabled,
         "current": current,
         "latest": latest,
+        "hook": hook,
+        "hook_version": hook_version,
+        "quiet_release": quiet_release,
         "available": available,
         "notified_now": sent_now,
         "notified": notified,
@@ -5379,11 +5620,24 @@ def check_plugin_updates(cfg=None, *, force=False, notify=True, if_due=False):
 
 
 def cmd_updates(cfg, argv):
-    """fogg updates [status | check [--quiet] [--if-due] | on | off]"""
+    """fogg updates [status | check [--quiet] [--if-due] | preview [HOOK...] | on | off]"""
     args = list(argv or [])
     quiet = "--quiet" in args or "-q" in args
     if_due = "--if-due" in args
-    pos = [a for a in args if not a.startswith("-")]
+    version_override = ""
+    pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--quiet", "-q", "--if-due"):
+            i += 1
+            continue
+        if a in ("--version", "-v") and i + 1 < len(args):
+            version_override = str(args[i + 1]).strip().lstrip("v")
+            i += 2
+            continue
+        pos.append(a)
+        i += 1
     op = pos[0].strip().lower() if pos else "status"
 
     if op in ("on", "enable", "enabled", "true"):
@@ -5396,6 +5650,41 @@ def cmd_updates(cfg, argv):
         if not quiet:
             print("Daily plugin update checks disabled.")
         return 0
+    if op == "dismiss":
+        state = _read_json(updates_state_path(), default={})
+        if not isinstance(state, dict):
+            state = {}
+        explicit = pos[1].strip().lstrip("v") if len(pos) > 1 else ""
+        target_ver = explicit or str(state.get("hook_version") or state.get("latest") or "").strip()
+        if target_ver:
+            state["dismissed"] = target_ver
+            try:
+                os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+                _write_json_atomic(updates_state_path(), state, mode=0o600)
+            except OSError:
+                pass
+        if not quiet:
+            print(f"Dismissed update banner for v{target_ver}." if target_ver else "No pending update to dismiss.")
+        return 0
+    if op == "preview":
+        ver = version_override or _current_plugin_version() or "1.0.0"
+        raw_hook = " ".join(pos[1:]).strip()
+        if not raw_hook:
+            local_rel = _load_local_releases()
+            entry = local_rel.get(ver)
+            if entry:
+                raw_hook = entry.get("hook") or ""
+        hook = _sanitize_release_hook(raw_hook)
+        update_cmd = "omarchy plugin update easternvikings.fogg"
+        sent = _notify_plugin_update(ver, update_cmd, hook=hook)
+        if not quiet:
+            if sent:
+                print(f"Sent preview notification for Fogg v{ver}.")
+                if hook:
+                    print(f"Hook: {hook}")
+            else:
+                print("Could not send preview notification (no notifier available).", file=sys.stderr)
+        return 0 if sent else 1
     if op == "check":
         res = check_plugin_updates(cfg, force=not if_due, notify=True, if_due=if_due)
         if quiet:
@@ -5403,8 +5692,12 @@ def cmd_updates(cfg, argv):
         if not res.get("checked") and res.get("skipped"):
             cur = res.get("current") or "?"
             lat = res.get("latest") or ""
+            hook = res.get("hook") or ""
             if res.get("available"):
-                print(f"Fogg v{lat} is available (installed: v{cur}). Update: {res['update_cmd']}")
+                print(f"Fogg v{lat} is available (installed: v{cur}).")
+                if hook:
+                    print(f"What's new: {hook}")
+                print(f"Update: {res['update_cmd']}")
             else:
                 print(f"Fogg v{cur} (check skipped: {res['skipped']}).")
             return 0
@@ -5413,8 +5706,12 @@ def cmd_updates(cfg, argv):
             return 1
         cur = res.get("current") or "?"
         lat = res.get("latest") or ""
+        hook = res.get("hook") or ""
         if res.get("available"):
-            print(f"Fogg v{lat} is available (installed: v{cur}). Update: {res['update_cmd']}")
+            print(f"Fogg v{lat} is available (installed: v{cur}).")
+            if hook:
+                print(f"What's new: {hook}")
+            print(f"Update: {res['update_cmd']}")
         elif lat:
             print(f"Fogg v{cur} is up to date (latest tag: v{lat}).")
         else:
@@ -5428,19 +5725,22 @@ def cmd_updates(cfg, argv):
         if not isinstance(state, dict):
             state = {}
         latest = str(state.get("latest") or "")
+        hook = _sanitize_release_hook(state.get("hook") or "")
         cur_sv, lat_sv = _parse_semver(current), _parse_semver(latest)
         avail = bool(cur_sv and lat_sv and lat_sv > cur_sv)
         if not quiet:
             print(f"Fogg v{current} · daily update check: {'on' if enabled else 'off'}")
             if avail:
                 print(f"Newer release available: v{latest} · run: {update_cmd}")
+                if hook:
+                    print(f"What's new: {hook}")
             elif latest:
                 print(f"Latest known tag: v{latest} (up to date)")
             else:
                 print("Latest known tag: not checked yet (run `fogg updates check`)")
             print(f"Remote: {remote}")
         return 0
-    raise Problem(f"Unknown updates subcommand: {op!r}. Use status, check, on, or off.")
+    raise Problem(f"Unknown updates subcommand: {op!r}. Use status, check, preview, dismiss, on, or off.")
 
 
 def main(argv):

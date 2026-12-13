@@ -42,13 +42,17 @@ Before pushing `master` for a marketplace update:
    - `schemaVersion` is `1`, `id` is unchanged (`easternvikings.fogg`), `description` is <= 500 chars and accurately reflects what you want shown on the marketplace card/page.
    - Bump `version` **once** per user-facing release (matching `pkgbuild/PKGBUILD`). Do **not** bump again or tag/create a GitHub Release until GitHub Actions CI and marketplace verification (`approved-and-verified`) have both passed on the final commit.
    - Every `entryPoints` file exists as a safe relative path (no symlinks).
-3. **Repo root docs:**
+3. **Update hook (`releases.json`):**
+   - For any user-facing release, add a punchy 1-sentence hook explaining *why* users should update (<= 140 chars recommended, 180 max) — e.g. `./bin/release --hook "Unlock your PC with your voice." --preview` (preview pops the exact Omarchy desktop notification locally).
+   - For minor maintenance/internal releases that shouldn't interrupt users with a push notification, pass `./bin/release --quiet-release` (sets `"notify": false` in `releases.json`).
+   - Commit `releases.json` with the release before tagging `v<version>` — installed users fetch `releases.json` from that exact tag when notified.
+4. **Repo root docs:**
    - `README.md` and `LICENSE` exist in the repo root; `README.md` includes accurate install, uninstall, and dependency notes.
-4. **Validate locally & run release preflight:**
+5. **Validate locally & run release preflight:**
    ```bash
    ./bin/release
    ```
-   (`./bin/release` runs `./bin/check`, verifies `manifest.json`, `preview.png`, `README.md`, and `LICENSE`, summarizes commits since `origin/master`, and prints exact push/tag/verification commands without modifying remotes.)
+   (`./bin/release` runs `./bin/check`, verifies `manifest.json`, `releases.json`, `preview.png`, `README.md`, and `LICENSE`, summarizes commits since `origin/master`, and prints exact push/tag/verification commands without modifying remotes.)
 
 ## 4. Push & Submit Verification Update
 

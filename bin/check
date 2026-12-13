@@ -271,6 +271,43 @@ def check_manifest_and_packaging():
         if m and m.group(1) != ver:
             errs.append(f"pkgbuild/PKGBUILD pkgver ({m.group(1)}) != manifest.json version ({ver})")
 
+    releases_path = os.path.join(REPO_ROOT, "releases.json")
+    if os.path.isfile(releases_path):
+        try:
+            with open(releases_path, encoding="utf-8") as fh:
+                rel_data = json.load(fh)
+        except Exception as exc:
+            errs.append(f"Invalid releases.json: {exc}")
+            rel_data = None
+        if isinstance(rel_data, dict):
+            if rel_data.get("schemaVersion") != 1:
+                errs.append("releases.json: schemaVersion must be 1")
+            rel_map = rel_data.get("releases")
+            if not isinstance(rel_map, dict):
+                errs.append("releases.json: 'releases' must be an object")
+            else:
+                for rk, rv in rel_map.items():
+                    if not re.fullmatch(r"\d+\.\d+\.\d+", str(rk)):
+                        errs.append(f"releases.json: invalid semver key {rk!r} (expected X.Y.Z)")
+                    if isinstance(rv, str):
+                        hook_s = rv
+                    elif isinstance(rv, dict):
+                        hook_s = rv.get("hook", "")
+                        if not isinstance(hook_s, str):
+                            errs.append(f"releases.json[{rk}]: 'hook' must be a string")
+                            continue
+                        if "notify" in rv and not isinstance(rv["notify"], bool):
+                            errs.append(f"releases.json[{rk}]: 'notify' must be a boolean")
+                    else:
+                        errs.append(f"releases.json[{rk}]: entry must be an object or string")
+                        continue
+                    if "\n" in hook_s or "\r" in hook_s:
+                        errs.append(f"releases.json[{rk}]: hook must be a single line")
+                    if len(hook_s.strip()) > 180:
+                        errs.append(f"releases.json[{rk}]: hook exceeds 180 chars ({len(hook_s.strip())})")
+        elif rel_data is not None:
+            errs.append("releases.json: root must be a JSON object")
+
     if errs:
         for e in errs:
             ui_fail(e)
