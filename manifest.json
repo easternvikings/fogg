@@ -6,7 +6,7 @@
   "author": "Eastern Vikings",
   "license": "MIT",
   "homepage": "https://github.com/easternvikings/fogg",
-  "description": "Offline dictation & voice commands from your bar. Stream words into any window (75 MB local CPU) or ask your Claude, Codex, or Ollama agent via a theme-matched orb — no API key, one-click approval.",
+  "description": "Offline voice dictation & Hyprland voice control. Transcribe speech-to-text (STT) into any window (75 MB CPU or Whisper), or run voice commands with a screen-aware, theme-matched AI voice agent & assistant (Kokoro TTS · Claude, Codex, Ollama) — no API key, one-click approval.",
   "kinds": [
     "service",
     "bar-widget"
