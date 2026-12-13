@@ -18,7 +18,7 @@
   "barWidget": {
     "displayName": "Fogg",
     "description": "Voice control, local dictation, and Omarchy agent status",
-    "category": "Productivity",
+    "category": "System",
     "defaultSection": "right",
     "allowMultiple": false
   }

@@ -19,7 +19,7 @@ Fogg is listed on `plugins.omarchy.org` via [`omacom/omarchy-plugin-marketplace`
 | Name, description, version, author, license, kinds | Root `manifest.json` (`description` <= 500 chars; keep `id` permanently `easternvikings.fogg`) | **Yes** — updated when `master` HEAD changes |
 | README | Root `README.md` | **No** — marketplace only checks that a root README *exists* and links to GitHub via **View source**. README edits appear immediately on GitHub, not on the marketplace page. |
 | Stars & latest release tag | GitHub repo metadata / Releases & tags | **Yes** — refreshed automatically |
-| Category (`Productivity`) & tags (`ai`, `system`, `hyprland`) | Marketplace `registry.json` | Only changed via the marketplace repo |
+| Category (`System`) & tags (`ai`, `launcher`, `system`) | Marketplace `registry.json` | Only changed via PR to `omacom/omarchy-plugin-marketplace` (free-form issues are ignored by automation) |
 
 ## 2. The Golden Rule: Batch Commits Before Pushing `master`
 
