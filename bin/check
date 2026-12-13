@@ -127,6 +127,7 @@ QML_BUNDLE_FILES = (
     "Service.qml",
     "BarWidget.qml",
     "overlay/SparkOverlay.qml",
+    "overlay/HudOverlay.qml",
     "overlay/Soundcheck.qml",
     "overlay/spark.frag.qsb",
 )
@@ -337,6 +338,7 @@ def check_qml_syntax():
             "Service.qml",
             "BarWidget.qml",
             "overlay/SparkOverlay.qml",
+            "overlay/HudOverlay.qml",
             "overlay/Soundcheck.qml",
             "overlay/shell.qml",
         )

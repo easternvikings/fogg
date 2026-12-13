@@ -2427,6 +2427,12 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
                 if app is not None:
                     return [("windows", {"op": "focus", "query": app["name"]})]
 
+    # 8b. Click-through HUD overlay tweaks (`hide the map`, `fade the hud`, `zoom in on the map`).
+    if "_fp_match_hud" in globals():
+        hud_hit = _fp_match_hud(cfg, phrase, raw_trim)
+        if hud_hit is not None:
+            return [("hud", hud_hit)]
+
     # 9. Explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`).
     if "open_folder" in routes:
         folder_hit = _fp_match_folder_explicit(raw_trim)

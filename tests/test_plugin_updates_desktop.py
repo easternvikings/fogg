@@ -55,6 +55,7 @@ class TestLiveQmlBundleAndUpdates(unittest.TestCase):
             "Service.qml",
             "BarWidget.qml",
             "overlay/SparkOverlay.qml",
+            "overlay/HudOverlay.qml",
             "overlay/Soundcheck.qml",
             "overlay/spark.frag.qsb",
         ):

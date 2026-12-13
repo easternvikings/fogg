@@ -1900,6 +1900,10 @@ Item {
         const close = Boolean(m.close);
         if (!m.state || m.state === "ping")
             return close;
+        if (m.state === "hud") {
+            hudOverlay.applyMessage(m);
+            return close;
+        }
         if (m.state === "progress") {
             applyProgress(m.progress !== undefined ? m.progress : m);
             return close;
@@ -3883,5 +3887,18 @@ Item {
                 }
             }
         }
+    }
+
+    HudOverlay {
+        id: hudOverlay
+
+        surfaceColor: ui.surface
+        lineColor: ui.line
+        textColor: ui.text
+        mutedTextColor: ui.saidText
+        accentColor: spark.c1
+        accentSecondary: spark.c4
+        reduceMotion: root.reduceMotion
+        softwareRender: root.softwareRender
     }
 }

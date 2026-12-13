@@ -192,6 +192,7 @@ SETTING_RULES = {
         ("wake", "enabled"), ("wake", "gpu"),
         ("harness", "enabled"), ("harness", "confirm_destructive"), ("harness", "allow_bypass_permissions"),
         ("vision", "enabled"), ("vision", "include_cursor"),
+        ("hud", "enabled"),
         ("dictation", "enabled"), ("dictation", "live_type"),
     )},
     **{k: ("list_str", None, None, None) for k in (
@@ -2825,6 +2826,9 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(notes_run(cfg, op=val("op", "add").lower(), text=val("text"), query=val("query"), tag=val("tag"), dry=dry))
     elif action == "timer":
         result.update(timer_run(cfg, op=val("op", "start").lower(), duration=val("duration"), label=val("label"), dry=dry))
+    elif action == "hud":
+        result.update(hud_run(cfg, op=val("op", "status").lower(), position=val("position"),
+                              value=val("value"), target=val("target"), text=val("text"), dry=dry))
     elif action == "model":
         result.update(model_run(cfg, op=val("op"), provider=val("provider"),
                                 model=val("model"), target=val("target"), dry=dry,
@@ -3421,6 +3425,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         routes.get(name)
                         or (_bug_report_route_spec() if name == "bug_report"
                             else _t3_connect_route_spec() if name == "t3_connect"
+                            else _hud_route_spec() if name == "hud"
                             else routes[name])
                     )
                     call_confirmed = confirmed_all or (confirmed_head_only and idx == 0)

@@ -324,6 +324,9 @@ answer_ms_per_char = 55
 software = false            # true = draw on CPU (restart fogg-overlay after changing)
 tray_icon = "monochrome"    # "monochrome" (adapts to Omarchy theme) or "color" (full-color spark orb)
 
+[hud]
+enabled = true              # click-through Wayland HUD overlay (`fogg hud`) for game maps, pins, and checklists over fullscreen apps
+
 [updates]
 check = true                # check once a day for newer Fogg plugin releases via `git ls-remote --tags` (`fogg updates off` to disable)
 

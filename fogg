@@ -18,6 +18,7 @@ _FOGG_PARTS = (
     "audio.py",
     "evolve_logs.py",
     "skills.py",
+    "hud.py",
     "dictation.py",
     "memory.py",
     "t3_connect.py",

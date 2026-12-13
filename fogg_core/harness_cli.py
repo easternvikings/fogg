@@ -28,6 +28,14 @@ or inspect logs directly (`journalctl`, `~/.local/share/Steam/logs/`, `~/steam-*
 - When you need to visually see what is on the user's screen (such as an error dialog, UI layout, browser page, \
 or chart), capture it with `fogg vision capture [--scope window|screen|all] --out /tmp/fogg-screen.jpg` and inspect \
 the image with the Read tool. Only capture when visual context is actually needed.
+- To pin a click-through HUD overlay above fullscreen games (Steam/Proton) or apps — such as a game map with pins/routes, \
+a quest checklist, or notes — use `fogg hud`: save/generate any image locally inside `$(fogg hud cache-dir)` (never pass \
+a remote URL directly), then call `fogg hud show --image <path> --title "<title>" --position top-right --opacity 0.72 \
+[--width 400] [--zoom 1.0] [--focus 0.5,0.5] [--pin "x,y:Label:color[:pin|target|player[:yaw]]"] \
+[--path "x1,y1;x2,y2:color:dashed"] [--item "Objective"] [--text "..."]` (or `--json -`). For live updates without \
+re-sending the image, use `fogg hud set`, `fogg hud pin`, `fogg hud unpin`, `fogg hud item check`, `fogg hud hide`, \
+`fogg hud clear`, `fogg hud status --json`, or pipe newline-delimited JSON patches to `fogg hud stream`. \
+Because the HUD appears visibly on screen, reply with `[SILENT]` when it succeeds cleanly.
 - When the user refers to a past task, fix, or decision not in the current context, search cold memory on demand with \
 `fogg memory search "<query>"` instead of guessing.
 - To show the user's past conversation with Fogg, open the chat history in Fogg's bar widget with `fogg history` \
@@ -5030,6 +5038,18 @@ HELP_SECTIONS = (
                 ("hide",),
             ),
             (
+                "hud",
+                "Pin a click-through HUD (maps, pins, notes) over games/apps",
+                (
+                    "fogg hud show [--image PATH] [--title T] [--position POS] [--opacity 0.75] [--width 380] [--zoom 1.0] [--focus X,Y] [--pin SPEC] [--path SPEC] [--item TEXT] [--text TEXT] [--json FILE|JSON|-]",
+                    "fogg hud set [--opacity V] [--zoom Z] [--focus X,Y] [--position POS] ... | hide | toggle | clear | status [--json]",
+                    "fogg hud pin X,Y[:LABEL[:COLOR[:KIND[:YAW]]]] [--focus] | unpin ID|LABEL|all | path SPEC | item add|check|uncheck|toggle|remove|clear ...",
+                    "fogg hud stream [--no-persist] | cache-dir",
+                ),
+                "Renders on Wayland WlrLayer.Overlay (namespace fogg-hud) with zero keyboard focus and 100% click-through input.\nPositions: top-right, top-left, bottom-right, bottom-left, top-center, bottom-center, center.",
+                ("hud",),
+            ),
+            (
                 "speak",
                 "Play a WAV file through the spark with captions",
                 ("fogg speak [-n] WAV [TEXT...]",),
@@ -5807,6 +5827,7 @@ def main(argv):
         "updates": cmd_updates,
         "show": cmd_show,
         "hide": lambda _c, _r: (overlay("idle"), 0)[1],
+        "hud": cmd_hud,
         "speak": cmd_speak,
         "note": lambda _, r: cmd_note(r),
     }
@@ -5814,7 +5835,7 @@ def main(argv):
     if handler is None:
         _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "note", "status", "updates"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "hud", "note", "status", "updates"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)
