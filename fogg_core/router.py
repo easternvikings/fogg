@@ -2232,6 +2232,70 @@ def _fp_match_desktop(raw_trim, phrase):
     return None
 
 
+_FAST_PATH_OVERLAY_STYLE_NAMES = {
+    "nestled cradle": "cradle",
+    "nestle cradle": "cradle",
+    "cradle": "cradle",
+    "fog ribbon": "cradle",
+    "fogg ribbon": "cradle",
+    "silk ribbon": "silk",
+    "silk": "silk",
+    "ribbon": "silk",
+    "original orb": "orb",
+    "classic orb": "orb",
+    "original": "orb",
+    "orb": "orb",
+}
+
+_FAST_PATH_OVERLAY_STYLE_EXACT = {
+    "nestled cradle": "cradle",
+    "nestle cradle": "cradle",
+    "fog ribbon": "cradle",
+    "fogg ribbon": "cradle",
+    "silk ribbon": "silk",
+    "original orb": "orb",
+    "classic orb": "orb",
+}
+
+
+def _fp_match_overlay_style(phrase):
+    """Match unambiguous zero-LLM voice commands for Fogg overlay design switching."""
+    import re
+
+    # Explicit style/design cycling or listing (`next overlay style`, `change orb design`, `list overlay styles`).
+    if re.fullmatch(r"(?:next|cycle|switch|change)\s+(?:the\s+)?(?:fogg\s+)?(?:overlay|orb|spark)\s+(?:style|design)", phrase):
+        return {"op": "next"}
+    if re.fullmatch(r"(?:previous|prev|last)\s+(?:the\s+)?(?:fogg\s+)?(?:overlay|orb|spark)\s+(?:style|design)", phrase):
+        return {"op": "prev"}
+    if re.fullmatch(r"(?:list|show)\s+(?:the\s+)?(?:fogg\s+)?(?:overlay|orb|spark)\s+(?:styles|designs)", phrase):
+        return {"op": "list"}
+    if phrase in ("overlay styles", "overlay designs", "overlay style", "orb styles", "orb designs"):
+        return {"op": "list"}
+
+    # Explicit set with qualifier (`switch overlay to silk`, `set orb design to cradle`, `change design to silk ribbon`).
+    m_set = re.fullmatch(
+        r"(?:switch|change|set|use)\s+(?:the\s+)?(?:(?:fogg|overlay|orb|spark)\s+)?(?:(?:overlay|orb|spark)\s+)?(?:style|design|overlay)\s+(?:to\s+)?(.+?)(?:\s+(?:style|design))?",
+        phrase,
+    )
+    if m_set:
+        cand = m_set.group(1).strip()
+        if cand in _FAST_PATH_OVERLAY_STYLE_NAMES:
+            return {"op": "set", "style": _FAST_PATH_OVERLAY_STYLE_NAMES[cand]}
+
+    # Direct unambiguous design name (`use silk ribbon`, `switch to nestled cradle`, `original orb`).
+    m_direct = re.fullmatch(
+        r"(?:(?:use|switch\s+to|change\s+to|enable|show)\s+(?:the\s+)?)?(.+?)(?:\s+(?:style|design|overlay))?",
+        phrase,
+    )
+    if m_direct:
+        cand = m_direct.group(1).strip()
+        if cand in _FAST_PATH_OVERLAY_STYLE_EXACT:
+            return {"op": "set", "style": _FAST_PATH_OVERLAY_STYLE_EXACT[cand]}
+        if cand == "cradle" and (phrase.startswith(("use ", "switch to ", "change to ")) or phrase.endswith((" style", " design", " overlay"))):
+            return {"op": "set", "style": "cradle"}
+    return None
+
+
 def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     """Deterministic <20ms, 0-token local router for unambiguous short commands.
 
@@ -2432,6 +2496,11 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
         hud_hit = _fp_match_hud(cfg, phrase, raw_trim)
         if hud_hit is not None:
             return [("hud", hud_hit)]
+
+    # 8c. Fogg overlay design switching (`use silk ribbon`, `switch to nestled cradle`, `next overlay style`).
+    style_hit = _fp_match_overlay_style(phrase)
+    if style_hit is not None:
+        return [("overlay_style", style_hit)]
 
     # 9. Explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`).
     if "open_folder" in routes:

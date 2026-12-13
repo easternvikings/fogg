@@ -2031,5 +2031,31 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertIn('"Silk Ribbon (Full Color)"', settings_src)
         self.assertIn('"Original Orb (Classic)"', settings_src)
 
+        # Voice execution helper switches, cycles, lists, persists config, and updates live cfg.
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.toml")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write('[overlay]\nstyle = "cradle"\n')
+            cfg = {"_path": cfg_path, "overlay": {"style": "cradle"}}
+            res_set = fogg.overlay_style_run(cfg, op="set", style="silk ribbon")
+            self.assertEqual(res_set["label"], "Overlay · Silk Ribbon")
+            self.assertTrue(res_set["silent"])
+            self.assertEqual(cfg["overlay"]["style"], "silk")
+            with open(cfg_path, "rb") as fh:
+                self.assertEqual(tomllib.load(fh)["overlay"]["style"], "silk")
+
+            res_next = fogg.overlay_style_run(cfg, op="next")
+            self.assertEqual(res_next["label"], "Overlay · Original Orb")
+            self.assertEqual(cfg["overlay"]["style"], "orb")
+
+            res_prev = fogg.overlay_style_run(cfg, op="prev")
+            self.assertEqual(res_prev["label"], "Overlay · Silk Ribbon")
+            self.assertEqual(cfg["overlay"]["style"], "silk")
+
+            res_list = fogg.overlay_style_run(cfg, op="list")
+            self.assertIn("Silk Ribbon", res_list["answer"])
+            self.assertIn("Nestled Cradle", res_list["answer"])
+            self.assertIn("Original Orb", res_list["answer"])
+
 if __name__ == "__main__":
     unittest.main()

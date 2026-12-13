@@ -258,6 +258,38 @@ class TestFastPathPositiveMatrix(unittest.TestCase):
             self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "switch theme to nonexistent"))
             self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "set desktop font to Comic Sans"))
 
+    def test_overlay_style_voice_fast_path(self):
+        cases = (
+            ("use nestled cradle", {"op": "set", "style": "cradle"}),
+            ("switch to nestle cradle", {"op": "set", "style": "cradle"}),
+            ("nestled cradle", {"op": "set", "style": "cradle"}),
+            ("use fog ribbon", {"op": "set", "style": "cradle"}),
+            ("use cradle", {"op": "set", "style": "cradle"}),
+            ("use silk ribbon", {"op": "set", "style": "silk"}),
+            ("switch to silk ribbon", {"op": "set", "style": "silk"}),
+            ("silk ribbon", {"op": "set", "style": "silk"}),
+            ("switch overlay to silk", {"op": "set", "style": "silk"}),
+            ("change design to silk ribbon", {"op": "set", "style": "silk"}),
+            ("set overlay style to orb", {"op": "set", "style": "orb"}),
+            ("use original orb", {"op": "set", "style": "orb"}),
+            ("switch to classic orb", {"op": "set", "style": "orb"}),
+            ("original orb", {"op": "set", "style": "orb"}),
+            ("next overlay style", {"op": "next"}),
+            ("change overlay design", {"op": "next"}),
+            ("previous overlay style", {"op": "prev"}),
+            ("list overlay styles", {"op": "list"}),
+            ("overlay styles", {"op": "list"}),
+        )
+        for phrase, expected_args in cases:
+            got = fogg.match_local_fast_path(self.cfg, self.routes, phrase)
+            self.assertEqual(got, [("overlay_style", expected_args)], f"mismatch for {phrase!r}")
+            values, _shown = fogg.resolve_args(fogg._overlay_style_route_spec(), expected_args)
+            self.assertIsInstance(values, dict)
+
+        # Bare ambiguous coding words must NOT hijack overlay style.
+        for neg in ("change style", "use silk", "use orb", "ribbon", "set style to bold", "switch overlay to neon"):
+            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, neg), f"false positive for {neg!r}")
+
     def test_route_presence_gating(self):
         # Removing a route from `routes` disables its fast-path cleanly.
         minimal = {"answer": self.routes["answer"]}

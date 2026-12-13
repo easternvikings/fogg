@@ -326,16 +326,68 @@ def _parse_overlay_theme(raw):
     raise Problem(f"Invalid overlay theme: {raw!r} (expected 'omarchy', 'classic', or 'custom').")
 
 
+OVERLAY_STYLE_ORDER = ("cradle", "silk", "orb")
+OVERLAY_STYLE_LABELS = {
+    "cradle": "Nestled Cradle",
+    "silk": "Silk Ribbon",
+    "orb": "Original Orb",
+}
+
+
 def _parse_overlay_style(raw):
     """Normalize overlay.style to 'cradle', 'silk', or 'orb'."""
     s = str(raw if raw is not None else "cradle").strip().lower()
-    if s in ("cradle", "nestled-cradle", "nestled_cradle", "nestled", "fog", "fogg", "hybrid", "default"):
+    if s in ("cradle", "nestled-cradle", "nestled_cradle", "nestled cradle", "nestle-cradle", "nestle_cradle", "nestle cradle", "nestled", "nestle", "fog", "fogg", "fog-ribbon", "fog_ribbon", "fog ribbon", "hybrid", "default"):
         return "cradle"
-    if s in ("silk", "silk-ribbon", "silk_ribbon", "ribbon"):
+    if s in ("silk", "silk-ribbon", "silk_ribbon", "silk ribbon", "ribbon"):
         return "silk"
-    if s in ("orb", "original", "original-orb", "original_orb", "spark", "bead", "classic"):
+    if s in ("orb", "original", "original-orb", "original_orb", "original orb", "classic-orb", "classic_orb", "classic orb", "spark", "bead", "classic"):
         return "orb"
     raise Problem(f"Invalid overlay style: {raw!r} (expected 'cradle', 'silk', or 'orb').")
+
+
+def _overlay_style_route_spec():
+    return {
+        "name": "overlay_style",
+        "description": "Switch Fogg's visual overlay design (Nestled Cradle, Silk Ribbon, Original Orb).",
+        "action": "overlay_style",
+        "args": {
+            "op": {"optional": True},
+            "style": {"optional": True},
+        },
+    }
+
+
+def overlay_style_run(cfg, *, op="set", style="", dry=False):
+    """Switch, cycle, or report Fogg's overlay visual design."""
+    op_n = str(op or "set").strip().lower()
+    raw_cur = get_setting(cfg, "overlay", "style", "cradle")
+    try:
+        cur = _parse_overlay_style(raw_cur)
+    except Problem:
+        cur = "cradle"
+
+    if op_n in ("list", "status"):
+        names = ", ".join(OVERLAY_STYLE_LABELS[k] for k in OVERLAY_STYLE_ORDER)
+        return _ans(f"Overlay style is {OVERLAY_STYLE_LABELS[cur]}. Available: {names}.")
+
+    if op_n in ("next", "cycle"):
+        chosen = OVERLAY_STYLE_ORDER[(OVERLAY_STYLE_ORDER.index(cur) + 1) % len(OVERLAY_STYLE_ORDER)]
+    elif op_n in ("prev", "previous"):
+        chosen = OVERLAY_STYLE_ORDER[(OVERLAY_STYLE_ORDER.index(cur) - 1) % len(OVERLAY_STYLE_ORDER)]
+    else:
+        if not str(style or "").strip():
+            raise Problem("Tell me which overlay style to use: Nestled Cradle, Silk Ribbon, or Original Orb.")
+        chosen = _parse_overlay_style(style)
+
+    label = OVERLAY_STYLE_LABELS[chosen]
+    if dry:
+        return {"label": f"Would switch overlay to {label}", "kind": "action", "silent": True}
+    cfg_target = cfg.get("_path") if isinstance(cfg, dict) and cfg.get("_path") else None
+    apply_setting("overlay", "style", chosen, path=cfg_target)
+    if isinstance(cfg, dict):
+        cfg.setdefault("overlay", {})["style"] = chosen
+    return {"label": f"Overlay · {label}", "kind": "action", "silent": True}
 
 
 def _as_str_list(value, lower=False):
@@ -2849,6 +2901,8 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
     elif action == "hud":
         result.update(hud_run(cfg, op=val("op", "status").lower(), position=val("position"),
                               value=val("value"), target=val("target"), text=val("text"), dry=dry))
+    elif action == "overlay_style":
+        result.update(overlay_style_run(cfg, op=val("op", "set").lower(), style=val("style"), dry=dry))
     elif action == "model":
         result.update(model_run(cfg, op=val("op"), provider=val("provider"),
                                 model=val("model"), target=val("target"), dry=dry,
@@ -3446,6 +3500,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                         or (_bug_report_route_spec() if name == "bug_report"
                             else _t3_connect_route_spec() if name == "t3_connect"
                             else _hud_route_spec() if name == "hud"
+                            else _overlay_style_route_spec() if name == "overlay_style"
                             else routes[name])
                     )
                     call_confirmed = confirmed_all or (confirmed_head_only and idx == 0)
