@@ -292,15 +292,17 @@ Item {
     property real orbSize: 180
     property real bottomGap: 56
     property real sensitivity: 1.0
-    // Visual form: "cradle" (Nestled Cradle: full-colour fog ribbon for dictation
-    // + seated orb), "silk" (full-colour Silk Ribbon for all states), or "orb"
-    // (Original Orb).
+    // Visual form: "cradle" (Nestled Cradle: orb seated in mist + Silk-in-Fog),
+    // "fog" (Fog Ribbon: pure volumetric mist, zero silk lines), "silk"
+    // (full-colour Silk Ribbon), or "orb" (Original Orb).
     // agentStyle drives Fogg's own turns; dictationStyle ("" = same) overrides
-    // it while dictating.
+    // it while dictating (defaults to pure Fog Ribbon).
     property string agentStyle: "cradle"
-    property string dictationStyle: ""
+    property string dictationStyle: "fog"
     readonly property string overlayStyle: (isDictate && dictationStyle !== "") ? dictationStyle : agentStyle
     readonly property bool isCradleStyle: overlayStyle === "cradle"
+    readonly property bool isFogStyle: overlayStyle === "fog"
+    readonly property bool usesFogShader: isCradleStyle || isFogStyle
     readonly property bool isSilkStyle: overlayStyle === "silk"
     readonly property bool isOrbStyle: overlayStyle === "orb"
     readonly property bool hasLiveTask: {
@@ -1519,9 +1521,9 @@ Item {
         b.aRich = has && !going ? [0, 0.6, 0.85, 1][Math.max(0, Math.min(3, b.queued))] : 0;
         // Dictation is the turn's, so the lens is the middle lobe's; a plain
         // task running beneath it keeps its ring going under the ice. In
-        // Nestled Cradle the ribbon owns dictation in full colour, so the
-        // seated orb keeps its full palette too.
-        b.aLens = i === 0 && isDictate && !isCradleStyle ? 1 : 0;
+        // Nestled Cradle / Fog Ribbon the ribbon owns dictation in full colour,
+        // so the seated orb keeps its full palette too.
+        b.aLens = i === 0 && isDictate && !usesFogShader ? 1 : 0;
         b.aUnder = i === 0 && isDictate && has && b.state === "running" && v !== "scan" ? 1 : 0;
     }
 
@@ -1791,8 +1793,8 @@ Item {
                 x += to * 0.46 * tc * tc;
                 reachX += to * 0.26 * ease(0, 0.7, tc);
             }
-            const cScale = isCradleStyle ? cradleOrbScale : 1.0;
-            const cLift = isCradleStyle ? cradleOrbLift : 0.0;
+            const cScale = usesFogShader ? cradleOrbScale : 1.0;
+            const cLift = usesFogShader ? cradleOrbLift : 0.0;
             spark["lobe" + names[i]] = Qt.vector4d(x * cScale, -0.02 * tq + cLift, Math.max(0, b.r * size * cScale), b.rich);
             spark["vibe" + names[i]] = Qt.vector4d(b.code, b.scan, b.ask, b.lens);
             spark["flow" + names[i]] = Qt.vector4d(b.phase, b.wind, bloom, gulp);
@@ -2155,8 +2157,8 @@ Item {
             if (s.bottom >= 0) bottomGap = s.bottom;
             if (s.sensitivity > 0) sensitivity = s.sensitivity;
             if (s.theme === "omarchy" || s.theme === "classic" || s.theme === "custom") orbTheme = s.theme;
-            if (s.style === "cradle" || s.style === "silk" || s.style === "orb") agentStyle = s.style;
-            if (s.dictation_style === "" || s.dictation_style === "cradle" || s.dictation_style === "silk" || s.dictation_style === "orb") dictationStyle = s.dictation_style;
+            if (s.style === "cradle" || s.style === "fog" || s.style === "silk" || s.style === "orb") agentStyle = s.style;
+            if (s.dictation_style === "" || s.dictation_style === "cradle" || s.dictation_style === "fog" || s.dictation_style === "silk" || s.dictation_style === "orb") dictationStyle = s.dictation_style;
             if (s.colors && s.colors.length === 4) customPalette = s.colors;
             if (typeof s.software === "boolean" && s.software) softwareRender = true;
             if (typeof s.reduce_motion === "boolean") reduceMotion = s.reduce_motion;
@@ -2881,7 +2883,7 @@ Item {
                         root.voiceFlowHang = 0;
                         root.voiceFlow += (0 - root.voiceFlow) * (1 - Math.exp(-vdt / 0.30));
                     }
-                    if (root.isCradleStyle)
+                    if (root.usesFogShader)
                         root.syncCradleState(vdt, root.presence <= 0.05 && !root.snapOut && !root.fadingOut);
                     if (spark.tick > 0)
                         spark.tick = reduced ? 0 : Math.max(0, spark.tick - vdt / 0.26);
@@ -3132,9 +3134,9 @@ Item {
             height: win.effectiveOrbSize * 2.2
             x: (parent.width - width) / 2
             y: win.orbCenterY - height / 2
-            readonly property real styleAlpha: root.isOrbStyle ? 1 : (root.isCradleStyle ? root.cradleOrbVis : 0)
+            readonly property real styleAlpha: root.isOrbStyle ? 1 : (root.usesFogShader ? root.cradleOrbVis : 0)
             opacity: root.presence * root.fadeAlpha * root.snapAlpha * countdownAlpha * styleAlpha
-            visible: opacity > 0.004 && (root.isOrbStyle || root.isCradleStyle)
+            visible: opacity > 0.004 && (root.isOrbStyle || root.usesFogShader)
             scale: (root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)) * (root.isOrbStyle ? root.snapScale : 1)
 
             property real countdownFade: 0 // 0 solid -> 1 faded (75%..100% of follow-up countdown)
@@ -3151,7 +3153,7 @@ Item {
             // Dictation's polish is the pinwheel alone (`gather`), not the thinking ring.
             property real thinkPhase: root.phase === "thinking" && !root.polishing ? 1 : 0
             property real thinkBias: 0
-            readonly property real cradleTaskThink: (root.isCradleStyle && root.isDictate && root.hasLiveTask) ? 1 : 0
+            readonly property real cradleTaskThink: (root.usesFogShader && root.isDictate && root.hasLiveTask) ? 1 : 0
             property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias + cradleTaskThink))
             property real flash: 0
             property real alarm: root.phase === "error" ? 1 : 0
@@ -3242,9 +3244,9 @@ Item {
             fragmentShader: Qt.resolvedUrl("spark.frag.qsb")
         }
 
-        // Nestled Cradle: full-colour Silk-in-Fog dictation ribbon and reactive mist
-        // bed under the seated orb (drawn over the orb so far mist sits behind its
-        // foot and near wisps drift in front).
+        // Nestled Cradle & Fog Ribbon: full-colour mist ribbon (pure volumetric mist
+        // in "fog" mode, silk-laced in "cradle") and reactive mist bed under the seated
+        // orb that clears inward to a warm wisp on follow-up dissipation.
         ShaderEffect {
             id: fogRibbon
 
@@ -3252,10 +3254,10 @@ Item {
             height: win.effectiveOrbSize * 2.2
             x: (parent.width - width) / 2
             y: win.orbCenterY - height / 2
-            opacity: root.isCradleStyle
+            opacity: root.usesFogShader
                      ? (root.presence * root.fadeAlpha * spark.countdownAlpha * (1 - 0.85 * root.snapProgress * root.snapProgress))
                      : 0
-            visible: root.isCradleStyle && opacity > 0.004
+            visible: root.usesFogShader && opacity > 0.004
 
             property real time: root.ribbonTime
             property real level: root.level
@@ -3263,9 +3265,11 @@ Item {
             property real poise: spark.poise
             property real tick: spark.tick
             property real snap: root.snapProgress
+            property real wane: spark.wane
+            property real dusk: spark.dusk
             property real lightMode: spark.lightMode
-            property real silkMix: 0.55
-            property real density: 0.0
+            property real silkMix: root.isFogStyle ? 0.0 : 0.55
+            property real density: root.isFogStyle ? 0.12 : 0.0
             property real wake: root.cradleWake
             property real condense: 0.0
             property real veil: 0.0
@@ -3283,6 +3287,13 @@ Item {
             property color c4: spark.c4
             property color bodyCol: spark.bodyCol
             property color rainCol: spark.rainCol
+
+            Behavior on silkMix {
+                NumberAnimation { duration: root.reduceMotion ? 0 : 220; easing.type: Easing.InOutQuad }
+            }
+            Behavior on density {
+                NumberAnimation { duration: root.reduceMotion ? 0 : 220; easing.type: Easing.InOutQuad }
+            }
 
             fragmentShader: Qt.resolvedUrl("fogg_ribbon.frag.qsb")
         }
@@ -3356,7 +3367,7 @@ Item {
                 acceptedButtons: Qt.LeftButton
                 cursorShape: Qt.PointingHandCursor
                 onClicked: function(mouse) {
-                    if (root.isSilkStyle || (root.isCradleStyle && root.cradleOrbVis < 0.2)) {
+                    if (root.isSilkStyle || (root.usesFogShader && root.cradleOrbVis < 0.2)) {
                         root.openSettings();
                         return;
                     }

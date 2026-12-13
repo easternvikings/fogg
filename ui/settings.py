@@ -2519,7 +2519,8 @@ def run_app(argv: list[str]) -> int:
 
             g_main = Adw.PreferencesGroup(title="Spark &amp; Captions")
             overlay_style_opts = [
-                ("Nestled Cradle (Fog Ribbon + Orb)", "cradle"),
+                ("Nestled Cradle (Silk-in-Fog + Orb)", "cradle"),
+                ("Fog Ribbon (Volumetric Mist)", "fog"),
                 ("Silk Ribbon (Full Color)", "silk"),
                 ("Original Orb (Classic)", "orb"),
             ]
@@ -2530,7 +2531,7 @@ def run_app(argv: list[str]) -> int:
                 cur_overlay_style = "cradle"
             overlay_style_row = self._combo_row(
                 "Overlay Style",
-                "Nestled Cradle uses a full-color fog ribbon for dictation and seats the orb in mist",
+                "Nestled Cradle seats the orb in mist that clears to a warm wisp on follow-up",
                 "overlay", "style",
                 overlay_style_opts,
                 cur_overlay_style,
@@ -2539,12 +2540,12 @@ def run_app(argv: list[str]) -> int:
             g_main.add(overlay_style_row)
             dictation_style_opts = [("Same as Overlay Style", "")] + overlay_style_opts
             try:
-                cur_dictation_style = self.fogg.normalize_setting("overlay", "dictation_style", self._get("overlay", "dictation_style", ""))
+                cur_dictation_style = self.fogg.normalize_setting("overlay", "dictation_style", self._get("overlay", "dictation_style", "fog"))
             except Exception:
-                cur_dictation_style = ""
+                cur_dictation_style = "fog"
             g_main.add(self._combo_row(
                 "Dictation Style",
-                "Design shown while dictating; Overlay Style is used for Fogg's own turns",
+                "Design shown while dictating (default: pure Fog Ribbon); Overlay Style drives Fogg's own turns",
                 "overlay", "dictation_style",
                 dictation_style_opts,
                 cur_dictation_style,

@@ -1978,12 +1978,15 @@ class TestAnswerReplyWindow(unittest.TestCase):
         with open(os.path.join(HERE, "config.toml"), "rb") as fh:
             defaults = tomllib.load(fh)
         self.assertEqual(defaults["overlay"]["style"], "cradle")
+        self.assertEqual(defaults["overlay"]["dictation_style"], "fog")
 
         # Canonical values, aliases, and invalid rejection.
         for raw, want in (
             ("cradle", "cradle"),
             ("nestled-cradle", "cradle"),
-            ("fog", "cradle"),
+            ("fog", "fog"),
+            ("fog-ribbon", "fog"),
+            ("mist", "fog"),
             ("silk", "silk"),
             ("silk-ribbon", "silk"),
             ("ribbon", "silk"),
@@ -1997,21 +2000,26 @@ class TestAnswerReplyWindow(unittest.TestCase):
 
         # style_of(cfg) forwards normalized overlay.style and falls back safely.
         self.assertEqual(fogg.style_of({"overlay": {"style": "nestled-cradle"}})["style"], "cradle")
+        self.assertEqual(fogg.style_of({"overlay": {"style": "fog-ribbon"}})["style"], "fog")
         self.assertEqual(fogg.style_of({"overlay": {"style": "ribbon"}})["style"], "silk")
         self.assertEqual(fogg.style_of({"overlay": {"style": "original"}})["style"], "orb")
         self.assertEqual(fogg.style_of({"overlay": {"style": "bogus"}})["style"], "cradle")
 
-        # QML wires all three styles, speech-gated flow, and all three compiled shaders.
+        # QML wires all four styles, speech-gated flow, follow-up warm wisp, and all three compiled shaders.
         with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             qml = fh.read()
         self.assertIn('property string agentStyle: "cradle"', qml)
+        self.assertIn('property string dictationStyle: "fog"', qml)
         self.assertIn('readonly property string overlayStyle: (isDictate && dictationStyle !== "") ? dictationStyle : agentStyle', qml)
         self.assertIn('Qt.resolvedUrl("spark.frag.qsb")', qml)
         self.assertIn('Qt.resolvedUrl("fogg_ribbon.frag.qsb")', qml)
         self.assertIn('Qt.resolvedUrl("silk_ribbon.frag.qsb")', qml)
         self.assertIn("property real voiceFlow: 0", qml)
         self.assertIn("function syncCradleState(", qml)
-        self.assertIn("b.aLens = i === 0 && isDictate && !isCradleStyle ? 1 : 0;", qml)
+        self.assertIn("b.aLens = i === 0 && isDictate && !usesFogShader ? 1 : 0;", qml)
+        self.assertIn("property real silkMix: root.isFogStyle ? 0.0 : 0.55", qml)
+        self.assertIn("property real wane: spark.wane", qml)
+        self.assertIn("property real dusk: spark.dusk", qml)
 
         # Clean-room MIT ribbon shaders keep full colour (no monochrome iceCol) and honour qt_Opacity.
         for name in ("fogg_ribbon.frag", "silk_ribbon.frag"):
@@ -2022,13 +2030,17 @@ class TestAnswerReplyWindow(unittest.TestCase):
             self.assertIn("SPDX-License-Identifier: MIT", src)
             self.assertIn("* qt_Opacity;", src)
             self.assertIn("float lightMode;", src)
+            self.assertIn("float wane;", src)
+            self.assertIn("float dusk;", src)
             self.assertNotIn("iceCol", src)
 
-        # Settings UI exposes Overlay Style with all three choices.
+        # Settings UI exposes Overlay Style and Dictation Style with all four choices.
         with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
             settings_src = fh.read()
         self.assertIn('"Overlay Style"', settings_src)
-        self.assertIn('"Nestled Cradle (Fog Ribbon + Orb)"', settings_src)
+        self.assertIn('"Dictation Style"', settings_src)
+        self.assertIn('"Nestled Cradle (Silk-in-Fog + Orb)"', settings_src)
+        self.assertIn('"Fog Ribbon (Volumetric Mist)"', settings_src)
         self.assertIn('"Silk Ribbon (Full Color)"', settings_src)
         self.assertIn('"Original Orb (Classic)"', settings_src)
 
@@ -2055,10 +2067,14 @@ class TestAnswerReplyWindow(unittest.TestCase):
 
             res_list = fogg.overlay_style_run(cfg, op="list")
             self.assertIn("Silk Ribbon", res_list["answer"])
+            self.assertIn("Fog Ribbon", res_list["answer"])
             self.assertIn("Nestled Cradle", res_list["answer"])
             self.assertIn("Original Orb", res_list["answer"])
 
             # Dictation-only design is independent from the agent overlay design.
+            res_f = fogg.overlay_style_run(cfg, op="set", style="fog ribbon", target="dictation")
+            self.assertEqual(res_f["label"], "Dictation · Fog Ribbon")
+            self.assertEqual(cfg["overlay"]["dictation_style"], "fog")
             res_d = fogg.overlay_style_run(cfg, op="set", style="silk", target="dictation")
             self.assertEqual(res_d["label"], "Dictation · Silk Ribbon")
             self.assertEqual(cfg["overlay"]["dictation_style"], "silk")

@@ -32,6 +32,9 @@
 //            apart, a white core between them.
 //   latched  hands-free (`poise`): the silk parts into a calm open eye, two
 //            arcs over the horizon and two under, and breathes.
+//   waiting  follow-up countdown (`wane`, `dusk`): the mist bank clears inward
+//            from both ends toward a warm (`c4`) glowing central wisp; voice
+//            lifts it open again at once.
 //   release  (`snap`) the mist lifts off the horizon and thins from its
 //            margins inward, the silk with it, in 140 ms.
 //
@@ -71,6 +74,8 @@ layout(std140, binding = 0) uniform buf {
     float poise;     // 0..1 latched hands-free: the silk parts into a calm open eye
     float tick;      // 1 -> 0 dictated words landing: a prism front runs out to both ends
     float snap;      // 0 -> 1 released: the mist lifts and is gone
+    float wane;      // 0 awake .. 1 asleep: follow-up wait clears the mist inward to a warm wisp
+    float dusk;      // 0..1 the last moments of the wait: the remaining wisp warms and brightens
     float lightMode; // 0 lit vapour on a dark desktop .. 1 watercolour and ink on a light one
     float silkMix;   // 0 mist alone .. 1 laced through with silk; 0.55 is home
     float density;   // -1 wisps .. 1 a dense bank; 0 is home
@@ -312,6 +317,11 @@ void main() {
     float hang = clamp(veil, 0.0, 1.0);
     float held = clamp(poise, 0.0, 1.0);
     float gone = snap * snap * (3.0 - 2.0 * snap);
+    float waneAmt = clamp(wane, 0.0, 1.0);
+    float duskAmt = clamp(dusk, 0.0, 1.0);
+    float day = 1.0 - waneAmt;
+    float ember = clamp(0.68 * waneAmt + 0.55 * duskAmt, 0.0, 1.0);
+    float wispOn = smoothstep(0.08, 0.52, waneAmt);
     float drive = clamp(mix(flow, level, STIR), 0.0, 1.0);
     float deep = 0.5 + 0.5 * sin(time * 0.85);
 
@@ -333,8 +343,9 @@ void main() {
     float span = SPAN * (1.0 - 0.84 * cond);
     float s = (p.x - cx) / span;
     float roll = (0.020 * sin(1.7 * p.x + 0.31 * time) + 0.012 * sin(3.9 * p.x - 0.23 * time + 1.3)) * (1.0 - 0.55 * held);
-    // Released, the mist lifts off the horizon as it goes.
-    float y = p.y - roll - oA.y * cond + 0.040 * gone;
+    // Released, the mist lifts off the horizon as it goes; waning under a bead,
+    // the warm wisp settles gently beneath its foot so it stays clear of the disc.
+    float y = p.y - roll - oA.y * cond + 0.040 * gone - 0.032 * wispOn * (1.0 - awake);
 
     // Words landing: a front that runs from the centre out to both ends. It is
     // a ripple: it leads along the horizon and trails above and below.
@@ -360,23 +371,34 @@ void main() {
     // Drawn in, the same vapour stands higher.
     lift *= 1.0 + 1.5 * sin(PI * cond);
     lift = mix(BED * (1.0 + 0.9 * level + 0.30 * s2.x) * (1.0 + 0.22 * thick), lift, awake);
-    float hup = lift * 1.20 + 0.010, hdn = lift * mix(1.05, 0.60, awake) + 0.010;
+    // As follow-up runs out, the remaining wisp lies gently lower against the horizon.
+    lift *= mix(0.74, 0.62, awake) + mix(0.26, 0.38, awake) * day;
+    float hup = lift * 1.20 + 0.010, hdn = lift * mix(1.08, 0.60, awake) + 0.010;
 
-    // How far it reaches. A bed reaches as far as its beads; a ribbon from
-    // end to end; nothing stands at the item's own edge, whatever its size.
-    float reach = (1.0 - smoothstep(0.26, 1.08, abs(s))) * (1.0 - smoothstep(0.60, 1.0, cond));
-    float bed = min(under(p.x, oA) + under(p.x, oB) + under(p.x, oC), 1.0);
+    // How far it reaches. Outer flanks clear inward from both ends during follow-up,
+    // leaving a coherent central warm wisp that curls beneath the crescent until fade-out.
+    float wReach = mix(0.36, 1.0, day);
+    float bReach = mix(0.58, 1.0, day);
+    float reach = (1.0 - smoothstep(0.26, 1.0 + 0.08 * day, abs(s) / wReach)) * (1.0 - smoothstep(0.60, 1.0, cond));
+    float bedClear = 1.0 - smoothstep(0.26, 1.0 + 0.08 * day, abs((p.x - oA.x) / (SPAN * 0.92)) / bReach);
+    float bed = min(under(p.x, oA) + under(p.x, oB) + under(p.x, oC), 1.0)
+              * mix(1.0, bedClear, smoothstep(0.0, 0.08, waneAmt));
+    float wispX = mix(oA.x, cx, awake);
+    float wispZone = exp(-(sq((p.x - wispX) / mix(0.44 + 0.16 * day, 0.34 + 0.22 * day, awake))
+                         + sq(y / (0.075 + 0.035 * day))));
     vec2 room = 0.5 * frame.xy - abs(P);
     float inside = smoothstep(0.0, 0.18, min(room.x, room.y));
-    float open = mix(bed, reach, awake) * inside;
+    float open = max(mix(bed, reach, awake), 0.72 * wispOn * wispZone * (1.0 - gone)) * inside;
     // And it gathers against the lower rim of a bead that sits in it.
-    float seat = (cushion(p, oA) + cushion(p, oB) + cushion(p, oC)) * (1.0 - awake * (1.0 - 0.5 * frame.w)) * inside * frame.w;
+    float seat = (cushion(p, oA) + cushion(p, oB) + cushion(p, oC)) * (1.0 - awake * (1.0 - 0.5 * frame.w))
+               * inside * frame.w * (0.55 + 0.45 * day);
 
-    // What is worn away: more as it evaporates, less where a front is passing.
-    // At rest the bank is thin; breath thickens it; more silk asks for less mist.
+    // What is worn away: outer mist erodes cleanly during follow-up while the central
+    // warm wisp holds together until countdownAlpha dissolves it or voice lifts it back.
     float keep = mix(0.46 - 0.10 * thick - 0.12 * level,
                      0.37 - 0.08 * drive - 0.12 * thick + 0.12 * (sm - 0.55) - 0.14 * front - 0.05 * held, awake)
-               + 1.35 * gone - 0.30 * sin(PI * cond);
+               + 1.35 * gone + 0.12 * waneAmt + 0.18 * waneAmt * waneAmt
+               - 0.28 * wispOn * wispZone * (1.0 - gone) - 0.30 * sin(PI * cond);
 
     // The far sheet: broad, slow, standing a little higher than the rest.
     vec2 w = p + stir * 0.70;
@@ -408,7 +430,11 @@ void main() {
     float own = (0.46 + 0.50 * exp(-(sq(p.x - cx) / 0.55 + sq(y) / 0.034)) + 0.16 * exp(-(sq(p.x - cx) / 0.080 + sq(y) / 0.0070)))
               * (0.82 + 0.46 * drive) * mix(1.0, 0.86 + 0.20 * deep, held) * (1.14 - 0.26 * sm);
     float lamp = mix(0.05 + 1.05 * min(lit, 1.0), own + 0.95 * lit, awake);
-    lamp *= 1.0 + 1.0 * front + 0.9 * sin(PI * cond);
+    lamp *= 1.0 + 1.0 * front + 0.9 * sin(PI * cond) + 0.35 * waneAmt * waneAmt + 0.32 * duskAmt;
+    // Follow-up dissipation: the shrinking mist concentrates into a warm glowing wisp at centre.
+    float wispHeart = (0.50 * wispOn + 0.68 * duskAmt)
+                    * exp(-(sq((p.x - wispX) / (0.30 + 0.14 * day)) + sq(y / 0.068)));
+    lamp += wispHeart * (1.0 - 0.65 * gone);
     // A command's rain comes down into the bed in columns, and each lights it where it lands.
     float rainy = clamp(code, 0.0, 1.0) * (1.0 - awake);
     if (rainy > 0.001) {
@@ -421,14 +447,16 @@ void main() {
     // A billow is brighter on the side it turns to the light.
     float relief = clamp(-dot(nm.yz, toward) * 0.36, -1.0, 1.0);
     // And the thin air round the bank holds a little of the light too.
-    float haze = bank(y < 0.0 ? y / (hup * 1.9 + 0.03) : y / (hdn * 1.8 + 0.03)) * open * (0.30 + 1.0 * nf.x) * (1.0 - gone);
+    float haze = bank(y < 0.0 ? y / (hup * 1.9 + 0.03 * day) : y / (hdn * 1.8 + 0.03 * day)) * open * (0.30 + 1.0 * nf.x) * (1.0 - gone);
 
     // The colours: four pools of light that drift along the bank and into each
     // other. The far sheet is a little out of step with the near. Drawn in,
-    // the four are drawn in together.
+    // the four are drawn in together; as follow-up wanes, they warm toward c4.
     float ps = clamp(mix(p.x / SPAN, s, cond), -1.0, 1.0) + 0.30 * (s1.x - 0.5) + 0.10 * sin(time * 0.17);
     vec3 pool = four(ps, 0.0);
     vec3 far = mix(pool, four(ps, 1.0), mix(0.40, 0.16, lightMode));
+    pool = mix(pool, c4.rgb, 0.86 * ember);
+    far = mix(far, c4.rgb, 0.78 * ember);
     pool = mix(pool, rainCol.rgb, 0.54 * rainy);
     far = mix(far, rainCol.rgb, 0.40 * rainy);
     // A colour in mist is a little purer than the same colour as a surface.
@@ -446,7 +474,7 @@ void main() {
 
     // The silk. Four threads tied to the ribbon's two ends, woven inside the
     // bank and carried by the same stirring; latched, parted into an open eye.
-    vec3 h1 = c1.rgb, h2 = c2.rgb, h3 = c3.rgb, h4 = c4.rgb;
+    vec3 h1 = mix(c1.rgb, c4.rgb, 0.80 * ember), h2 = mix(c2.rgb, c4.rgb, 0.80 * ember), h3 = mix(c3.rgb, c4.rgb, 0.80 * ember), h4 = c4.rgb;
     lightSum = vec3(0.0);
     sheen = vec3(0.0);
     passed = vec3(1.0);
@@ -454,8 +482,9 @@ void main() {
     coreSq = 0.0;
     float silk = awake * smoothstep(0.0, 0.30, sm) * (0.50 + 0.80 * sm) * (1.0 - smoothstep(0.15, 0.70, cond)) * sq(1.0 - gone);
     if (silk > 0.003) {
-        float bow = pow(max(1.0 - s * s, 0.0), 1.5);
-        float taper = smoothstep(1.0, 0.50, abs(s));
+        float sl = s / wReach;
+        float bow = pow(max(1.0 - sl * sl, 0.0), 1.5);
+        float taper = smoothstep(1.0, 0.50, abs(sl));
         float xw = p.x + 0.55 * stir.x;
         float ride = 0.45 * stir.y * bow;
         float A = (0.026 + RISE * drive * (0.90 + 0.20 * s2.x)) * (1.0 + 0.16 * front) * (1.0 + 0.5 * gone) * (1.0 + 1.2 * sin(PI * cond));

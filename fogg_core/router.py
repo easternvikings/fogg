@@ -2236,8 +2236,12 @@ _FAST_PATH_OVERLAY_STYLE_NAMES = {
     "nestled cradle": "cradle",
     "nestle cradle": "cradle",
     "cradle": "cradle",
-    "fog ribbon": "cradle",
-    "fogg ribbon": "cradle",
+    "fog ribbon": "fog",
+    "fogg ribbon": "fog",
+    "mist ribbon": "fog",
+    "fog": "fog",
+    "fogg": "fog",
+    "mist": "fog",
     "silk ribbon": "silk",
     "silk": "silk",
     "ribbon": "silk",
@@ -2250,8 +2254,9 @@ _FAST_PATH_OVERLAY_STYLE_NAMES = {
 _FAST_PATH_OVERLAY_STYLE_EXACT = {
     "nestled cradle": "cradle",
     "nestle cradle": "cradle",
-    "fog ribbon": "cradle",
-    "fogg ribbon": "cradle",
+    "fog ribbon": "fog",
+    "fogg ribbon": "fog",
+    "mist ribbon": "fog",
     "silk ribbon": "silk",
     "original orb": "orb",
     "classic orb": "orb",
@@ -2332,7 +2337,7 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     # BEFORE punctuation/casing stripping so payloads preserve IPs, %, and contractions.
     wake_words = [str(w).strip().lower() for w in (cfg.get("wake", {}).get("words") or ("fogg", "fog")) if str(w).strip()]
     raw_cmd = raw
-    if wake_words:
+    if wake_words and not re.match(r"^(?:fog|fogg)\s+ribbon\b", raw_cmd, flags=re.I):
         w_pat = "|".join(re.escape(w) for w in sorted(set(wake_words), key=len, reverse=True))
         m_wake = re.match(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", raw_cmd, flags=re.I)
         if m_wake:

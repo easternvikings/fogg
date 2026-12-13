@@ -327,31 +327,34 @@ def _parse_overlay_theme(raw):
     raise Problem(f"Invalid overlay theme: {raw!r} (expected 'omarchy', 'classic', or 'custom').")
 
 
-OVERLAY_STYLE_ORDER = ("cradle", "silk", "orb")
+OVERLAY_STYLE_ORDER = ("cradle", "fog", "silk", "orb")
 OVERLAY_STYLE_LABELS = {
     "cradle": "Nestled Cradle",
+    "fog": "Fog Ribbon",
     "silk": "Silk Ribbon",
     "orb": "Original Orb",
 }
 
 
 def _parse_overlay_style(raw):
-    """Normalize overlay.style to 'cradle', 'silk', or 'orb'."""
+    """Normalize overlay.style to 'cradle', 'fog', 'silk', or 'orb'."""
     s = str(raw if raw is not None else "cradle").strip().lower()
-    if s in ("cradle", "nestled-cradle", "nestled_cradle", "nestled cradle", "nestle-cradle", "nestle_cradle", "nestle cradle", "nestled", "nestle", "fog", "fogg", "fog-ribbon", "fog_ribbon", "fog ribbon", "hybrid", "default"):
+    if s in ("cradle", "nestled-cradle", "nestled_cradle", "nestled cradle", "nestle-cradle", "nestle_cradle", "nestle cradle", "nestled", "nestle", "hybrid", "default"):
         return "cradle"
+    if s in ("fog", "fogg", "fog-ribbon", "fog_ribbon", "fog ribbon", "fogg-ribbon", "fogg_ribbon", "fogg ribbon", "mist", "mist-ribbon", "mist_ribbon", "mist ribbon"):
+        return "fog"
     if s in ("silk", "silk-ribbon", "silk_ribbon", "silk ribbon", "ribbon"):
         return "silk"
     if s in ("orb", "original", "original-orb", "original_orb", "original orb", "classic-orb", "classic_orb", "classic orb", "spark", "bead", "classic"):
         return "orb"
-    raise Problem(f"Invalid overlay style: {raw!r} (expected 'cradle', 'silk', or 'orb').")
+    raise Problem(f"Invalid overlay style: {raw!r} (expected 'cradle', 'fog', 'silk', or 'orb').")
 
 
 _DICTATION_STYLE_SAME = ("", "same", "match", "inherit", "follow", "overlay", "agent", "auto", "none")
 
 
 def _parse_dictation_style(raw):
-    """Normalize overlay.dictation_style: '' (same as overlay.style) or 'cradle'/'silk'/'orb'."""
+    """Normalize overlay.dictation_style: '' (same as overlay.style) or 'cradle'/'fog'/'silk'/'orb'."""
     s = str(raw if raw is not None else "").strip().lower()
     if s in _DICTATION_STYLE_SAME:
         return ""
@@ -361,7 +364,7 @@ def _parse_dictation_style(raw):
 def _overlay_style_route_spec():
     return {
         "name": "overlay_style",
-        "description": "Switch Fogg's visual overlay design (Nestled Cradle, Silk Ribbon, Original Orb). target='dictation' sets the dictation-only design (style='same' follows the main overlay); default target 'agent' sets the main/agent design.",
+        "description": "Switch Fogg's visual overlay design (Nestled Cradle, Fog Ribbon, Silk Ribbon, Original Orb). target='dictation' sets the dictation-only design (style='same' follows the main overlay); default target 'agent' sets the main/agent design.",
         "action": "overlay_style",
         "args": {
             "op": {"optional": True},
@@ -400,7 +403,7 @@ def overlay_style_run(cfg, *, op="set", style="", target="", dry=False):
         chosen = OVERLAY_STYLE_ORDER[(OVERLAY_STYLE_ORDER.index(cur) - 1) % len(OVERLAY_STYLE_ORDER)]
     else:
         if not str(style or "").strip():
-            raise Problem(f"Tell me which {what.lower()} to use: Nestled Cradle, Silk Ribbon, or Original Orb.")
+            raise Problem(f"Tell me which {what.lower()} to use: Nestled Cradle, Fog Ribbon, Silk Ribbon, or Original Orb.")
         chosen = _parse_dictation_style(style) if dictation else _parse_overlay_style(style)
 
     label = OVERLAY_STYLE_LABELS[chosen] if chosen else "Same as Overlay"
