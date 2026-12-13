@@ -1280,6 +1280,9 @@ def _hypr_json(subcmd, default):
         return default
 
 
+_ORIG_HYPR_JSON = _hypr_json
+
+
 def _systemctl(*args, timeout=None):
     import subprocess
     return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
@@ -5122,6 +5125,7 @@ def _start_deferred_key_audio_hold(cfg, session, stop_event):
 
 def cmd_down(cfg):
     ks = keys_settings(cfg)
+    _disarm_alt_menu("talk")
     defer_audio = _defer_key_audio_hold(ks)
     todo, session, carrying = None, str(now_ms()), False
     was_speaking, reply_ctx, has_confirm = False, "", False

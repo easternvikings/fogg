@@ -2194,6 +2194,99 @@ class TestTextboxInjectionAndOmarchyCompat(unittest.TestCase):
             self.assertEqual(fogg.cmd_cancel(cfg), 0)
         m_dc.assert_called_once_with(cfg)
 
+    def test_disarm_alt_menu_on_non_consuming_alt_press(self):
+        """Regression test: non-consuming Left Alt dictation must not open Electron/Firefox Alt menus."""
+        lua = fogg._DISARM_ALT_MENU_LUA
+        self.assertIn("key = 'F24'", lua)
+        self.assertNotIn("key = 'Shift_L'", lua)
+        self.assertIn("mods = 'ALT'", lua)
+        self.assertIn("state = 'down'", lua)
+        self.assertIn("state = 'up'", lua)
+        self.assertIn("hl.is_key_down('Alt_L')", lua)
+        self.assertIn("hl.is_key_down('Control_L')", lua)
+        self.assertIn("hl.is_key_down('Super_L')", lua)
+        for term_tok in ("terminal", "ghostty", "alacritty", "kitty", "foot"):
+            self.assertIn(term_tok, lua)
+
+        # 1. Bind detection separates non-consuming Left Alt dictation from consuming Right Alt talk,
+        #    ignores release-only non-consuming halves, and recognizes AltGr non-consuming Right Alt.
+        us_binds = [
+            {"release": False, "non_consuming": True, "modmask": 8, "key": "Alt_L",
+             "description": "Fogg: Left Alt dictation (tap: latch, hold: push-to-talk)", "arg": "365"},
+            {"release": True, "non_consuming": True, "modmask": 8, "key": "Alt_L",
+             "description": "Fogg: Left Alt released", "arg": "367"},
+            {"release": False, "non_consuming": False, "modmask": 8, "key": "Alt_R",
+             "description": "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)", "arg": "46"},
+            {"release": True, "non_consuming": True, "modmask": 8, "key": "Alt_R",
+             "description": "Fogg: Right Alt released", "arg": "47"},
+            {"release": False, "non_consuming": False, "modmask": 76, "key": "SPACE",
+             "description": "Fogg: dictation (tap: latch, hold: push-to-talk)", "arg": "44"},
+        ]
+        self.assertTrue(fogg._has_non_consuming_alt_bind("dictate", binds=us_binds))
+        self.assertFalse(fogg._has_non_consuming_alt_bind("talk", binds=us_binds))
+
+        altgr_binds = [
+            {"release": False, "non_consuming": True, "modmask": 8, "key": "Alt_R",
+             "description": "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)", "arg": "46"},
+        ]
+        self.assertFalse(fogg._has_non_consuming_alt_bind("dictate", binds=altgr_binds))
+        self.assertTrue(fogg._has_non_consuming_alt_bind("talk", binds=altgr_binds))
+
+        consuming_only = [
+            {"release": False, "non_consuming": False, "modmask": 8, "key": "Alt_L",
+             "arg": "fogg dictate down", "description": ""},
+            {"release": True, "non_consuming": True, "modmask": 8, "key": "Alt_L",
+             "arg": "fogg dictate up", "description": ""},
+        ]
+        self.assertFalse(fogg._has_non_consuming_alt_bind("dictate", binds=consuming_only))
+        self.assertFalse(fogg._has_non_consuming_alt_bind("dictate", binds=[]))
+
+        # 2. _disarm_alt_menu respects test sandbox guard (FOGG_NO_WAYLAND_VK) and HYPRLAND_INSTANCE_SIGNATURE,
+        #    and fires _hypr_eval ONLY when a non-consuming Alt bind exists for the requested kind.
+        with mock.patch.object(fogg, "_hypr_eval", return_value=True) as m_eval:
+            with mock.patch.dict(os.environ, {"FOGG_NO_WAYLAND_VK": "1", "HYPRLAND_INSTANCE_SIGNATURE": "sig1"}, clear=False):
+                self.assertFalse(fogg._disarm_alt_menu("dictate"))
+            m_eval.assert_not_called()
+
+            env = dict(os.environ)
+            env.pop("FOGG_NO_WAYLAND_VK", None)
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = "sig1"
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(fogg, "_hypr_json", return_value=us_binds):
+                self.assertTrue(fogg._disarm_alt_menu("dictate"))
+                m_eval.assert_called_once_with(fogg._DISARM_ALT_MENU_LUA, timeout=0.5)
+                m_eval.reset_mock()
+                self.assertFalse(fogg._disarm_alt_menu("talk"))
+                m_eval.assert_not_called()
+
+        # 3. cmd_dictate_down disarms on both start tap and second (finish_latched) tap,
+        #    and skips disarm when dictation is disabled; cmd_down disarms for "talk".
+        cfg = {"dictation": {"enabled": True, "output": "type", "trailing": ""},
+               "keys": {"tap_ms": 250, "double_ms": 400}}
+        clock = [600_000]
+        with mock.patch.object(fogg, "now_ms", side_effect=lambda: clock[0]), \
+             mock.patch.object(fogg, "_disarm_alt_menu", return_value=True) as m_disarm, \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch("shutil.which", return_value="/usr/bin/parec"), \
+             mock.patch.object(fogg, "focused_window", return_value={"address": "0x555"}), \
+             mock.patch.object(fogg, "spawn"):
+            self.assertEqual(fogg.cmd_dictate_down({"dictation": {"enabled": False}}), 0)
+            m_disarm.assert_not_called()
+
+            self.assertEqual(fogg.cmd_dictate_down(cfg), 0)
+            self.assertEqual(m_disarm.call_args_list, [mock.call("dictate")])
+            clock[0] += 80
+            self.assertEqual(fogg.cmd_dictate_up(cfg), 0)
+            clock[0] += 120
+            self.assertEqual(fogg.cmd_dictate_down(cfg), 0)
+            self.assertEqual(m_disarm.call_args_list, [mock.call("dictate"), mock.call("dictate")])
+
+        with mock.patch.object(fogg, "_disarm_alt_menu", return_value=False) as m_disarm, \
+             mock.patch.object(fogg, "start_recording", side_effect=lambda s: fogg.write("recording", s)), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_down(fogg.load_config()), 0)
+            m_disarm.assert_called_once_with("talk")
+
 
 if __name__ == "__main__":
     unittest.main()

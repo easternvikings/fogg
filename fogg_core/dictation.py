@@ -90,6 +90,117 @@ _CLEAR_CLIENT_MODS_LUA = (
     'hl.dispatch(hl.dsp.send_key_state({ mods = "", key = "F24", state = "up" }))'
 )
 
+# Disarm solo-Alt application menu popups (Electron/T3 Code `makeAltMenuTap`, Firefox,
+# VS Code, GTK/Qt) when a non-consuming Alt bind triggers Fogg. Sends neutral `F24`
+# down+up while preserving `mods = "ALT"` ONLY when Alt is physically held alone and
+# the focused window is not a terminal (where `F24` down can emit CSI u / tilde bytes).
+_DISARM_ALT_MENU_LUA = (
+    "local w = hl.get_active_window(); "
+    "if not w then return end; "
+    "if type(w.tags) == 'table' then "
+    "for _, tag in ipairs(w.tags) do "
+    "if tostring(tag):gsub('%*$', ''):lower() == 'terminal' then return end "
+    "end end; "
+    "local cls = tostring(w.class or ''):lower(); "
+    "if cls == 'alacritty' or cls == 'kitty' or cls == 'ghostty' or cls == 'com.mitchellh.ghostty' "
+    "or cls == 'foot' or cls == 'org.codeberg.dnkl.foot' or cls == 'wezterm' "
+    "or cls == 'org.wezfurlong.wezterm' or cls == 'konsole' or cls == 'gnome-terminal' "
+    "or cls == 'org.gnome.terminal' or cls == 'xterm' or cls == 'urxvt' or cls == 'st' "
+    "or cls == 'tilix' or cls == 'terminator' or cls == 'rio' "
+    "or cls:match('^org%.omarchy%.') or cls:match('^tui%.') then return end; "
+    "if (hl.is_key_down('Alt_L') or hl.is_key_down('Alt_R')) "
+    "and not (hl.is_key_down('Control_L') or hl.is_key_down('Control_R') "
+    "or hl.is_key_down('Shift_L') or hl.is_key_down('Shift_R') "
+    "or hl.is_key_down('Super_L') or hl.is_key_down('Super_R')) then "
+    "hl.dispatch(hl.dsp.send_key_state({ mods = 'ALT', key = 'F24', state = 'down' })); "
+    "hl.dispatch(hl.dsp.send_key_state({ mods = 'ALT', key = 'F24', state = 'up' })) "
+    "end"
+)
+
+_ALT_NC_CACHE = {"sig": None, "ts": 0.0, "dictate": None, "talk": None}
+
+
+def _has_non_consuming_alt_bind(kind="dictate", binds=None):
+    """True when Hyprland has a non-consuming solo Alt press bind for `kind` ('dictate' or 'talk').
+
+    Caches both results in memory and `RUN/alt_nc_cache.json` (TTL 30 s) when reading live
+    compositor binds so hot keypress startup stays sub-millisecond.
+    """
+    import json
+    key = "talk" if kind == "talk" else "dictate"
+    use_cache = (
+        binds is None
+        and detect_dictation_keys is _ORIG_DETECT_DICTATION_KEYS
+        and detect_activation_keys is _ORIG_DETECT_ACTIVATION_KEYS
+        and _hypr_json is _ORIG_HYPR_JSON
+    )
+    sig = (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip() if use_cache else ""
+    now_t = time.monotonic()
+    if use_cache and _ALT_NC_CACHE[key] is not None and _ALT_NC_CACHE["sig"] == sig:
+        if (now_t - _ALT_NC_CACHE["ts"]) < 30.0:
+            return _ALT_NC_CACHE[key]
+    cache_fp = os.path.join(RUN, "alt_nc_cache.json") if use_cache else ""
+    if use_cache and cache_fp:
+        try:
+            st = os.stat(cache_fp)
+            if (time.time() - st.st_mtime) < 30.0:
+                with open(cache_fp, encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if isinstance(cached, dict) and cached.get("sig") == sig and "dictate" in cached and "talk" in cached:
+                    d_val = bool(cached["dictate"])
+                    t_val = bool(cached["talk"])
+                    _ALT_NC_CACHE.update(sig=sig, ts=now_t, dictate=d_val, talk=t_val)
+                    return _ALT_NC_CACHE[key]
+        except (OSError, ValueError):
+            pass
+
+    live_query = binds is None
+    raw_binds = _hypr_json("binds", []) if live_query else binds
+    if not raw_binds:
+        d_val, t_val = (True, False) if live_query else (False, False)
+    else:
+        nc_binds = [
+            b for b in raw_binds
+            if isinstance(b, dict) and not b.get("release") and b.get("non_consuming")
+        ]
+        if not nc_binds:
+            d_val, t_val = False, False
+        else:
+            try:
+                d_chords = detect_dictation_keys(binds=nc_binds)
+            except Exception:
+                d_chords = []
+            try:
+                t_chords = detect_activation_keys(binds=nc_binds)
+            except Exception:
+                t_chords = []
+            d_val = any(c in ("Left Alt", "Right Alt") for c in d_chords)
+            t_val = any(c in ("Left Alt", "Right Alt") for c in t_chords)
+
+    if use_cache:
+        _ALT_NC_CACHE.update(sig=sig, ts=now_t, dictate=d_val, talk=t_val)
+        try:
+            os.makedirs(RUN, mode=0o700, exist_ok=True)
+            with open(cache_fp, "w", encoding="utf-8") as fh:
+                json.dump({"sig": sig, "dictate": d_val, "talk": t_val}, fh)
+        except OSError:
+            pass
+    return d_val if key == "dictate" else t_val
+
+
+def _disarm_alt_menu(kind="dictate"):
+    """Disarm solo-Alt menu activation on the focused GUI window while keeping Alt active for chords.
+
+    When `Left Alt` (or AltGr `Right Alt`) is bound `non_consuming = true`, Hyprland forwards
+    both `keyDown` and `keyUp` to the focused app; releasing Alt without another `keyDown`
+    triggers application menu popups (e.g. T3 Code's `File / Edit / View / Window / Help`).
+    """
+    if os.environ.get("FOGG_NO_WAYLAND_VK") or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    if not _has_non_consuming_alt_bind(kind):
+        return False
+    return _hypr_eval(_DISARM_ALT_MENU_LUA, timeout=0.5)
+
 
 def _clear_client_modifiers():
     """Clear active modifier bits on the focused Wayland client without touching physical keys.
@@ -1581,6 +1692,7 @@ def cmd_dictate_down(cfg):
     ds = dictation_settings(cfg)
     if not ds["enabled"]:
         return 0
+    _disarm_alt_menu("dictate")
     todo, session = None, str(now_ms())
     ep_info = {}
     with locked("lock"):
