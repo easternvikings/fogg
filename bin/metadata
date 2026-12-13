@@ -1,0 +1,3268 @@
+#!/usr/bin/env python3
+"""Fogg Plugin & Release Metadata Editor (GTK 4 + Libadwaita, Omarchy-themed).
+
+Launched via `./bin/dev metadata [--page listing|bar|releases|preview|packaging|docs]`.
+Edits only local git-tracked repository metadata files (never pushes to GitHub or
+touches `~/.config/fogg/` or `/usr/lib/fogg`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+REPO_ROOT = os.path.dirname(BIN_DIR)
+for _p in (REPO_ROOT, BIN_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import metadata_store as ms  # noqa: E402
+from ui import (  # noqa: E402
+    THEME_DIR,
+    apply_gtk_theme,
+    bind_close_shortcuts,
+    disable_scroll_wheel,
+    float_center_on_hyprland,
+    load_fogg,
+    open_url,
+    parse_hex_rgb,
+    read_omarchy_theme,
+)
+
+APP_ID = "dev.fogg.Metadata"
+DEFAULT_SIZE = (1040, 700)
+MIN_SIZE = (720, 520)
+
+PAGES = (
+    ("listing", "Listing", "manifest.json", "view-app-grid-symbolic", "1"),
+    ("bar", "Bar & Entry", "manifest.json", "focus-top-bar-symbolic", "2"),
+    ("releases", "Releases", "releases.json", "software-update-available-symbolic", "3"),
+    ("preview", "Preview", "preview.png", "image-x-generic-symbolic", "4"),
+    ("packaging", "Packaging", "pkgbuild/PKGBUILD", "package-x-generic-symbolic", "5"),
+    ("docs", "Docs", "README.md · LICENSE · TRADEMARK.md", "text-x-generic-symbolic", "6"),
+)
+
+PAGE_ALIASES = {
+    "listing": "listing",
+    "manifest": "listing",
+    "identity": "listing",
+    "marketplace": "listing",
+    "bar": "bar",
+    "barwidget": "bar",
+    "entry": "bar",
+    "entrypoints": "bar",
+    "qml": "bar",
+    "releases": "releases",
+    "hooks": "releases",
+    "release": "releases",
+    "preview": "preview",
+    "assets": "preview",
+    "image": "preview",
+    "packaging": "packaging",
+    "pkgbuild": "packaging",
+    "pkg": "packaging",
+    "docs": "docs",
+    "readme": "docs",
+    "license": "docs",
+    "trademark": "docs",
+}
+
+UPDATE_CMD = f"omarchy plugin update {ms.REQUIRED_PLUGIN_ID}"
+
+
+def resolve_page_id(raw: str | None) -> str:
+    return PAGE_ALIASES.get(str(raw or "").strip().lower(), "listing")
+
+
+def build_metadata_css(theme: dict[str, str]) -> str:
+    """Omarchy-themed GTK4 CSS additions verified across dark, light, and monochrome themes."""
+    bg, dark_bg = theme["background"], theme["dark_background"]
+    fg, accent = theme["bright_foreground"], theme["accent"]
+    green, red = theme["green"], theme["red"]
+    yellow = theme.get("yellow") or accent
+    return f"""
+@define-color fogg_md_line alpha({fg}, 0.10);
+@define-color fogg_md_line_strong alpha({fg}, 0.16);
+@define-color fogg_md_sub alpha({fg}, 0.62);
+@define-color fogg_md_ok mix({green}, {fg}, 0.25);
+@define-color fogg_md_warn mix({yellow}, {fg}, 0.25);
+@define-color fogg_md_err mix({red}, {fg}, 0.25);
+
+/* cards stay visible when lighter_background == background */
+.fogg-md list.boxed-list, .fogg-md .card {{ border: 1px solid @fogg_md_line; box-shadow: none; }}
+.fogg-md row.property .subtitle {{ font-family: monospace; font-size: 0.9em; }}
+
+/* sidebar */
+.fogg-md-nav row {{ min-height: 36px; }}
+.fogg-md-dot {{ min-width: 6px; min-height: 6px; border-radius: 3px; background-color: {accent}; }}
+.fogg-md-badge {{ min-width: 17px; min-height: 17px; border-radius: 5px; font-family: monospace; font-size: 0.72em; font-weight: 700; padding: 0 4px; }}
+.fogg-md-badge.warning {{ color: @fogg_md_warn; background-color: alpha({yellow}, 0.14); border: 1px solid alpha({yellow}, 0.55); }}
+.fogg-md-badge.error {{ color: @fogg_md_err; background-color: alpha({red}, 0.14); border: 1px solid alpha({red}, 0.55); }}
+.fogg-md-key {{ font-family: monospace; font-size: 0.72em; color: alpha({fg}, 0.34); }}
+.fogg-md-branch {{ font-family: monospace; font-size: 0.72em; color: alpha({fg}, 0.40); padding: 0 6px; }}
+button.fogg-md-ready {{ min-height: 32px; border-radius: 999px; padding: 0 12px 0 10px; font-size: 0.86em; font-weight: 600; }}
+button.fogg-md-ready.success {{ color: @fogg_md_ok; background-color: alpha({green}, 0.12); border: 1px solid alpha({green}, 0.50); }}
+button.fogg-md-ready.warning {{ color: @fogg_md_warn; background-color: alpha({yellow}, 0.12); border: 1px solid alpha({yellow}, 0.50); }}
+button.fogg-md-ready.error {{ color: @fogg_md_err; background-color: alpha({red}, 0.12); border: 1px solid alpha({red}, 0.50); }}
+
+/* header bar */
+.fogg-md-dirty > button {{ min-height: 26px; padding: 0 10px; border-radius: 999px; font-family: monospace; font-size: 0.82em; font-weight: 700;
+  color: {accent}; background-color: alpha({accent}, 0.16); border: 1px solid alpha({accent}, 0.45); }}
+
+/* pills, chips, counters */
+button.fogg-md-chip {{ min-height: 24px; padding: 0 9px; border-radius: 999px; font-family: monospace; font-size: 0.8em; font-weight: 700; }}
+.fogg-md-sync {{ min-height: 22px; padding: 0 9px; border-radius: 6px; font-family: monospace; font-size: 0.8em;
+  color: @fogg_md_sub; border: 1px solid @fogg_md_line_strong; }}
+.fogg-md-sync.changed {{ color: {accent}; border-color: alpha({accent}, 0.60); background-color: alpha({accent}, 0.14); }}
+.fogg-value-pill.success, .fogg-md-ok {{ color: @fogg_md_ok; font-weight: 700; }}
+.fogg-value-pill.warning, .fogg-md-warn-txt {{ color: @fogg_md_warn; font-weight: 700; }}
+.fogg-value-pill.error, .fogg-md-err-txt {{ color: @fogg_md_err; font-weight: 700; }}
+.fogg-md-ok, .fogg-md-warn-txt, .fogg-md-err-txt {{ font-family: monospace; font-size: 0.8em; }}
+.fogg-md-count {{ font-family: monospace; font-size: 0.8em; color: @fogg_md_sub; font-variant-numeric: tabular-nums; }}
+.fogg-md-count.warning {{ color: @fogg_md_warn; }}
+.fogg-md-count.error {{ color: @fogg_md_err; }}
+button.fogg-md-kind {{ min-height: 28px; padding: 0 12px; border-radius: 999px; font-family: monospace; font-size: 0.83em; font-weight: 600;
+  background: none; border: 1px solid @fogg_md_line_strong; color: @fogg_md_sub; }}
+button.fogg-md-kind:checked {{ color: {accent}; border-color: alpha({accent}, 0.60); background-color: alpha({accent}, 0.18); }}
+.fogg-md-vpill {{ min-height: 24px; padding: 0 10px; border-radius: 999px; font-family: monospace; font-size: 0.83em; font-weight: 800;
+  color: {accent}; background-color: alpha({accent}, 0.20); border: 1px solid alpha({accent}, 0.45); }}
+.fogg-md-warnrow {{ background-color: alpha({yellow}, 0.10); }}
+.fogg-md-warnrow .title {{ color: @fogg_md_warn; font-weight: 700; }}
+
+/* meters */
+progressbar.fogg-md-meter > trough, progressbar.fogg-md-meter > trough > progress {{ min-height: 4px; border-radius: 2px; }}
+progressbar.fogg-md-meter > trough {{ background-color: alpha({fg}, 0.12); }}
+progressbar.fogg-md-meter > trough > progress {{ background-color: {accent}; }}
+progressbar.fogg-md-meter.warning > trough > progress {{ background-color: {yellow}; }}
+progressbar.fogg-md-meter.error > trough > progress {{ background-color: {red}; }}
+levelbar.fogg-md-hookbar > trough {{ min-height: 4px; padding: 0; border: none; border-radius: 2px; background-color: alpha({fg}, 0.12); }}
+levelbar.fogg-md-hookbar block {{ min-height: 4px; border: none; border-radius: 2px; }}
+levelbar.fogg-md-hookbar block.filled {{ background-color: {accent}; }}
+levelbar.fogg-md-hookbar block.filled.high {{ background-color: {yellow}; }}
+levelbar.fogg-md-hookbar block.filled.full {{ background-color: {red}; }}
+.fogg-md-tick {{ min-width: 2px; min-height: 10px; background-color: alpha({fg}, 0.46); }}
+
+/* description + hook fields */
+.fogg-md-desc textview, .fogg-md-desc textview > text {{ background: none; }}
+entry.fogg-md-hook {{ min-height: 44px; font-size: 1.04em; border-radius: 9px; }}
+
+/* specimen stage: a recessed, dotted well in every theme */
+.fogg-md-stage {{ background-color: {dark_bg}; border: 1px solid @fogg_md_line; border-radius: 12px;
+  background-image: radial-gradient(circle, alpha({fg}, 0.09) 1px, transparent 1.2px); background-size: 16px 16px; }}
+.fogg-md-stage.pinned {{ border-width: 0 0 0 1px; border-radius: 0; }}
+.fogg-md-stagecap {{ font-family: monospace; font-size: 0.72em; letter-spacing: 0.3px; color: @fogg_md_sub; }}
+.fogg-md-live {{ min-width: 6px; min-height: 6px; border-radius: 3px; background-color: {green}; }}
+.fogg-md-current {{ padding: 14px 16px; border-color: alpha({accent}, 0.42); }}
+
+/* marketplace card (square, like the site) */
+.fogg-md-mk {{ background-color: {bg}; border: 1px solid @fogg_md_line_strong; border-radius: 0; box-shadow: 0 10px 28px alpha(black, 0.28); }}
+.fogg-md-mk picture {{ border-bottom: 1px solid @fogg_md_line_strong; }}
+.fogg-md-mk-body {{ padding: 13px 13px 12px 13px; }}
+.fogg-md-mk-name {{ font-family: monospace; font-size: 15px; font-weight: 700; color: {fg}; }}
+.fogg-md-mk-ver {{ font-family: monospace; font-size: 10.5px; font-weight: 700; color: {accent};
+  border: 1px solid alpha({accent}, 0.55); padding: 1px 6px; }}
+.fogg-md-mk-author {{ font-family: monospace; font-size: 11px; font-weight: 500; color: @fogg_md_sub; }}
+.fogg-md-mk-desc {{ font-size: 13px; color: {fg}; }}
+.fogg-md-mk-tag {{ font-family: monospace; font-size: 11px; font-weight: 500; letter-spacing: 0.2px; min-height: 24px; padding: 0 8px;
+  color: {fg}; background-color: {dark_bg}; border: 1px solid @fogg_md_line_strong; }}
+.fogg-md-mk-install {{ font-family: monospace; font-size: 10.5px; font-weight: 600; letter-spacing: 0.5px; min-height: 24px; padding: 0 8px;
+  color: @fogg_md_sub; border: 1px solid @fogg_md_line; }}
+
+/* Omarchy toast specimen (square, 2 px accent border) */
+.fogg-md-toast {{ background-color: {bg}; color: {fg}; border: 2px solid {accent}; border-radius: 0; box-shadow: 0 12px 30px alpha(black, 0.35); }}
+.fogg-md-toast-body {{ padding: 10px 12px; }}
+.fogg-md-toast-thumb {{ min-width: 40px; min-height: 40px; font-family: monospace; font-size: 12px; font-weight: 600;
+  color: alpha({fg}, 0.62); background-color: alpha({fg}, 0.08); border: 1px solid alpha({fg}, 0.22); }}
+.fogg-md-toast-title {{ font-family: "Liberation Sans", sans-serif; font-size: 14px; font-weight: 700; }}
+.fogg-md-toast-text {{ font-family: "Liberation Sans", sans-serif; font-size: 14px; color: alpha({fg}, 0.84); }}
+.fogg-md-toast-stamp {{ font-family: monospace; font-size: 11px; color: alpha({fg}, 0.58); }}
+.fogg-md-toast-action {{ min-height: 34px; font-family: monospace; font-size: 12px; color: alpha({fg}, 0.84);
+  border-top: 1px solid alpha({fg}, 0.20); }}
+.fogg-md-quiet {{ opacity: 0.4; }}
+
+/* bar strip */
+.fogg-md-minibar {{ min-height: 26px; background-color: {bg}; border: 1px solid @fogg_md_line_strong;
+  font-family: monospace; font-size: 11px; color: @fogg_md_sub; }}
+.fogg-md-fdot {{ min-width: 11px; min-height: 11px; border-radius: 6px; background-color: {accent};
+  box-shadow: 0 0 0 4px alpha({accent}, 0.22); }}
+.fogg-md-zone {{ font-family: monospace; font-size: 9.5px; letter-spacing: 1.2px; color: alpha({fg}, 0.36); }}
+.fogg-md-zone.active {{ color: {accent}; }}
+
+/* preview drop target */
+.fogg-md-drop {{ margin: 10px; border: 2px dashed {accent}; border-radius: 9px; background-color: mix({bg}, {accent}, 0.22); }}
+.fogg-md-drop .title-3 {{ color: {fg}; }}
+
+/* packaging */
+.fogg-md-dep {{ min-height: 28px; padding: 0 4px 0 11px; border-radius: 999px; font-family: monospace; font-size: 0.86em; font-weight: 600;
+  background-color: alpha({fg}, 0.10); }}
+entry.fogg-md-depadd {{ min-height: 28px; border-radius: 999px; background: none; border: 1px dashed @fogg_md_line_strong;
+  font-family: monospace; font-size: 0.86em; }}
+
+/* docs */
+.fogg-md-editor {{ background-color: {dark_bg}; border: 1px solid @fogg_md_line; border-radius: 12px; }}
+.fogg-md-editor textview, .fogg-md-editor textview > text {{ background: none; color: {theme["foreground"]}; font-size: 0.86em; }}
+
+/* preflight */
+.fogg-md-checks row {{ min-height: 33px; padding: 0 18px; border-bottom: 1px solid @fogg_md_line; }}
+.fogg-md-checks .detail {{ font-family: monospace; font-size: 0.8em; color: @fogg_md_sub; }}
+.fogg-md-verdict {{ min-width: 34px; min-height: 34px; border-radius: 17px; background-color: alpha({fg}, 0.10); }}
+.fogg-md-verdict.success {{ color: @fogg_md_ok; background-color: alpha({green}, 0.20); }}
+.fogg-md-verdict.warning {{ color: @fogg_md_warn; background-color: alpha({yellow}, 0.20); }}
+.fogg-md-verdict.error {{ color: @fogg_md_err; background-color: alpha({red}, 0.20); }}
+"""
+
+
+def _set_margins(widget, top: int = 0, bottom: int = 0, start: int = 0, end: int = 0) -> None:
+    widget.set_margin_top(top)
+    widget.set_margin_bottom(bottom)
+    widget.set_margin_start(start)
+    widget.set_margin_end(end)
+
+
+def _set_status_class(widget, status: str | None, *, classes=("success", "warning", "error")) -> None:
+    for cls in classes:
+        widget.remove_css_class(cls)
+    if status and status in classes:
+        widget.add_css_class(status)
+
+
+def _parse_cli_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="bin/metadata",
+        description="Omarchy-themed GTK4 editor for Fogg's plugin & release metadata.",
+    )
+    parser.add_argument(
+        "--page",
+        default="listing",
+        help="Initial page: listing, bar, releases, preview, packaging, or docs",
+    )
+    parser.add_argument(
+        "--repo",
+        default=REPO_ROOT,
+        help="Repository root directory (defaults to this Fogg checkout)",
+    )
+    parser.add_argument(
+        "--allow-non-git",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    return parser.parse_args(argv)
+
+
+def run_app(argv: list[str]) -> int:
+    args = _parse_cli_args(argv[1:])
+    repo_root = os.path.realpath(args.repo)
+    if not args.allow_non_git and not ms.is_git_worktree(repo_root):
+        print(
+            f"Refusing to launch Metadata Editor outside a Git checkout: {repo_root}\n"
+            f"(Run `./bin/dev metadata` inside your Fogg repo or worktree, never against /usr/lib/fogg.)",
+            file=sys.stderr,
+        )
+        return 1
+
+    import gi
+
+    for ns, ver in (
+        ("GLib", "2.0"),
+        ("Gio", "2.0"),
+        ("Gdk", "4.0"),
+        ("Gtk", "4.0"),
+        ("Adw", "1"),
+        ("Pango", "1.0"),
+    ):
+        gi.require_version(ns, ver)
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+    initial_page = resolve_page_id(args.page)
+
+    class FoggMetadataWindow(Adw.ApplicationWindow):
+        def __init__(self, app: Adw.Application, page: str = "listing") -> None:
+            super().__init__(application=app, title="Fogg Metadata")
+            self.add_css_class("fogg-md")
+            self.repo_root = repo_root
+            self.store = ms.MetadataStore(self.repo_root)
+            self.state: dict[str, Any] = self.store.new_working_copy()
+            self.theme: dict[str, str] = read_omarchy_theme()
+            self._fogg_mod = None
+            self._loading = True
+            self._floated_once = False
+            self._allow_close = False
+            self._validate_timer_id = 0
+            self._ignore_fs_until = 0.0
+            self._external_dirty_files: set[str] = set()
+            self._css_provider = Gtk.CssProvider()
+            self._theme_monitor = None
+            self._repo_monitors: list[Any] = []
+            self._active_page = page
+            self._preview_texture: Gdk.Texture | None = None
+            self._preview_mode = "fit"
+            self._active_doc = "README.md"
+            self._active_preflight_dialog: Adw.Dialog | None = None
+            self._last_release_commands = ""
+
+            # Widget registries populated during _build_ui
+            self._nav_rows: dict[str, Gtk.ListBoxRow] = {}
+            self._nav_dots: dict[str, Gtk.Widget] = {}
+            self._nav_badges: dict[str, Gtk.Label] = {}
+            self._field_widgets: dict[tuple[str, str], Gtk.Widget] = {}
+            self._doc_buffers: dict[str, Gtk.TextBuffer] = {}
+            self._doc_heading_tags: dict[str, Gtk.TextTag] = {}
+            self._optdep_rows: list[Gtk.Widget] = []
+            self._history_rows: list[Gtk.Widget] = []
+            self._entry_rows: list[Gtk.Widget] = []
+            self._desktop_entry_widgets: dict[tuple[str, str], Adw.EntryRow] = {}
+
+            self.set_default_size(*DEFAULT_SIZE)
+            self.set_size_request(*MIN_SIZE)
+            self._apply_theme()
+            self._watch_theme()
+            self._register_actions_and_shortcuts()
+            self._build_ui()
+            self._install_breakpoints()
+            self._populate_all_widgets()
+            self._select_page(page)
+            self._loading = False
+            self._run_live_validation()
+            self._refresh_dirty_chrome()
+            self._watch_repo_files()
+
+            bind_close_shortcuts(self, Gdk, Gtk)
+            self.connect("map", self._on_window_mapped)
+            self.connect("close-request", self._on_close_request)
+
+        # ------------------------------------------------------ theme & monitors --
+
+        def _apply_theme(self) -> None:
+            self.theme = apply_gtk_theme(Adw, Gdk, Gtk, self._css_provider, extra_css_fn=build_metadata_css)
+
+        def _watch_theme(self) -> None:
+            try:
+                if not os.path.isdir(THEME_DIR):
+                    return
+                self._theme_monitor = Gio.File.new_for_path(THEME_DIR).monitor_directory(
+                    Gio.FileMonitorFlags.NONE, None
+                )
+                self._theme_monitor.connect("changed", lambda *_: GLib.idle_add(self._on_theme_changed))
+            except Exception:
+                pass
+
+        def _on_theme_changed(self) -> bool:
+            self._apply_theme()
+            return False
+
+        def _watch_repo_files(self) -> None:
+            watched_root = {"manifest.json", "releases.json", "preview.png", *ms.DOC_FILES}
+            watched_pkg = {"PKGBUILD"}
+
+            def _watch_dir(dpath: str, names: set[str], prefix: str) -> None:
+                if not os.path.isdir(dpath):
+                    return
+                try:
+                    mon = Gio.File.new_for_path(dpath).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+
+                    def _on_ev(_m, f1, f2, ev):
+                        if time.monotonic() < self._ignore_fs_until:
+                            return
+                        if ev not in (
+                            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+                            Gio.FileMonitorEvent.CREATED,
+                            Gio.FileMonitorEvent.MOVED_IN,
+                            Gio.FileMonitorEvent.DELETED,
+                        ):
+                            return
+                        for gf in (f1, f2):
+                            if gf is None:
+                                continue
+                            bn = gf.get_basename()
+                            if bn in names:
+                                rel = f"{prefix}{bn}"
+                                GLib.idle_add(self._handle_external_file_change, rel)
+
+                    mon.connect("changed", _on_ev)
+                    self._repo_monitors.append(mon)
+                except Exception:
+                    pass
+
+            _watch_dir(self.repo_root, watched_root, "")
+            _watch_dir(os.path.join(self.repo_root, "pkgbuild"), watched_pkg, "pkgbuild/")
+
+        def _handle_external_file_change(self, rel: str) -> bool:
+            dirty = set(self.store.dirty_files(self.state))
+            if rel not in dirty:
+                try:
+                    self.store.reload_single_file(self.state, rel)
+                    self._loading = True
+                    try:
+                        self._populate_all_widgets()
+                    finally:
+                        self._loading = False
+                    self._run_live_validation()
+                    self._refresh_dirty_chrome()
+                except Exception:
+                    pass
+                return False
+
+            self._external_dirty_files.add(rel)
+            shown = ", ".join(sorted(self._external_dirty_files))
+            self._ext_banner.set_title(f"{shown} changed on disk")
+            self._ext_banner.set_revealed(True)
+            return False
+
+        def _on_banner_reload(self, _banner) -> None:
+            targets = sorted(self._external_dirty_files) or self.store.dirty_files(self.state)
+            self._external_dirty_files.clear()
+            self._ext_banner.set_revealed(False)
+            for rel in targets:
+                try:
+                    self.store.reload_single_file(self.state, rel)
+                except Exception:
+                    pass
+            self._loading = True
+            try:
+                self._populate_all_widgets()
+            finally:
+                self._loading = False
+            self._run_live_validation()
+            self._refresh_dirty_chrome()
+            self._toast(f"Reloaded {', '.join(targets)}", timeout=2)
+
+        def _on_window_mapped(self, _win) -> None:
+            if not self._floated_once:
+                self._floated_once = True
+                try:
+                    self._fogg_mod = load_fogg()
+                    threading.Thread(
+                        target=float_center_on_hyprland,
+                        args=(self._fogg_mod, APP_ID, *DEFAULT_SIZE),
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    pass
+                if hasattr(self, "_name_row"):
+                    GLib.idle_add(lambda: (self._name_row.grab_focus(), False)[1])
+
+        # ------------------------------------------------------ actions & keys --
+
+        def _register_actions_and_shortcuts(self) -> None:
+            def _add(name: str, cb):
+                act = Gio.SimpleAction.new(name, None)
+                act.connect("activate", lambda *_: cb())
+                self.add_action(act)
+
+            for idx, (pid, *_rest) in enumerate(PAGES, start=1):
+                _add(f"page-{idx}", lambda p=pid: self._select_page(p))
+            _add("save", self._action_save)
+            _add("validate", self._open_preflight_sheet)
+            _add("discard", self._confirm_discard)
+            _add("preview-toast", self._send_desktop_toast_preview)
+            _add("open-dirty", self._open_dirty_popover)
+            _add("replace-image", self._action_replace_image)
+            _add("reload-all", self._confirm_reload_all)
+            _add("open-repo", lambda: open_url(self.repo_root))
+            _add("shortcuts", self._open_shortcuts_dialog)
+
+            ctrl = Gtk.ShortcutController()
+            ctrl.set_scope(Gtk.ShortcutScope.GLOBAL)
+            bindings = [
+                ("<Control>1", "win.page-1"),
+                ("<Control>2", "win.page-2"),
+                ("<Control>3", "win.page-3"),
+                ("<Control>4", "win.page-4"),
+                ("<Control>5", "win.page-5"),
+                ("<Control>6", "win.page-6"),
+                ("<Control>s", "win.save"),
+                ("<Control><Shift>v", "win.validate"),
+                ("<Control>p", "win.preview-toast"),
+                ("<Control>d", "win.open-dirty"),
+                ("<Control>r", "win.discard"),
+                ("<Control>o", "win.replace-image"),
+                ("<Control>question", "win.shortcuts"),
+                ("<Control><Shift>slash", "win.shortcuts"),
+            ]
+            for accel, action_name in bindings:
+                trig = Gtk.ShortcutTrigger.parse_string(accel)
+                if trig is not None:
+                    ctrl.add_shortcut(Gtk.Shortcut.new(trig, Gtk.NamedAction.new(action_name)))
+            self.add_controller(ctrl)
+
+        def _open_shortcuts_dialog(self) -> None:
+            dlg = Adw.ShortcutsDialog.new()
+            nav = Adw.ShortcutsSection.new("Navigation")
+            for idx, (_pid, title, *_r) in enumerate(PAGES, start=1):
+                nav.add(Adw.ShortcutsItem.new(title, f"<Control>{idx}"))
+            dlg.add(nav)
+
+            actions = Adw.ShortcutsSection.new("Actions")
+            for label, accel in (
+                ("Save all dirty files", "<Control>s"),
+                ("Validate (preflight sheet)", "<Control><Shift>v"),
+                ("Send desktop toast preview", "<Control>p"),
+                ("Changed files & diff", "<Control>d"),
+                ("Discard changes…", "<Control>r"),
+                ("Replace preview image…", "<Control>o"),
+                ("Close window", "<Control>w"),
+            ):
+                actions.add(Adw.ShortcutsItem.new(label, accel))
+            dlg.add(actions)
+            dlg.present(self)
+
+        # ------------------------------------------------------ shell UI --
+
+        def _build_ui(self) -> None:
+            self._split = Adw.NavigationSplitView(
+                min_sidebar_width=196,
+                max_sidebar_width=228,
+                sidebar_width_fraction=0.20,
+            )
+
+            # ---- Sidebar ----
+            side_tb = Adw.ToolbarView()
+            side_tb.add_css_class("fogg-sidebar")
+
+            side_hb = Adw.HeaderBar(show_title=False)
+            brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            brand_box.set_valign(Gtk.Align.CENTER)
+            brand_lbl = Gtk.Label(label="Fogg")
+            brand_lbl.add_css_class("fogg-brand-title")
+            sub_lbl = Gtk.Label(label="Metadata")
+            sub_lbl.add_css_class("dim-label")
+            sub_lbl.add_css_class("caption")
+            brand_box.append(brand_lbl)
+            brand_box.append(sub_lbl)
+            side_hb.pack_start(brand_box)
+            side_tb.add_top_bar(side_hb)
+
+            self._nav_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+            self._nav_list.add_css_class("fogg-md-nav")
+            for pid, title, _sub, icon_name, key_num in PAGES:
+                row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                _set_margins(row_box, 4, 4, 4, 4)
+                img = Gtk.Image.new_from_icon_name(icon_name)
+                img.set_pixel_size(16)
+                lbl = Gtk.Label(label=title, xalign=0.0)
+                dot = Gtk.Box()
+                dot.add_css_class("fogg-md-dot")
+                dot.set_valign(Gtk.Align.CENTER)
+                dot.set_visible(False)
+                spacer = Gtk.Box(hexpand=True)
+                badge = Gtk.Label(label="")
+                badge.add_css_class("fogg-md-badge")
+                badge.set_valign(Gtk.Align.CENTER)
+                badge.set_visible(False)
+                key_lbl = Gtk.Label(label=key_num)
+                key_lbl.add_css_class("fogg-md-key")
+                key_lbl.set_valign(Gtk.Align.CENTER)
+                for w in (img, lbl, dot, spacer, badge, key_lbl):
+                    row_box.append(w)
+                row = Gtk.ListBoxRow(child=row_box)
+                row._page_id = pid
+                self._nav_list.append(row)
+                self._nav_rows[pid] = row
+                self._nav_dots[pid] = dot
+                self._nav_badges[pid] = badge
+
+            self._nav_list.connect("row-selected", self._on_nav_row_selected)
+            side_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            side_scroll.set_child(self._nav_list)
+            side_tb.set_content(side_scroll)
+
+            # Sidebar footer: git branch + readiness pill
+            footer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            _set_margins(footer_box, 10, 10, 10, 10)
+            ginfo = ms.git_status_summary(self.repo_root)
+            self._branch_lbl = Gtk.Label(
+                label=f"{ginfo['branch']} @ {ginfo['short_sha']}",
+                xalign=0.0,
+                ellipsize=Pango.EllipsizeMode.END,
+            )
+            self._branch_lbl.add_css_class("fogg-md-branch")
+            footer_box.append(self._branch_lbl)
+
+            ready_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self._ready_glyph = Gtk.Label(label="✓")
+            self._ready_text = Gtk.Label(label="Ready", xalign=0.0, hexpand=True)
+            self._ready_ver = Gtk.Label(label="v1.2.9")
+            self._ready_ver.add_css_class("fogg-md-count")
+            for w in (self._ready_glyph, self._ready_text, self._ready_ver):
+                ready_inner.append(w)
+            self._ready_btn = Gtk.Button(child=ready_inner)
+            self._ready_btn.add_css_class("fogg-md-ready")
+            self._ready_btn.add_css_class("success")
+            self._ready_btn.set_tooltip_text("Open Preflight validation (Ctrl+Shift+V)")
+            self._ready_btn.connect("clicked", lambda *_: self._open_preflight_sheet())
+            footer_box.append(self._ready_btn)
+            side_tb.add_bottom_bar(footer_box)
+
+            self._split.set_sidebar(Adw.NavigationPage(title="Fogg", child=side_tb))
+
+            # ---- Content pane ----
+            content_tb = Adw.ToolbarView(top_bar_style=Adw.ToolbarStyle.FLAT)
+            self._header = Adw.HeaderBar()
+            self._win_title = Adw.WindowTitle(title="Listing", subtitle="manifest.json")
+            self._header.set_title_widget(self._win_title)
+
+            # Overflow menu
+            menu_model = Gio.Menu()
+            sec1 = Gio.Menu()
+            sec1.append("Validate (Preflight)", "win.validate")
+            sec1.append("Discard Changes…", "win.discard")
+            sec1.append("Reload from Disk", "win.reload-all")
+            menu_model.append_section(None, sec1)
+            sec2 = Gio.Menu()
+            sec2.append("Open Repository Folder", "win.open-repo")
+            sec2.append("Keyboard Shortcuts", "win.shortcuts")
+            menu_model.append_section(None, sec2)
+            menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu_model)
+            menu_btn.set_tooltip_text("More actions")
+
+            self._save_btn = Gtk.Button(label="Save")
+            self._save_btn.add_css_class("suggested-action")
+            self._save_btn.set_action_name("win.save")
+            self._save_btn.set_tooltip_text("Save all modified files (Ctrl+S)")
+
+            self._discard_btn = Gtk.Button(label="Discard")
+            self._discard_btn.add_css_class("flat")
+            self._discard_btn.set_action_name("win.discard")
+            self._discard_btn.set_tooltip_text("Discard unsaved edits (Ctrl+R)")
+
+            self._validate_btn = Gtk.Button(label="Validate")
+            self._validate_btn.add_css_class("flat")
+            self._validate_btn.set_action_name("win.validate")
+            self._validate_btn.set_tooltip_text("Run Preflight checks (Ctrl+Shift+V)")
+
+            # Dirty files popover button
+            self._dirty_popover = Gtk.Popover()
+            self._dirty_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self._dirty_list.add_css_class("boxed-list")
+            self._dirty_list.set_size_request(290, -1)
+            dp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            _set_margins(dp_box, 8, 8, 8, 8)
+            dp_hdr = Gtk.Label(label="Changed files (click to view diff)", xalign=0.0)
+            dp_hdr.add_css_class("caption")
+            dp_hdr.add_css_class("dim-label")
+            dp_box.append(dp_hdr)
+            dp_box.append(self._dirty_list)
+            self._dirty_popover.set_child(dp_box)
+
+            self._dirty_btn = Gtk.MenuButton(label="● 0 files", popover=self._dirty_popover)
+            self._dirty_btn.add_css_class("fogg-md-dirty")
+            self._dirty_btn.add_css_class("flat")
+            self._dirty_btn.set_tooltip_text("Inspect changed files & diffs (Ctrl+D)")
+            self._dirty_btn.set_visible(False)
+
+            # Pack right -> left
+            self._header.pack_end(menu_btn)
+            self._header.pack_end(self._save_btn)
+            self._header.pack_end(self._discard_btn)
+            self._header.pack_end(self._validate_btn)
+            self._header.pack_end(self._dirty_btn)
+            content_tb.add_top_bar(self._header)
+
+            self._ext_banner = Adw.Banner(title="", button_label="Reload", revealed=False)
+            self._ext_banner.connect("button-clicked", self._on_banner_reload)
+            content_tb.add_top_bar(self._ext_banner)
+
+            self._toast_overlay = Adw.ToastOverlay()
+            self._stack = Gtk.Stack(
+                transition_type=Gtk.StackTransitionType.CROSSFADE,
+                transition_duration=120,
+            )
+            self._stack.add_named(self._build_listing_page(), "listing")
+            self._stack.add_named(self._build_bar_page(), "bar")
+            self._stack.add_named(self._build_releases_page(), "releases")
+            self._stack.add_named(self._build_preview_page(), "preview")
+            self._stack.add_named(self._build_packaging_page(), "packaging")
+            self._stack.add_named(self._build_docs_page(), "docs")
+
+            self._toast_overlay.set_child(self._stack)
+            content_tb.set_content(self._toast_overlay)
+            self._split.set_content(Adw.NavigationPage(title="Listing", child=content_tb))
+            self.set_content(self._split)
+
+        def _install_breakpoints(self) -> None:
+            bp_stack = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 900sp"))
+
+            def _apply_stacked(_bp):
+                self._listing_multi.set_layout_name("stacked")
+                self._listing_stage.remove_css_class("pinned")
+
+            def _unapply_stacked(_bp):
+                self._listing_multi.set_layout_name("wide")
+                self._listing_stage.add_css_class("pinned")
+
+            bp_stack.connect("apply", _apply_stacked)
+            bp_stack.connect("unapply", _unapply_stacked)
+            self.add_breakpoint(bp_stack)
+
+            bp_narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
+
+            def _apply_narrow(_bp):
+                self._split.set_collapsed(True)
+                self._validate_btn.set_visible(False)
+                self._discard_btn.set_visible(False)
+
+            def _unapply_narrow(_bp):
+                self._split.set_collapsed(False)
+                self._validate_btn.set_visible(True)
+                self._discard_btn.set_visible(True)
+
+            bp_narrow.connect("apply", _apply_narrow)
+            bp_narrow.connect("unapply", _unapply_narrow)
+            self.add_breakpoint(bp_narrow)
+
+        def _on_nav_row_selected(self, _lb, row) -> None:
+            if row is not None and hasattr(row, "_page_id"):
+                self._select_page(row._page_id, from_list=True)
+
+        def _select_page(self, page_id: str, *, from_list: bool = False) -> None:
+            pid = resolve_page_id(page_id)
+            self._active_page = pid
+            self._stack.set_visible_child_name(pid)
+            for p, title, sub, *_r in PAGES:
+                if p == pid:
+                    self._win_title.set_title(title)
+                    self._win_title.set_subtitle(sub)
+                    break
+            if not from_list:
+                row = self._nav_rows.get(pid)
+                if row is not None and self._nav_list.get_selected_row() != row:
+                    self._nav_list.select_row(row)
+            if self._split.get_collapsed():
+                self._split.set_show_content(True)
+
+        def _toast(self, msg: str, timeout: int = 3, *, button_label: str = "", on_click=None) -> None:
+            t = Adw.Toast.new(msg)
+            t.set_timeout(timeout)
+            if button_label and on_click:
+                t.set_button_label(button_label)
+                t.connect("button-clicked", lambda *_: on_click())
+            self._toast_overlay.add_toast(t)
+
+        # ------------------------------------------------- Page 1: Listing --
+
+        def _build_listing_page(self) -> Gtk.Widget:
+            self._listing_multi = Adw.MultiLayoutView()
+
+            # Wide layout: scrolling form on left, fixed 351px card stage on right
+            wide_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
+            form_slot_w = Adw.LayoutSlot.new("form")
+            form_slot_w.set_hexpand(True)
+            sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+            stage_slot_w = Adw.LayoutSlot.new("stage")
+            wide_box.append(form_slot_w)
+            wide_box.append(sep)
+            wide_box.append(stage_slot_w)
+            l_wide = Adw.Layout.new(wide_box)
+            l_wide.set_name("wide")
+            self._listing_multi.add_layout(l_wide)
+
+            # Stacked layout (<900sp): stage above form in single scroll
+            stack_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            stack_inner.append(Adw.LayoutSlot.new("stage"))
+            stack_inner.append(Adw.LayoutSlot.new("form"))
+            stack_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            stack_scroll.set_child(stack_inner)
+            l_stacked = Adw.Layout.new(stack_scroll)
+            l_stacked.set_name("stacked")
+            self._listing_multi.add_layout(l_stacked)
+
+            # ---- Form ----
+            form_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+            form_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+            _set_margins(form_box, 16, 20, 20, 20)
+
+            # Group 1: Name & Description
+            g_core = Adw.PreferencesGroup()
+            self._name_row = Adw.EntryRow(title="Name")
+            self._name_row.connect("changed", self._on_name_changed)
+            g_core.add(self._name_row)
+            self._field_widgets[("listing", "name")] = self._name_row
+
+            desc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            _set_margins(desc_box, 10, 10, 14, 14)
+            desc_cap = Gtk.Label(label="Description", xalign=0.0)
+            desc_cap.add_css_class("caption")
+            desc_cap.add_css_class("dim-label")
+            self._desc_view = Gtk.TextView(
+                wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                accepts_tab=False,
+                hexpand=True,
+            )
+            self._desc_view.set_size_request(-1, 84)
+            self._desc_buf = self._desc_view.get_buffer()
+            self._desc_buf.connect("changed", self._on_desc_changed)
+            meter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self._desc_meter = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
+            self._desc_meter.add_css_class("fogg-md-meter")
+            self._desc_count = Gtk.Label(label="0 / 500")
+            self._desc_count.add_css_class("fogg-md-count")
+            meter_row.append(self._desc_meter)
+            meter_row.append(self._desc_count)
+            desc_box.append(desc_cap)
+            desc_box.append(self._desc_view)
+            desc_box.append(meter_row)
+            self._desc_row = Adw.PreferencesRow(child=desc_box, activatable=False)
+            self._desc_row.add_css_class("fogg-md-desc")
+            g_core.add(self._desc_row)
+            self._field_widgets[("listing", "description")] = self._desc_view
+            form_box.append(g_core)
+
+            # Group 2: Version & ID
+            g_ver = Adw.PreferencesGroup(title="Version &amp; ID")
+            self._ver_row = Adw.EntryRow(title="Version")
+            self._ver_row.connect("changed", self._on_version_changed)
+            ver_suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+            patch_btn = Gtk.Button(label="+patch")
+            patch_btn.add_css_class("fogg-md-chip")
+            patch_btn.connect("clicked", lambda *_: self._bump_version("patch"))
+            minor_btn = Gtk.Button(label="+minor")
+            minor_btn.add_css_class("fogg-md-chip")
+            minor_btn.connect("clicked", lambda *_: self._bump_version("minor"))
+            self._ver_sync_lbl = Gtk.Label(label="✓ PKGBUILD")
+            self._ver_sync_lbl.add_css_class("fogg-md-sync")
+            for w in (patch_btn, minor_btn, self._ver_sync_lbl):
+                ver_suffix.append(w)
+            self._ver_row.add_suffix(ver_suffix)
+            g_ver.add(self._ver_row)
+            self._field_widgets[("listing", "version")] = self._ver_row
+
+            self._id_row = Adw.EntryRow(title="ID")
+            self._id_row.set_editable(False)
+            self._id_row.connect("changed", self._on_id_changed)
+            self._id_lock_btn = Gtk.ToggleButton(icon_name="changes-prevent-symbolic", valign=Gtk.Align.CENTER)
+            self._id_lock_btn.add_css_class("flat")
+            self._id_lock_btn.set_tooltip_text("Unlock marketplace ID for editing")
+            self._id_lock_btn.connect("toggled", self._on_id_lock_toggled)
+            self._id_row.add_suffix(self._id_lock_btn)
+            g_ver.add(self._id_row)
+            self._field_widgets[("listing", "id")] = self._id_row
+
+            self._id_warn_row = Adw.ActionRow(
+                title="Changing the ID creates a new marketplace listing",
+                subtitle="Keep easternvikings.fogg unless you are forking.",
+            )
+            self._id_warn_row.add_css_class("fogg-md-warnrow")
+            self._id_warn_row.set_visible(False)
+            relock_btn = Gtk.Button(label="Re-lock", valign=Gtk.Align.CENTER)
+            relock_btn.add_css_class("flat")
+            relock_btn.connect("clicked", self._on_id_relock)
+            self._id_warn_row.add_suffix(relock_btn)
+            g_ver.add(self._id_warn_row)
+            form_box.append(g_ver)
+
+            # Group 3: Attribution
+            g_attr = Adw.PreferencesGroup(title="Attribution")
+            self._author_row = Adw.EntryRow(title="Author")
+            self._author_row.connect("changed", self._on_author_changed)
+            g_attr.add(self._author_row)
+            self._field_widgets[("listing", "author")] = self._author_row
+
+            self._license_row = Adw.EntryRow(title="License")
+            self._license_sync_lbl = Gtk.Label(label="⇄ PKGBUILD", valign=Gtk.Align.CENTER)
+            self._license_sync_lbl.add_css_class("fogg-md-sync")
+            self._license_row.add_suffix(self._license_sync_lbl)
+            self._license_row.connect("changed", self._on_manifest_license_changed)
+            g_attr.add(self._license_row)
+            self._field_widgets[("listing", "license")] = self._license_row
+
+            self._homepage_row = Adw.EntryRow(title="Homepage")
+            self._homepage_sync_lbl = Gtk.Label(label="⇄ PKGBUILD", valign=Gtk.Align.CENTER)
+            self._homepage_sync_lbl.add_css_class("fogg-md-sync")
+            self._homepage_row.add_suffix(self._homepage_sync_lbl)
+            self._homepage_row.connect("changed", self._on_manifest_homepage_changed)
+            g_attr.add(self._homepage_row)
+            self._field_widgets[("listing", "homepage")] = self._homepage_row
+            form_box.append(g_attr)
+
+            # Group 4: Shell
+            g_shell = Adw.PreferencesGroup(title="Shell")
+            kinds_row = Adw.ActionRow(title="Kinds")
+            kinds_wrap = Adw.WrapBox(child_spacing=6, line_spacing=6, valign=Gtk.Align.CENTER)
+            self._kind_buttons: dict[str, Gtk.ToggleButton] = {}
+            for kind in ms.OMARCHY_KINDS:
+                tb = Gtk.ToggleButton(label=kind)
+                tb.add_css_class("fogg-md-kind")
+                tb.connect("toggled", self._on_kind_toggled, kind)
+                kinds_wrap.append(tb)
+                self._kind_buttons[kind] = tb
+            kinds_row.add_suffix(kinds_wrap)
+            g_shell.add(kinds_row)
+            self._field_widgets[("listing", "kinds")] = kinds_row
+
+            self._keep_loaded_row = Adw.SwitchRow(
+                title="Keep loaded",
+                subtitle="Hint omarchy-shell to keep this plugin resident",
+            )
+            self._keep_loaded_row.connect("notify::active", self._on_keep_loaded_changed)
+            g_shell.add(self._keep_loaded_row)
+            form_box.append(g_shell)
+
+            form_scroll.set_child(form_box)
+
+            # ---- Pinned 351px Marketplace Card Stage ----
+            self._listing_stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self._listing_stage.set_size_request(351, -1)
+            self._listing_stage.add_css_class("fogg-md-stage")
+            self._listing_stage.add_css_class("pinned")
+            _set_margins(self._listing_stage, 0, 0, 0, 0)
+
+            stage_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, halign=Gtk.Align.CENTER)
+            _set_margins(stage_inner, 16, 16, 20, 20)
+
+            cap_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            live_dot = Gtk.Box(valign=Gtk.Align.CENTER)
+            live_dot.add_css_class("fogg-md-live")
+            site_lbl = Gtk.Label(label="plugins.omarchy.org", xalign=0.0, hexpand=True)
+            site_lbl.add_css_class("fogg-md-stagecap")
+            size_lbl = Gtk.Label(label="311 × 175 · 1:1")
+            size_lbl.add_css_class("fogg-md-stagecap")
+            cap_row.append(live_dot)
+            cap_row.append(site_lbl)
+            cap_row.append(size_lbl)
+            stage_inner.append(cap_row)
+
+            # True-size square marketplace card (311px)
+            mk_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, halign=Gtk.Align.START)
+            mk_card.add_css_class("fogg-md-mk")
+            mk_card.set_size_request(311, -1)
+
+            self._mk_pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            self._mk_pic.set_size_request(311, 175)
+            mk_card.append(self._mk_pic)
+
+            mk_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            mk_body.add_css_class("fogg-md-mk-body")
+
+            mk_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self._mk_name = Gtk.Label(label="", xalign=0.0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            self._mk_name.add_css_class("fogg-md-mk-name")
+            self._mk_ver = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+            self._mk_ver.add_css_class("fogg-md-mk-ver")
+            mk_head.append(self._mk_name)
+            mk_head.append(self._mk_ver)
+            mk_body.append(mk_head)
+
+            self._mk_author = Gtk.Label(label="", xalign=0.0, ellipsize=Pango.EllipsizeMode.END)
+            self._mk_author.add_css_class("fogg-md-mk-author")
+            self._mk_author.set_margin_top(2)
+            mk_body.append(self._mk_author)
+
+            self._mk_desc = Gtk.Label(
+                label="",
+                xalign=0.0,
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+            )
+            self._mk_desc.add_css_class("fogg-md-mk-desc")
+            self._mk_desc.set_margin_top(6)
+            self._mk_desc.set_margin_bottom(11)
+            self._mk_desc.set_max_width_chars(38)
+            mk_body.append(self._mk_desc)
+
+            mk_foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            self._mk_tags_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5, hexpand=True)
+            mk_install = Gtk.Label(label="INSTALL", valign=Gtk.Align.CENTER)
+            mk_install.add_css_class("fogg-md-mk-install")
+            mk_foot.append(self._mk_tags_box)
+            mk_foot.append(mk_install)
+            mk_body.append(mk_foot)
+
+            mk_card.append(mk_body)
+            stage_inner.append(mk_card)
+
+            fold_note = Gtk.Label(label="▬ bright text is all the browse grid shows", xalign=0.0)
+            fold_note.add_css_class("caption")
+            fold_note.add_css_class("dim-label")
+            stage_inner.append(fold_note)
+            self._listing_stage.append(stage_inner)
+
+            self._listing_multi.set_child("form", form_scroll)
+            self._listing_multi.set_child("stage", self._listing_stage)
+            self._listing_multi.set_layout_name("wide")
+            return self._listing_multi
+
+        def _update_marketplace_card(self) -> None:
+            m = self.state["manifest"]
+            bw = m.get("barWidget") or {}
+            name = str(m.get("name") or "").strip() or "(Untitled plugin)"
+            ver = str(m.get("version") or "0.0.0").strip()
+            author = str(m.get("author") or "Unknown").strip()
+            cat = str(bw.get("category") or "").strip()
+            desc = str(m.get("description") or "").strip()
+
+            self._mk_name.set_text(name)
+            self._mk_ver.set_text(f"v{ver}")
+            self._mk_author.set_text(f"by {author} · {cat}" if cat else f"by {author}")
+
+            # Exact browse-grid 1-line fold split using Pango layout measurement (285px - 28px fade)
+            if not desc:
+                self._mk_desc.set_markup("<span alpha='48%'>No description yet.</span>")
+            else:
+                layout = self._mk_desc.create_pango_layout(desc)
+                inside, byte_idx, _trailing = layout.xy_to_index((285 - 28) * Pango.SCALE, 0)
+                if inside and byte_idx > 0:
+                    fold = len(desc.encode("utf-8")[:byte_idx].decode("utf-8", errors="ignore"))
+                else:
+                    fold = len(desc)
+                bright = html.escape(desc[:fold], quote=False)
+                rest = html.escape(desc[fold:], quote=False)
+                if rest:
+                    self._mk_desc.set_markup(f"{bright}<span alpha='48%'>{rest}</span>")
+                else:
+                    self._mk_desc.set_markup(bright)
+
+            # Rebuild kinds tags
+            child = self._mk_tags_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self._mk_tags_box.remove(child)
+                child = nxt
+            for kind in (m.get("kinds") or []):
+                tag = Gtk.Label(label=str(kind), valign=Gtk.Align.CENTER)
+                tag.add_css_class("fogg-md-mk-tag")
+                self._mk_tags_box.append(tag)
+
+            # Description meter
+            n = len(str(m.get("description") or ""))
+            self._desc_meter.set_fraction(min(1.0, n / float(ms.MANIFEST_DESC_MAX)))
+            self._desc_count.set_text(f"{n} / {ms.MANIFEST_DESC_MAX}")
+            if n == 0 or n > ms.MANIFEST_DESC_MAX:
+                st = "error"
+            elif n > 420:
+                st = "warning"
+            else:
+                st = None
+            _set_status_class(self._desc_meter, st, classes=("warning", "error"))
+            _set_status_class(self._desc_count, st, classes=("warning", "error"))
+
+        # ------------------------------------------------- Page 2: Bar & Entry --
+
+        def _build_bar_page(self) -> Gtk.Widget:
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            clamp = Adw.Clamp(maximum_size=720, tightening_threshold=560)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+            _set_margins(box, 16, 24, 24, 24)
+
+            # Mini Omarchy top bar preview
+            bar_stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            bar_stage.add_css_class("fogg-md-stage")
+            _set_margins(bar_stage, 0, 0, 0, 0)
+            bar_pad = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            _set_margins(bar_pad, 14, 12, 16, 16)
+
+            self._minibar = Gtk.CenterBox()
+            self._minibar.add_css_class("fogg-md-minibar")
+            self._zone_boxes: dict[str, Gtk.Box] = {}
+            self._zone_labels: dict[str, Gtk.Label] = {}
+
+            left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            _set_margins(left_box, 0, 0, 10, 8)
+            left_box.append(Gtk.Label(label="1  2  3  4"))
+            center_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            center_box.append(Gtk.Label(label="Sun 16:42"))
+            right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            _set_margins(right_box, 0, 0, 8, 10)
+            right_box.append(Gtk.Label(label="wifi · 88%"))
+
+            self._zone_boxes["left"] = left_box
+            self._zone_boxes["center"] = center_box
+            self._zone_boxes["right"] = right_box
+
+            self._fogg_bar_dot = Gtk.Box(valign=Gtk.Align.CENTER)
+            self._fogg_bar_dot.add_css_class("fogg-md-fdot")
+            self._fogg_bar_dot.set_tooltip_text("Fogg bar widget placement")
+
+            self._minibar.set_start_widget(left_box)
+            self._minibar.set_center_widget(center_box)
+            self._minibar.set_end_widget(right_box)
+            bar_pad.append(self._minibar)
+
+            zones_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True)
+            for zname, ztxt, xal in (("left", "LEFT", 0.0), ("center", "CENTER", 0.5), ("right", "RIGHT", 1.0)):
+                zl = Gtk.Label(label=ztxt, xalign=xal)
+                zl.add_css_class("fogg-md-zone")
+                self._zone_labels[zname] = zl
+                zones_row.append(zl)
+            bar_pad.append(zones_row)
+            bar_stage.append(bar_pad)
+            box.append(bar_stage)
+
+            # Bar widget group
+            g_bw = Adw.PreferencesGroup(title="Bar widget")
+            self._bw_name_row = Adw.EntryRow(title="Display name")
+            self._bw_name_row.connect("changed", self._on_bw_field_changed, "displayName")
+            g_bw.add(self._bw_name_row)
+            self._field_widgets[("bar", "barWidget.displayName")] = self._bw_name_row
+
+            self._bw_desc_row = Adw.EntryRow(title="Description")
+            self._bw_desc_row.connect("changed", self._on_bw_field_changed, "description")
+            g_bw.add(self._bw_desc_row)
+            self._field_widgets[("bar", "barWidget.description")] = self._bw_desc_row
+
+            self._cat_choices = list(ms.OMARCHY_CATEGORIES) + ["Custom…"]
+            self._bw_cat_combo = Adw.ComboRow(
+                title="Category",
+                model=Gtk.StringList.new(self._cat_choices),
+            )
+            self._bw_cat_combo.connect("notify::selected", self._on_bw_category_combo)
+            g_bw.add(self._bw_cat_combo)
+
+            self._bw_cat_custom_row = Adw.EntryRow(title="Custom category")
+            self._bw_cat_custom_row.set_visible(False)
+            self._bw_cat_custom_row.connect("changed", self._on_bw_category_custom)
+            g_bw.add(self._bw_cat_custom_row)
+
+            sec_row = Adw.ActionRow(title="Default section")
+            self._bw_section_tg = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
+            for key, lbl in (("left", "Left"), ("center", "Center"), ("right", "Right")):
+                self._bw_section_tg.add(Adw.Toggle(name=key, label=lbl))
+            self._bw_section_tg.connect("notify::active-name", self._on_bw_section_changed)
+            sec_row.add_suffix(self._bw_section_tg)
+            g_bw.add(sec_row)
+            self._field_widgets[("bar", "barWidget.defaultSection")] = sec_row
+
+            self._bw_multi_row = Adw.SwitchRow(title="Allow multiple")
+            self._bw_multi_row.connect("notify::active", self._on_bw_multi_changed)
+            g_bw.add(self._bw_multi_row)
+
+            self._bw_form_row = Adw.EntryRow(title="Settings form (optional)")
+            self._bw_form_status = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+            self._bw_form_row.add_suffix(self._bw_form_status)
+            self._bw_form_row.connect("changed", self._on_bw_field_changed, "settingsForm")
+            g_bw.add(self._bw_form_row)
+            box.append(g_bw)
+
+            # Entry points group (with bundle status & Rebuild button in group header!)
+            self._ep_group = Adw.PreferencesGroup(title="Entry points")
+            hdr_suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+            self._bundle_spinner = Adw.Spinner()
+            self._bundle_spinner.set_visible(False)
+            self._bundle_pill = Gtk.Label(label="✓ Fresh")
+            self._bundle_pill.add_css_class("fogg-value-pill")
+            self._rebuild_btn = Gtk.Button(
+                child=Adw.ButtonContent(icon_name="view-refresh-symbolic", label="Rebuild QML Bundle")
+            )
+            self._rebuild_btn.add_css_class("flat")
+            self._rebuild_btn.connect("clicked", lambda *_: self._on_rebuild_qml_bundle())
+            hdr_suffix.append(self._bundle_spinner)
+            hdr_suffix.append(self._bundle_pill)
+            hdr_suffix.append(self._rebuild_btn)
+            self._ep_group.set_header_suffix(hdr_suffix)
+            self._field_widgets[("bar", "qml_bundle")] = self._rebuild_btn
+            self._field_widgets[("bar", "entryPoints")] = self._ep_group
+            box.append(self._ep_group)
+
+            clamp.set_child(box)
+            scroll.set_child(clamp)
+            return scroll
+
+        def _update_minibar_dot(self, section: str) -> None:
+            sec = section if section in self._zone_boxes else "right"
+            parent = self._fogg_bar_dot.get_parent()
+            if parent is not None:
+                parent.remove(self._fogg_bar_dot)
+            target = self._zone_boxes[sec]
+            if sec == "right":
+                target.prepend(self._fogg_bar_dot)
+            else:
+                target.append(self._fogg_bar_dot)
+            for z, lbl in self._zone_labels.items():
+                if z == sec:
+                    lbl.add_css_class("active")
+                else:
+                    lbl.remove_css_class("active")
+
+        def _rebuild_entry_point_rows(self) -> None:
+            for r in self._entry_rows:
+                self._ep_group.remove(r)
+            self._entry_rows.clear()
+
+            m = self.state["manifest"]
+            eps = m.get("entryPoints") if isinstance(m.get("entryPoints"), dict) else {}
+            bundle = ms.compute_qml_bundle_status(self.repo_root, m)
+            if bundle["fresh"]:
+                self._bundle_pill.set_text(f"{bundle['expected_dir']} · ✓ Fresh")
+                _set_status_class(self._bundle_pill, "success")
+                self._rebuild_btn.remove_css_class("suggested-action")
+                self._rebuild_btn.add_css_class("flat")
+            else:
+                prefix = f"{bundle['expected_dir']} · " if bundle["expected_dir"] else ""
+                self._bundle_pill.set_text(f"{prefix}! Stale")
+                _set_status_class(self._bundle_pill, "warning")
+                self._rebuild_btn.remove_css_class("flat")
+                self._rebuild_btn.add_css_class("suggested-action")
+
+            ordered_keys = ["service", "barWidget", "panel"] + [
+                k for k in eps.keys() if k not in ("service", "barWidget", "panel")
+            ]
+            for key in ordered_keys:
+                if key in eps:
+                    rel = str(eps[key] or "")
+                    st, st_lbl = ms.inspect_entrypoint(self.repo_root, rel)
+                    row = Adw.ActionRow(
+                        title=key,
+                        subtitle=GLib.markup_escape_text(rel or "(empty)"),
+                        activatable=True,
+                    )
+                    row.add_css_class("property")
+                    ind = Gtk.Label(label=st_lbl, valign=Gtk.Align.CENTER)
+                    ind.add_css_class("fogg-md-ok" if st == "ok" else "fogg-md-err-txt")
+                    row.add_suffix(ind)
+
+                    edit_btn = Gtk.MenuButton(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER)
+                    edit_btn.add_css_class("flat")
+                    edit_btn.set_tooltip_text(f"Edit entryPoints.{key}")
+                    edit_btn.set_popover(self._make_entrypoint_popover(key, rel, edit_btn))
+                    row.add_suffix(edit_btn)
+                    row.connect("activated", lambda _r, b=edit_btn: b.popup())
+
+                    if key not in ("service", "barWidget"):
+                        rm_btn = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+                        rm_btn.add_css_class("flat")
+                        rm_btn.set_tooltip_text(f"Remove entryPoints.{key}")
+                        rm_btn.connect("clicked", self._on_remove_entrypoint, key)
+                        row.add_suffix(rm_btn)
+
+                    self._ep_group.add(row)
+                    self._entry_rows.append(row)
+                    self._field_widgets[("bar", f"entryPoints.{key}")] = row
+                else:
+                    row = Adw.ActionRow(title=key, subtitle="not declared")
+                    row.add_css_class("property")
+                    add_btn = Gtk.MenuButton(icon_name="list-add-symbolic", valign=Gtk.Align.CENTER)
+                    add_btn.add_css_class("flat")
+                    add_btn.set_tooltip_text(f"Declare entryPoints.{key}")
+                    add_btn.set_popover(self._make_entrypoint_popover(key, f"{key.capitalize()}.qml", add_btn))
+                    row.add_suffix(add_btn)
+                    self._ep_group.add(row)
+                    self._entry_rows.append(row)
+
+        def _make_entrypoint_popover(self, key: str, current_rel: str, parent_btn: Gtk.MenuButton) -> Gtk.Popover:
+            pop = Gtk.Popover()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            _set_margins(box, 10, 10, 10, 10)
+            lbl = Gtk.Label(label=f"entryPoints.{key} (relative path)", xalign=0.0)
+            lbl.add_css_class("caption")
+            lbl.add_css_class("dim-label")
+            ent = Gtk.Entry(text=current_rel, width_chars=30)
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, halign=Gtk.Align.END)
+            apply_btn = Gtk.Button(label="Apply")
+            apply_btn.add_css_class("suggested-action")
+
+            def _apply(*_):
+                val = ent.get_text().strip()
+                eps = self.state["manifest"].setdefault("entryPoints", {})
+                if val:
+                    eps[key] = val
+                else:
+                    eps.pop(key, None)
+                pop.popdown()
+                self._rebuild_entry_point_rows()
+                self._on_state_mutated()
+
+            ent.connect("activate", _apply)
+            apply_btn.connect("clicked", _apply)
+            btn_row.append(apply_btn)
+            box.append(lbl)
+            box.append(ent)
+            box.append(btn_row)
+            pop.set_child(box)
+            return pop
+
+        def _on_remove_entrypoint(self, _btn, key: str) -> None:
+            self.state["manifest"].setdefault("entryPoints", {}).pop(key, None)
+            self._rebuild_entry_point_rows()
+            self._on_state_mutated()
+
+        def _on_rebuild_qml_bundle(self) -> None:
+            if "manifest.json" in self.store.dirty_files(self.state):
+                dlg = Adw.AlertDialog.new(
+                    "Save manifest.json before rebuilding?",
+                    "Rebuilding the content-hashed ui-<hash>/ bundle updates manifest.json on disk.",
+                )
+                dlg.add_response("cancel", "Cancel")
+                dlg.add_response("save_rebuild", "Save & Rebuild")
+                dlg.set_response_appearance("save_rebuild", Adw.ResponseAppearance.SUGGESTED)
+                dlg.set_default_response("save_rebuild")
+                dlg.set_close_response("cancel")
+
+                def _done(_d, res):
+                    try:
+                        ans = dlg.choose_finish(res)
+                    except Exception:
+                        return
+                    if ans == "save_rebuild":
+                        if self._perform_save(silent_toast=True):
+                            self._run_qml_rebuild_async()
+
+                dlg.choose(self, None, _done)
+                return
+            self._run_qml_rebuild_async()
+
+        def _run_qml_rebuild_async(self) -> None:
+            self._bundle_spinner.set_visible(True)
+            self._bundle_pill.set_text("rebuilding…")
+            self._rebuild_btn.set_sensitive(False)
+
+            def _worker():
+                self._ignore_fs_until = time.monotonic() + 2.5
+                rc, out = ms.run_qml_bundle_fix(self.repo_root)
+                GLib.idle_add(self._on_qml_rebuild_done, rc, out)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_qml_rebuild_done(self, rc: int, out: str) -> bool:
+            self._bundle_spinner.set_visible(False)
+            self._rebuild_btn.set_sensitive(True)
+            if rc == 0:
+                try:
+                    self.store.reload_single_file(self.state, "manifest.json")
+                    self._loading = True
+                    try:
+                        self._populate_all_widgets()
+                    finally:
+                        self._loading = False
+                    self._run_live_validation()
+                    self._refresh_dirty_chrome()
+                except Exception:
+                    pass
+                self._toast("Rebuilt live-reload QML bundle", timeout=3)
+            else:
+                last = (out.splitlines()[-1] if out else "QML bundle rebuild failed")
+                self._toast(last, timeout=4)
+                self._rebuild_entry_point_rows()
+            return False
+
+        # ------------------------------------------------- Page 3: Releases --
+
+        def _build_releases_page(self) -> Gtk.Widget:
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            clamp = Adw.Clamp(maximum_size=720, tightening_threshold=560)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+            _set_margins(box, 16, 24, 24, 24)
+
+            # Current release card
+            cur_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            cur_card.add_css_class("card")
+            cur_card.add_css_class("fogg-md-current")
+
+            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self._rel_vpill = Gtk.Label(label="v1.2.9", valign=Gtk.Align.CENTER)
+            self._rel_vpill.add_css_class("fogg-md-vpill")
+            cur_hdr = Gtk.Label(label="Current release", xalign=0.0, hexpand=True)
+            cur_hdr.add_css_class("heading")
+            quiet_lbl = Gtk.Label(label="Quiet release", valign=Gtk.Align.CENTER)
+            quiet_lbl.add_css_class("dim-label")
+            self._quiet_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+            self._quiet_switch.connect("notify::active", self._on_quiet_toggled)
+            for w in (self._rel_vpill, cur_hdr, quiet_lbl, self._quiet_switch):
+                top_row.append(w)
+            cur_card.append(top_row)
+
+            self._hook_entry = Gtk.Entry(
+                placeholder_text="One sentence: why should users update?",
+                max_length=ms.HOOK_HARD_MAX,
+                hexpand=True,
+            )
+            self._hook_entry.add_css_class("fogg-md-hook")
+            self._hook_entry.connect("changed", self._on_current_hook_changed)
+            cur_card.append(self._hook_entry)
+            self._field_widgets[("releases", "current_hook")] = self._hook_entry
+
+            # LevelBar (0..180) with tick at 140
+            bar_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            bar_overlay = Gtk.Overlay(hexpand=True, valign=Gtk.Align.CENTER)
+            self._hook_bar = Gtk.LevelBar(min_value=0.0, max_value=float(ms.HOOK_HARD_MAX), value=0.0)
+            self._hook_bar.add_css_class("fogg-md-hookbar")
+            self._hook_bar.add_offset_value(Gtk.LEVEL_BAR_OFFSET_LOW, float(ms.HOOK_RECOMMENDED_MAX))
+            self._hook_bar.add_offset_value(Gtk.LEVEL_BAR_OFFSET_HIGH, float(ms.HOOK_HARD_MAX - 1))
+            self._hook_bar.add_offset_value(Gtk.LEVEL_BAR_OFFSET_FULL, float(ms.HOOK_HARD_MAX))
+            bar_overlay.set_child(self._hook_bar)
+
+            # Visual tick at 140/180 (~77.8% across bar)
+            tick_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, valign=Gtk.Align.CENTER)
+            tick_box.set_can_target(False)
+            left_pad = Gtk.Box(hexpand=True)
+            right_pad = Gtk.Box(hexpand=False)
+            right_pad.set_size_request(118, 1)
+            tick = Gtk.Box(valign=Gtk.Align.CENTER)
+            tick.add_css_class("fogg-md-tick")
+            tick_box.append(left_pad)
+            tick_box.append(tick)
+            tick_box.append(right_pad)
+            bar_overlay.add_overlay(tick_box)
+
+            self._hook_count = Gtk.Label(label="0 / 140")
+            self._hook_count.add_css_class("fogg-md-count")
+            bar_row.append(bar_overlay)
+            bar_row.append(self._hook_count)
+            cur_card.append(bar_row)
+
+            # Omarchy Toast Specimen Stage
+            toast_stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+            toast_stage.add_css_class("fogg-md-stage")
+            toast_stage.set_size_request(-1, 150)
+
+            self._toast_specimen = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                halign=Gtk.Align.CENTER,
+                valign=Gtk.Align.CENTER,
+            )
+            self._toast_specimen.add_css_class("fogg-md-toast")
+            self._toast_specimen.set_size_request(380, -1)
+            _set_margins(self._toast_specimen, 16, 16, 16, 16)
+
+            tb_body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            tb_body.add_css_class("fogg-md-toast-body")
+
+            thumb = Gtk.Label(label="F", halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
+            thumb.add_css_class("fogg-md-toast-thumb")
+
+            txt_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+            hdr_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self._toast_title_lbl = Gtk.Label(label="Fogg v1.2.9 is available", xalign=0.0, hexpand=True)
+            self._toast_title_lbl.add_css_class("fogg-md-toast-title")
+            stamp_lbl = Gtk.Label(label="now")
+            stamp_lbl.add_css_class("fogg-md-toast-stamp")
+            hdr_line.append(self._toast_title_lbl)
+            hdr_line.append(stamp_lbl)
+
+            self._toast_body_lbl = Gtk.Label(
+                label=UPDATE_CMD,
+                xalign=0.0,
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+                lines=2,
+                ellipsize=Pango.EllipsizeMode.END,
+                max_width_chars=44,
+            )
+            self._toast_body_lbl.add_css_class("fogg-md-toast-text")
+            txt_col.append(hdr_line)
+            txt_col.append(self._toast_body_lbl)
+
+            tb_body.append(thumb)
+            tb_body.append(txt_col)
+            self._toast_specimen.append(tb_body)
+
+            act_lbl = Gtk.Label(label="Update now", halign=Gtk.Align.FILL, xalign=0.5)
+            act_lbl.add_css_class("fogg-md-toast-action")
+            self._toast_specimen.append(act_lbl)
+
+            # Expand toast body lines on pointer hover (matching Omarchy Toast.qml!)
+            motion = Gtk.EventControllerMotion()
+            motion.connect("enter", lambda *_: self._toast_body_lbl.set_lines(8))
+            motion.connect("leave", lambda *_: self._toast_body_lbl.set_lines(2))
+            self._toast_specimen.add_controller(motion)
+
+            toast_stage.append(self._toast_specimen)
+            cur_card.append(toast_stage)
+
+            foot_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self._toast_caption = Gtk.Label(
+                label="Toast shows two lines at rest · hover expands",
+                xalign=0.0,
+                hexpand=True,
+            )
+            self._toast_caption.add_css_class("caption")
+            self._toast_caption.add_css_class("dim-label")
+            self._preview_toast_btn = Gtk.Button(
+                child=Adw.ButtonContent(icon_name="mail-send-symbolic", label="Send Desktop Preview")
+            )
+            self._preview_toast_btn.set_tooltip_text("Pop the live Omarchy notification locally (Ctrl+P)")
+            self._preview_toast_btn.connect("clicked", lambda *_: self._send_desktop_toast_preview())
+            foot_row.append(self._toast_caption)
+            foot_row.append(self._preview_toast_btn)
+            cur_card.append(foot_row)
+            box.append(cur_card)
+
+            # History group
+            self._rel_history_group = Adw.PreferencesGroup(title="History")
+            self._add_ver_btn_row = Adw.ButtonRow(
+                start_icon_name="list-add-symbolic",
+                title="Add version",
+            )
+            self._add_ver_popover = Gtk.Popover()
+            self._add_ver_popover.set_parent(self._add_ver_btn_row)
+            self._add_ver_btn_row.connect("destroy", lambda *_: self._add_ver_popover.unparent())
+            av_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            _set_margins(av_box, 10, 10, 10, 10)
+            av_lbl = Gtk.Label(label="Version (X.Y.Z)", xalign=0.0)
+            av_lbl.add_css_class("caption")
+            av_lbl.add_css_class("dim-label")
+            self._add_ver_entry = Gtk.Entry(placeholder_text="1.2.8", width_chars=16)
+            av_add_btn = Gtk.Button(label="Add")
+            av_add_btn.add_css_class("suggested-action")
+            av_add_btn.connect("clicked", self._on_add_release_version)
+            self._add_ver_entry.connect("activate", self._on_add_release_version)
+            av_box.append(av_lbl)
+            av_box.append(self._add_ver_entry)
+            av_box.append(av_add_btn)
+            self._add_ver_popover.set_child(av_box)
+            self._add_ver_btn_row.connect("activated", lambda *_: self._add_ver_popover.popup())
+            self._rel_history_group.add(self._add_ver_btn_row)
+            box.append(self._rel_history_group)
+
+            clamp.set_child(box)
+            scroll.set_child(clamp)
+            return scroll
+
+        def _update_current_release_ui(self) -> None:
+            ver = str(self.state["manifest"].get("version") or "0.0.0").strip()
+            self._rel_vpill.set_text(f"v{ver}")
+            entry = self.state["releases"].get(ver)
+            if entry is None:
+                hook = ""
+                quiet = False
+            else:
+                hook = str(entry.get("hook") or "")
+                quiet = not bool(entry.get("notify", bool(hook.strip())))
+
+            prev = self._loading
+            self._loading = True
+            try:
+                if self._hook_entry.get_text() != hook:
+                    self._hook_entry.set_text(hook)
+                if self._quiet_switch.get_active() != quiet:
+                    self._quiet_switch.set_active(quiet)
+            finally:
+                self._loading = prev
+
+            clean = ms.sanitize_hook(hook)
+            n = len(clean)
+            self._hook_bar.set_value(min(float(ms.HOOK_HARD_MAX), float(n)))
+            self._hook_count.set_text(f"{n} / {ms.HOOK_RECOMMENDED_MAX}")
+            if n > ms.HOOK_HARD_MAX:
+                st = "error"
+            elif n > ms.HOOK_RECOMMENDED_MAX:
+                st = "warning"
+            else:
+                st = None
+            _set_status_class(self._hook_count, st, classes=("warning", "error"))
+
+            if quiet:
+                self._hook_entry.add_css_class("fogg-md-quiet")
+                self._toast_specimen.add_css_class("fogg-md-quiet")
+                self._toast_caption.set_text("No notification for this version")
+                self._toast_title_lbl.set_text(f"Fogg v{ver} is available")
+                self._toast_body_lbl.set_text(UPDATE_CMD)
+            else:
+                self._hook_entry.remove_css_class("fogg-md-quiet")
+                self._toast_specimen.remove_css_class("fogg-md-quiet")
+                self._toast_caption.set_text("Toast shows two lines at rest · hover expands")
+                if clean:
+                    self._toast_title_lbl.set_text(f"Fogg v{ver} is out")
+                    self._toast_body_lbl.set_text(f"{clean}\n{UPDATE_CMD}")
+                else:
+                    self._toast_title_lbl.set_text(f"Fogg v{ver} is available")
+                    self._toast_body_lbl.set_text(UPDATE_CMD)
+
+        def _rebuild_release_history(self) -> None:
+            for r in self._history_rows:
+                self._rel_history_group.remove(r)
+            self._history_rows.clear()
+            self._rel_history_group.remove(self._add_ver_btn_row)
+
+            cur_ver = str(self.state["manifest"].get("version") or "").strip()
+            other_vers = [
+                v for v in sorted(self.state["releases"].keys(), key=ms.semver_sort_key, reverse=True)
+                if v != cur_ver
+            ]
+            for v in other_vers:
+                item = self.state["releases"][v]
+                row = Adw.EntryRow(title=f"v{v}", text=str(item.get("hook") or ""))
+                bell = Gtk.ToggleButton(
+                    icon_name="preferences-system-notifications-symbolic",
+                    active=bool(item.get("notify", True)),
+                    valign=Gtk.Align.CENTER,
+                )
+                bell.add_css_class("flat")
+                bell.set_tooltip_text("Toggle push notification for this release")
+
+                def _on_bell(b, ver=v):
+                    if self._loading:
+                        return
+                    self.state["releases"][ver]["notify"] = bool(b.get_active())
+                    self._on_state_mutated()
+
+                def _on_text(r, ver=v):
+                    if self._loading:
+                        return
+                    self.state["releases"][ver]["hook"] = r.get_text()
+                    self._on_state_mutated()
+
+                bell.connect("toggled", _on_bell)
+                row.connect("changed", _on_text)
+
+                rm_btn = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+                rm_btn.add_css_class("flat")
+                rm_btn.set_tooltip_text(f"Remove v{v} entry")
+                rm_btn.connect("clicked", self._on_remove_release_version, v)
+
+                row.add_suffix(bell)
+                row.add_suffix(rm_btn)
+                self._rel_history_group.add(row)
+                self._history_rows.append(row)
+                self._field_widgets[("releases", f"releases.{v}")] = row
+
+            self._rel_history_group.add(self._add_ver_btn_row)
+
+        def _on_add_release_version(self, *_args) -> None:
+            ver = self._add_ver_entry.get_text().strip().lstrip("v")
+            if not ms.STRICT_SEMVER_RE.match(ver):
+                self._add_ver_entry.add_css_class("error")
+                return
+            self._add_ver_entry.remove_css_class("error")
+            if ver not in self.state["releases"]:
+                self.state["releases"][ver] = {"hook": "", "notify": True}
+            self._add_ver_entry.set_text("")
+            self._add_ver_popover.popdown()
+            self._update_current_release_ui()
+            self._rebuild_release_history()
+            self._on_state_mutated()
+
+        def _on_remove_release_version(self, _btn, ver: str) -> None:
+            self.state["releases"].pop(ver, None)
+            self._rebuild_release_history()
+            self._on_state_mutated()
+
+        def _send_desktop_toast_preview(self) -> None:
+            ver = str(self.state["manifest"].get("version") or "0.0.0").strip()
+            entry = self.state["releases"].get(ver) or {}
+            hook = "" if (entry and not entry.get("notify", True)) else str(entry.get("hook") or "")
+
+            def _worker():
+                rc, out = ms.run_toast_preview(self.repo_root, ver, hook)
+                msg = f"Sent Omarchy toast preview for v{ver}" if rc == 0 else (out or "Could not send desktop toast")
+                GLib.idle_add(self._toast, msg, 3)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        # ------------------------------------------------- Page 4: Preview --
+
+        def _build_preview_page(self) -> Gtk.Widget:
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            clamp = Adw.Clamp(maximum_size=720, tightening_threshold=560)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
+            _set_margins(box, 16, 24, 24, 24)
+
+            aspect = Gtk.AspectFrame(ratio=16.0 / 9.0, obey_child=False, hexpand=True)
+            self._prev_overlay = Gtk.Overlay()
+            self._prev_overlay.add_css_class("fogg-md-stage")
+
+            self._prev_scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+            self._prev_pic = Gtk.Picture(
+                content_fit=Gtk.ContentFit.CONTAIN,
+                can_shrink=True,
+                halign=Gtk.Align.FILL,
+                valign=Gtk.Align.FILL,
+            )
+            self._prev_scroll.set_child(self._prev_pic)
+            self._prev_overlay.set_child(self._prev_scroll)
+
+            # Card-mode caption overlay
+            self._prev_card_cap = Gtk.Label(
+                label="311 × 175 · as shown on the browse card",
+                halign=Gtk.Align.CENTER,
+                valign=Gtk.Align.START,
+            )
+            self._prev_card_cap.add_css_class("fogg-md-stagecap")
+            self._prev_card_cap.set_margin_top(12)
+            self._prev_card_cap.set_visible(False)
+            self._prev_overlay.add_overlay(self._prev_card_cap)
+
+            # Zoom ToggleGroup overlay
+            zoom_tg = Adw.ToggleGroup(halign=Gtk.Align.CENTER, valign=Gtk.Align.END)
+            zoom_tg.add_css_class("osd")
+            _set_margins(zoom_tg, 0, 11, 0, 0)
+            for name, lbl in (("fit", "Fit"), ("card", "Card 311×175"), ("native", "1:1")):
+                zoom_tg.add(Adw.Toggle(name=name, label=lbl))
+            zoom_tg.set_active_name("fit")
+            zoom_tg.connect("notify::active-name", self._on_preview_zoom_changed)
+            self._prev_overlay.add_overlay(zoom_tg)
+
+            # Drag-and-drop hover overlay
+            self._drop_overlay = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=6,
+                halign=Gtk.Align.FILL,
+                valign=Gtk.Align.FILL,
+            )
+            self._drop_overlay.add_css_class("fogg-md-drop")
+            drop_inner = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=6,
+                halign=Gtk.Align.CENTER,
+                valign=Gtk.Align.CENTER,
+                vexpand=True,
+            )
+            d_ico = Gtk.Image.new_from_icon_name("image-x-generic-symbolic")
+            d_ico.set_pixel_size(32)
+            d_title = Gtk.Label(label="Drop to replace preview.png")
+            d_title.add_css_class("title-3")
+            d_sub = Gtk.Label(label="PNG · WebP · JPEG → saved as preview.png")
+            d_sub.add_css_class("caption")
+            d_sub.add_css_class("dim-label")
+            for w in (d_ico, d_title, d_sub):
+                drop_inner.append(w)
+            self._drop_overlay.append(drop_inner)
+            self._drop_overlay.set_visible(False)
+            self._drop_overlay.set_can_target(False)
+            self._prev_overlay.add_overlay(self._drop_overlay)
+
+            # DropTarget on the preview stage
+            dt = Gtk.DropTarget.new(Gdk.FileList.__gtype__, Gdk.DragAction.COPY)
+            dt.connect("enter", lambda *_: (self._drop_overlay.set_visible(True), Gdk.DragAction.COPY)[1])
+            dt.connect("leave", lambda *_: self._drop_overlay.set_visible(False))
+            dt.connect("drop", self._on_preview_drop)
+            self._prev_overlay.add_controller(dt)
+
+            aspect.set_child(self._prev_overlay)
+            box.append(aspect)
+
+            # Spec pills wrap box
+            self._prev_pills_wrap = Adw.WrapBox(child_spacing=7, line_spacing=7)
+            self._pill_dims = Gtk.Label(label="")
+            self._pill_mp = Gtk.Label(label="")
+            self._pill_size = Gtk.Label(label="")
+            self._pill_webp = Gtk.Label(label="WebP → 720 card · 1600 detail")
+            self._pill_dups = Gtk.Label(label="")
+            for pill in (self._pill_dims, self._pill_mp, self._pill_size, self._pill_webp, self._pill_dups):
+                pill.add_css_class("fogg-value-pill")
+                self._prev_pills_wrap.append(pill)
+            box.append(self._prev_pills_wrap)
+
+            # Bottom action bar
+            act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            replace_btn = Gtk.Button(
+                child=Adw.ButtonContent(icon_name="document-open-symbolic", label="Replace Image…")
+            )
+            replace_btn.connect("clicked", lambda *_: self._action_replace_image())
+            look_btn = Gtk.Button(
+                child=Adw.ButtonContent(icon_name="camera-photo-symbolic", label="Render BarWidget Look")
+            )
+            look_btn.add_css_class("flat")
+            look_btn.connect("clicked", lambda *_: self._render_barwidget_look())
+            hint = Gtk.Label(label="or drop an image on the frame", hexpand=True, xalign=1.0)
+            hint.add_css_class("caption")
+            hint.add_css_class("dim-label")
+            act_row.append(replace_btn)
+            act_row.append(look_btn)
+            act_row.append(hint)
+            box.append(act_row)
+            self._field_widgets[("preview", "preview.png")] = replace_btn
+
+            clamp.set_child(box)
+            scroll.set_child(clamp)
+            return scroll
+
+        def _on_preview_zoom_changed(self, tg, _pspec) -> None:
+            mode = tg.get_active_name() or "fit"
+            self._preview_mode = mode
+            self._prev_card_cap.set_visible(mode == "card")
+            if mode == "fit":
+                self._prev_pic.set_size_request(-1, -1)
+                self._prev_pic.set_halign(Gtk.Align.FILL)
+                self._prev_pic.set_valign(Gtk.Align.FILL)
+                self._prev_pic.set_can_shrink(True)
+                self._prev_pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            elif mode == "card":
+                self._prev_pic.set_size_request(311, 175)
+                self._prev_pic.set_halign(Gtk.Align.CENTER)
+                self._prev_pic.set_valign(Gtk.Align.CENTER)
+                self._prev_pic.set_can_shrink(True)
+                self._prev_pic.set_content_fit(Gtk.ContentFit.COVER)
+            else:  # 1:1 native pixels
+                tex = self._preview_texture
+                w = tex.get_width() if tex else -1
+                h = tex.get_height() if tex else -1
+                self._prev_pic.set_size_request(w, h)
+                self._prev_pic.set_halign(Gtk.Align.CENTER)
+                self._prev_pic.set_valign(Gtk.Align.CENTER)
+                self._prev_pic.set_can_shrink(False)
+                self._prev_pic.set_content_fit(Gtk.ContentFit.SCALE_DOWN)
+
+        def _load_preview_visuals(self) -> None:
+            src = self.state.get("preview_source") or self.store.path_of("preview.png")
+            info = ms.inspect_preview_image(src, self.repo_root)
+            self.state["preview_info"] = info
+
+            tex = None
+            if src and os.path.isfile(src):
+                try:
+                    tex = Gdk.Texture.new_from_filename(src)
+                except Exception:
+                    tex = None
+            self._preview_texture = tex
+            self._prev_pic.set_paintable(tex)
+            self._mk_pic.set_paintable(tex)
+
+            if not info["exists"]:
+                self._pill_dims.set_text("✗ preview.png missing")
+                _set_status_class(self._pill_dims, "error")
+                self._pill_mp.set_text("— / 40 MP")
+                _set_status_class(self._pill_mp, "error")
+                self._pill_size.set_text("— / 50 MB")
+                _set_status_class(self._pill_size, "error")
+            else:
+                w, h = info["width"], info["height"]
+                is_16_9 = w > 0 and h > 0 and abs((w / h) - (16.0 / 9.0)) <= 0.03
+                self._pill_dims.set_text(f"{'✓' if is_16_9 else '!'} {w}×{h} · {info['aspect']}")
+                _set_status_class(self._pill_dims, "success" if is_16_9 else "warning")
+
+                mp_ok = info["within_mp_limit"]
+                self._pill_mp.set_text(f"{'✓' if mp_ok else '✗'} {info['megapixels']:.2f} / 40 MP")
+                _set_status_class(self._pill_mp, "success" if mp_ok else "error")
+
+                sz_ok = info["within_size_limit"]
+                self._pill_size.set_text(f"{'✓' if sz_ok else '✗'} {info['size_human']} / 50 MB")
+                _set_status_class(self._pill_size, "success" if sz_ok else "error")
+
+            dups = info.get("duplicates") or []
+            if dups:
+                self._pill_dups.set_text(f"! duplicate: {', '.join(dups)}")
+                _set_status_class(self._pill_dups, "warning")
+            else:
+                self._pill_dups.set_text("✓ no duplicate preview.*")
+                _set_status_class(self._pill_dups, "success")
+
+        def _stage_preview_replacement(self, path: str) -> None:
+            if not path or not os.path.isfile(path):
+                self._toast("Selected file not found", timeout=3)
+                return
+            try:
+                Gdk.Texture.new_from_filename(path)
+            except Exception as exc:
+                self._toast(f"Not a supported image: {exc}", timeout=4)
+                return
+            self.state["preview_source"] = os.path.realpath(path)
+            self._load_preview_visuals()
+            self._on_state_mutated()
+            self._toast(f"Staged {os.path.basename(path)} → preview.png (Save to write)", timeout=3)
+
+        def _on_preview_drop(self, _dt, value, _x, _y) -> bool:
+            self._drop_overlay.set_visible(False)
+            try:
+                files = value.get_files() if hasattr(value, "get_files") else []
+                if files:
+                    p = files[0].get_path()
+                    if p:
+                        self._stage_preview_replacement(p)
+                        return True
+            except Exception as exc:
+                self._toast(f"Drop failed: {exc}", timeout=3)
+            return False
+
+        def _action_replace_image(self) -> None:
+            if self._active_page != "preview":
+                self._select_page("preview")
+            dlg = Gtk.FileDialog.new()
+            dlg.set_title("Select replacement preview image")
+            filt = Gtk.FileFilter()
+            filt.set_name("Images (PNG, WebP, JPEG)")
+            for mime in ("image/png", "image/webp", "image/jpeg"):
+                filt.add_mime_type(mime)
+            store = Gio.ListStore.new(Gtk.FileFilter)
+            store.append(filt)
+            dlg.set_filters(store)
+
+            def _done(_d, res):
+                try:
+                    gf = dlg.open_finish(res)
+                except Exception:
+                    return
+                if gf is not None and gf.get_path():
+                    self._stage_preview_replacement(gf.get_path())
+
+            dlg.open(self, None, _done)
+
+        def _render_barwidget_look(self) -> None:
+            self._toast("Rendering BarWidget preview via ./bin/dev look…", timeout=3)
+            out_path = os.path.join(tempfile.gettempdir(), f"fogg-look-{os.getpid()}.png")
+
+            def _worker():
+                rc, out = ms.run_dev_look(self.repo_root, out_path)
+                GLib.idle_add(self._show_look_result, rc, out, out_path)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _show_look_result(self, rc: int, out: str, out_path: str) -> bool:
+            if rc != 0 or not os.path.isfile(out_path):
+                self._toast(out.splitlines()[-1] if out else "./bin/dev look failed", timeout=4)
+                return False
+            dlg = Adw.Dialog(title="BarWidget Look", content_width=640, content_height=420)
+            tb = Adw.ToolbarView()
+            tb.add_top_bar(Adw.HeaderBar())
+            stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
+            stage.add_css_class("fogg-md-stage")
+            _set_margins(stage, 12, 12, 12, 12)
+            pic = Gtk.Picture.new_for_filename(out_path)
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_vexpand(True)
+            pic.set_hexpand(True)
+            stage.append(pic)
+            tb.set_content(stage)
+            dlg.set_child(tb)
+            dlg.present(self)
+            return False
+
+        # ------------------------------------------------- Page 5: Packaging --
+
+        def _build_packaging_page(self) -> Gtk.Widget:
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            clamp = Adw.Clamp(maximum_size=720, tightening_threshold=560)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+            _set_margins(box, 16, 24, 24, 24)
+
+            anchors = self.store.pkgbuild_anchors
+
+            def _guard_row(row: Adw.EntryRow, key: str) -> None:
+                if not anchors.get(key, True):
+                    row.set_editable(False)
+                    err = Gtk.Label(label="✗ not found in PKGBUILD", valign=Gtk.Align.CENTER)
+                    err.add_css_class("fogg-md-err-txt")
+                    row.add_suffix(err)
+
+            g_pkg = Adw.PreferencesGroup()
+            self._pb_maint_row = Adw.EntryRow(title="Maintainer")
+            self._pb_maint_row.connect("changed", self._on_pb_scalar_changed, "maintainer")
+            _guard_row(self._pb_maint_row, "maintainer")
+            g_pkg.add(self._pb_maint_row)
+
+            self._pb_name_row = Adw.EntryRow(title="pkgname")
+            self._pb_name_row.connect("changed", self._on_pb_scalar_changed, "pkgname")
+            _guard_row(self._pb_name_row, "pkgname")
+            g_pkg.add(self._pb_name_row)
+            self._field_widgets[("packaging", "pkgname")] = self._pb_name_row
+
+            self._pb_ver_row = Adw.ActionRow(title="pkgver", subtitle="1.2.9")
+            self._pb_ver_row.add_css_class("property")
+            self._pb_ver_sync = Gtk.Label(label="← manifest.json", valign=Gtk.Align.CENTER)
+            self._pb_ver_sync.add_css_class("fogg-md-sync")
+            lock_ico = Gtk.Image.new_from_icon_name("changes-prevent-symbolic")
+            lock_ico.set_valign(Gtk.Align.CENTER)
+            self._pb_ver_row.add_suffix(self._pb_ver_sync)
+            self._pb_ver_row.add_suffix(lock_ico)
+            g_pkg.add(self._pb_ver_row)
+            self._field_widgets[("packaging", "pkgver")] = self._pb_ver_row
+
+            self._pb_rel_row = Adw.SpinRow(
+                title="pkgrel",
+                adjustment=Gtk.Adjustment(value=1, lower=1, upper=99, step_increment=1, page_increment=5),
+                digits=0,
+            )
+            disable_scroll_wheel(self._pb_rel_row, Gtk)
+            self._pb_rel_row.connect("notify::value", self._on_pb_pkgrel_changed)
+            if not anchors.get("pkgrel", True):
+                self._pb_rel_row.set_sensitive(False)
+            g_pkg.add(self._pb_rel_row)
+            self._field_widgets[("packaging", "pkgrel")] = self._pb_rel_row
+
+            self._pb_desc_row = Adw.EntryRow(title="pkgdesc")
+            self._pb_desc_row.connect("changed", self._on_pb_scalar_changed, "pkgdesc")
+            _guard_row(self._pb_desc_row, "pkgdesc")
+            g_pkg.add(self._pb_desc_row)
+            self._field_widgets[("packaging", "pkgdesc")] = self._pb_desc_row
+
+            self._pb_url_row = Adw.EntryRow(title="url")
+            self._pb_url_sync = Gtk.Label(label="⇄ manifest.json", valign=Gtk.Align.CENTER)
+            self._pb_url_sync.add_css_class("fogg-md-sync")
+            self._pb_url_row.add_suffix(self._pb_url_sync)
+            self._pb_url_row.connect("changed", self._on_pb_url_changed)
+            _guard_row(self._pb_url_row, "url")
+            g_pkg.add(self._pb_url_row)
+            self._field_widgets[("packaging", "url")] = self._pb_url_row
+
+            self._pb_lic_row = Adw.EntryRow(title="license")
+            self._pb_lic_sync = Gtk.Label(label="⇄ manifest.json", valign=Gtk.Align.CENTER)
+            self._pb_lic_sync.add_css_class("fogg-md-sync")
+            self._pb_lic_row.add_suffix(self._pb_lic_sync)
+            self._pb_lic_row.connect("changed", self._on_pb_license_changed)
+            _guard_row(self._pb_lic_row, "license")
+            g_pkg.add(self._pb_lic_row)
+            self._field_widgets[("packaging", "license")] = self._pb_lic_row
+
+            self._pb_arch_row = Adw.EntryRow(title="arch")
+            self._pb_arch_row.connect("changed", self._on_pb_arch_changed)
+            _guard_row(self._pb_arch_row, "arch")
+            g_pkg.add(self._pb_arch_row)
+            box.append(g_pkg)
+
+            # depends chip group
+            g_deps = Adw.PreferencesGroup(title="depends")
+            self._deps_wrap = Adw.WrapBox(child_spacing=7, line_spacing=7)
+            _set_margins(self._deps_wrap, 12, 12, 14, 14)
+            self._dep_add_entry = Gtk.Entry(placeholder_text="+ add package", width_chars=14)
+            self._dep_add_entry.add_css_class("fogg-md-depadd")
+            self._dep_add_entry.connect("activate", self._on_add_depend)
+            deps_row = Adw.PreferencesRow(child=self._deps_wrap, activatable=False)
+            g_deps.add(deps_row)
+            self._field_widgets[("packaging", "depends")] = self._dep_add_entry
+            box.append(g_deps)
+
+            # optdepends group
+            self._optdeps_group = Adw.PreferencesGroup(title="optdepends")
+            self._add_optdep_row = Adw.ButtonRow(
+                start_icon_name="list-add-symbolic",
+                title="Add optional dependency",
+            )
+            self._add_optdep_popover = self._make_optdep_popover(None)
+            self._add_optdep_popover.set_parent(self._add_optdep_row)
+            self._add_optdep_row.connect("destroy", lambda *_: self._add_optdep_popover.unparent())
+            self._add_optdep_row.connect("activated", lambda *_: self._add_optdep_popover.popup())
+            self._optdeps_group.add(self._add_optdep_row)
+            box.append(self._optdeps_group)
+
+            # Desktop entries group
+            g_desk = Adw.PreferencesGroup(title="Desktop entries")
+            self._desktop_expanders: dict[str, Adw.ExpanderRow] = {}
+            for fname in ms.DESKTOP_ENTRY_FILES:
+                exp = Adw.ExpanderRow(title=fname)
+                for field in ms.DESKTOP_ENTRY_FIELDS:
+                    er = Adw.EntryRow(title=field)
+                    er.connect("changed", self._on_desktop_entry_changed, fname, field)
+                    if not anchors.get(fname, True):
+                        er.set_editable(False)
+                    exp.add_row(er)
+                    self._desktop_entry_widgets[(fname, field)] = er
+                self._desktop_expanders[fname] = exp
+                g_desk.add(exp)
+            box.append(g_desk)
+
+            clamp.set_child(box)
+            scroll.set_child(clamp)
+            return scroll
+
+        def _rebuild_depends_chips(self) -> None:
+            child = self._deps_wrap.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self._deps_wrap.remove(child)
+                child = nxt
+            for dep in list(self.state["pkgbuild"].get("depends") or []):
+                chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+                chip.add_css_class("fogg-md-dep")
+                lbl = Gtk.Label(label=dep)
+                rm = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER)
+                rm.add_css_class("flat")
+                rm.add_css_class("circular")
+                rm.set_tooltip_text(f"Remove {dep}")
+                rm.connect("clicked", self._on_remove_depend, dep)
+                chip.append(lbl)
+                chip.append(rm)
+                self._deps_wrap.append(chip)
+            self._deps_wrap.append(self._dep_add_entry)
+
+        def _on_add_depend(self, entry) -> None:
+            pkg = entry.get_text().strip()
+            if not pkg:
+                return
+            deps = self.state["pkgbuild"].setdefault("depends", [])
+            if pkg not in deps:
+                deps.append(pkg)
+            entry.set_text("")
+            self._rebuild_depends_chips()
+            self._on_state_mutated()
+
+        def _on_remove_depend(self, _btn, pkg: str) -> None:
+            deps = self.state["pkgbuild"].setdefault("depends", [])
+            self.state["pkgbuild"]["depends"] = [d for d in deps if d != pkg]
+            self._rebuild_depends_chips()
+            self._on_state_mutated()
+
+        def _make_optdep_popover(self, index: int | None) -> Gtk.Popover:
+            pop = Gtk.Popover()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            _set_margins(box, 10, 10, 10, 10)
+            pkg_ent = Gtk.Entry(placeholder_text="package-name", width_chars=28)
+            rsn_ent = Gtk.Entry(placeholder_text="why it is useful", width_chars=36)
+            if index is not None and 0 <= index < len(self.state["pkgbuild"].get("optdepends") or []):
+                cur = self.state["pkgbuild"]["optdepends"][index]
+                pkg_ent.set_text(str(cur.get("package") or ""))
+                rsn_ent.set_text(str(cur.get("reason") or ""))
+
+            save_btn = Gtk.Button(label="Save" if index is not None else "Add")
+            save_btn.add_css_class("suggested-action")
+
+            def _commit(*_):
+                pkg = pkg_ent.get_text().strip()
+                rsn = rsn_ent.get_text().strip()
+                if not pkg:
+                    pkg_ent.add_css_class("error")
+                    return
+                pkg_ent.remove_css_class("error")
+                opts = self.state["pkgbuild"].setdefault("optdepends", [])
+                if index is None:
+                    opts.append({"package": pkg, "reason": rsn})
+                    pkg_ent.set_text("")
+                    rsn_ent.set_text("")
+                elif 0 <= index < len(opts):
+                    opts[index] = {"package": pkg, "reason": rsn}
+                pop.popdown()
+                self._rebuild_optdepends_rows()
+                self._on_state_mutated()
+
+            save_btn.connect("clicked", _commit)
+            rsn_ent.connect("activate", _commit)
+            box.append(Gtk.Label(label="Package", xalign=0.0, css_classes=["caption", "dim-label"]))
+            box.append(pkg_ent)
+            box.append(Gtk.Label(label="Description", xalign=0.0, css_classes=["caption", "dim-label"]))
+            box.append(rsn_ent)
+            box.append(save_btn)
+            pop.set_child(box)
+            return pop
+
+        def _rebuild_optdepends_rows(self) -> None:
+            for r in self._optdep_rows:
+                self._optdeps_group.remove(r)
+            self._optdep_rows.clear()
+            self._optdeps_group.remove(self._add_optdep_row)
+
+            for idx, item in enumerate(list(self.state["pkgbuild"].get("optdepends") or [])):
+                pkg = str(item.get("package") or "")
+                rsn = str(item.get("reason") or "")
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(pkg),
+                    subtitle=GLib.markup_escape_text(rsn),
+                    subtitle_lines=1,
+                    activatable=True,
+                )
+                row.add_css_class("property")
+                edit_btn = Gtk.MenuButton(
+                    icon_name="document-edit-symbolic",
+                    popover=self._make_optdep_popover(idx),
+                    valign=Gtk.Align.CENTER,
+                )
+                edit_btn.add_css_class("flat")
+                edit_btn.set_tooltip_text(f"Edit {pkg}")
+                row.add_suffix(edit_btn)
+                row.connect("activated", lambda _r, b=edit_btn: b.popup())
+
+                rm = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER)
+                rm.add_css_class("flat")
+                rm.set_tooltip_text(f"Remove {pkg}")
+                rm.connect("clicked", self._on_remove_optdep, idx)
+                row.add_suffix(rm)
+
+                self._optdeps_group.add(row)
+                self._optdep_rows.append(row)
+
+            self._optdeps_group.add(self._add_optdep_row)
+
+        def _on_remove_optdep(self, _btn, idx: int) -> None:
+            opts = self.state["pkgbuild"].setdefault("optdepends", [])
+            if 0 <= idx < len(opts):
+                opts.pop(idx)
+                self._rebuild_optdepends_rows()
+                self._on_state_mutated()
+
+        # ------------------------------------------------- Page 6: Docs --
+
+        def _build_docs_page(self) -> Gtk.Widget:
+            clamp = Adw.Clamp(maximum_size=760, tightening_threshold=560, vexpand=True)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, vexpand=True)
+            _set_margins(box, 16, 18, 24, 24)
+
+            top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            self._doc_tg = Adw.ToggleGroup()
+            self._doc_toggles: dict[str, Adw.Toggle] = {}
+            for doc_name in ms.DOC_FILES:
+                t = Adw.Toggle(name=doc_name, label=doc_name)
+                self._doc_tg.add(t)
+                self._doc_toggles[doc_name] = t
+            self._doc_tg.set_active_name("README.md")
+            self._doc_tg.connect("notify::active-name", self._on_doc_tab_changed)
+            top_bar.append(self._doc_tg)
+
+            top_bar.append(Gtk.Box(hexpand=True))
+
+            self._doc_pill_exists = Gtk.Label(label="✓ exists")
+            self._doc_pill_lines = Gtk.Label(label="0 lines")
+            self._doc_pill_chars = Gtk.Label(label="0 chars")
+            self._doc_pill_utf8 = Gtk.Label(label="✓ UTF-8")
+            for p in (self._doc_pill_exists, self._doc_pill_lines, self._doc_pill_chars, self._doc_pill_utf8):
+                p.add_css_class("fogg-value-pill")
+                top_bar.append(p)
+            box.append(top_bar)
+
+            # Separate TextBuffers per file (preserves undo stack & cursor)
+            for doc_name in ms.DOC_FILES:
+                buf = Gtk.TextBuffer()
+                tag = buf.create_tag("md-heading", weight=800)
+                self._doc_buffers[doc_name] = buf
+                self._doc_heading_tags[doc_name] = tag
+                buf.connect("changed", self._on_doc_buffer_changed, doc_name)
+
+            self._doc_stack = Gtk.Stack(vexpand=True)
+            ed_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+            ed_scroll.add_css_class("fogg-md-editor")
+            self._doc_view = Gtk.TextView(
+                monospace=True,
+                wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                accepts_tab=False,
+                top_margin=13,
+                bottom_margin=13,
+                left_margin=16,
+                right_margin=16,
+            )
+            ed_scroll.set_child(self._doc_view)
+            self._doc_stack.add_named(ed_scroll, "editor")
+
+            missing_page = Adw.StatusPage(
+                icon_name="text-x-generic-symbolic",
+                title="File not created yet",
+                description="Create this file in the repository root.",
+            )
+            create_btn = Gtk.Button(label="Create", halign=Gtk.Align.CENTER)
+            create_btn.add_css_class("suggested-action")
+            create_btn.connect("clicked", self._on_create_missing_doc)
+            missing_page.set_child(create_btn)
+            self._doc_missing_page = missing_page
+            self._doc_stack.add_named(missing_page, "missing")
+            box.append(self._doc_stack)
+
+            for doc_name in ms.DOC_FILES:
+                self._field_widgets[("docs", doc_name)] = self._doc_view
+
+            clamp.set_child(box)
+            return clamp
+
+        def _apply_heading_tags(self, doc_name: str) -> None:
+            buf = self._doc_buffers[doc_name]
+            tag = self._doc_heading_tags[doc_name]
+            start = buf.get_start_iter()
+            end = buf.get_end_iter()
+            buf.remove_tag(tag, start, end)
+            if not doc_name.endswith(".md"):
+                return
+            text = buf.get_text(start, end, True)
+            offset = 0
+            for line in text.splitlines(keepends=True):
+                if re.match(r"^#{1,3} ", line):
+                    it1 = buf.get_iter_at_offset(offset)
+                    it2 = buf.get_iter_at_offset(offset + len(line.rstrip("\r\n")))
+                    buf.apply_tag(tag, it1, it2)
+                offset += len(line)
+
+        def _refresh_doc_view(self) -> None:
+            doc = self._active_doc
+            txt = str((self.state.get("docs") or {}).get(doc, ""))
+            exists = self.store.doc_exists(doc) or bool(txt)
+            utf8_ok = self.store.doc_utf8_ok(doc)
+
+            if exists:
+                self._doc_view.set_buffer(self._doc_buffers[doc])
+                self._doc_stack.set_visible_child_name("editor")
+                self._doc_pill_exists.set_text("✓ exists")
+                _set_status_class(self._doc_pill_exists, "success")
+            else:
+                self._doc_missing_page.set_title(f"{doc} does not exist")
+                self._doc_stack.set_visible_child_name("missing")
+                self._doc_pill_exists.set_text("✗ missing")
+                _set_status_class(self._doc_pill_exists, "error")
+
+            stats = ms.inspect_doc_stats(doc, txt, exists=exists)
+            self._doc_pill_lines.set_text(f"{stats['lines']:,} lines")
+            self._doc_pill_chars.set_text(f"{stats['chars']:,} chars")
+            self._doc_pill_utf8.set_text("✓ UTF-8" if utf8_ok else "✗ encoding")
+            _set_status_class(self._doc_pill_utf8, "success" if utf8_ok else "error")
+
+        def _on_doc_tab_changed(self, tg, _pspec) -> None:
+            name = tg.get_active_name() or "README.md"
+            self._active_doc = name
+            self._refresh_doc_view()
+
+        def _on_create_missing_doc(self, _btn) -> None:
+            doc = self._active_doc
+            default_txt = f"# {self.state['manifest'].get('name', 'Fogg')}\n" if doc.endswith(".md") else "\n"
+            self.state["docs"][doc] = default_txt
+            prev = self._loading
+            self._loading = True
+            try:
+                self._doc_buffers[doc].set_text(default_txt)
+                self._apply_heading_tags(doc)
+            finally:
+                self._loading = prev
+            self._refresh_doc_view()
+            self._on_state_mutated()
+
+        def _on_doc_buffer_changed(self, buf: Gtk.TextBuffer, doc_name: str) -> None:
+            if self._loading:
+                return
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            self.state["docs"][doc_name] = txt
+            self._apply_heading_tags(doc_name)
+            if doc_name == self._active_doc:
+                self._refresh_doc_view()
+            self._on_state_mutated()
+
+        # ------------------------------------------------- Populate widgets --
+
+        def _populate_all_widgets(self) -> None:
+            m = self.state["manifest"]
+            bw = m.setdefault("barWidget", {})
+            pb = self.state["pkgbuild"]
+
+            # Page 1: Listing
+            self._name_row.set_text(str(m.get("name") or ""))
+            self._desc_buf.set_text(str(m.get("description") or ""))
+            self._ver_row.set_text(str(m.get("version") or ""))
+            self._id_row.set_text(str(m.get("id") or ""))
+            self._author_row.set_text(str(m.get("author") or ""))
+            self._license_row.set_text(str(m.get("license") or ""))
+            self._homepage_row.set_text(str(m.get("homepage") or ""))
+            cur_kinds = set(m.get("kinds") or [])
+            for k, btn in self._kind_buttons.items():
+                btn.set_active(k in cur_kinds)
+            self._keep_loaded_row.set_active(bool(m.get("keepLoaded", False)))
+            self._update_sync_pills()
+
+            # Page 2: Bar & Entry
+            self._bw_name_row.set_text(str(bw.get("displayName") or ""))
+            self._bw_desc_row.set_text(str(bw.get("description") or ""))
+            cat = str(bw.get("category") or "Productivity")
+            if cat in ms.OMARCHY_CATEGORIES:
+                self._bw_cat_combo.set_selected(self._cat_choices.index(cat))
+                self._bw_cat_custom_row.set_visible(False)
+            else:
+                self._bw_cat_combo.set_selected(len(self._cat_choices) - 1)
+                self._bw_cat_custom_row.set_text(cat)
+                self._bw_cat_custom_row.set_visible(True)
+            sec = str(bw.get("defaultSection") or "right")
+            if sec not in ms.OMARCHY_BAR_SECTIONS:
+                sec = "right"
+            self._bw_section_tg.set_active_name(sec)
+            self._update_minibar_dot(sec)
+            self._bw_multi_row.set_active(bool(bw.get("allowMultiple", False)))
+            sf = str(bw.get("settingsForm") or "")
+            self._bw_form_row.set_text(sf)
+            self._update_settings_form_glyph(sf)
+            self._rebuild_entry_point_rows()
+
+            # Page 3: Releases
+            self._update_current_release_ui()
+            self._rebuild_release_history()
+
+            # Page 4: Preview & Marketplace card picture
+            self._load_preview_visuals()
+            self._update_marketplace_card()
+
+            # Page 5: Packaging
+            self._pb_maint_row.set_text(str(pb.get("maintainer") or ""))
+            self._pb_name_row.set_text(str(pb.get("pkgname") or ""))
+            self._pb_ver_row.set_subtitle(GLib.markup_escape_text(str(pb.get("pkgver") or "")))
+            try:
+                self._pb_rel_row.set_value(max(1, int(pb.get("pkgrel") or 1)))
+            except ValueError:
+                self._pb_rel_row.set_value(1)
+            self._pb_desc_row.set_text(str(pb.get("pkgdesc") or ""))
+            self._pb_url_row.set_text(str(pb.get("url") or ""))
+            self._pb_lic_row.set_text(", ".join(pb.get("license") or []))
+            self._pb_arch_row.set_text(", ".join(pb.get("arch") or ["any"]))
+            self._rebuild_depends_chips()
+            self._rebuild_optdepends_rows()
+            desk = pb.get("desktop_entries") or {}
+            for fname in ms.DESKTOP_ENTRY_FILES:
+                fmap = desk.get(fname) or {}
+                for field in ms.DESKTOP_ENTRY_FIELDS:
+                    self._desktop_entry_widgets[(fname, field)].set_text(str(fmap.get(field) or ""))
+                self._update_desktop_expander_subtitle(fname)
+
+            # Page 6: Docs
+            for doc_name in ms.DOC_FILES:
+                txt = str((self.state.get("docs") or {}).get(doc_name, ""))
+                buf = self._doc_buffers[doc_name]
+                if buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True) != txt:
+                    buf.set_text(txt)
+                self._apply_heading_tags(doc_name)
+            self._refresh_doc_view()
+
+        # ------------------------------------------------- Field callbacks --
+
+        def _update_sync_pills(self) -> None:
+            m_ver = str(self.state["manifest"].get("version") or "").strip()
+            base_pb_ver = str(self.store.baseline["pkgbuild"].get("pkgver") or "").strip()
+            pb_ver = str(self.state["pkgbuild"].get("pkgver") or "").strip()
+            if pb_ver != base_pb_ver:
+                self._ver_sync_lbl.set_text(f"→ PKGBUILD {pb_ver}")
+                self._ver_sync_lbl.add_css_class("changed")
+                self._pb_ver_sync.add_css_class("changed")
+            else:
+                self._ver_sync_lbl.set_text(f"✓ PKGBUILD {pb_ver}")
+                self._ver_sync_lbl.remove_css_class("changed")
+                self._pb_ver_sync.remove_css_class("changed")
+
+            if self.state["pkgbuild"].get("license") != self.store.baseline["pkgbuild"].get("license"):
+                self._license_sync_lbl.add_css_class("changed")
+                self._pb_lic_sync.add_css_class("changed")
+            else:
+                self._license_sync_lbl.remove_css_class("changed")
+                self._pb_lic_sync.remove_css_class("changed")
+
+            if self.state["pkgbuild"].get("url") != self.store.baseline["pkgbuild"].get("url"):
+                self._homepage_sync_lbl.add_css_class("changed")
+                self._pb_url_sync.add_css_class("changed")
+            else:
+                self._homepage_sync_lbl.remove_css_class("changed")
+                self._pb_url_sync.remove_css_class("changed")
+
+        def _on_name_changed(self, row) -> None:
+            if self._loading:
+                return
+            self.state["manifest"]["name"] = row.get_text()
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _on_desc_changed(self, buf) -> None:
+            if self._loading:
+                return
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            self.state["manifest"]["description"] = txt
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _on_version_changed(self, row) -> None:
+            if self._loading:
+                return
+            ver = row.get_text().strip()
+            self.state["manifest"]["version"] = ver
+            self.state["pkgbuild"]["pkgver"] = ver
+            self._pb_ver_row.set_subtitle(GLib.markup_escape_text(ver))
+            self._update_sync_pills()
+            self._update_marketplace_card()
+            self._update_current_release_ui()
+            self._rebuild_release_history()
+            self._on_state_mutated()
+
+        def _bump_version(self, part: str) -> None:
+            cur = str(self.state["manifest"].get("version") or "1.0.0").strip()
+            self._ver_row.set_text(ms.bump_semver(cur, part))
+
+        def _on_id_lock_toggled(self, btn) -> None:
+            unlocked = bool(btn.get_active())
+            self._id_row.set_editable(unlocked)
+            btn.set_icon_name("changes-allow-symbolic" if unlocked else "changes-prevent-symbolic")
+            btn.set_tooltip_text("Lock marketplace ID" if unlocked else "Unlock marketplace ID for editing")
+            self._id_warn_row.set_visible(unlocked)
+            if unlocked:
+                self._id_row.grab_focus()
+
+        def _on_id_relock(self, _btn) -> None:
+            self._id_lock_btn.set_active(False)
+
+        def _on_id_changed(self, row) -> None:
+            if self._loading:
+                return
+            self.state["manifest"]["id"] = row.get_text().strip()
+            self._on_state_mutated()
+
+        def _on_author_changed(self, row) -> None:
+            if self._loading:
+                return
+            self.state["manifest"]["author"] = row.get_text()
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _on_manifest_license_changed(self, row) -> None:
+            if self._loading:
+                return
+            lic = row.get_text().strip()
+            self.state["manifest"]["license"] = lic
+            self.state["pkgbuild"]["license"] = [lic] if lic else []
+            prev = self._loading
+            self._loading = True
+            try:
+                self._pb_lic_row.set_text(lic)
+            finally:
+                self._loading = prev
+            self._update_sync_pills()
+            self._on_state_mutated()
+
+        def _on_manifest_homepage_changed(self, row) -> None:
+            if self._loading:
+                return
+            url = row.get_text().strip()
+            self.state["manifest"]["homepage"] = url
+            self.state["pkgbuild"]["url"] = url
+            prev = self._loading
+            self._loading = True
+            try:
+                self._pb_url_row.set_text(url)
+            finally:
+                self._loading = prev
+            self._update_sync_pills()
+            self._on_state_mutated()
+
+        def _on_kind_toggled(self, _btn, _kind: str) -> None:
+            if self._loading:
+                return
+            existing = list(self.state["manifest"].get("kinds") or [])
+            extra = [k for k in existing if k not in ms.OMARCHY_KINDS]
+            selected = [k for k in ms.OMARCHY_KINDS if self._kind_buttons[k].get_active()] + extra
+            self.state["manifest"]["kinds"] = selected
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _on_keep_loaded_changed(self, row, _pspec) -> None:
+            if self._loading:
+                return
+            if row.get_active():
+                self.state["manifest"]["keepLoaded"] = True
+            else:
+                self.state["manifest"].pop("keepLoaded", None)
+            self._on_state_mutated()
+
+        def _on_bw_field_changed(self, row, field: str) -> None:
+            if self._loading:
+                return
+            val = row.get_text()
+            bw = self.state["manifest"].setdefault("barWidget", {})
+            if field == "settingsForm":
+                if val.strip():
+                    bw[field] = val.strip()
+                else:
+                    bw.pop(field, None)
+                self._update_settings_form_glyph(val.strip())
+            else:
+                bw[field] = val
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _update_settings_form_glyph(self, val: str) -> None:
+            if not val:
+                self._bw_form_status.set_text("")
+                return
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", val):
+                self._bw_form_status.set_text("✓")
+                self._bw_form_status.set_css_classes(["fogg-md-ok"])
+            else:
+                self._bw_form_status.set_text("✗")
+                self._bw_form_status.set_css_classes(["fogg-md-err-txt"])
+
+        def _on_bw_category_combo(self, combo, _pspec) -> None:
+            if self._loading:
+                return
+            idx = combo.get_selected()
+            if idx == Gtk.INVALID_LIST_POSITION:
+                return
+            choice = self._cat_choices[idx]
+            if choice == "Custom…":
+                self._bw_cat_custom_row.set_visible(True)
+                self._bw_cat_custom_row.grab_focus()
+                return
+            self._bw_cat_custom_row.set_visible(False)
+            self.state["manifest"].setdefault("barWidget", {})["category"] = choice
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _on_bw_category_custom(self, row) -> None:
+            if self._loading:
+                return
+            self.state["manifest"].setdefault("barWidget", {})["category"] = row.get_text().strip()
+            self._update_marketplace_card()
+            self._on_state_mutated()
+
+        def _on_bw_section_changed(self, tg, _pspec) -> None:
+            if self._loading:
+                return
+            sec = tg.get_active_name() or "right"
+            self.state["manifest"].setdefault("barWidget", {})["defaultSection"] = sec
+            self._update_minibar_dot(sec)
+            self._on_state_mutated()
+
+        def _on_bw_multi_changed(self, row, _pspec) -> None:
+            if self._loading:
+                return
+            self.state["manifest"].setdefault("barWidget", {})["allowMultiple"] = bool(row.get_active())
+            self._on_state_mutated()
+
+        def _on_current_hook_changed(self, entry) -> None:
+            if self._loading:
+                return
+            ver = str(self.state["manifest"].get("version") or "").strip()
+            if not ver:
+                return
+            raw = entry.get_text()
+            quiet = bool(self._quiet_switch.get_active())
+            if not raw.strip() and not quiet:
+                self.state["releases"].pop(ver, None)
+            else:
+                self.state["releases"][ver] = {"hook": raw, "notify": not quiet}
+            self._update_current_release_ui()
+            self._on_state_mutated()
+
+        def _on_quiet_toggled(self, sw, _pspec) -> None:
+            if self._loading:
+                return
+            ver = str(self.state["manifest"].get("version") or "").strip()
+            if not ver:
+                return
+            quiet = bool(sw.get_active())
+            if quiet:
+                self.state["releases"][ver] = {"hook": "", "notify": False}
+            else:
+                cur_hook = self._hook_entry.get_text()
+                if cur_hook.strip():
+                    self.state["releases"][ver] = {"hook": cur_hook, "notify": True}
+                else:
+                    self.state["releases"].pop(ver, None)
+            self._update_current_release_ui()
+            self._on_state_mutated()
+
+        def _on_pb_scalar_changed(self, row, key: str) -> None:
+            if self._loading:
+                return
+            self.state["pkgbuild"][key] = row.get_text()
+            self._on_state_mutated()
+
+        def _on_pb_pkgrel_changed(self, row, _pspec) -> None:
+            if self._loading:
+                return
+            self.state["pkgbuild"]["pkgrel"] = str(int(round(row.get_value())))
+            self._on_state_mutated()
+
+        def _on_pb_url_changed(self, row) -> None:
+            if self._loading:
+                return
+            url = row.get_text().strip()
+            self.state["pkgbuild"]["url"] = url
+            self.state["manifest"]["homepage"] = url
+            prev = self._loading
+            self._loading = True
+            try:
+                self._homepage_row.set_text(url)
+            finally:
+                self._loading = prev
+            self._update_sync_pills()
+            self._on_state_mutated()
+
+        def _on_pb_license_changed(self, row) -> None:
+            if self._loading:
+                return
+            parts = [p.strip() for p in row.get_text().split(",") if p.strip()]
+            self.state["pkgbuild"]["license"] = parts
+            self.state["manifest"]["license"] = parts[0] if parts else ""
+            prev = self._loading
+            self._loading = True
+            try:
+                self._license_row.set_text(parts[0] if parts else "")
+            finally:
+                self._loading = prev
+            self._update_sync_pills()
+            self._on_state_mutated()
+
+        def _on_pb_arch_changed(self, row) -> None:
+            if self._loading:
+                return
+            parts = [p.strip() for p in row.get_text().split(",") if p.strip()]
+            self.state["pkgbuild"]["arch"] = parts
+            self._on_state_mutated()
+
+        def _on_desktop_entry_changed(self, row, fname: str, field: str) -> None:
+            if self._loading:
+                return
+            self.state["pkgbuild"].setdefault("desktop_entries", {}).setdefault(fname, {})[field] = row.get_text()
+            self._update_desktop_expander_subtitle(fname)
+            self._on_state_mutated()
+
+        def _update_desktop_expander_subtitle(self, fname: str) -> None:
+            fmap = (self.state["pkgbuild"].get("desktop_entries") or {}).get(fname) or {}
+            sub = " · ".join(x for x in (fmap.get("Name", ""), fmap.get("GenericName", "")) if x)
+            self._desktop_expanders[fname].set_subtitle(GLib.markup_escape_text(sub))
+
+        # ------------------------------------------ Live validation & dirty --
+
+        def _on_state_mutated(self) -> None:
+            self._refresh_dirty_chrome()
+            if self._validate_timer_id:
+                GLib.source_remove(self._validate_timer_id)
+            self._validate_timer_id = GLib.timeout_add(150, self._run_live_validation)
+
+        def _refresh_dirty_chrome(self) -> None:
+            dirty_files = self.store.dirty_files(self.state)
+            dirty_secs = self.store.dirty_sections(self.state)
+            n = len(dirty_files)
+
+            self._save_btn.set_sensitive(n > 0)
+            self._discard_btn.set_sensitive(n > 0)
+            self.set_title(f"• Fogg Metadata" if n > 0 else "Fogg Metadata")
+
+            self._dirty_btn.set_visible(n > 0)
+            self._dirty_btn.set_label(f"● {n} file" if n == 1 else f"● {n} files")
+
+            for pid, dot in self._nav_dots.items():
+                dot.set_visible(pid in dirty_secs)
+
+            # Update Docs tab dirty dots
+            for doc_name, toggle in self._doc_toggles.items():
+                toggle.set_label(f"{doc_name} •" if doc_name in dirty_files else doc_name)
+
+            # Rebuild changed-files popover list
+            child = self._dirty_list.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self._dirty_list.remove(child)
+                child = nxt
+            for rel in dirty_files:
+                rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                _set_margins(rbox, 6, 6, 8, 6)
+                name_lbl = Gtk.Label(label=rel, xalign=0.0, hexpand=True)
+                name_lbl.add_css_class("monospace")
+                if rel == "preview.png":
+                    stat_lbl = Gtk.Label(label="image")
+                else:
+                    add_c, del_c = self.store.file_diff_stats(self.state, rel)
+                    stat_lbl = Gtk.Label(label=f"+{add_c} −{del_c}")
+                stat_lbl.add_css_class("fogg-md-count")
+
+                rev_btn = Gtk.Button(label="↺", valign=Gtk.Align.CENTER)
+                rev_btn.add_css_class("flat")
+                rev_btn.set_tooltip_text(f"Revert {rel}")
+                rev_btn.connect("clicked", self._on_revert_single_file, rel)
+
+                rbox.append(name_lbl)
+                rbox.append(stat_lbl)
+                rbox.append(rev_btn)
+                lrow = Gtk.ListBoxRow(child=rbox, activatable=True)
+                lrow._rel = rel
+                self._dirty_list.append(lrow)
+
+            if not hasattr(self, "_dirty_list_connected"):
+                self._dirty_list.connect("row-activated", self._on_dirty_row_activated)
+                self._dirty_list_connected = True
+
+        def _open_dirty_popover(self) -> None:
+            if self._dirty_btn.get_visible():
+                self._dirty_btn.popup()
+
+        def _on_revert_single_file(self, _btn, rel: str) -> None:
+            self.store.revert_file(self.state, rel)
+            self._external_dirty_files.discard(rel)
+            if not self._external_dirty_files:
+                self._ext_banner.set_revealed(False)
+            self._loading = True
+            try:
+                self._populate_all_widgets()
+            finally:
+                self._loading = False
+            self._run_live_validation()
+            self._refresh_dirty_chrome()
+            if not self.store.dirty_files(self.state):
+                self._dirty_popover.popdown()
+            self._toast(f"Reverted {rel}", timeout=2)
+
+        def _on_dirty_row_activated(self, _lb, row) -> None:
+            rel = getattr(row, "_rel", None)
+            if not rel:
+                return
+            self._dirty_popover.popdown()
+            self._open_diff_dialog(rel)
+
+        def _open_diff_dialog(self, rel: str) -> None:
+            dlg = Adw.Dialog(title=f"Diff · {rel}", content_width=680, content_height=520)
+            tb = Adw.ToolbarView()
+            tb.add_top_bar(Adw.HeaderBar())
+
+            if rel == "preview.png":
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16, homogeneous=True, vexpand=True)
+                _set_margins(box, 16, 16, 16, 16)
+                for label, path in (
+                    ("Before (disk)", self.store.path_of("preview.png")),
+                    ("After (staged)", self.state.get("preview_source") or ""),
+                ):
+                    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                    info = ms.inspect_preview_image(path)
+                    col.append(Gtk.Label(label=f"{label} · {info['width']}×{info['height']} ({info['size_human']})", xalign=0.0, css_classes=["caption", "dim-label"]))
+                    stage = Gtk.Box(vexpand=True)
+                    stage.add_css_class("fogg-md-stage")
+                    pic = Gtk.Picture.new_for_filename(path) if (path and os.path.isfile(path)) else Gtk.Picture()
+                    pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                    pic.set_hexpand(True)
+                    pic.set_vexpand(True)
+                    stage.append(pic)
+                    col.append(stage)
+                    box.append(col)
+                tb.set_content(box)
+            else:
+                diff_txt = self.store.file_diff_text(self.state, rel) or "(no differences)"
+                buf = Gtk.TextBuffer()
+                gr, gg, gb = parse_hex_rgb(self.theme["green"], (158, 206, 106))
+                rr, rg, rb = parse_hex_rgb(self.theme["red"], (247, 118, 142))
+                ar, ag, ab = parse_hex_rgb(self.theme["accent"], (122, 162, 247))
+                t_add = buf.create_tag("add", paragraph_background_rgba=Gdk.RGBA(gr / 255, gg / 255, gb / 255, 0.14))
+                t_del = buf.create_tag("del", paragraph_background_rgba=Gdk.RGBA(rr / 255, rg / 255, rb / 255, 0.14))
+                t_hdr = buf.create_tag("hdr", foreground_rgba=Gdk.RGBA(ar / 255, ag / 255, ab / 255, 0.9), weight=700)
+
+                it = buf.get_end_iter()
+                for line in diff_txt.splitlines(keepends=True):
+                    tag = None
+                    if line.startswith(("@@", "---", "+++")):
+                        tag = t_hdr
+                    elif line.startswith("+"):
+                        tag = t_add
+                    elif line.startswith("-"):
+                        tag = t_del
+                    if tag:
+                        buf.insert_with_tags(it, line, tag)
+                    else:
+                        buf.insert(it, line)
+
+                tv = Gtk.TextView(
+                    buffer=buf,
+                    editable=False,
+                    cursor_visible=False,
+                    monospace=True,
+                    top_margin=12,
+                    bottom_margin=12,
+                    left_margin=14,
+                    right_margin=14,
+                )
+                sc = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+                sc.add_css_class("fogg-md-editor")
+                _set_margins(sc, 12, 12, 12, 12)
+                sc.set_child(tv)
+                tb.set_content(sc)
+
+            dlg.set_child(tb)
+            dlg.present(self)
+
+        def _run_live_validation(self) -> bool:
+            self._validate_timer_id = 0
+            items = self.store.validate(self.state)
+
+            by_sec_err: dict[str, int] = {}
+            by_sec_warn: dict[str, int] = {}
+            field_sev: dict[tuple[str, str], str] = {}
+            for it in items:
+                if it.level == "error":
+                    by_sec_err[it.section] = by_sec_err.get(it.section, 0) + 1
+                    field_sev[(it.section, it.field)] = "error"
+                elif it.level == "warning":
+                    by_sec_warn[it.section] = by_sec_warn.get(it.section, 0) + 1
+                    field_sev.setdefault((it.section, it.field), "warning")
+
+            # Sidebar section badges
+            for pid, badge in self._nav_badges.items():
+                ec = by_sec_err.get(pid, 0)
+                wc = by_sec_warn.get(pid, 0)
+                if ec > 0:
+                    badge.set_text(str(ec))
+                    _set_status_class(badge, "error", classes=("warning", "error"))
+                    badge.set_visible(True)
+                elif wc > 0:
+                    badge.set_text("!")
+                    _set_status_class(badge, "warning", classes=("warning", "error"))
+                    badge.set_visible(True)
+                else:
+                    badge.set_visible(False)
+
+            # Row-level classes on Adw.EntryRow
+            for key, w in self._field_widgets.items():
+                if isinstance(w, Adw.EntryRow):
+                    _set_status_class(w, field_sev.get(key), classes=("warning", "error"))
+
+            # Readiness pill
+            total_err = sum(by_sec_err.values())
+            total_warn = sum(by_sec_warn.values())
+            ver = str(self.state["manifest"].get("version") or "?").strip()
+            self._ready_ver.set_text(f"v{ver}")
+            if total_err > 0:
+                self._ready_glyph.set_text("✗")
+                self._ready_text.set_text(f"{total_err} to fix")
+                _set_status_class(self._ready_btn, "error")
+            elif total_warn > 0:
+                self._ready_glyph.set_text("!")
+                self._ready_text.set_text(f"{total_warn} note" if total_warn == 1 else f"{total_warn} notes")
+                _set_status_class(self._ready_btn, "warning")
+            else:
+                self._ready_glyph.set_text("✓")
+                self._ready_text.set_text("Ready")
+                _set_status_class(self._ready_btn, "success")
+            return False
+
+        # ------------------------------------------ Preflight sheet --
+
+        def _open_preflight_sheet(self) -> None:
+            rows = self.store.preflight_rows(self.state)
+            errs = sum(1 for r in rows if r["status"] == "error")
+            warns = sum(1 for r in rows if r["status"] == "warning")
+            ok_cnt = sum(1 for r in rows if r["status"] == "ok")
+            ver = str(self.state["manifest"].get("version") or "?").strip()
+            ginfo = ms.git_status_summary(self.repo_root)
+            dirty = self.store.dirty_files(self.state)
+
+            dlg = Adw.Dialog(title="Preflight", content_width=540)
+            self._active_preflight_dialog = dlg
+            tb = Adw.ToolbarView()
+
+            # Verdict header
+            hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            _set_margins(hdr_box, 16, 14, 18, 18)
+            verdict_ico = Gtk.Image.new_from_icon_name(
+                "dialog-error-symbolic" if errs else ("dialog-warning-symbolic" if warns else "object-select-symbolic")
+            )
+            verdict_ico.set_pixel_size(18)
+            verdict_ico.add_css_class("fogg-md-verdict")
+            verdict_ico.add_css_class("error" if errs else ("warning" if warns else "success"))
+
+            v_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+            v_title_txt = (
+                f"{errs} to fix"
+                if errs
+                else (f"{warns} note" + ("s" if warns != 1 else "") if warns else "Metadata valid")
+            )
+            v_title = Gtk.Label(label=v_title_txt, xalign=0.0)
+            v_title.add_css_class("title-3")
+            v_sub = Gtk.Label(
+                label=f"v{ver} · {ginfo['branch']} @ {ginfo['short_sha']} · working copy",
+                xalign=0.0,
+            )
+            v_sub.add_css_class("fogg-md-stagecap")
+            v_col.append(v_title)
+            v_col.append(v_sub)
+
+            cnt_lbl = Gtk.Label(label=f"{ok_cnt} / {len(rows)}", valign=Gtk.Align.CENTER)
+            cnt_lbl.add_css_class("fogg-md-count")
+            hdr_box.append(verdict_ico)
+            hdr_box.append(v_col)
+            hdr_box.append(cnt_lbl)
+            tb.add_top_bar(hdr_box)
+
+            # 8 Tier-A rows + 1 Tier-B repo check row
+            lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            lb.add_css_class("fogg-md-checks")
+            for r in rows:
+                rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+                _set_margins(rbox, 7, 7, 0, 0)
+                st = r["status"]
+                glyph = Gtk.Label(label="✓" if st == "ok" else ("!" if st == "warning" else "✗"))
+                glyph.add_css_class("fogg-md-ok" if st == "ok" else ("fogg-md-warn-txt" if st == "warning" else "fogg-md-err-txt"))
+                name_lbl = Gtk.Label(label=r["name"], xalign=0.0)
+                det_lbl = Gtk.Label(
+                    label=r["detail"],
+                    xalign=1.0,
+                    hexpand=True,
+                    ellipsize=Pango.EllipsizeMode.END,
+                )
+                det_lbl.add_css_class("detail")
+                rbox.append(glyph)
+                rbox.append(name_lbl)
+                rbox.append(det_lbl)
+                lrow = Gtk.ListBoxRow(child=rbox, activatable=(st != "ok"))
+                lrow._jump = (r["page"], r["field"])
+                lb.append(lrow)
+
+            def _on_row_jump(_lb, lrow):
+                if not lrow.get_activatable():
+                    return
+                page, field = lrow._jump
+                dlg.close()
+                self._select_page(page)
+                target = self._field_widgets.get((page, field))
+                if target is not None:
+                    GLib.idle_add(lambda: (target.grab_focus(), False)[1])
+
+            lb.connect("row-activated", _on_row_jump)
+
+            # Tier-B row: ./bin/check + ./bin/release dry-run (on saved files)
+            tier_b_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+            _set_margins(tier_b_box, 8, 8, 0, 0)
+            tb_glyph = Gtk.Label(label="•")
+            tb_glyph.add_css_class("fogg-md-count")
+            tb_spinner = Adw.Spinner()
+            tb_spinner.set_visible(False)
+            tb_name = Gtk.Label(label="./bin/check · ./bin/release dry-run", xalign=0.0)
+            tb_det = Gtk.Label(
+                label="runs on saved files" if dirty else "running…",
+                xalign=1.0,
+                hexpand=True,
+                ellipsize=Pango.EllipsizeMode.END,
+            )
+            tb_det.add_css_class("detail")
+            for w in (tb_glyph, tb_spinner, tb_name, tb_det):
+                tier_b_box.append(w)
+            lb.append(Gtk.ListBoxRow(child=tier_b_box, activatable=False))
+
+            sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+            sc.set_max_content_height(380)
+            sc.set_child(lb)
+            tb.set_content(sc)
+
+            # Bottom footer
+            foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            _set_margins(foot, 12, 12, 18, 18)
+            note = Gtk.Label(label="Dry-run only · never pushes to GitHub", xalign=0.0, hexpand=True)
+            note.add_css_class("caption")
+            note.add_css_class("dim-label")
+
+            copy_cmds_btn = Gtk.Button(label="Copy release commands")
+            copy_cmds_btn.add_css_class("flat")
+            copy_cmds_btn.set_visible(False)
+
+            def _copy_cmds(*_):
+                disp = Gdk.Display.get_default()
+                if disp is not None and self._last_release_commands:
+                    disp.get_clipboard().set(self._last_release_commands)
+                    self._toast("Copied dry-run release commands to clipboard", timeout=2)
+
+            copy_cmds_btn.connect("clicked", _copy_cmds)
+
+            run_btn = Gtk.Button(label="Save & run ./bin/check" if dirty else "Run ./bin/check")
+            run_btn.add_css_class("suggested-action")
+
+            def _start_tier_b():
+                tb_glyph.set_visible(False)
+                tb_spinner.set_visible(True)
+                tb_det.set_text("running ./bin/check --skip-tests…")
+                run_btn.set_sensitive(False)
+                copy_cmds_btn.set_visible(False)
+
+                def _worker():
+                    rc1, out1 = ms.run_quick_check(self.repo_root)
+                    if rc1 != 0:
+                        last = next((ln.strip() for ln in reversed(out1.splitlines()) if ln.strip()), "check failed")
+                        GLib.idle_add(_finish_tier_b, False, last, "")
+                        return
+                    rc2, out2 = ms.run_release_preflight(self.repo_root)
+                    ok = rc2 == 0
+                    summary = "check & preflight passed" if ok else (
+                        next((ln.strip() for ln in reversed(out2.splitlines()) if ln.strip()), "preflight failed")
+                    )
+                    GLib.idle_add(_finish_tier_b, ok, summary, out2 if ok else "")
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            def _finish_tier_b(ok: bool, summary: str, rel_out: str) -> bool:
+                tb_spinner.set_visible(False)
+                tb_glyph.set_visible(True)
+                tb_glyph.set_text("✓" if ok else "✗")
+                tb_glyph.set_css_classes(["fogg-md-ok" if ok else "fogg-md-err-txt"])
+                tb_det.set_text(summary)
+                run_btn.set_sensitive(True)
+                run_btn.set_label("Re-run ./bin/check")
+                if ok and rel_out:
+                    idx = rel_out.find("Next commands")
+                    self._last_release_commands = rel_out[idx:] if idx >= 0 else rel_out
+                    copy_cmds_btn.set_visible(True)
+                return False
+
+            def _on_run_clicked(*_):
+                if self.store.dirty_files(self.state):
+                    if not self._perform_save(silent_toast=True):
+                        return
+                _start_tier_b()
+
+            run_btn.connect("clicked", _on_run_clicked)
+            foot.append(note)
+            foot.append(copy_cmds_btn)
+            foot.append(run_btn)
+            tb.add_bottom_bar(foot)
+
+            dlg.set_child(tb)
+            dlg.present(self)
+            if not dirty:
+                _start_tier_b()
+
+        # ------------------------------------------ Save / Discard / Close --
+
+        def _action_save(self) -> None:
+            self._perform_save()
+
+        def _perform_save(self, *, silent_toast: bool = False, force_overwrite: bool = False) -> bool:
+            dirty = self.store.dirty_files(self.state)
+            if not dirty:
+                return True
+
+            if not force_overwrite:
+                conflicts = self.store.disk_conflicts(self.state)
+                if conflicts:
+                    self._prompt_disk_conflict(conflicts)
+                    return False
+
+            self._ignore_fs_until = time.monotonic() + 1.5
+            try:
+                written = self.store.save(self.state)
+            except Exception as exc:
+                self._toast(f"Save failed: {exc}", timeout=5)
+                return False
+
+            self._external_dirty_files.clear()
+            self._ext_banner.set_revealed(False)
+            self.state = self.store.new_working_copy()
+            self._loading = True
+            try:
+                self._populate_all_widgets()
+            finally:
+                self._loading = False
+            self._run_live_validation()
+            self._refresh_dirty_chrome()
+
+            if not silent_toast:
+                n = len(written)
+                errs = sum(1 for it in self.store.validate(self.state) if it.level == "error")
+                noun = "file" if n == 1 else "files"
+                if errs > 0:
+                    self._toast(
+                        f"Saved {n} {noun} · {errs} to fix",
+                        timeout=4,
+                        button_label="Review",
+                        on_click=self._open_preflight_sheet,
+                    )
+                else:
+                    self._toast(f"Saved {n} {noun}", timeout=3)
+            return True
+
+        def _prompt_disk_conflict(self, conflicts: list[str]) -> None:
+            names = ", ".join(conflicts)
+            dlg = Adw.AlertDialog.new(
+                f"{names} changed on disk",
+                "Another process modified this file since you opened it. Choose whether to reload the on-disk version or overwrite it with your edits.",
+            )
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("reload", "Reload theirs")
+            dlg.add_response("overwrite", "Overwrite")
+            dlg.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+
+            def _done(_d, res):
+                try:
+                    ans = dlg.choose_finish(res)
+                except Exception:
+                    return
+                if ans == "reload":
+                    for rel in conflicts:
+                        self.store.reload_single_file(self.state, rel)
+                        self._external_dirty_files.discard(rel)
+                    if not self._external_dirty_files:
+                        self._ext_banner.set_revealed(False)
+                    self._loading = True
+                    try:
+                        self._populate_all_widgets()
+                    finally:
+                        self._loading = False
+                    self._run_live_validation()
+                    self._refresh_dirty_chrome()
+                    self._toast(f"Reloaded {names}", timeout=2)
+                elif ans == "overwrite":
+                    self._perform_save(force_overwrite=True)
+
+            dlg.choose(self, None, _done)
+
+        def _confirm_discard(self) -> None:
+            dirty = self.store.dirty_files(self.state)
+            if not dirty:
+                return
+            n = len(dirty)
+            dlg = Adw.AlertDialog.new(
+                f"Discard changes to {n} {'file' if n == 1 else 'files'}?",
+                "\n".join(f"• {f}" for f in dirty),
+            )
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("discard", "Discard")
+            dlg.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+
+            def _done(_d, res):
+                try:
+                    ans = dlg.choose_finish(res)
+                except Exception:
+                    return
+                if ans == "discard":
+                    self._reload_all_from_disk()
+                    self._toast("Discarded changes", timeout=2)
+
+            dlg.choose(self, None, _done)
+
+        def _confirm_reload_all(self) -> None:
+            if self.store.dirty_files(self.state):
+                self._confirm_discard()
+                return
+            self._reload_all_from_disk()
+            self._toast("Reloaded metadata from disk", timeout=2)
+
+        def _reload_all_from_disk(self) -> None:
+            self.state = self.store.load()
+            self._external_dirty_files.clear()
+            self._ext_banner.set_revealed(False)
+            self._loading = True
+            try:
+                self._populate_all_widgets()
+            finally:
+                self._loading = False
+            self._run_live_validation()
+            self._refresh_dirty_chrome()
+
+        def _on_close_request(self, _win) -> bool:
+            if self._allow_close:
+                return False
+            dirty = self.store.dirty_files(self.state)
+            if not dirty:
+                return False
+            dlg = Adw.AlertDialog.new(
+                "Save changes before closing?",
+                "Unsaved edits in:\n" + "\n".join(f"• {f}" for f in dirty),
+            )
+            dlg.add_response("discard", "Discard")
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("save", "Save")
+            dlg.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("save")
+            dlg.set_close_response("cancel")
+
+            def _done(_d, res):
+                try:
+                    ans = dlg.choose_finish(res)
+                except Exception:
+                    return
+                if ans == "discard":
+                    self._allow_close = True
+                    self.close()
+                elif ans == "save":
+                    if self._perform_save(silent_toast=True):
+                        self._allow_close = True
+                        self.close()
+
+            dlg.choose(self, None, _done)
+            return True
+
+    class FoggMetadataApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+            self._win: FoggMetadataWindow | None = None
+
+        def _present(self, page: str, force_select: bool = False) -> None:
+            if self._win is None:
+                self._win = FoggMetadataWindow(self, page=page)
+                self._win.connect("destroy", lambda _w: setattr(self, "_win", None))
+            elif force_select:
+                self._win._select_page(page)
+            self._win.present()
+
+        def do_activate(self) -> None:
+            self._present(initial_page)
+
+        def do_command_line(self, command_line) -> int:
+            raw = command_line.get_arguments()[1:]
+            parsed = _parse_cli_args(raw)
+            self._present(resolve_page_id(parsed.page), force_select=any(a.startswith("--page") for a in raw))
+            return 0
+
+    return FoggMetadataApp().run([argv[0]] + argv[1:])
+
+
+def main() -> int:
+    return run_app(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

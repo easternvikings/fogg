@@ -7,6 +7,7 @@
 #   ./bin/dev qml                           Rebuild content-hashed ui-<hash>/ live-reload QML bundle & manifest.json
 #   ./bin/dev overlay [STATE]               Rebuild stale shader, start sandboxed orb, optionally send demo state
 #   ./bin/dev look [OUT.png] [--set K=V..]  Headless render of BarWidget.qml via `omarchy agent look plugin`
+#   ./bin/dev metadata [--page PAGE]        Edit plugin & release metadata (manifest, releases, preview, PKGBUILD, docs)
 #   ./bin/dev worktrees [--prune-clean]     Audit all git worktrees (only prunes clean + merged worktrees & branches)
 #   ./bin/dev clean [--dry-run]             Prune clean+merged worktrees, orphan dev sandboxes, and dead __pycache__ dirs
 #   ./bin/dev hooks [--uninstall]           Install/remove opt-in pre-commit & pre-push git hooks
@@ -209,6 +210,10 @@ cmd_look() {
   ui_step "Rendering plugin preview to $out…"
   omarchy agent look plugin "$REPO_ROOT" --out "$out" "${extra_args[@]}"
   ui_ok "Rendered BarWidget preview: $out"
+}
+
+cmd_metadata() {
+  exec "$REPO_ROOT/bin/metadata" "$@"
 }
 
 cmd_worktrees() {
@@ -503,11 +508,12 @@ case "$CMD" in
   qml) cmd_qml "$@" ;;
   overlay) cmd_overlay "$@" ;;
   look) cmd_look "$@" ;;
+  metadata) cmd_metadata "$@" ;;
   worktrees) cmd_worktrees "$@" ;;
   clean) cmd_clean "$@" ;;
   hooks) cmd_hooks "$@" ;;
   -h|--help|help)
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *)
     echo "Unknown dev subcommand: $CMD (run ./bin/dev --help)" >&2

@@ -1637,6 +1637,74 @@ def cmd_settings(argv):
     os.execv(sys.executable, [sys.executable, settings_script, *argv])
 
 
+def _resolve_metadata_script(argv, *, cwd=None, here=None, configured_repo=""):
+    """Locate bin/metadata for `fogg metadata` across --repo, cwd git root, HERE, or ~/Work/fogg."""
+    import subprocess
+
+    cur_dir = os.path.realpath(cwd or os.getcwd())
+    here_dir = os.path.realpath(here or HERE)
+    explicit_repo = ""
+    for i, tok in enumerate(argv):
+        if tok == "--repo" and i + 1 < len(argv):
+            explicit_repo = os.path.expanduser(argv[i + 1])
+            break
+        if tok.startswith("--repo="):
+            explicit_repo = os.path.expanduser(tok.split("=", 1)[1])
+            break
+
+    candidates = []
+    if explicit_repo:
+        candidates.append(os.path.realpath(explicit_repo))
+
+    # Prefer the git worktree of the caller's current directory when inside a Fogg checkout.
+    try:
+        r = subprocess.run(
+            ["git", "-C", cur_dir, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            candidates.append(os.path.realpath(r.stdout.strip()))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    candidates.append(here_dir)
+
+    dev_repo = _resolve_dev_repo(configured_repo)
+    if dev_repo:
+        candidates.append(os.path.realpath(dev_repo))
+
+    seen = set()
+    for root in candidates:
+        if not root or root in seen:
+            continue
+        seen.add(root)
+        script = os.path.join(root, "bin", "metadata")
+        if os.path.isfile(script):
+            return script
+    return ""
+
+
+def cmd_metadata(argv):
+    """fogg metadata [--page NAME] [--repo PATH]: open the Fogg plugin & release metadata editor."""
+    configured_repo = ""
+    try:
+        cfg = load_config(include_routes=False)
+        si = cfg.get("self_improve") if isinstance(cfg, dict) else None
+        if isinstance(si, dict):
+            configured_repo = str(si.get("repo") or "").strip()
+    except Exception:
+        pass
+    script = _resolve_metadata_script(argv, configured_repo=configured_repo)
+    if not script:
+        print(
+            "Plugin metadata editor requires a local Fogg git checkout with bin/metadata "
+            "(not found in current directory or ~/Work/fogg).",
+            file=sys.stderr,
+        )
+        return 1
+    os.execv(sys.executable, [sys.executable, script, *argv])
+
+
 def onboarding_state_path():
     return os.path.join(STATE_DIR, "onboarding.json")
 
@@ -5018,6 +5086,13 @@ HELP_SECTIONS = (
                 "",
                 ("evolve",),
             ),
+            (
+                "metadata",
+                "Open the GTK4 plugin & release metadata editor (dev repo)",
+                ("fogg metadata [--page listing|bar|releases|preview|packaging|docs] [--repo PATH]",),
+                "Edits manifest.json, releases.json, preview.png, pkgbuild/PKGBUILD, and root docs in your local Fogg git checkout.",
+                ("metadata",),
+            ),
         ),
     ),
     (
@@ -5763,6 +5838,7 @@ def main(argv):
         "overlay": lambda _: cmd_overlay(),
         "tray": cmd_tray,
         "settings": cmd_settings,
+        "metadata": cmd_metadata,
         "bug": cmd_bug,
         "log": cmd_log,
         "copy": cmd_copy,

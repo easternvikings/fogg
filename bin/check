@@ -68,8 +68,12 @@ def check_python_syntax():
     files = [
         os.path.join(REPO_ROOT, "fogg"),
         os.path.join(REPO_ROOT, "providers.py"),
+        os.path.join(REPO_ROOT, "bin", "check"),
+        os.path.join(REPO_ROOT, "bin", "metadata"),
+        os.path.join(REPO_ROOT, "bin", "release"),
     ]
     for pattern in (
+        "bin/*.py",
         "fogg_core/*.py",
         "ui/*.py",
         "voice/*.py",
