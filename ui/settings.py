@@ -2537,6 +2537,18 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+Y",
             )
             g_main.add(overlay_style_row)
+            dictation_style_opts = [("Same as Overlay Style", "")] + overlay_style_opts
+            try:
+                cur_dictation_style = self.fogg.normalize_setting("overlay", "dictation_style", self._get("overlay", "dictation_style", ""))
+            except Exception:
+                cur_dictation_style = ""
+            g_main.add(self._combo_row(
+                "Dictation Style",
+                "Design shown while dictating; Overlay Style is used for Fogg's own turns",
+                "overlay", "dictation_style",
+                dictation_style_opts,
+                cur_dictation_style,
+            ))
             orb_theme_opts = [
                 ("Omarchy Theme (Auto)", "omarchy"),
                 ("Classic Prism", "classic"),

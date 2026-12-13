@@ -279,6 +279,12 @@ class TestFastPathPositiveMatrix(unittest.TestCase):
             ("previous overlay style", {"op": "prev"}),
             ("list overlay styles", {"op": "list"}),
             ("overlay styles", {"op": "list"}),
+            ("dictation style silk", {"op": "set", "style": "silk", "target": "dictation"}),
+            ("set dictation design to silk ribbon", {"op": "set", "style": "silk", "target": "dictation"}),
+            ("use silk for dictation", {"op": "set", "style": "silk", "target": "dictation"}),
+            ("change dictation style to orb", {"op": "set", "style": "orb", "target": "dictation"}),
+            ("dictation style same as overlay", {"op": "set", "style": "same", "target": "dictation"}),
+            ("dictation style", {"op": "list", "target": "dictation"}),
         )
         for phrase, expected_args in cases:
             got = fogg.match_local_fast_path(self.cfg, self.routes, phrase)

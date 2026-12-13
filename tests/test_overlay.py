@@ -2004,7 +2004,8 @@ class TestAnswerReplyWindow(unittest.TestCase):
         # QML wires all three styles, speech-gated flow, and all three compiled shaders.
         with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
             qml = fh.read()
-        self.assertIn('property string overlayStyle: "cradle"', qml)
+        self.assertIn('property string agentStyle: "cradle"', qml)
+        self.assertIn('readonly property string overlayStyle: (isDictate && dictationStyle !== "") ? dictationStyle : agentStyle', qml)
         self.assertIn('Qt.resolvedUrl("spark.frag.qsb")', qml)
         self.assertIn('Qt.resolvedUrl("fogg_ribbon.frag.qsb")', qml)
         self.assertIn('Qt.resolvedUrl("silk_ribbon.frag.qsb")', qml)
@@ -2056,6 +2057,22 @@ class TestAnswerReplyWindow(unittest.TestCase):
             self.assertIn("Silk Ribbon", res_list["answer"])
             self.assertIn("Nestled Cradle", res_list["answer"])
             self.assertIn("Original Orb", res_list["answer"])
+
+            # Dictation-only design is independent from the agent overlay design.
+            res_d = fogg.overlay_style_run(cfg, op="set", style="silk", target="dictation")
+            self.assertEqual(res_d["label"], "Dictation · Silk Ribbon")
+            self.assertEqual(cfg["overlay"]["dictation_style"], "silk")
+            self.assertEqual(cfg["overlay"]["style"], "silk")
+            fogg.overlay_style_run(cfg, op="set", style="cradle")
+            self.assertEqual(cfg["overlay"]["dictation_style"], "silk")
+            self.assertEqual(fogg.style_of(cfg)["dictation_style"], "silk")
+            self.assertEqual(fogg.style_of(cfg)["style"], "cradle")
+            with open(cfg_path, "rb") as fh:
+                self.assertEqual(tomllib.load(fh)["overlay"]["dictation_style"], "silk")
+            res_same = fogg.overlay_style_run(cfg, op="set", style="same", target="dictation")
+            self.assertEqual(res_same["label"], "Dictation · Same as Overlay")
+            self.assertEqual(cfg["overlay"]["dictation_style"], "")
+            self.assertIn("follows the overlay", fogg.overlay_style_run(cfg, op="list", target="dictation")["answer"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -253,6 +253,7 @@ SETTING_RULES = {
     ("overlay", "answer_ms_per_char"): ("int", 0, 500, None),
     ("overlay", "theme"): ("overlay_theme", None, None, None),
     ("overlay", "style"): ("overlay_style", None, None, None),
+    ("overlay", "dictation_style"): ("dictation_style", None, None, None),
     ("overlay", "tray_icon"): ("tray_icon", None, None, None),
     ("wake", "loudness"): ("float", 0.5, 10.0, 2),
     ("wake", "min_level"): ("float", 0.00005, 0.1, 5),
@@ -346,30 +347,52 @@ def _parse_overlay_style(raw):
     raise Problem(f"Invalid overlay style: {raw!r} (expected 'cradle', 'silk', or 'orb').")
 
 
+_DICTATION_STYLE_SAME = ("", "same", "match", "inherit", "follow", "overlay", "agent", "auto", "none")
+
+
+def _parse_dictation_style(raw):
+    """Normalize overlay.dictation_style: '' (same as overlay.style) or 'cradle'/'silk'/'orb'."""
+    s = str(raw if raw is not None else "").strip().lower()
+    if s in _DICTATION_STYLE_SAME:
+        return ""
+    return _parse_overlay_style(s)
+
+
 def _overlay_style_route_spec():
     return {
         "name": "overlay_style",
-        "description": "Switch Fogg's visual overlay design (Nestled Cradle, Silk Ribbon, Original Orb).",
+        "description": "Switch Fogg's visual overlay design (Nestled Cradle, Silk Ribbon, Original Orb). target='dictation' sets the dictation-only design (style='same' follows the main overlay); default target 'agent' sets the main/agent design.",
         "action": "overlay_style",
         "args": {
             "op": {"optional": True},
             "style": {"optional": True},
+            "target": {"optional": True},
         },
     }
 
 
-def overlay_style_run(cfg, *, op="set", style="", dry=False):
-    """Switch, cycle, or report Fogg's overlay visual design."""
+def overlay_style_run(cfg, *, op="set", style="", target="", dry=False):
+    """Switch, cycle, or report Fogg's overlay visual design (main/agent or dictation)."""
     op_n = str(op or "set").strip().lower()
+    dictation = str(target or "").strip().lower() in ("dictation", "dictate", "dictating", "transcription", "typing")
     raw_cur = get_setting(cfg, "overlay", "style", "cradle")
     try:
-        cur = _parse_overlay_style(raw_cur)
+        main = _parse_overlay_style(raw_cur)
     except Problem:
-        cur = "cradle"
+        main = "cradle"
+    try:
+        dict_cur = _parse_dictation_style(get_setting(cfg, "overlay", "dictation_style", ""))
+    except Problem:
+        dict_cur = ""
+    key = "dictation_style" if dictation else "style"
+    cur = (dict_cur or main) if dictation else main
+    what = "Dictation style" if dictation else "Overlay style"
 
     if op_n in ("list", "status"):
         names = ", ".join(OVERLAY_STYLE_LABELS[k] for k in OVERLAY_STYLE_ORDER)
-        return _ans(f"Overlay style is {OVERLAY_STYLE_LABELS[cur]}. Available: {names}.")
+        if dictation and not dict_cur:
+            return _ans(f"Dictation style follows the overlay ({OVERLAY_STYLE_LABELS[main]}). Available: {names}.")
+        return _ans(f"{what} is {OVERLAY_STYLE_LABELS[cur]}. Available: {names}.")
 
     if op_n in ("next", "cycle"):
         chosen = OVERLAY_STYLE_ORDER[(OVERLAY_STYLE_ORDER.index(cur) + 1) % len(OVERLAY_STYLE_ORDER)]
@@ -377,17 +400,18 @@ def overlay_style_run(cfg, *, op="set", style="", dry=False):
         chosen = OVERLAY_STYLE_ORDER[(OVERLAY_STYLE_ORDER.index(cur) - 1) % len(OVERLAY_STYLE_ORDER)]
     else:
         if not str(style or "").strip():
-            raise Problem("Tell me which overlay style to use: Nestled Cradle, Silk Ribbon, or Original Orb.")
-        chosen = _parse_overlay_style(style)
+            raise Problem(f"Tell me which {what.lower()} to use: Nestled Cradle, Silk Ribbon, or Original Orb.")
+        chosen = _parse_dictation_style(style) if dictation else _parse_overlay_style(style)
 
-    label = OVERLAY_STYLE_LABELS[chosen]
+    label = OVERLAY_STYLE_LABELS[chosen] if chosen else "Same as Overlay"
+    prefix = "Dictation" if dictation else "Overlay"
     if dry:
-        return {"label": f"Would switch overlay to {label}", "kind": "action", "silent": True}
+        return {"label": f"Would switch {prefix.lower()} to {label}", "kind": "action", "silent": True}
     cfg_target = cfg.get("_path") if isinstance(cfg, dict) and cfg.get("_path") else None
-    apply_setting("overlay", "style", chosen, path=cfg_target)
+    apply_setting("overlay", key, chosen, path=cfg_target)
     if isinstance(cfg, dict):
-        cfg.setdefault("overlay", {})["style"] = chosen
-    return {"label": f"Overlay · {label}", "kind": "action", "silent": True}
+        cfg.setdefault("overlay", {})[key] = chosen
+    return {"label": f"{prefix} · {label}", "kind": "action", "silent": True}
 
 
 def _as_str_list(value, lower=False):
@@ -439,6 +463,8 @@ def normalize_setting(section, key, value):
         return _parse_overlay_theme(value)
     if kind == "overlay_style":
         return _parse_overlay_style(value)
+    if kind == "dictation_style":
+        return _parse_dictation_style(value)
     if kind == "tray_icon":
         return _parse_tray_icon(value)
     if kind == "active_press":
@@ -1826,7 +1852,7 @@ def overlay_start():
 
 def style_of(cfg):
     o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
-    s = {k: o[k] for k in ("size", "bottom", "theme", "style", "colors", "sensitivity") if k in o}
+    s = {k: o[k] for k in ("size", "bottom", "theme", "style", "dictation_style", "colors", "sensitivity") if k in o}
     if "theme" in s:
         try:
             s["theme"] = _parse_overlay_theme(s["theme"])
@@ -1837,6 +1863,11 @@ def style_of(cfg):
             s["style"] = _parse_overlay_style(s["style"])
         except Problem:
             s["style"] = "cradle"
+    if "dictation_style" in s:
+        try:
+            s["dictation_style"] = _parse_dictation_style(s["dictation_style"])
+        except Problem:
+            s["dictation_style"] = ""
     if isinstance(cfg, dict) and ("voice" in cfg or os.path.exists(voice_state_path())):
         s["voice_muted"] = not voice_enabled(cfg)
     return s
@@ -2902,7 +2933,7 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
         result.update(hud_run(cfg, op=val("op", "status").lower(), position=val("position"),
                               value=val("value"), target=val("target"), text=val("text"), dry=dry))
     elif action == "overlay_style":
-        result.update(overlay_style_run(cfg, op=val("op", "set").lower(), style=val("style"), dry=dry))
+        result.update(overlay_style_run(cfg, op=val("op", "set").lower(), style=val("style"), target=val("target"), dry=dry))
     elif action == "model":
         result.update(model_run(cfg, op=val("op"), provider=val("provider"),
                                 model=val("model"), target=val("target"), dry=dry,

@@ -295,7 +295,11 @@ Item {
     // Visual form: "cradle" (Nestled Cradle: full-colour fog ribbon for dictation
     // + seated orb), "silk" (full-colour Silk Ribbon for all states), or "orb"
     // (Original Orb).
-    property string overlayStyle: "cradle"
+    // agentStyle drives Fogg's own turns; dictationStyle ("" = same) overrides
+    // it while dictating.
+    property string agentStyle: "cradle"
+    property string dictationStyle: ""
+    readonly property string overlayStyle: (isDictate && dictationStyle !== "") ? dictationStyle : agentStyle
     readonly property bool isCradleStyle: overlayStyle === "cradle"
     readonly property bool isSilkStyle: overlayStyle === "silk"
     readonly property bool isOrbStyle: overlayStyle === "orb"
@@ -2151,7 +2155,8 @@ Item {
             if (s.bottom >= 0) bottomGap = s.bottom;
             if (s.sensitivity > 0) sensitivity = s.sensitivity;
             if (s.theme === "omarchy" || s.theme === "classic" || s.theme === "custom") orbTheme = s.theme;
-            if (s.style === "cradle" || s.style === "silk" || s.style === "orb") overlayStyle = s.style;
+            if (s.style === "cradle" || s.style === "silk" || s.style === "orb") agentStyle = s.style;
+            if (s.dictation_style === "" || s.dictation_style === "cradle" || s.dictation_style === "silk" || s.dictation_style === "orb") dictationStyle = s.dictation_style;
             if (s.colors && s.colors.length === 4) customPalette = s.colors;
             if (typeof s.software === "boolean" && s.software) softwareRender = true;
             if (typeof s.reduce_motion === "boolean") reduceMotion = s.reduce_motion;

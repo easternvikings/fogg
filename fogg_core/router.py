@@ -2262,6 +2262,24 @@ def _fp_match_overlay_style(phrase):
     """Match unambiguous zero-LLM voice commands for Fogg overlay design switching."""
     import re
 
+    # Dictation-only design (`dictation style silk`, `set dictation design to silk ribbon`,
+    # `use silk for dictation`, `dictation style same as overlay`).
+    m_dict = re.fullmatch(
+        r"(?:(?:switch|change|set|use|make)\s+)?(?:the\s+)?(?:dictation|dictate|dictating)\s+(?:overlay\s+)?(?:style|design|look)\s+(?:to\s+|as\s+)?(.+?)(?:\s+(?:style|design))?",
+        phrase,
+    ) or re.fullmatch(
+        r"(?:use|switch\s+to|change\s+to|set)\s+(?:the\s+)?(.+?)(?:\s+(?:style|design))?\s+(?:for|while|when)\s+(?:dictation|dictating)",
+        phrase,
+    )
+    if m_dict:
+        cand = m_dict.group(1).strip()
+        if cand in _FAST_PATH_OVERLAY_STYLE_NAMES:
+            return {"op": "set", "style": _FAST_PATH_OVERLAY_STYLE_NAMES[cand], "target": "dictation"}
+        if cand in ("same", "same as overlay", "same as the overlay", "same as fogg", "default", "follow overlay"):
+            return {"op": "set", "style": "same", "target": "dictation"}
+    if phrase in ("dictation style", "dictation design", "dictation styles", "dictation designs"):
+        return {"op": "list", "target": "dictation"}
+
     # Explicit style/design cycling or listing (`next overlay style`, `change orb design`, `list overlay styles`).
     if re.fullmatch(r"(?:next|cycle|switch|change)\s+(?:the\s+)?(?:fogg\s+)?(?:overlay|orb|spark)\s+(?:style|design)", phrase):
         return {"op": "next"}
