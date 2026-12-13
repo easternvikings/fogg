@@ -2448,113 +2448,6 @@ def resolve_transducer_final_dir(raw_final, *, dirs=None):
     return ""
 
 
-SPEAKER_MODEL_FILENAME = "wespeaker_en_voxceleb_resnet34_LM.onnx"
-SPEAKER_MODEL_URL = (
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
-    "speaker-recongition-models/" + SPEAKER_MODEL_FILENAME
-)
-SPEAKER_MODEL_SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
-SPEAKER_MODEL_MIN_BYTES = 1_000_000
-
-
-def _is_regular_speaker_model_file(path):
-    """Return True iff `path` is an existing regular file (never following symlinks)."""
-    if not path or os.path.islink(path):
-        return False
-    return os.path.isfile(path)
-
-
-def _is_valid_speaker_model_file(path, *, min_bytes=SPEAKER_MODEL_MIN_BYTES):
-    """Return True if `path` is a regular ONNX ModelProto file meeting size & header sanity checks."""
-    if not _is_regular_speaker_model_file(path):
-        return False
-    try:
-        st = os.stat(path)
-        if st.st_size < max(16, int(min_bytes)):
-            return False
-        with open(path, "rb") as fh:
-            head = fh.read(64)
-    except OSError:
-        return False
-    if len(head) < 8:
-        return False
-    if head.lstrip().startswith((b"<", b"{", b"[", b"Not Found", b"404")):
-        return False
-    b0 = head[0]
-    if b0 == 0x08:
-        return 1 <= head[1] <= 30
-    return b0 in (0x12, 0x1A, 0x22, 0x28, 0x32, 0x3A, 0x42)
-
-
-def speaker_model_path(cfg=None):
-    """Resolve the speaker embedding ONNX model path (`wespeaker_en_voxceleb_resnet34_LM.onnx`)."""
-    if isinstance(cfg, dict):
-        tbl = cfg.get("subtitles")
-        if isinstance(tbl, dict):
-            raw = str(tbl.get("speaker_model") or "").strip()
-            if raw and raw.lower() != "auto":
-                p = os.path.expanduser(raw)
-                return os.path.join(p, SPEAKER_MODEL_FILENAME) if os.path.isdir(p) else p
-    env_models = os.environ.get("FOGG_MODELS_DIR", "").strip()
-    if env_models:
-        root = os.path.expanduser(env_models)
-        default_path = os.path.join(root, "sherpa-onnx", "speaker", SPEAKER_MODEL_FILENAME)
-        for cand in (
-            default_path,
-            os.path.join(root, "speaker", SPEAKER_MODEL_FILENAME),
-            os.path.join(root, SPEAKER_MODEL_FILENAME),
-        ):
-            if _is_regular_speaker_model_file(cand):
-                return cand
-        return default_path
-    primary = os.path.join(DATA_DIR, "models", "sherpa-onnx", "speaker", SPEAKER_MODEL_FILENAME)
-    fallback = os.path.expanduser(f"~/.local/share/fogg/models/sherpa-onnx/speaker/{SPEAKER_MODEL_FILENAME}")
-    for cand in (primary, fallback):
-        if _is_regular_speaker_model_file(cand):
-            return cand
-    return primary
-
-
-def ensure_speaker_model(cfg=None, download=False):
-    """Return path to a validated speaker embedding ONNX model, optionally downloading atomically."""
-    dest = speaker_model_path(cfg)
-    if os.path.islink(dest):
-        if download:
-            raise Problem(f"Unsafe symlink at speaker model path: {dest}")
-        return ""
-    if _is_valid_speaker_model_file(dest):
-        return dest
-    if not download:
-        return ""
-    import tempfile
-    parent = os.path.dirname(os.path.abspath(dest))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".speaker-model-", suffix=".dl", dir=parent)
-    os.close(fd)
-    try:
-        _download_file(
-            SPEAKER_MODEL_URL,
-            tmp,
-            label=f"WeSpeaker ResNet34-LM voiceprint model ({SPEAKER_MODEL_FILENAME})",
-            timeout=60,
-            sha256=SPEAKER_MODEL_SHA256,
-        )
-        if not _is_valid_speaker_model_file(tmp):
-            raise Problem(
-                f"Downloaded speaker model failed size/ONNX sanity check: {SPEAKER_MODEL_FILENAME}"
-            )
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dest)
-    except BaseException:
-        try:
-            if os.path.lexists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    return dest
-
-
 def _subtitles_backend_and_url(cfg):
     """Lightweight backend + URL extraction without GPU probing or model directory scans."""
     s = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
@@ -2789,10 +2682,6 @@ def _stt_unix_health_info(sock_path=None, *, timeout=0.35, token_path=None):
                 "two_pass": bool(data.get("two_pass", False)),
                 "model": str(data.get("model") or ""),
                 "final_model": str(data.get("final_model") or ""),
-                "speaker_ready": bool(data.get("speaker_ready", False)),
-                "speaker_loaded": bool(data.get("speaker_loaded", False)),
-                "speaker_warming": bool(data.get("speaker_warming", False)),
-                "speaker_model": str(data.get("speaker_model") or ""),
                 "provider": str(data.get("provider") or "cpu"),
                 "idle_unload_s": float(data.get("idle_unload_s") or 0.0),
             }
@@ -4864,9 +4753,6 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
             "--threads", str(threads),
             "--cache-dir", cache_dir,
         ]
-        spk_model = speaker_model_path(cfg)
-        if _is_regular_speaker_model_file(spk_model):
-            argv.extend(["--speaker-model", spk_model])
         try:
             log_fh = open(log_path, "ab")
             proc = subprocess.Popen(
@@ -5118,9 +5004,6 @@ def _transducer_server_argv(cfg):
         if not _is_valid_transducer_dir(ss["transducer_final_model"]):
             raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
         argv.extend(["--final-model-dir", ss["transducer_final_model"]])
-    spk_model = speaker_model_path(cfg)
-    if _is_regular_speaker_model_file(spk_model):
-        argv.extend(["--speaker-model", spk_model])
     return argv, shlex.join(argv)
 
 
@@ -5157,11 +5040,9 @@ def _stt_server_argv(cfg):
             "--port", str(ss["port"]),
             "--config", user_config_path(create=False),
             "--log-file", os.path.join(STATE_DIR, "models.log"),
+            "--",
+            *whisper_argv,
         ]
-        spk_model = speaker_model_path(cfg)
-        if _is_regular_speaker_model_file(spk_model):
-            argv.extend(["--speaker-model", spk_model])
-        argv.extend(["--", *whisper_argv])
     else:
         argv = whisper_argv
     return argv, shlex.join(argv)
@@ -5563,9 +5444,6 @@ def start_transducer_stt(cfg, *, wait_s=45.0):
             if not _is_valid_transducer_dir(ss["transducer_final_model"]):
                 raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
             argv.extend(["--final-model-dir", ss["transducer_final_model"]])
-        spk_model = speaker_model_path(cfg)
-        if _is_regular_speaker_model_file(spk_model):
-            argv.extend(["--speaker-model", spk_model])
         try:
             log_fh = open(log_path, "ab")
             proc = subprocess.Popen(

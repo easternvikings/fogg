@@ -15,7 +15,6 @@ Two modes:
 
 import argparse
 from collections import deque
-import concurrent.futures
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import gc
@@ -24,10 +23,8 @@ import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
-import ipaddress
 import json
 import logging
-import math
 import os
 import signal
 import socket
@@ -38,7 +35,6 @@ import sys
 import threading
 import time
 import tomllib
-import unicodedata
 import urllib.parse
 import uuid
 import wave
@@ -109,485 +105,8 @@ def _read_auth_token(token_file: str) -> str:
     return tok
 
 
-_DEFAULT_SPEAKER_MODEL_FILENAME = "wespeaker_en_voxceleb_resnet34_LM.onnx"
-_UNLOCK_SPEECH_ABS_FLOOR = 0.003
-_UNLOCK_FRAME_MS = 20
-
-
-def _is_local_client(client_address) -> bool:
-    """Return True for Unix domain sockets or loopback TCP addresses (127.0.0.0/8, ::1)."""
-    if not isinstance(client_address, tuple) or not client_address:
-        return True
-    host = str(client_address[0] or "").strip()
-    if not host or host == "unix":
-        return True
-    try:
-        ip = ipaddress.ip_address(host.split("%", 1)[0])
-        if getattr(ip, "ipv4_mapped", None) is not None:
-            ip = ip.ipv4_mapped
-        return bool(ip.is_loopback)
-    except ValueError:
-        return host == "localhost"
-
-
-def _read_body_into_bytearray(rfile, length: int) -> bytearray:
-    buf = bytearray(max(0, length))
-    if length <= 0:
-        return buf
-    readinto = getattr(rfile, "readinto", None)
-    if callable(readinto):
-        view = memoryview(buf)
-        got = 0
-        try:
-            while got < length:
-                n = readinto(view[got:])
-                if not n:
-                    break
-                got += n
-        finally:
-            view.release()
-        if got < length:
-            del buf[got:]
-        return buf
-    data = rfile.read(length) or b""
-    buf[:len(data)] = data
-    if len(data) < length:
-        del buf[len(data):]
-    return buf
-
-
-def _zero_bytearray(buf) -> None:
-    if isinstance(buf, bytearray) and buf:
-        buf[:] = bytes(len(buf))
-        buf.clear()
-
-
-def _zero_samples(samples) -> None:
-    if samples is None:
-        return
-    if np is not None and isinstance(samples, np.ndarray):
-        samples.fill(0.0)
-    elif isinstance(samples, list):
-        samples.clear()
-
-
-def _normalize_unlock_transcript(text: str) -> str:
-    """Minimal unlock normalization: NFKC, lowercase, strip punctuation, collapse whitespace."""
-    s = unicodedata.normalize("NFKC", str(text or "")).lower()
-    out: list[str] = []
-    for ch in s:
-        if ch in ("'", "\u2019", "\u2018", "`"):
-            continue
-        cat = unicodedata.category(ch)
-        if cat and cat[0] in ("P", "S"):
-            out.append(" ")
-        else:
-            out.append(ch)
-    return " ".join("".join(out).split())
-
-
-def _compute_speech_ms(samples, sample_rate: int = 16000) -> int:
-    """Compute energy/VAD-based active speech duration in milliseconds."""
-    n = len(samples)
-    sr = max(8000, int(sample_rate or 16000))
-    if n <= 0:
-        return 0
-    frame_len = max(1, int(round(sr * (_UNLOCK_FRAME_MS / 1000.0))))
-    frame_rms: list[float] = []
-    frame_sizes: list[int] = []
-    if np is not None and isinstance(samples, np.ndarray):
-        full = (n // frame_len) * frame_len
-        if full > 0:
-            blocks = samples[:full].reshape(-1, frame_len)
-            rms_vals = np.sqrt(np.mean(blocks * blocks, axis=1))
-            frame_rms.extend(float(v) for v in rms_vals)
-            frame_sizes.extend([frame_len] * len(rms_vals))
-        if n > full:
-            tail = samples[full:]
-            frame_rms.append(float(np.sqrt(np.mean(tail * tail))))
-            frame_sizes.append(n - full)
-    else:
-        for i in range(0, n, frame_len):
-            chunk = samples[i:i + frame_len]
-            m = len(chunk)
-            if m <= 0:
-                continue
-            frame_rms.append((sum(float(x) * float(x) for x in chunk) / m) ** 0.5)
-            frame_sizes.append(m)
-    if not frame_rms:
-        return 0
-    peak_rms = max(frame_rms)
-    if peak_rms < _UNLOCK_SPEECH_ABS_FLOOR:
-        return 0
-    sorted_rms = sorted(frame_rms)
-    noise_floor = sorted_rms[len(sorted_rms) // 5]
-    if peak_rms > noise_floor * 2.5:
-        threshold = max(_UNLOCK_SPEECH_ABS_FLOOR, noise_floor * 2.0, peak_rms * 0.10)
-    else:
-        threshold = max(_UNLOCK_SPEECH_ABS_FLOOR, peak_rms * 0.15)
-    speech_samples = sum(sz for r, sz in zip(frame_rms, frame_sizes) if r >= threshold)
-    duration_ms = int(round(n * 1000.0 / sr))
-    return min(duration_ms, int(round(speech_samples * 1000.0 / sr)))
-
-
-def _decode_wav_to_pcm_bytearray(wav_data: bytes | bytearray) -> tuple[bytearray, int]:
-    try:
-        with wave.open(io.BytesIO(wav_data), "rb") as wf:
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate() or 16000
-            if ch != 1 or sw != 2:
-                raise ValueError("wav must be 16-bit mono PCM")
-            frames = wf.readframes(wf.getnframes())
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError(f"invalid wav audio: {exc}") from exc
-    if len(frames) < 2:
-        raise ValueError("empty audio")
-    return bytearray(frames), max(8000, min(48000, int(sr)))
-
-
-def _parse_unlock_audio(
-    content_type: str,
-    raw_buf: bytearray,
-    default_sample_rate: int = 16000,
-) -> tuple[bytearray, int]:
-    """Parse `/unlock/extract` body (raw PCM, WAV, or multipart `file`) into `(pcm_bytearray, sample_rate)`."""
-    if not raw_buf:
-        raise ValueError("empty audio")
-    ctype = str(content_type or "").lower()
-    sr = max(8000, min(48000, int(default_sample_rate or 16000)))
-    if "multipart/form-data" in ctype:
-        fields, file_bytes = _parse_multipart(content_type, bytes(raw_buf))
-        if not file_bytes:
-            raise ValueError("empty audio")
-        if "sample_rate" in fields:
-            try:
-                sr = max(8000, min(48000, int(fields["sample_rate"])))
-            except ValueError:
-                pass
-        if len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WAVE":
-            return _decode_wav_to_pcm_bytearray(file_bytes)
-        if len(file_bytes) < 2:
-            raise ValueError("empty audio")
-        return bytearray(file_bytes), sr
-    is_wav_hdr = len(raw_buf) >= 12 and raw_buf[:4] == b"RIFF" and raw_buf[8:12] == b"WAVE"
-    if "audio/wav" in ctype or "audio/x-wav" in ctype or "audio/wave" in ctype or is_wav_hdr:
-        return _decode_wav_to_pcm_bytearray(raw_buf)
-    if len(raw_buf) < 2:
-        raise ValueError("empty audio")
-    return raw_buf, sr
-
-
-def _is_regular_file(path: str) -> bool:
-    """Return True iff `path` is an existing regular file and NOT a symlink."""
-    if not path:
-        return False
-    try:
-        return stat.S_ISREG(os.lstat(path).st_mode)
-    except OSError:
-        return False
-
-
-def _discover_default_speaker_model(config_path: str = "") -> str:
-    """Locate a configured or installed WeSpeaker ONNX file on demand (never downloads)."""
-    env_spk = os.environ.get("FOGG_SPEAKER_MODEL", "").strip()
-    if env_spk:
-        cand = os.path.expanduser(env_spk)
-        return cand if _is_regular_file(cand) else ""
-    if config_path and _is_regular_file(config_path):
-        try:
-            with open(config_path, "rb") as fh:
-                cfg = tomllib.load(fh)
-            for section in ("unlock", "subtitles"):
-                tbl = cfg.get(section)
-                if isinstance(tbl, dict):
-                    raw = str(tbl.get("speaker_model") or "").strip()
-                    if raw and raw.lower() != "auto":
-                        p = os.path.expanduser(raw)
-                        cand = os.path.join(p, _DEFAULT_SPEAKER_MODEL_FILENAME) if os.path.isdir(p) else p
-                        return cand if _is_regular_file(cand) else ""
-        except (OSError, tomllib.TOMLDecodeError):
-            pass
-    env_models = os.environ.get("FOGG_MODELS_DIR", "").strip()
-    if env_models:
-        root = os.path.expanduser(env_models)
-        for cand in (
-            os.path.join(root, "sherpa-onnx", "speaker", _DEFAULT_SPEAKER_MODEL_FILENAME),
-            os.path.join(root, "speaker", _DEFAULT_SPEAKER_MODEL_FILENAME),
-            os.path.join(root, _DEFAULT_SPEAKER_MODEL_FILENAME),
-        ):
-            if _is_regular_file(cand):
-                return cand
-        return ""
-    candidates: list[str] = []
-    env_data = os.environ.get("FOGG_DATA_DIR", "").strip()
-    if env_data:
-        candidates.append(os.path.join(os.path.expanduser(env_data), "models", "sherpa-onnx", "speaker", _DEFAULT_SPEAKER_MODEL_FILENAME))
-    candidates.append(os.path.expanduser(f"~/.local/share/fogg/models/sherpa-onnx/speaker/{_DEFAULT_SPEAKER_MODEL_FILENAME}"))
-    for cand in candidates:
-        if _is_regular_file(cand):
-            return cand
-    return ""
-
-
-class _SpeakerExtractor:
-    """Lazy-loaded CPU `sherpa_onnx.SpeakerEmbeddingExtractor` with warmup & idle unload."""
-
-    def __init__(
-        self,
-        model_path: str = "",
-        *,
-        threads: int = 4,
-        config_path: str = "",
-        log_file: str = "",
-        auto_discover: bool = False,
-        extractor_factory=None,
-    ) -> None:
-        self._explicit_model_path = os.path.expanduser(str(model_path or "").strip())
-        self.threads = min(4, max(2, int(threads or 2)))
-        self._config_path = str(config_path or "")
-        self._log_file = str(log_file or "")
-        self._auto_discover = bool(auto_discover)
-        self._factory = extractor_factory
-
-        self._cond = threading.Condition()
-        self._infer_lock = threading.Lock()
-        self._extractor = None
-        self._loaded_path = ""
-        self._loading = False
-        self._generation = 0
-        self._error = ""
-        self._stop_requested = False
-
-    def resolve_path(self) -> str:
-        if self._explicit_model_path:
-            return self._explicit_model_path
-        if self._auto_discover:
-            return _discover_default_speaker_model(self._config_path)
-        return ""
-
-    def is_configured(self) -> bool:
-        if self._factory is not None:
-            return True
-        p = self.resolve_path()
-        return bool(_is_regular_file(p) and sherpa_onnx is not None)
-
-    def is_loaded(self) -> bool:
-        with self._cond:
-            return self._extractor is not None
-
-    def health_fields(self) -> dict:
-        p = self.resolve_path()
-        with self._cond:
-            loaded = self._extractor is not None
-            warming = self._loading
-            err = self._error
-            model_path = self._loaded_path or p
-        if model_path:
-            model_name = os.path.basename(model_path)
-        elif self._factory is not None:
-            model_name = "speaker-custom"
-        else:
-            model_name = ""
-        available = loaded or (self._factory is not None) or bool(_is_regular_file(p) and sherpa_onnx is not None)
-        return {
-            "speaker_ready": bool(available and not err),
-            "speaker_loaded": loaded,
-            "speaker_warming": warming,
-            "speaker_model": model_name,
-        }
-
-    def _build_default_extractor(self, model_path: str):
-        if sherpa_onnx is None:
-            raise LookupError("sherpa-onnx is required for speaker embedding extraction")
-        if model_path and os.path.islink(model_path):
-            raise LookupError("refusing symlink speaker model")
-        if not _is_regular_file(model_path):
-            raise LookupError("speaker model not found")
-        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-            model=model_path,
-            num_threads=self.threads,
-            debug=False,
-            provider="cpu",
-        )
-        if hasattr(cfg, "validate") and not cfg.validate():
-            raise RuntimeError(f"invalid speaker model: {os.path.basename(model_path)}")
-        return sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
-
-    def ensure_loaded(self, reason: str = "unlock"):
-        with self._cond:
-            if self._stop_requested:
-                raise RuntimeError("speaker extractor stopping")
-            if self._extractor is not None:
-                return self._extractor
-            if self._loading:
-                while self._loading and not self._stop_requested:
-                    self._cond.wait(timeout=0.2)
-                if self._extractor is not None:
-                    return self._extractor
-                raise RuntimeError(self._error or "speaker extractor failed to load")
-            self._loading = True
-            self._error = ""
-            self._generation += 1
-            gen = self._generation
-            self._cond.notify_all()
-
-        t0 = time.monotonic()
-        model_path = ""
-        try:
-            if self._factory is not None:
-                model_path = self.resolve_path()
-                ext = self._factory(self)
-            else:
-                model_path = self.resolve_path()
-                if not model_path:
-                    raise LookupError("speaker model not configured")
-                if os.path.islink(model_path):
-                    raise LookupError("refusing symlink speaker model")
-                if not _is_regular_file(model_path):
-                    raise LookupError("speaker model not found")
-                ext = self._build_default_extractor(model_path)
-            elapsed = time.monotonic() - t0
-            with self._cond:
-                if self._stop_requested or self._generation != gen:
-                    self._loading = False
-                    self._cond.notify_all()
-                    raise RuntimeError("speaker extractor unloaded")
-                self._extractor = ext
-                self._loaded_path = model_path
-                self._error = ""
-                self._loading = False
-                self._cond.notify_all()
-            mname = os.path.basename(model_path) if model_path else "speaker-custom"
-            _append_model_log(
-                self._log_file,
-                f"Speaker extractor ready in {elapsed:.2f}s (model={mname}, threads={self.threads}, provider=cpu, reason={reason})",
-            )
-            return ext
-        except Exception as exc:
-            err = str(exc)
-            with self._cond:
-                if self._generation == gen:
-                    self._extractor = None
-                    self._loading = False
-                    self._error = "" if isinstance(exc, LookupError) else err
-                    self._cond.notify_all()
-            if not isinstance(exc, LookupError):
-                _append_model_log(self._log_file, f"Speaker extractor failed to load: {err}")
-            raise
-
-    def warm(self, reason: str = "warmup") -> bool:
-        if not self.is_configured():
-            return False
-        with self._cond:
-            if self._stop_requested or self._extractor is not None or self._loading:
-                return False
-
-        def _bg():
-            try:
-                self.ensure_loaded(reason=reason)
-            except Exception:
-                pass
-
-        threading.Thread(target=_bg, name="fogg-speaker-warmup", daemon=True).start()
-        return True
-
-    def extract(self, samples, sample_rate: int = 16000) -> list[float]:
-        ext = self.ensure_loaded(reason="unlock")
-        with self._infer_lock:
-            stream = ext.create_stream()
-            stream.accept_waveform(sample_rate, samples)
-            stream.input_finished()
-            if hasattr(ext, "is_ready") and not ext.is_ready(stream):
-                return []
-            raw = ext.compute(stream)
-        emb = [float(x) for x in raw]
-        if not emb or not all(math.isfinite(x) for x in emb):
-            raise RuntimeError("invalid speaker embedding output")
-        return emb
-
-    def unload(self, reason: str = "idle", idle_s: float | None = None) -> bool:
-        with self._cond:
-            if self._extractor is None:
-                return False
-            model_name = os.path.basename(self._loaded_path) if self._loaded_path else "speaker"
-            self._extractor = None
-            self._loading = False
-            self._generation += 1
-            self._cond.notify_all()
-        extra = f" after {idle_s:.0f}s idle" if idle_s is not None else f" (reason={reason})"
-        _append_model_log(self._log_file, f"Unloaded speaker extractor{extra} ({model_name})")
-        return True
-
-    def stop(self) -> None:
-        with self._cond:
-            self._stop_requested = True
-            self._extractor = None
-            self._loading = False
-            self._generation += 1
-            self._cond.notify_all()
-
-
-def _handle_unlock_extract_request(handler, state, qs: dict) -> None:
-    """Shared localhost + buffer-zeroing handler for `POST /unlock/extract`."""
-    if not _is_local_client(handler.client_address):
-        handler._send_json(403, {"ok": False, "error": "localhost only"})
-        return
-    try:
-        length = int(handler.headers.get("Content-Length") or 0)
-    except ValueError:
-        length = -1
-    if length == 0:
-        handler._send_json(400, {"ok": False, "error": "empty audio"})
-        return
-    if length < 0 or length > 32 * 1024 * 1024:
-        handler._send_json(400, {"ok": False, "error": "invalid content length"})
-        return
-    raw_buf = _read_body_into_bytearray(handler.rfile, length)
-    pcm_buf = None
-    try:
-        sr_q = 16000
-        if "sample_rate" in qs:
-            try:
-                sr_q = int(qs["sample_rate"][0])
-            except (ValueError, IndexError):
-                sr_q = 16000
-        ctype = handler.headers.get("Content-Type") or ""
-        pcm_buf, sr = _parse_unlock_audio(ctype, raw_buf, default_sample_rate=sr_q)
-        res = state.unlock_extract(pcm_buf, sample_rate=sr)
-    except ValueError as exc:
-        handler._send_json(400, {"ok": False, "error": str(exc)})
-        return
-    except LookupError as exc:
-        handler._send_json(503, {"ok": False, "error": str(exc)})
-        return
-    except Exception as exc:
-        handler._send_json(500, {"ok": False, "error": str(exc)})
-        return
-    finally:
-        _zero_bytearray(pcm_buf)
-        _zero_bytearray(raw_buf)
-    handler._send_json(200, res)
-
-
 class _STTState:
-    def __init__(
-        self,
-        model_name: str,
-        device: str,
-        compute_type: str,
-        cache_dir: str,
-        threads: int,
-        auth_token: str = "",
-        *,
-        speaker_model: str = "",
-        auto_discover_speaker: bool = False,
-        config_path: str = "",
-        log_file: str = "",
-        speaker_factory=None,
-    ):
+    def __init__(self, model_name: str, device: str, compute_type: str, cache_dir: str, threads: int, auth_token: str = ""):
         self.model_name = model_name
         self.device = device
         self.compute_type = compute_type
@@ -598,27 +117,6 @@ class _STTState:
         self.error: str = ""
         self.ready = False
         self.infer_lock = threading.Lock()
-        self._speaker = _SpeakerExtractor(
-            speaker_model,
-            threads=min(4, max(2, int(threads or 2))),
-            config_path=config_path,
-            log_file=log_file,
-            auto_discover=auto_discover_speaker,
-            extractor_factory=speaker_factory,
-        )
-        self._unlock_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="fogg-unlock",
-        )
-
-    def stop(self) -> None:
-        self._speaker.stop()
-        self._unlock_pool.shutdown(wait=False)
-
-    def speaker_health(self) -> dict:
-        return self._speaker.health_fields()
-
-    def warm_speaker(self, reason: str = "warmup") -> bool:
-        return self._speaker.warm(reason=reason)
 
     def load(self):
         os.makedirs(self.cache_dir, exist_ok=True)
@@ -680,76 +178,6 @@ class _STTState:
             segments, _ = self.model.transcribe(audio, **kwargs)
             parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         return " ".join(parts).strip()
-
-    def _transcribe_raw_samples(self, samples) -> str:
-        if not self.ready or self.model is None:
-            raise RuntimeError(self.error or "Model still loading")
-        kwargs = {
-            "beam_size": 1,
-            "best_of": 1,
-            "temperature": 0.0,
-            "compression_ratio_threshold": 2.4,
-            "log_prob_threshold": -1.0,
-            "no_speech_threshold": 0.6,
-            "vad_filter": False,
-            "condition_on_previous_text": False,
-        }
-        if self.model_name.endswith(".en"):
-            kwargs["language"] = "en"
-        with self.infer_lock:
-            segments, _ = self.model.transcribe(samples, **kwargs)
-            parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-        return " ".join(parts).strip()
-
-    def unlock_extract(self, pcm_buf: bytearray, sample_rate: int = 16000) -> dict:
-        t0 = time.monotonic()
-        sr = max(8000, min(48000, int(sample_rate or 16000)))
-        samples = None
-        try:
-            usable = (len(pcm_buf) // 2) * 2
-            if usable <= 0:
-                raise ValueError("empty audio")
-            if not self._speaker.is_configured():
-                p = self._speaker.resolve_path()
-                if p and os.path.islink(p):
-                    raise LookupError("refusing symlink speaker model")
-                raise LookupError("speaker model not found" if p else "speaker model not configured")
-            if not self.ready or self.model is None:
-                raise LookupError(self.error or "STT model still loading")
-            samples = _pcm16_to_float32(pcm_buf)
-            _zero_bytearray(pcm_buf)
-            duration_ms = int(round(len(samples) * 1000.0 / sr))
-            speech_ms = _compute_speech_ms(samples, sr)
-            if speech_ms <= 0:
-                return {
-                    "ok": True,
-                    "transcript": "",
-                    "embedding": [],
-                    "dim": 0,
-                    "duration_ms": duration_ms,
-                    "speech_ms": 0,
-                    "silence": True,
-                    "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
-                }
-            fut_stt = self._unlock_pool.submit(self._transcribe_raw_samples, samples)
-            fut_spk = self._unlock_pool.submit(self._speaker.extract, samples, sr)
-            concurrent.futures.wait((fut_stt, fut_spk))
-            raw_text = fut_stt.result()
-            embedding = fut_spk.result()
-            transcript = _normalize_unlock_transcript(raw_text)
-            return {
-                "ok": True,
-                "transcript": transcript,
-                "embedding": embedding,
-                "dim": len(embedding),
-                "duration_ms": duration_ms,
-                "speech_ms": speech_ms,
-                "silence": False,
-                "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
-            }
-        finally:
-            _zero_samples(samples)
-            _zero_bytearray(pcm_buf)
 
 
 class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -817,43 +245,31 @@ def _make_handler(state: _STTState):
                 return
             if self.path.rstrip("/") in ("", "/health"):
                 code = 200 if state.ready else 503
-                payload = {
+                self._send_json(code, {
                     "status": "ok" if state.ready else ("error" if state.error else "loading"),
                     "ready": state.ready,
                     "service": "fogg-stt",
                     "backend": "faster-whisper",
                     "model": state.model_name,
                     "error": state.error,
-                }
-                payload.update(state.speaker_health())
-                self._send_json(code, payload)
+                })
                 return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
-            parsed = urllib.parse.urlsplit(self.path)
-            route = parsed.path
             if not self._authorized():
-                if route in ("/voice/extract", "/unlock/extract"):
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
-                else:
-                    self._send_json(401, {"error": "unauthorized"})
+                self._send_json(401, {"error": "unauthorized"})
                 return
+            route = self.path.split("?", 1)[0]
             if route == "/shutdown":
                 self._send_json(200, {"status": "stopping"})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
             if route == "/warmup":
-                state.warm_speaker(reason="warmup")
-                payload = {"status": "ok" if state.ready else "loading", "ready": state.ready, "loaded": state.ready}
-                payload.update(state.speaker_health())
-                self._send_json(200, payload)
+                self._send_json(200, {"status": "ok" if state.ready else "loading", "ready": state.ready, "loaded": state.ready})
                 return
             if route == "/config":
                 self._send_json(200, {"idle_unload_s": 0})
-                return
-            if route in ("/voice/extract", "/unlock/extract"):
-                _handle_unlock_extract_request(self, state, urllib.parse.parse_qs(parsed.query))
                 return
             if route not in ("/inference", "/v1/audio/transcriptions"):
                 self._send_json(404, {"error": "not found"})
@@ -1430,9 +846,6 @@ class WhisperServerSupervisor:
             "cpu_fallback": self._cpu_fallback,
             "idle_unload_s": self._idle_unload_s,
             "active_requests": self._active_requests,
-            "speaker_ready": False,
-            "speaker_loaded": False,
-            "speaker_model": "",
             "error": self._error,
         }
 
@@ -1512,9 +925,6 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
                     self._send_json(400, {"error": f"bad config: {exc}"}, keep_alive=keep_alive)
                     return
                 self._send_json(200, {"idle_unload_s": val}, keep_alive=keep_alive)
-                return
-            if route in ("/voice/extract", "/unlock/extract"):
-                self._send_json(503, {"ok": False, "error": "speaker model not configured"}, keep_alive=keep_alive)
                 return
             if route not in ("/inference", "/v1/audio/transcriptions"):
                 self._send_json(404, {"error": "not found"}, keep_alive=keep_alive)
@@ -1597,21 +1007,18 @@ DEFAULT_TRANSDUCER_STREAM_TTL_S = 60.0
 DEFAULT_HOTWORDS_SCORE = 2.0
 
 
-def _pcm16_to_float32(raw_bytes: bytes | bytearray):
-    """Convert raw 16 kHz mono s16le PCM bytes/bytearray to normalized [-1, 1] float32 samples."""
+def _pcm16_to_float32(raw_bytes: bytes):
+    """Convert raw 16 kHz mono s16le PCM bytes to normalized [-1, 1] float32 samples."""
     n_bytes = (len(raw_bytes) // 2) * 2
     if n_bytes <= 0:
         return np.zeros(0, dtype=np.float32) if np is not None else []
-    clipped = memoryview(raw_bytes)[:n_bytes]
-    try:
-        if np is not None:
-            return np.frombuffer(clipped, dtype=np.int16).astype(np.float32) / 32768.0
-        import array
-        arr = array.array("h")
-        arr.frombytes(clipped)
-        return [x / 32768.0 for x in arr]
-    finally:
-        clipped.release()
+    clipped = raw_bytes[:n_bytes]
+    if np is not None:
+        return np.frombuffer(clipped, dtype=np.int16).astype(np.float32) / 32768.0
+    import array
+    arr = array.array("h")
+    arr.frombytes(clipped)
+    return [x / 32768.0 for x in arr]
 
 
 def _samples_rms(samples) -> float:
@@ -1813,8 +1220,6 @@ class _TransducerState:
         *,
         punct_dir: str = "",
         final_model_dir: str = "",
-        speaker_model: str = "",
-        auto_discover_speaker: bool = False,
         provider: str = "cpu",
         threads: int = 4,
         decoding_method: str = "auto",
@@ -1832,12 +1237,10 @@ class _TransducerState:
         recognizer_factory=None,
         punct_factory=None,
         final_recognizer_factory=None,
-        speaker_factory=None,
     ) -> None:
         self.model_dir = str(model_dir or "").strip()
         self.punct_dir = str(punct_dir or "").strip()
         self.final_model_dir = str(final_model_dir or "").strip()
-        self.speaker_model = str(speaker_model or "").strip()
         self.provider = str(provider or "cpu").strip().lower() or "cpu"
         self.threads = max(1, int(threads))
         self.decoding_method = str(decoding_method or "auto").strip().lower() or "auto"
@@ -1861,17 +1264,6 @@ class _TransducerState:
         self._punct_factory = punct_factory
         self._final_recognizer_factory = final_recognizer_factory
         self._two_pass_configured = bool(self._final_recognizer_factory is not None or self.final_model_dir)
-        self._speaker = _SpeakerExtractor(
-            self.speaker_model,
-            threads=min(4, max(2, self.threads)),
-            config_path=self._config_path,
-            log_file=self._log_file,
-            auto_discover=auto_discover_speaker,
-            extractor_factory=speaker_factory,
-        )
-        self._unlock_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="fogg-unlock",
-        )
 
         self._cond = threading.Condition()
         self._infer_lock = threading.Lock()
@@ -2130,7 +1522,7 @@ class _TransducerState:
         self._reaper_thread = threading.Thread(target=self._reaper_loop, name="fogg-transducer-reaper", daemon=True)
         self._reaper_thread.start()
         if eager:
-            self.trigger_warmup(reason="startup", warm_speaker=False)
+            self.trigger_warmup(reason="startup")
 
     def stop(self) -> None:
         with self._cond:
@@ -2144,14 +1536,11 @@ class _TransducerState:
             self._final_loading = False
             self._final_generation += 1
             self._cond.notify_all()
-        self._speaker.stop()
-        self._unlock_pool.shutdown(wait=False)
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
             self._reaper_thread.join(timeout=2.0)
 
-    def trigger_warmup(self, reason: str = "warmup", *, warm_speaker: bool | None = None) -> dict:
+    def trigger_warmup(self, reason: str = "warmup") -> dict:
         need_load = False
-        want_speaker = (reason == "warmup") if warm_speaker is None else bool(warm_speaker)
         with self._cond:
             if self._stop_requested:
                 return self._health_locked()
@@ -2161,8 +1550,6 @@ class _TransducerState:
             elif self._state == "ready" and self._two_pass_configured and self._final_recognizer is None:
                 self._start_final_loader_locked(reason)
             info = self._health_locked()
-        if want_speaker:
-            self._speaker.warm(reason=reason)
         if need_load:
             def _bg():
                 try:
@@ -2170,7 +1557,6 @@ class _TransducerState:
                 except Exception:
                     pass
             threading.Thread(target=_bg, name="fogg-transducer-warmup", daemon=True).start()
-        if need_load or want_speaker:
             with self._cond:
                 return self._health_locked()
         return info
@@ -2187,37 +1573,30 @@ class _TransducerState:
 
     def unload_now(self, reason: str = "manual") -> dict:
         with self._cond:
+            if self._state != "ready" or self._recognizer is None:
+                return {"unloaded": False, "state": self._state, "loaded": self._state == "ready"}
             if self._active_requests > 0 or self._streams:
-                return {"unloaded": False, "busy": True, "state": self._state, "loaded": self._state == "ready"}
-            stt_loaded = self._state == "ready" and self._recognizer is not None
-            spk_loaded = self._speaker.is_loaded()
-            if not stt_loaded and not spk_loaded:
-                return {"unloaded": False, "state": self._state, "loaded": False}
-            if stt_loaded:
-                self._state = "unloading"
-                self._recognizer = None
-                self._punct = None
-                self._final_recognizer = None
-                self._final_loading = False
-                self._final_generation += 1
-                self._hotwords_cache.clear()
-                self._cond.notify_all()
-        if spk_loaded:
-            self._speaker.unload(reason=reason)
+                return {"unloaded": False, "busy": True, "state": self._state, "loaded": True}
+            self._state = "unloading"
+            self._recognizer = None
+            self._punct = None
+            self._final_recognizer = None
+            self._final_loading = False
+            self._final_generation += 1
+            self._hotwords_cache.clear()
+            self._cond.notify_all()
         gc.collect()
-        if stt_loaded:
-            _append_model_log(self._log_file, f"Unloaded streaming transducer ({self._model_name}, reason={reason})")
-            with self._cond:
-                if not self._stop_requested:
-                    self._state = "standby"
-                self._cond.notify_all()
-        return {"unloaded": True, "state": "standby" if stt_loaded else self._state, "loaded": False}
+        _append_model_log(self._log_file, f"Unloaded streaming transducer ({self._model_name}, reason={reason})")
+        with self._cond:
+            if not self._stop_requested:
+                self._state = "standby"
+            self._cond.notify_all()
+        return {"unloaded": True, "state": "standby", "loaded": False}
 
     def _reaper_loop(self) -> None:
         while True:
             self._sync_config_if_changed()
             do_unload = ""
-            unload_speaker = False
             idle_elapsed = 0.0
             with self._cond:
                 if self._stop_requested:
@@ -2230,61 +1609,49 @@ class _TransducerState:
                 for sid in stale:
                     self._streams.pop(sid, None)
                 wait_s = self._poll_interval_s
-                spk_loaded = self._speaker.is_loaded()
                 if (
-                    self._idle_unload_s > 0
+                    self._state == "ready"
+                    and self._idle_unload_s > 0
                     and self._active_requests == 0
                     and not self._streams
                 ):
                     idle_elapsed = now - self._last_activity
                     remaining = self._idle_unload_s - idle_elapsed
-                    if self._state == "ready":
-                        if self._keep_primary_resident:
-                            # Keep lightweight CPU streaming recognizer resident forever;
-                            # idle-unload only the heavy optional 2-pass finalizer and speaker extractor.
-                            if self._final_recognizer is not None or spk_loaded:
-                                if remaining <= 0:
-                                    if self._final_recognizer is not None:
-                                        do_unload = "final_only"
-                                        self._final_recognizer = None
-                                        self._final_loading = False
-                                        self._final_generation += 1
-                                    if spk_loaded:
-                                        unload_speaker = True
-                                    self._cond.notify_all()
-                                else:
-                                    wait_s = min(self._poll_interval_s, max(0.02, remaining))
-                        else:
+                    if self._keep_primary_resident:
+                        # Keep lightweight CPU streaming recognizer resident forever;
+                        # idle-unload only the heavy optional 2-pass finalizer.
+                        if self._final_recognizer is not None:
                             if remaining <= 0:
-                                do_unload = "full"
-                                unload_speaker = spk_loaded
-                                self._state = "unloading"
-                                self._recognizer = None
-                                self._punct = None
+                                do_unload = "final_only"
                                 self._final_recognizer = None
                                 self._final_loading = False
                                 self._final_generation += 1
-                                self._hotwords_cache.clear()
                                 self._cond.notify_all()
                             else:
                                 wait_s = min(self._poll_interval_s, max(0.02, remaining))
-                    elif spk_loaded:
+                    else:
                         if remaining <= 0:
-                            unload_speaker = True
+                            do_unload = "full"
+                            self._state = "unloading"
+                            self._recognizer = None
+                            self._punct = None
+                            self._final_recognizer = None
+                            self._final_loading = False
+                            self._final_generation += 1
+                            self._hotwords_cache.clear()
+                            self._cond.notify_all()
                         else:
                             wait_s = min(self._poll_interval_s, max(0.02, remaining))
-                if not do_unload and not unload_speaker:
+                if not do_unload:
                     self._cond.wait(timeout=wait_s)
                     continue
-            if unload_speaker:
-                self._speaker.unload(reason="idle", idle_s=idle_elapsed)
             gc.collect()
             if do_unload == "final_only":
                 _append_model_log(
                     self._log_file,
                     f"Unloaded 2-pass finalizer after {idle_elapsed:.0f}s idle ({self._final_model_name}; keeping {self._model_name} resident)",
                 )
-            elif do_unload == "full":
+            else:
                 _append_model_log(
                     self._log_file,
                     f"Unloaded streaming transducer after {idle_elapsed:.0f}s idle ({self._model_name})",
@@ -2410,40 +1777,37 @@ class _TransducerState:
         finally:
             self._end_request()
 
-    def _flush_stream_samples_locked(self, rec, stream, sample_rate: int, samples=None) -> str:
-        """Feed optional samples, apply dynamic tail silence padding, finish, and return raw text."""
-        if samples is not None and len(samples) > 0:
-            stream.accept_waveform(sample_rate, samples)
-        while rec.is_ready(stream):
-            rec.decode_stream(stream)
+    def _flush_online_stream_locked(self, rec, entry: _ActiveTransducerStream, pcm_bytes: bytes = b"") -> str:
+        """Flush trailing PCM and dynamic tail silence so the streaming transducer runs one final decode."""
+        if pcm_bytes:
+            samples = _pcm16_to_float32(pcm_bytes)
+            if len(samples) > 0:
+                entry.stream.accept_waveform(entry.sample_rate, samples)
+        while rec.is_ready(entry.stream):
+            rec.decode_stream(entry.stream)
 
         if self.tail_pad_s > 0.0:
             min_pad_s = min(DEFAULT_TRANSDUCER_TAIL_PAD_MIN_S, self.tail_pad_s)
             max_pad_s = max(DEFAULT_TRANSDUCER_TAIL_PAD_MAX_S, self.tail_pad_s)
             step_s = DEFAULT_TRANSDUCER_TAIL_PAD_STEP_S
-            min_n = int(round(sample_rate * min_pad_s))
+            min_n = int(round(entry.sample_rate * min_pad_s))
             if min_n > 0:
                 zeros = np.zeros(min_n, dtype=np.float32) if np is not None else [0.0] * min_n
-                stream.accept_waveform(sample_rate, zeros)
+                entry.stream.accept_waveform(entry.sample_rate, zeros)
             padded_s = min_pad_s
-            while not rec.is_ready(stream) and padded_s < max_pad_s - 1e-6:
+            while not rec.is_ready(entry.stream) and padded_s < max_pad_s - 1e-6:
                 inc_s = min(step_s, max_pad_s - padded_s)
-                inc_n = int(round(sample_rate * inc_s))
+                inc_n = int(round(entry.sample_rate * inc_s))
                 if inc_n <= 0:
                     break
                 zeros = np.zeros(inc_n, dtype=np.float32) if np is not None else [0.0] * inc_n
-                stream.accept_waveform(sample_rate, zeros)
+                entry.stream.accept_waveform(entry.sample_rate, zeros)
                 padded_s += inc_s
 
-        stream.input_finished()
-        while rec.is_ready(stream):
-            rec.decode_stream(stream)
-        return str(rec.get_result(stream) or "").strip()
-
-    def _flush_online_stream_locked(self, rec, entry: _ActiveTransducerStream, pcm_bytes: bytes = b"") -> str:
-        """Flush trailing PCM and dynamic tail silence so the streaming transducer runs one final decode."""
-        samples = _pcm16_to_float32(pcm_bytes) if pcm_bytes else None
-        return self._flush_stream_samples_locked(rec, entry.stream, entry.sample_rate, samples)
+        entry.stream.input_finished()
+        while rec.is_ready(entry.stream):
+            rec.decode_stream(entry.stream)
+        return str(rec.get_result(entry.stream) or "").strip()
 
     def finish_stream(self, stream_id: str, pcm_bytes: bytes = b"") -> dict:
         self._begin_request()
@@ -2541,71 +1905,9 @@ class _TransducerState:
             self.cancel_stream(sid)
             raise
 
-    def _transcribe_raw_unlock_samples(self, samples, sample_rate: int) -> str:
-        """Run RAW local STT with zero hotwords and zero OnlinePunct/2-pass post-processing."""
-        self._ensure_ready(reason="unlock")
-        with self._infer_lock:
-            rec = self._recognizer
-            if rec is None:
-                raise RuntimeError("Transducer model unloaded")
-            stream = rec.create_stream()
-            return self._flush_stream_samples_locked(rec, stream, sample_rate, samples)
-
-    def unlock_extract(self, pcm_buf: bytearray, sample_rate: int = 16000) -> dict:
-        """Extract raw normalized STT transcript + speaker embedding in parallel for voice unlock."""
-        t0 = time.monotonic()
-        sr = max(8000, min(48000, int(sample_rate or 16000)))
-        samples = None
-        self._begin_request()
-        try:
-            usable = (len(pcm_buf) // 2) * 2
-            if usable <= 0:
-                raise ValueError("empty audio")
-            if not self._speaker.is_configured():
-                p = self._speaker.resolve_path()
-                if p and os.path.islink(p):
-                    raise LookupError("refusing symlink speaker model")
-                raise LookupError("speaker model not found" if p else "speaker model not configured")
-            samples = _pcm16_to_float32(pcm_buf)
-            _zero_bytearray(pcm_buf)
-            duration_ms = int(round(len(samples) * 1000.0 / sr))
-            speech_ms = _compute_speech_ms(samples, sr)
-            if speech_ms <= 0:
-                return {
-                    "ok": True,
-                    "transcript": "",
-                    "embedding": [],
-                    "dim": 0,
-                    "duration_ms": duration_ms,
-                    "speech_ms": 0,
-                    "silence": True,
-                    "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
-                }
-            fut_stt = self._unlock_pool.submit(self._transcribe_raw_unlock_samples, samples, sr)
-            fut_spk = self._unlock_pool.submit(self._speaker.extract, samples, sr)
-            concurrent.futures.wait((fut_stt, fut_spk))
-            raw_text = fut_stt.result()
-            embedding = fut_spk.result()
-            transcript = _normalize_unlock_transcript(raw_text)
-            return {
-                "ok": True,
-                "transcript": transcript,
-                "embedding": embedding,
-                "dim": len(embedding),
-                "duration_ms": duration_ms,
-                "speech_ms": speech_ms,
-                "silence": False,
-                "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
-            }
-        finally:
-            _zero_samples(samples)
-            _zero_bytearray(pcm_buf)
-            self._end_request()
-
     def _health_locked(self) -> dict:
         loaded = self._state == "ready" and self._recognizer is not None
         ready = loaded or (self._ever_ready and self._state in ("standby", "loading", "unloading"))
-        spk = self._speaker.health_fields()
         return {
             "status": "ok" if ready else ("error" if self._state == "error" else "loading"),
             "ready": ready,
@@ -2621,10 +1923,6 @@ class _TransducerState:
             "final_warming": self._final_loading,
             "model": self._model_name,
             "final_model": self._final_model_name,
-            "speaker_ready": spk["speaker_ready"],
-            "speaker_loaded": spk["speaker_loaded"],
-            "speaker_warming": spk["speaker_warming"],
-            "speaker_model": spk["speaker_model"],
             "provider": self.provider,
             "idle_unload_s": self._idle_unload_s,
             "active_streams": len(self._streams),
@@ -2697,16 +1995,13 @@ def _make_transducer_handler(state: _TransducerState):
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
             parsed = urllib.parse.urlsplit(self.path)
             route = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             keep_alive = self._want_keep_alive()
-            if not self._authorized():
-                if route in ("/voice/extract", "/unlock/extract"):
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
-                else:
-                    self._send_json(401, {"error": "unauthorized"})
-                return
 
             if route == "/shutdown":
                 self._send_json(200, {"status": "stopping"})
@@ -2731,10 +2026,6 @@ def _make_transducer_handler(state: _TransducerState):
                     self._send_json(400, {"error": f"bad config: {exc}"})
                     return
                 self._send_json(200, {"idle_unload_s": val})
-                return
-
-            if route in ("/voice/extract", "/unlock/extract"):
-                _handle_unlock_extract_request(self, state, qs)
                 return
 
             try:
@@ -2829,8 +2120,6 @@ def _run_transducer_server(args) -> int:
         args.model_dir,
         punct_dir=args.punct_dir,
         final_model_dir=args.final_model_dir,
-        speaker_model=args.speaker_model,
-        auto_discover_speaker=not bool(args.speaker_model),
         provider=args.provider,
         threads=max(1, args.threads),
         hotwords_score=args.hotwords_score,
@@ -2934,8 +2223,6 @@ def main(argv=None):
                     help="Optional path to sherpa-onnx OnlinePunctuation model directory")
     ap.add_argument("--final-model-dir", default="",
                     help="Optional path to offline 2-pass transducer/TDT model directory (e.g. Parakeet-TDT INT8)")
-    ap.add_argument("--speaker-model", default="",
-                    help="Optional path to sherpa-onnx speaker embedding ONNX model (e.g. wespeaker_en_voxceleb_resnet34_LM.onnx)")
     ap.add_argument("--provider", default="cpu", help="ONNX Runtime execution provider (cpu, cuda, coreml)")
     ap.add_argument("--hotwords-score", type=float, default=DEFAULT_HOTWORDS_SCORE,
                     help="Biasing score for [vocabulary] hotwords under modified_beam_search")
@@ -2973,19 +2260,7 @@ def main(argv=None):
         raise RuntimeError("faster-whisper and numpy are required for user-space STT mode")
 
     auth_token = _read_auth_token(args.token_file)
-    cfg_path = args.config or os.path.expanduser("~/.config/fogg/config.toml")
-    state = _STTState(
-        args.model,
-        args.device,
-        args.compute_type,
-        args.cache_dir,
-        max(1, args.threads),
-        auth_token=auth_token,
-        speaker_model=args.speaker_model,
-        auto_discover_speaker=not bool(args.speaker_model),
-        config_path=cfg_path if os.path.isfile(cfg_path) else args.config,
-        log_file=args.log_file,
-    )
+    state = _STTState(args.model, args.device, args.compute_type, args.cache_dir, max(1, args.threads), auth_token=auth_token)
 
     # Bind the private control socket BEFORE loading the model so authenticated
     # POST /shutdown works immediately even during model warmup (GET /health
@@ -3017,7 +2292,6 @@ def main(argv=None):
     try:
         httpd.serve_forever(poll_interval=0.1)
     finally:
-        state.stop()
         httpd.server_close()
         if args.socket:
             try:
