@@ -305,6 +305,11 @@ class TestDevFlowScriptsAndGuards(unittest.TestCase):
         self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
         self.assertIn("[Verify]: easternvikings.fogg", r_rel.stdout)
         self.assertIn("FOGG_ALLOW_MASTER_PUSH=1", r_rel.stdout)
+        self.assertIn("approved-and-verified", r_rel.stdout)
+        self.assertLess(
+            r_rel.stdout.index("[Verify]: easternvikings.fogg"),
+            r_rel.stdout.index("git tag -a"),
+        )
 
     def test_bin_dev_worktrees_and_clean_recognize_branches_merged_into_dev(self):
         dev_bin_src = os.path.join(HERE, "bin", "dev")

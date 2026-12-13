@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Safe, dry-by-default Omarchy Plugin Marketplace release preflight for Fogg.
 
-Verifies release readiness and prints the exact commands to fast-forward `master`,
-push `origin/master`, tag `v<version>`, and open the `[Verify]: easternvikings.fogg`
-marketplace verification issue. Never pushes, tags, or files issues automatically.
+Verifies release readiness and prints the exact ordered commands to fast-forward
+`master`, push `origin/master`, wait for green CI, open `[Verify]: easternvikings.fogg`,
+and tag/publish `v<ver>` ONLY after `approved-and-verified`. Never pushes, tags,
+or files issues automatically.
 
 Usage:
     ./bin/release [--skip-check]
@@ -102,17 +103,19 @@ def main(argv):
         return 1
 
     print("\nNext commands (dry-run — run explicitly when ready to publish):")
+    print("  1. Push master WITHOUT tagging yet, then wait for green GitHub Actions CI:")
     if branch != "master":
-        print(f"  git checkout master && git merge --ff-only {branch}")
-    print("  FOGG_ALLOW_MASTER_PUSH=1 git push origin master")
-    print(f'  git tag -a v{ver} -m "Fogg v{ver}" && git push origin v{ver}')
+        print(f"     git checkout master && git merge --ff-only {branch}")
+    print("     FOGG_ALLOW_MASTER_PUSH=1 git push origin master")
+    print("     # Wait for green CI on HEAD; if CI or review needs fixes, keep version")
+    print(f"     # {ver} unchanged (never bump or tag intermediate fixup commits).")
     print()
-    print("Then open the Omarchy Plugin Marketplace verification issue:")
-    print(f"""  SHA="$(git rev-parse origin/master)"
-  gh issue create \\
-    --repo omacom/omarchy-plugin-marketplace \\
-    --title "[Verify]: easternvikings.fogg" \\
-    --body "$(cat <<EOF
+    print("  2. Once CI is green, open the Omarchy Plugin Marketplace verification issue:")
+    print(f"""     SHA="$(git rev-parse origin/master)"
+     gh issue create \\
+       --repo omacom/omarchy-plugin-marketplace \\
+       --title "[Verify]: easternvikings.fogg" \\
+       --body "$(cat <<EOF
 ### Verification action
 
 Verify and publish a newer upstream commit
@@ -138,6 +141,12 @@ ${{SHA}}
 - [x] I confirm that this listed root plugin supports the standard Omarchy installation path and does not require manual setup.
 EOF
 )" """)
+    print()
+    print("  3. ONLY AFTER the marketplace labels the commit `approved-and-verified`,")
+    print("     create the single git tag and GitHub Release on the verified SHA:")
+    print(f'     SHA="$(git rev-parse origin/master)"')
+    print(f'     git tag -a v{ver} "$SHA" -m "Fogg v{ver}" && git push origin v{ver}')
+    print(f'     gh release create v{ver} --title "Fogg v{ver}" --notes "..."')
     return 0
 
 

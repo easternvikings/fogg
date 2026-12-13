@@ -28,8 +28,9 @@ Fogg is listed on `plugins.omarchy.org` via [`omacom/omarchy-plugin-marketplace`
 - **Best practice:**
   1. Work locally or on a feature branch while iterating on code, `preview.png`, `manifest.json`, and `README.md`.
   2. Batch everything you want in the release before pushing to `origin/master`.
-  3. **Do not push additional commits to `origin/master` while a verification issue is open** — changing HEAD invalidates the pending verification SHA.
-  4. **HARD RULE:** NEVER run `git push` (branches or tags, including `FOGG_ALLOW_MASTER_PUSH=1`), `gh release create`, or `gh issue create` without asking the user first and receiving explicit confirmation for those exact GitHub actions. Phrases like *"push"* or *"push to prod"* mean local `dev` + `/usr/lib/fogg` (`./bin/install`) ONLY — stop after `./bin/release` and ask before touching GitHub.
+  3. **One version per release (verify first, tag last):** The marketplace verifies an exact 40-char commit SHA — it does **not** require a version bump or git tag between review rounds. Keep the same target `version` in `manifest.json` / `pkgbuild/PKGBUILD` across any CI or maintainer-review fixes, wait for green GitHub Actions CI before submitting `[Verify]`, and create the `v<ver>` tag + GitHub Release **only after** the commit is labeled `approved-and-verified`.
+  4. **Do not push unrelated commits to `origin/master` while a verification issue is open** — changing HEAD invalidates the pending verification SHA.
+  5. **HARD RULE:** NEVER run `git push` (branches or tags, including `FOGG_ALLOW_MASTER_PUSH=1`), `gh release create`, or `gh issue create` without asking the user first and receiving explicit confirmation for those exact GitHub actions. Phrases like *"push"* or *"push to prod"* mean local `dev` + `/usr/lib/fogg` (`./bin/install`) ONLY — stop after `./bin/release` and ask before touching GitHub.
 
 ## 3. Pre-Push Checklist
 
@@ -39,7 +40,7 @@ Before pushing `master` for a marketplace update:
    - Save as root `preview.png` (keep clean aspect ratio, <= 50 MB / 40 MP; remove old duplicate `preview.*` files of higher priority if switching format).
 2. **Manifest (`manifest.json`):**
    - `schemaVersion` is `1`, `id` is unchanged (`easternvikings.fogg`), `description` is <= 500 chars and accurately reflects what you want shown on the marketplace card/page.
-   - Bump `version` when shipping user-facing updates (and optionally tag a matching GitHub Release so **Last known release** updates too).
+   - Bump `version` **once** per user-facing release (matching `pkgbuild/PKGBUILD`). Do **not** bump again or tag/create a GitHub Release until GitHub Actions CI and marketplace verification (`approved-and-verified`) have both passed on the final commit.
    - Every `entryPoints` file exists as a safe relative path (no symlinks).
 3. **Repo root docs:**
    - `README.md` and `LICENSE` exist in the repo root; `README.md` includes accurate install, uninstall, and dependency notes.
@@ -55,12 +56,13 @@ Before pushing `master` for a marketplace update:
 
 Only after the user explicitly confirms pushing to GitHub:
 
-1. Push `master` (use `FOGG_ALLOW_MASTER_PUSH=1` if `./bin/dev hooks` is installed) and capture the exact 40-character HEAD SHA:
+1. Push `master` (**without** tagging yet; use `FOGG_ALLOW_MASTER_PUSH=1` if `./bin/dev hooks` is installed), wait for GitHub Actions CI to pass on `HEAD`, and capture the exact 40-character HEAD SHA:
    ```bash
    FOGG_ALLOW_MASTER_PUSH=1 git push origin master
    SHA="$(git rev-parse origin/master)"
    echo "$SHA"
    ```
+   *(If CI fails, push the fix to `master` keeping the **same** `manifest.json`/`PKGBUILD` version — never bump or tag for a CI flake.)*
 2. Confirm with the user before opening the marketplace verification issue (either via the [web form](https://github.com/omacom/omarchy-plugin-marketplace/issues/new?template=verify-plugin.yml) or `gh issue create`).
 3. If using `gh issue create`, preserve the **exact title prefix (`[Verify]:`) and all six headings in exact order** so marketplace automation routes it to `validate-plugin-update.yml`:
 
@@ -99,4 +101,14 @@ EOF
 4. **What happens next:**
    - The marketplace bot validates compatibility and runs the static security baseline against `${SHA}` (check the issue comments for any findings).
    - Because Fogg declares `package-manager`, `service-management`, `installer`, and `privilege` capabilities, updates always require a quick maintainer `approved-and-verified` sign-off rather than auto-verifying.
+   - **If a maintainer flags findings:** fix them, push to `master` keeping the **same** `manifest.json`/`PKGBUILD` version, wait for green CI, close the superseded issue, and open a fresh `[Verify]` for the new SHA — still without tagging.
    - Once approved, `plugins.omarchy.org` rebuilds **immediately** (no wait for 04:17 UTC) with the new `preview.png` / `manifest.json` and restores the **Verified** badge.
+5. **Tag & GitHub Release last (only after `approved-and-verified`):**
+   ```bash
+   VER="$(jq -r .version manifest.json)"
+   SHA="$(git rev-parse origin/master)"
+   git tag -a "v${VER}" "${SHA}" -m "Fogg v${VER}"
+   git push origin "v${VER}"
+   gh release create "v${VER}" --title "Fogg v${VER}" --notes "..."
+   ```
+   This guarantees `fogg updates` (`git ls-remote --tags`) and the GitHub Releases page only ever expose verified releases.
