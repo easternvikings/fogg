@@ -1,6 +1,9 @@
 {
   "schemaVersion": 1,
   "releases": {
+    "1.2.9": {
+      "hook": "New Silk Ribbon & Nestled Cradle overlays, voice style switching, click-through HUD, and 1-click Omarchy updates."
+    },
     "1.2.3": {
       "hook": "Faster local streaming dictation with instant punctuation and live Omarchy theme colors."
     }
