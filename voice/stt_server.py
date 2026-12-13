@@ -834,7 +834,7 @@ def _make_handler(state: _STTState):
             parsed = urllib.parse.urlsplit(self.path)
             route = parsed.path
             if not self._authorized():
-                if route == "/unlock/extract":
+                if route in ("/voice/extract", "/unlock/extract"):
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                 else:
                     self._send_json(401, {"error": "unauthorized"})
@@ -852,7 +852,7 @@ def _make_handler(state: _STTState):
             if route == "/config":
                 self._send_json(200, {"idle_unload_s": 0})
                 return
-            if route == "/unlock/extract":
+            if route in ("/voice/extract", "/unlock/extract"):
                 _handle_unlock_extract_request(self, state, urllib.parse.parse_qs(parsed.query))
                 return
             if route not in ("/inference", "/v1/audio/transcriptions"):
@@ -1513,7 +1513,7 @@ def _make_proxy_handler(supervisor: WhisperServerSupervisor):
                     return
                 self._send_json(200, {"idle_unload_s": val}, keep_alive=keep_alive)
                 return
-            if route == "/unlock/extract":
+            if route in ("/voice/extract", "/unlock/extract"):
                 self._send_json(503, {"ok": False, "error": "speaker model not configured"}, keep_alive=keep_alive)
                 return
             if route not in ("/inference", "/v1/audio/transcriptions"):
@@ -2702,7 +2702,7 @@ def _make_transducer_handler(state: _TransducerState):
             qs = urllib.parse.parse_qs(parsed.query)
             keep_alive = self._want_keep_alive()
             if not self._authorized():
-                if route == "/unlock/extract":
+                if route in ("/voice/extract", "/unlock/extract"):
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                 else:
                     self._send_json(401, {"error": "unauthorized"})
@@ -2733,7 +2733,7 @@ def _make_transducer_handler(state: _TransducerState):
                 self._send_json(200, {"idle_unload_s": val})
                 return
 
-            if route == "/unlock/extract":
+            if route in ("/voice/extract", "/unlock/extract"):
                 _handle_unlock_extract_request(self, state, qs)
                 return
 

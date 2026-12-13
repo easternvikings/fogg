@@ -69,19 +69,16 @@ def check_python_syntax():
         os.path.join(REPO_ROOT, "fogg"),
         os.path.join(REPO_ROOT, "providers.py"),
     ]
-    pam_helper = os.path.join(REPO_ROOT, "bin", "fogg-pam-voice-verify")
-    if os.path.isfile(pam_helper):
-        files.append(pam_helper)
     for pattern in (
         "fogg_core/*.py",
         "ui/*.py",
         "voice/*.py",
-        "lock/*.py",
         "tests/*.py",
     ):
         files.extend(sorted(glob.glob(os.path.join(REPO_ROOT, pattern))))
-    files = [p for p in files if os.path.isfile(p)]
     for path in files:
+        if not os.path.isfile(path):
+            continue
         try:
             py_compile.compile(path, doraise=True)
         except py_compile.PyCompileError as exc:
@@ -345,7 +342,6 @@ def check_qml_syntax():
         )
         if os.path.isfile(os.path.join(REPO_ROOT, rel))
     ]
-    qml_files.extend(sorted(glob.glob(os.path.join(REPO_ROOT, "lock", "*.qml"))))
     r = subprocess.run([qmllint, "--bare", *qml_files], capture_output=True, text=True)
     combined = "\n".join(s for s in (r.stdout, r.stderr) if s)
     error_lines = [ln for ln in combined.splitlines() if ln.startswith("Error:")]

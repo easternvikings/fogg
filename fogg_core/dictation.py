@@ -1574,32 +1574,7 @@ def _after_dictate_start(cfg, session, target, *, play_start_cue=False, warming=
                 overlay("listening", **fields)
 
 
-def _unlock_enabled(cfg):
-    """True when `[unlock].enabled` is enabled in config."""
-    if not isinstance(cfg, dict):
-        return False
-    u = cfg.get("unlock")
-    return bool(u.get("enabled", False)) if isinstance(u, dict) else False
-
-
 def cmd_dictate_down(cfg):
-    if _unlock_enabled(cfg):
-        unlock_mod = _load_unlock_module()
-        if unlock_mod is not None and callable(getattr(unlock_mod, "voice_auth_context", None)):
-            target = focused_window()
-            ctx = unlock_mod.voice_auth_context(cfg, win=target)
-            if ctx:
-                write("dictate_down_at", now_ms())
-                write("rec_kind", "unlock")
-                try:
-                    rc = unlock_mod.cmd_unlock_down(cfg, ctx, target_win=target)
-                except BaseException:
-                    if read("rec_kind") == "unlock" and not read("recording"):
-                        remove("rec_kind")
-                    raise
-                if read("rec_kind") == "unlock" and not read("recording"):
-                    remove("rec_kind")
-                return rc
     ds = dictation_settings(cfg)
     if not ds["enabled"]:
         return 0
@@ -1654,16 +1629,6 @@ def cmd_dictate_down(cfg):
 
 def cmd_dictate_up(cfg):
     import json
-    if read("rec_kind") == "unlock":
-        write("dictate_up_at", now_ms())
-        unlock_mod = _load_unlock_module()
-        try:
-            if unlock_mod is not None and callable(getattr(unlock_mod, "cmd_unlock_up", None)):
-                return unlock_mod.cmd_unlock_up(cfg)
-            return 0
-        finally:
-            if read("rec_kind") == "unlock" and not read("recording"):
-                remove("rec_kind")
     ks = keys_settings(cfg)
     cancelled = False
     with locked("lock"):
@@ -1704,22 +1669,6 @@ def cmd_dictate_up(cfg):
 
 
 def cmd_dictate_toggle(cfg):
-    # Voice unlock is hold-to-talk only: never trigger unlock or dictate into a locked session.
-    if read("rec_kind") == "unlock":
-        if read("recording"):
-            return 0
-        remove("rec_kind")
-    if _unlock_enabled(cfg):
-        unlock_mod = _load_unlock_module()
-        if unlock_mod is not None:
-            is_locked_fn = getattr(unlock_mod, "is_session_locked", None)
-            if callable(is_locked_fn) and is_locked_fn():
-                return 0
-            ctx_fn = getattr(unlock_mod, "voice_auth_context", None)
-            if callable(ctx_fn):
-                target = focused_window()
-                if ctx_fn(cfg, win=target):
-                    return 0
     ds = dictation_settings(cfg)
     if not ds["enabled"]:
         return 0
@@ -1762,15 +1711,6 @@ def cmd_dictate_toggle(cfg):
 
 
 def cmd_dictate_cancel(cfg):
-    if read("rec_kind") == "unlock":
-        unlock_mod = _load_unlock_module()
-        if unlock_mod is not None and callable(getattr(unlock_mod, "cmd_unlock_cancel", None)):
-            rc = unlock_mod.cmd_unlock_cancel(cfg)
-            if read("rec_kind") == "unlock":
-                remove("rec_kind")
-            return rc
-        remove("rec_kind")
-        return 0
     with locked("lock"):
         now = now_ms()
         remove("dictate_mode")

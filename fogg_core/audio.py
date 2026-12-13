@@ -2453,6 +2453,7 @@ SPEAKER_MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
     "speaker-recongition-models/" + SPEAKER_MODEL_FILENAME
 )
+SPEAKER_MODEL_SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
 SPEAKER_MODEL_MIN_BYTES = 1_000_000
 
 
@@ -2488,13 +2489,12 @@ def _is_valid_speaker_model_file(path, *, min_bytes=SPEAKER_MODEL_MIN_BYTES):
 def speaker_model_path(cfg=None):
     """Resolve the speaker embedding ONNX model path (`wespeaker_en_voxceleb_resnet34_LM.onnx`)."""
     if isinstance(cfg, dict):
-        for section in ("unlock", "subtitles"):
-            tbl = cfg.get(section)
-            if isinstance(tbl, dict):
-                raw = str(tbl.get("speaker_model") or "").strip()
-                if raw and raw.lower() != "auto":
-                    p = os.path.expanduser(raw)
-                    return os.path.join(p, SPEAKER_MODEL_FILENAME) if os.path.isdir(p) else p
+        tbl = cfg.get("subtitles")
+        if isinstance(tbl, dict):
+            raw = str(tbl.get("speaker_model") or "").strip()
+            if raw and raw.lower() != "auto":
+                p = os.path.expanduser(raw)
+                return os.path.join(p, SPEAKER_MODEL_FILENAME) if os.path.isdir(p) else p
     env_models = os.environ.get("FOGG_MODELS_DIR", "").strip()
     if env_models:
         root = os.path.expanduser(env_models)
@@ -2526,19 +2526,24 @@ def ensure_speaker_model(cfg=None, download=False):
         return dest
     if not download:
         return ""
-    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-    tmp = f"{dest}.{os.getpid()}.dl"
+    import tempfile
+    parent = os.path.dirname(os.path.abspath(dest))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".speaker-model-", suffix=".dl", dir=parent)
+    os.close(fd)
     try:
         _download_file(
             SPEAKER_MODEL_URL,
             tmp,
             label=f"WeSpeaker ResNet34-LM voiceprint model ({SPEAKER_MODEL_FILENAME})",
             timeout=60,
+            sha256=SPEAKER_MODEL_SHA256,
         )
         if not _is_valid_speaker_model_file(tmp):
             raise Problem(
                 f"Downloaded speaker model failed size/ONNX sanity check: {SPEAKER_MODEL_FILENAME}"
             )
+        os.chmod(tmp, 0o644)
         os.replace(tmp, dest)
     except BaseException:
         try:

@@ -388,7 +388,13 @@ class TestVoiceUnlockEndpoint(unittest.TestCase):
 
             pcm = _make_tone_pcm(0.8, amp=7000)
 
-            # 1. Raw PCM (`audio/pcm`)
+            # 1. Raw PCM (`audio/pcm`) via primary `/voice/extract` and alias `/unlock/extract`
+            code0, r0 = _http_post(port, "/voice/extract", pcm, headers={"Content-Type": "audio/pcm"})
+            self.assertEqual(code0, 200)
+            self.assertTrue(r0["ok"])
+            self.assertEqual(r0["transcript"], "silver falcon rises")
+            self.assertEqual(r0["embedding"], [0.125, -0.25, 0.5, 0.75])
+
             code1, r1 = _http_post(port, "/unlock/extract", pcm, headers={"Content-Type": "audio/pcm"})
             self.assertEqual(code1, 200)
             self.assertTrue(r1["ok"])
@@ -423,13 +429,13 @@ class TestVoiceUnlockEndpoint(unittest.TestCase):
             # Hard invariants: OnlinePunct, hotwords, and 2-pass finalizer were NEVER invoked!
             self.assertEqual(punct_calls["n"], 0, "Unlock STT must bypass OnlinePunct")
             self.assertEqual(final_rec.calls, 0, "Unlock STT must bypass 2-pass finalizer")
-            self.assertEqual(len(rec.created_streams), 4)
+            self.assertEqual(len(rec.created_streams), 5)
             for st in rec.created_streams:
                 self.assertIsNone(st.hotwords, "Unlock STT must bypass [vocabulary] hotwords")
 
             # Speaker model loaded once lazily and stayed cached.
             self.assertEqual(load_counts["speaker"], 1)
-            self.assertEqual(spk_ext.calls, 4)
+            self.assertEqual(spk_ext.calls, 5)
             _, h1 = _http_get(port, "/health")
             self.assertTrue(h1["speaker_loaded"])
         finally:
@@ -744,7 +750,7 @@ class TestSpeakerModelDiscoveryAndSpawn(unittest.TestCase):
 
             # Explicit config override
             explicit = os.path.join(self.tmp.name, "my_speaker.onnx")
-            self.assertEqual(fogg.speaker_model_path({"unlock": {"speaker_model": explicit}}), explicit)
+            self.assertEqual(fogg.speaker_model_path({"subtitles": {"speaker_model": explicit}}), explicit)
 
     def test_ensure_speaker_model_download_atomic_and_sanity_checks(self):
         env_dir = os.path.join(self.tmp.name, "models")
@@ -760,6 +766,8 @@ class TestSpeakerModelDiscoveryAndSpawn(unittest.TestCase):
                     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
                     "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
                 )
+                self.assertEqual(kwargs.get("sha256"), fogg.SPEAKER_MODEL_SHA256)
+                self.assertEqual(len(fogg.SPEAKER_MODEL_SHA256), 64)
                 with open(dest, "wb") as fh:
                     fh.write(b"<!DOCTYPE html><html>404</html>" + b" " * 1_100_000)
 
@@ -768,8 +776,19 @@ class TestSpeakerModelDiscoveryAndSpawn(unittest.TestCase):
                     fogg.ensure_speaker_model({}, download=True)
             self.assertFalse(os.path.exists(expected))
 
+            # SHA-256 verification failure bubbles cleanly and leaves no temp/dest file
+            def _fake_bad_sha(url, dest, **kwargs):
+                self.assertEqual(kwargs.get("sha256"), fogg.SPEAKER_MODEL_SHA256)
+                raise fogg.Problem("Checksum mismatch")
+
+            with mock.patch.object(fogg, "_download_file", side_effect=_fake_bad_sha):
+                with self.assertRaises(fogg.Problem):
+                    fogg.ensure_speaker_model({}, download=True)
+            self.assertFalse(os.path.exists(expected))
+
             # Download truncated small file -> rejected, nothing left at destination
             def _fake_too_small(url, dest, **kwargs):
+                self.assertEqual(kwargs.get("sha256"), fogg.SPEAKER_MODEL_SHA256)
                 with open(dest, "wb") as fh:
                     fh.write(b"\x08\x07\x12\x04onnx" + b"\x00" * 512)
 
@@ -783,6 +802,7 @@ class TestSpeakerModelDiscoveryAndSpawn(unittest.TestCase):
 
             def _fake_valid_dl(url, dest, **kwargs):
                 dl_calls["n"] += 1
+                self.assertEqual(kwargs.get("sha256"), fogg.SPEAKER_MODEL_SHA256)
                 with open(dest, "wb") as fh:
                     fh.write(self._valid_onnx_bytes())
 

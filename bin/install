@@ -176,12 +176,6 @@ else
     "$REPO_ROOT"/fogg_core/*.py \
     "$REPO_ROOT"/ui/*.py \
     "$REPO_ROOT"/voice/*.py
-  if [[ -f "$REPO_ROOT/bin/fogg-pam-voice-verify" ]]; then
-    python3 -m py_compile "$REPO_ROOT/bin/fogg-pam-voice-verify"
-  fi
-  if compgen -G "$REPO_ROOT/lock/*.py" >/dev/null; then
-    python3 -m py_compile "$REPO_ROOT"/lock/*.py
-  fi
   ui_ok "Python syntax verified"
   if command -v omarchy >/dev/null 2>&1; then
     if ! omarchy plugin validate "$REPO_ROOT" >"$TMP_BUILD/validate.log" 2>&1; then
@@ -277,25 +271,6 @@ QML_EP_BEFORE="$(qml_entrypoints_fingerprint)"
 
 ui_step "Installing $(basename "$PKG_FILE") via pacman…"
 run_sudo pacman -U --noconfirm "$PKG_FILE"
-
-# Ensure voice-unlock PAM helper (0755) and lock UI assets exist in /usr/lib/fogg when present.
-if [[ -f "$REPO_ROOT/bin/fogg-pam-voice-verify" ]]; then
-  if [[ ! -f /usr/lib/fogg/bin/fogg-pam-voice-verify ]] || ! cmp -s "$REPO_ROOT/bin/fogg-pam-voice-verify" /usr/lib/fogg/bin/fogg-pam-voice-verify; then
-    run_sudo install -Dm755 "$REPO_ROOT/bin/fogg-pam-voice-verify" /usr/lib/fogg/bin/fogg-pam-voice-verify
-  else
-    run_sudo chmod 0755 /usr/lib/fogg/bin/fogg-pam-voice-verify
-  fi
-fi
-if [[ -d "$REPO_ROOT/lock" ]]; then
-  while IFS= read -r -d '' f; do
-    rel="${f#"$REPO_ROOT/"}"
-    mode=644
-    [[ -x "$f" ]] && mode=755
-    if [[ ! -f "/usr/lib/fogg/$rel" ]] || ! cmp -s "$f" "/usr/lib/fogg/$rel"; then
-      run_sudo install -Dm"$mode" "$f" "/usr/lib/fogg/$rel"
-    fi
-  done < <(find "$REPO_ROOT/lock" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '*.pyo' -print0)
-fi
 
 QML_FP_AFTER="$(qml_fingerprint)"
 QML_EP_AFTER="$(qml_entrypoints_fingerprint)"

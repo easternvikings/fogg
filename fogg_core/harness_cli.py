@@ -4627,17 +4627,6 @@ HELP_SECTIONS = (
                 ("dictate",),
             ),
             (
-                "unlock",
-                "Voice unlock for Omarchy lock screen and sudo/polkit prompts",
-                (
-                    "fogg unlock enroll | status | test",
-                    "fogg unlock enable | disable | remove | reset-fails",
-                    "fogg unlock install-lock-ui | install-pam | pam-snippet",
-                ),
-                "Hold-to-talk only (reuses the dictation key). Enroll interactively with `fogg unlock enroll`.",
-                ("unlock",),
-            ),
-            (
                 "say",
                 "Act on text as if spoken (-n to dry-run)",
                 ("fogg say [-n] WORDS...",),
@@ -5775,8 +5764,6 @@ def main(argv):
         "_worker": lambda c, r: cmd_worker(c, r[0] if r else ""),
         "dictate": cmd_dictate,
         "_dictate_worker": lambda c, r: cmd_dictate_worker(c, r[0] if r else ""),
-        "unlock": cmd_unlock,
-        "_unlock_worker": lambda c, r: cmd_unlock_worker(c, r[0] if r else "", r[1] if len(r) > 1 else ""),
         "_reply": lambda c, r: cmd_reply(c, r[0] if r else ""),
         "listen": cmd_listen,
         "wake": lambda c, r: cmd_wake(r, c),
@@ -5827,7 +5814,7 @@ def main(argv):
     if handler is None:
         _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "unlock", "_unlock_worker", "_reply", "_task", "show", "hide", "note", "status", "updates"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "note", "status", "updates"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)

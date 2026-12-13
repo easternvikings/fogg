@@ -193,7 +193,6 @@ SETTING_RULES = {
         ("harness", "enabled"), ("harness", "confirm_destructive"), ("harness", "allow_bypass_permissions"),
         ("vision", "enabled"), ("vision", "include_cursor"),
         ("dictation", "enabled"), ("dictation", "live_type"),
-        ("unlock", "enabled"), ("unlock", "sudo"), ("unlock", "polkit"),
     )},
     **{k: ("list_str", None, None, None) for k in (
         ("audio", "ignore"), ("vocabulary", "words"), ("keys", "double_tap"),
@@ -290,12 +289,6 @@ SETTING_RULES = {
     ("dictation", "output"): ("dictation_output", None, None, None),
     ("dictation", "trailing"): ("dictation_trailing", None, None, None),
     ("dictation", "max_seconds"): ("int", 10, 3600, None),
-    ("unlock", "max_fails"): ("int", 1, 20, None),
-    ("unlock", "min_speech_ms"): ("int", 100, 3000, None),
-    ("unlock", "max_hold_s"): ("float", 1.0, 30.0, 1),
-    ("unlock", "error_color"): ("hex_color", None, None, None),
-    ("unlock", "threshold_min"): ("float", 0.3, 0.95, 2),
-    ("unlock", "threshold_max"): ("float", 0.4, 0.99, 2),
     ("memory", "enabled"): ("bool", None, None, None),
     ("memory", "working_slots"): ("int", 1, 10, None),
     ("memory", "working_ttl_s"): ("int", 0, 86400, None),
@@ -369,12 +362,6 @@ def normalize_setting(section, key, value):
         if isinstance(value, dict):
             return {str(k).strip(): str(v).strip() for k, v in value.items() if str(k).strip() and str(v).strip()}
         raise Problem(f"Invalid mapping for {section}.{key}: {value!r}")
-    if kind == "hex_color":
-        import re
-        s = str(value or "").strip()
-        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", s):
-            raise Problem(f"Invalid hex color for {section}.{key}: {value!r} (expected '#RRGGBB').")
-        return s.lower()
     if kind == "barge_in":
         if isinstance(value, bool):
             return value
@@ -2166,17 +2153,12 @@ Multiple separate requests only: {"steps":[{"route":...},{"route":...}]}."""
 
 def focused_window():
     w = _hypr_json("activewindow", {})
-    try:
-        pid = int(w.get("pid") or 0)
-    except (TypeError, ValueError):
-        pid = 0
     return {
         "class": w.get("class", ""),
         "title": w.get("title", ""),
         "address": w.get("address", ""),
         "xwayland": bool(w.get("xwayland", False)),
         "tags": list(w.get("tags") or []),
-        "pid": pid,
     }
 
 
@@ -4895,7 +4877,7 @@ def _fogg_is_active_locked(ours, free, cfg=None):
 
 def _is_latched_recording_locked(cur_rec):
     """True when `cur_rec` is an active latched Fogg recording ready to finish on a 2nd press."""
-    if not cur_rec or read("rec_kind") in ("dictate", "unlock"):
+    if not cur_rec or read("rec_kind") == "dictate":
         return False
     if read("claimed") == cur_rec or _release_matches(read("release"), cur_rec):
         return False
@@ -5197,7 +5179,7 @@ def cmd_up(cfg):
     with locked("lock"):
         now = now_ms()
         write("up_at", now)
-        if read("rec_kind") == "dictate" or (read("rec_kind") == "unlock" and read("recording")):
+        if read("rec_kind") == "dictate":
             return 0
         mode = read("mode")
         remove("mode")
@@ -5318,46 +5300,11 @@ def cmd_toggle(cfg):
     return 0
 
 
-def _load_unlock_module():
-    """Lazily import `fogg_core.unlock` (returns the module or None if unavailable)."""
-    import importlib
-    mod = sys.modules.get("fogg_core.unlock")
-    if mod is not None:
-        return mod
-    if HERE and HERE not in sys.path:
-        sys.path.insert(0, HERE)
-    try:
-        return importlib.import_module("fogg_core.unlock")
-    except ModuleNotFoundError as exc:
-        if exc.name in ("fogg_core.unlock", "fogg_core"):
-            return None
-        raise
-
-
-def cmd_unlock(cfg, argv):
-    """fogg unlock <subcommand...> — manage Fogg Voice Unlock & sudo voice auth."""
-    mod = _load_unlock_module()
-    if mod is None or not callable(getattr(mod, "cmd_unlock", None)):
-        raise Problem("Voice unlock module (fogg_core/unlock.py) is not installed.")
-    return mod.cmd_unlock(cfg, argv)
-
-
-def cmd_unlock_worker(cfg, session, context=""):
-    """Internal background worker for hold-to-talk voice unlock and sudo/polkit auth."""
-    mod = _load_unlock_module()
-    if mod is None or not callable(getattr(mod, "cmd_unlock_worker", None)):
-        return 1
-    return mod.cmd_unlock_worker(cfg, session, context)
-
-
 def cmd_cancel(cfg):
-    cur_kind = read("rec_kind")
-    if cur_kind in ("dictate", "unlock") and read("recording"):
+    if read("rec_kind") == "dictate" and read("recording"):
         fn = globals().get("cmd_dictate_cancel")
         if callable(fn):
             return fn(cfg)
-    if cur_kind == "unlock" and not read("recording"):
-        remove("rec_kind")
     with locked("lock"):
         now = now_ms()
         ours = bool(read("recording"))
