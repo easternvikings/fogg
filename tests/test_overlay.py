@@ -1973,6 +1973,83 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertIn("bubble.writing ? Text.ElideNone : Text.ElideRight", qml)
         self.assertIn("clip: bubble.writing && !label.useEdit", qml)
 
+    def test_fog_ribbon_stands_alone_without_an_orb(self):
+        import re
+        with open(os.path.join(HERE, "overlay", "SparkOverlay.qml"), encoding="utf-8") as fh:
+            qml = fh.read()
+        with open(os.path.join(HERE, "overlay", "fogg_ribbon.frag"), encoding="utf-8") as fh:
+            frag = fh.read()
+
+        def block(src, start, enclosing=False):
+            # The braces-balanced body that opens after `start`, or the one `start` sits in.
+            i = src.index(start)
+            j = src.rindex("{", 0, i) if enclosing else src.index("{", i)
+            depth = 0
+            for k in range(j, len(src)):
+                depth += {"{": 1, "}": -1}.get(src[k], 0)
+                if depth == 0:
+                    return src[j:k + 1]
+            self.fail(f"Unbalanced braces after {start!r}")
+
+        # The bead belongs to Original Orb and Nestled Cradle only: in Fog Ribbon
+        # it has no alpha and is not visible, live task or not.
+        spark = block(qml, "id: spark\n", enclosing=True)
+        self.assertIn("readonly property real styleAlpha: root.isOrbStyle ? 1 : (root.isCradleStyle ? root.cradleOrbVis : 0)", spark)
+        self.assertIn("visible: opacity > 0.004 && (root.isOrbStyle || root.isCradleStyle)", spark)
+        self.assertIn("* countdownAlpha * styleAlpha", spark)
+        self.assertNotIn("root.usesFogShader ? root.cradleOrbVis", spark)
+        self.assertNotIn("root.isOrbStyle || root.usesFogShader", spark)
+        self.assertIn("(root.isCradleStyle && root.isDictate && root.hasLiveTask) ? 1 : 0", spark)
+
+        # The blend state never asks for an orb in Fog Ribbon, keeps the mist awake
+        # there (also as the main style), and leaves Nestled Cradle as it was.
+        sync = block(qml, "function syncCradleState(")
+        self.assertIn("const standalone = isFogStyle;", sync)
+        self.assertIn("const live = hasLiveTask && !standalone;", sync)
+        self.assertIn("const wantOrb = !standalone && (!dictating || live);", sync)
+        self.assertIn("const tWake = (dictating || standalone) ? 1 : 0;", sync)
+        self.assertIn("const tScale = (dictating && live) ? 0.62 : 1.0;", sync)
+        self.assertIn("const tLift = (dictating && live) ? -0.14 : 0.0;", sync)
+        self.assertIn("const tHorizon = standalone ? 0.24 : (dictating ? (live ? 0.24 : 0.14) : 0.42);", sync)
+
+        # Fog Ribbon is the mist alone: the hearth on, no silk, and the item is
+        # never told a bead is drawn over it. Cradle keeps its silk and its bead.
+        ribbon = block(qml, "id: fogRibbon\n", enclosing=True)
+        self.assertIn("property real hearth: root.isFogStyle ? 1.0 : 0.0", ribbon)
+        self.assertIn("property real silkMix: root.isFogStyle ? 0.0 : 0.55", ribbon)
+        self.assertIn("property real wake: root.cradleWake", ribbon)
+        self.assertIn("(root.isCradleStyle && root.cradleOrbVis > 0.004) ? 1.0 : 0.0)", ribbon)
+        self.assertIn("Behavior on hearth {", ribbon)
+
+        # Shader and QML stay in exact sync: every uniform of the block is fed
+        # by a property of the same name, and of the right kind.
+        m = re.search(r"layout\(std140, binding = 0\) uniform buf \{(.*?)\n\};", frag, re.S)
+        self.assertIsNotNone(m)
+        uniforms = re.findall(r"^\s*(float|vec4)\s+(\w+);", m.group(1), re.M)
+        names = [n for _, n in uniforms]
+        self.assertIn("hearth", names)
+        self.assertEqual(len(names), len(set(names)))
+        for kind, name in uniforms:
+            if name == "qt_Opacity":
+                continue
+            want = r"property real " if kind == "float" else r"property (?:vector4d|color) "
+            self.assertRegex(ribbon, want + name + r":", f"fogRibbon does not feed `{name}`")
+        fed = re.findall(r"^\s*property (?:real|vector4d|color) (\w+):", ribbon, re.M)
+        self.assertEqual(sorted(fed), sorted(n for n in names if n != "qt_Opacity"))
+
+        # The standalone look is its own switch in the shader: it needs the mist
+        # awake, and with `hearth` 0 (Nestled Cradle) every term of it is zero.
+        self.assertIn("#version 440", frag)
+        self.assertIn("float alone = clamp(hearth, 0.0, 1.0) * awake;", frag)
+        self.assertIn("float glow = 0.0, heart = 0.0, aura = 0.0, pearl = 0.0;", frag)
+        self.assertIn("vec3 hearthCol = vec3(1.0);", frag)
+        body = frag[frag.index("void main()"):]
+        self.assertGreaterEqual(body.count("if (alone > 0.001) {"), 3)
+        for line in body.splitlines():
+            code = line.split("//")[0]
+            if re.search(r"\bhearth\b", code):
+                self.assertIn("float alone = clamp(hearth, 0.0, 1.0) * awake;", code)
+
     def test_overlay_styles_cradle_silk_and_orb(self):
         import tomllib
         with open(os.path.join(HERE, "config.toml"), "rb") as fh:

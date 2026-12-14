@@ -293,7 +293,8 @@ Item {
     property real bottomGap: 56
     property real sensitivity: 1.0
     // Visual form: "cradle" (Nestled Cradle: orb seated in mist + Silk-in-Fog),
-    // "fog" (Fog Ribbon: pure volumetric mist, zero silk lines), "silk"
+    // "fog" (Fog Ribbon: the mist alone, grounded and lit from within; never an
+    // orb, never silk), "silk"
     // (full-colour Silk Ribbon), or "orb" (Original Orb).
     // agentStyle drives Fogg's own turns; dictationStyle ("" = same) overrides
     // it while dictating (defaults to pure Fog Ribbon).
@@ -1529,13 +1530,16 @@ Item {
 
     function syncCradleState(vdt, instant) {
         const dictating = isDictate && (phase !== "idle" || snapOut || fadingOut);
-        const live = hasLiveTask;
-        const wantOrb = !dictating || live;
+        // Fog Ribbon stands alone: the mist is always awake and no bead rides it,
+        // whatever is running behind it. Only Nestled Cradle seats an orb.
+        const standalone = isFogStyle;
+        const live = hasLiveTask && !standalone;
+        const wantOrb = !standalone && (!dictating || live);
         const tOrbVis = wantOrb ? 1 : 0;
-        const tWake = dictating ? 1 : 0;
+        const tWake = (dictating || standalone) ? 1 : 0;
         const tScale = (dictating && live) ? 0.62 : 1.0;
         const tLift = (dictating && live) ? -0.14 : 0.0;
-        const tHorizon = dictating ? (live ? 0.24 : 0.14) : 0.42;
+        const tHorizon = standalone ? 0.24 : (dictating ? (live ? 0.24 : 0.14) : 0.42);
         if (instant || reduceMotion || vdt <= 0) {
             cradleOrbVis = tOrbVis;
             cradleWake = tWake;
@@ -3134,9 +3138,11 @@ Item {
             height: win.effectiveOrbSize * 2.2
             x: (parent.width - width) / 2
             y: win.orbCenterY - height / 2
-            readonly property real styleAlpha: root.isOrbStyle ? 1 : (root.usesFogShader ? root.cradleOrbVis : 0)
+            // Only Original Orb and Nestled Cradle have a bead. Fog Ribbon never
+            // draws one, not even over a live task: its light is the mist's own.
+            readonly property real styleAlpha: root.isOrbStyle ? 1 : (root.isCradleStyle ? root.cradleOrbVis : 0)
             opacity: root.presence * root.fadeAlpha * root.snapAlpha * countdownAlpha * styleAlpha
-            visible: opacity > 0.004 && (root.isOrbStyle || root.usesFogShader)
+            visible: opacity > 0.004 && (root.isOrbStyle || root.isCradleStyle)
             scale: (root.isDictate ? (0.84 + 0.16 * root.presence) : (0.7 + 0.3 * root.presence)) * (root.isOrbStyle ? root.snapScale : 1)
 
             property real countdownFade: 0 // 0 solid -> 1 faded (75%..100% of follow-up countdown)
@@ -3153,7 +3159,7 @@ Item {
             // Dictation's polish is the pinwheel alone (`gather`), not the thinking ring.
             property real thinkPhase: root.phase === "thinking" && !root.polishing ? 1 : 0
             property real thinkBias: 0
-            readonly property real cradleTaskThink: (root.usesFogShader && root.isDictate && root.hasLiveTask) ? 1 : 0
+            readonly property real cradleTaskThink: (root.isCradleStyle && root.isDictate && root.hasLiveTask) ? 1 : 0
             property real think: Math.max(0, Math.min(1, thinkPhase + thinkBias + cradleTaskThink))
             property real flash: 0
             property real alarm: root.phase === "error" ? 1 : 0
@@ -3244,9 +3250,10 @@ Item {
             fragmentShader: Qt.resolvedUrl("spark.frag.qsb")
         }
 
-        // Nestled Cradle & Fog Ribbon: full-colour mist ribbon (pure volumetric mist
-        // in "fog" mode, silk-laced in "cradle") and reactive mist bed under the seated
-        // orb that clears inward to a warm wisp on follow-up dissipation.
+        // Nestled Cradle & Fog Ribbon. "cradle": a silk-laced mist ribbon, and a
+        // reactive bed under the seated orb. "fog": the mist alone (`hearth` 1), a
+        // grounded bank with a light of its own inside it, no orb and no silk.
+        // Both clear inward to a warm wisp on follow-up dissipation.
         ShaderEffect {
             id: fogRibbon
 
@@ -3274,10 +3281,11 @@ Item {
             property real condense: 0.0
             property real veil: 0.0
             property real code: matrixRain.mixSmooth
+            property real hearth: root.isFogStyle ? 1.0 : 0.0
             property vector4d frame: Qt.vector4d(width / Math.max(1, win.effectiveOrbSize),
                                                  height / Math.max(1, win.effectiveOrbSize),
                                                  root.cradleHorizonY,
-                                                 root.cradleOrbVis > 0.004 ? 1.0 : 0.0)
+                                                 (root.isCradleStyle && root.cradleOrbVis > 0.004) ? 1.0 : 0.0)
             property vector4d orbGlow: Qt.vector4d(spark.lobeA.x, spark.lobeA.y, spark.lobeA.z, root.cradleOrbVis)
             property vector4d orbB: Qt.vector4d(spark.lobeB.x, spark.lobeB.y, spark.lobeB.z, root.cradleOrbVis)
             property vector4d orbC: Qt.vector4d(spark.lobeC.x, spark.lobeC.y, spark.lobeC.z, root.cradleOrbVis)
@@ -3292,6 +3300,9 @@ Item {
                 NumberAnimation { duration: root.reduceMotion ? 0 : 220; easing.type: Easing.InOutQuad }
             }
             Behavior on density {
+                NumberAnimation { duration: root.reduceMotion ? 0 : 220; easing.type: Easing.InOutQuad }
+            }
+            Behavior on hearth {
                 NumberAnimation { duration: root.reduceMotion ? 0 : 220; easing.type: Easing.InOutQuad }
             }
 

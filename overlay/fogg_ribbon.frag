@@ -51,13 +51,29 @@
 //            all that is left curls off its rim and falls from under it;
 //            `veil` lets that fall reach all the way down to the ribbon.
 //
+// Alone (`hearth` 1, with `wake` 1 and `silkMix` 0): no bead and no silk, only
+// the bank, grounded, and a light of its own inside it where a bead's light
+// would have fallen: the hearth. Everything it says it says with vapour and
+// with that light:
+//
+//   quiet    a low bank, mounded over the hearth, its two ends turning over;
+//            the hearth breathes.
+//   speech   the bank billows up in columns and its ends curl; the hearth
+//            widens and wanders through the four colours.
+//   words    the front is a crest that lifts the bank as it passes.
+//   latched  the bank widens and settles into a basin, higher at its rims
+//            than over its heart, and in the hollow a steady core.
+//   waiting  as above: inward to the warm wisp, and the hearth goes with it.
+//   release  it lifts further, and the hearth is out first.
+//
 // On a light desktop (`lightMode`) the mist is watercolour and the silk is
 // ink: pigment that takes light away, a wash that dries a little darker at
 // its margin, the paper's tooth in it.
 //
 // A host that only wants the ribbon sets `wake` 1 and `silkMix` 0.55, feeds
 // `time`, `level`, `flow`, `tick`, `snap`, `poise`, `lightMode`, `frame.xy`
-// and the six colours, and leaves everything else at 0.
+// and the six colours, and leaves everything else at 0. One that wants the
+// mist alone sets `wake` 1, `silkMix` 0 and `hearth` 1 instead.
 //
 // Compile after editing:
 //   /usr/lib/qt6/bin/qsb --qt6 -o fogg_ribbon.frag.qsb fogg_ribbon.frag
@@ -83,6 +99,7 @@ layout(std140, binding = 0) uniform buf {
     float condense;  // 0 vapour along the horizon .. 1 drawn in to bead A
     float veil;      // 0..1 how far the vapour under a bead falls: at 1, to the ribbon
     float code;      // 0..1 a command is running: the bed takes the rain's colour
+    float hearth;    // 0 a ribbon, or a bed under a bead .. 1 the mist alone, with a light of its own inside it
     vec4 frame;      // xy: the item's size, in bead diameters; z: how far under the
                      // item's centre the horizon lies; w: 1 the item is drawn over the bead
     // A bead over the mist: xy its centre from the item's centre, z its radius,
@@ -113,6 +130,10 @@ const float HAIR = 0.0082;   // half the widest thread
 const float RISE = 0.135;    // how far the weave opens at full flow
 const float INK = 0.88;      // how much light a thread of ink takes
 const float PRISM = 0.050;   // how far apart a word's four colours run
+const float BROAD = 0.07;    // alone, how much longer the bank lies
+const float BASIN = 0.15;    // and how much longer again, latched
+const float MOUND = 0.48;    // alone, how much higher it stands over the hearth
+const float TURN_OVER = 0.85; // alone, how far round its ends are wound, radians
 
 // Worked out once for the pixel.
 float pxl;      // one pixel, in bead diameters
@@ -324,6 +345,8 @@ void main() {
     float wispOn = smoothstep(0.08, 0.52, waneAmt);
     float drive = clamp(mix(flow, level, STIR), 0.0, 1.0);
     float deep = 0.5 + 0.5 * sin(time * 0.85);
+    // Alone: the mist with no bead and no silk, and a hearth in it.
+    float alone = clamp(hearth, 0.0, 1.0) * awake;
 
     // The beads, from the horizon.
     vec4 oA = vec4(orbGlow.xy - vec2(0.0, frame.z), orbGlow.zw);
@@ -340,12 +363,33 @@ void main() {
     // The horizon rolls a little, and the bank lies along it. Condensing, it is
     // drawn in along the horizon to bead A, and up to it.
     float cx = oA.x * cond;
-    float span = SPAN * (1.0 - 0.84 * cond);
+    float span = SPAN * (1.0 + alone * (BROAD + BASIN * held)) * (1.0 - 0.84 * cond);
     float s = (p.x - cx) / span;
     float roll = (0.020 * sin(1.7 * p.x + 0.31 * time) + 0.012 * sin(3.9 * p.x - 0.23 * time + 1.3)) * (1.0 - 0.55 * held);
     // Released, the mist lifts off the horizon as it goes; waning under a bead,
     // the warm wisp settles gently beneath its foot so it stays clear of the disc.
-    float y = p.y - roll - oA.y * cond + 0.040 * gone - 0.032 * wispOn * (1.0 - awake);
+    float y = p.y - roll - oA.y * cond + (0.040 + 0.055 * alone) * gone - 0.032 * wispOn * (1.0 - awake);
+
+    // Where along the bank its heart is, and where its two rims are.
+    float mound = exp(-sq(s / 0.46));
+    float rims = exp(-sq((abs(s) - 0.60) / 0.27));
+    // Alone, each end of the bank turns over: the vapour there is wound round a
+    // point just inside the tip, the more the louder, and the three sheets,
+    // carried by it each a different way, part into curls.
+    if (alone > 0.001) {
+        // Waiting, the ends are gone and there is nothing left to turn.
+        float turn = alone * TURN_OVER * (1.0 - 0.50 * held) * day * day;
+        for (int i = 0; i < 2; i++) {
+            float side = i == 0 ? -1.0 : 1.0;
+            vec2 d = vec2(p.x - cx - side * 0.70 * span, y + 0.030);
+            float near = exp(-(sq(d.x / 0.36) + sq(d.y / 0.15)));
+            float wind = -side * turn * (0.62 + 0.62 * drive + 0.16 * sin(time * 0.37 + 1.7 * side));
+            // The height is wound three times as far as it is tall, or a bank this low would not turn.
+            vec2 dv = vec2(d.x, d.y * 3.0);
+            vec2 wound = rot(dv, wind * near) - dv;
+            stir += vec2(wound.x, wound.y / 3.0);
+        }
+    }
 
     // Words landing: a front that runs from the centre out to both ends. It is
     // a ripple: it leads along the horizon and trails above and below.
@@ -366,8 +410,18 @@ void main() {
 
     // How high the mist stands here. Latched, it keeps one even height and
     // breathes; as a bed it lies low and takes a little of the voice above it.
-    float lift = (REST + LIFT * drive * (0.84 + 0.32 * s2.x)) * (1.0 + 0.22 * thick) * (1.0 + 0.22 * front);
-    lift = mix(lift, (0.100 + 0.034 * deep + 0.050 * drive) * (1.0 + 0.22 * thick), held);
+    // (Alone it is a bank on the ground, not a cloud: speech lifts it less far.)
+    float lift = (REST + LIFT * (1.0 - 0.52 * alone) * drive * (0.84 + 0.32 * s2.x)) * (1.0 + 0.22 * thick) * (1.0 + (0.22 + 0.34 * alone) * front);
+    lift = mix(lift, (0.100 + 0.034 * deep + 0.050 * drive) * (1.0 + 0.22 * thick) * (1.0 + 0.34 * alone * front), held);
+    // Alone it is mounded over the hearth, and speech goes up through it in
+    // columns that come and go; latched it is a basin, its rims the higher.
+    if (alone > 0.001) {
+        float column = lattice(vec2(p.x * 3.4 - time * 0.22, time * 0.42 + 7.0)).x;
+        float shape = mix(MOUND * mound + 0.46 * drive * (column - 0.45) * (0.40 + 0.60 * mound),
+                          0.40 * rims - 0.34 * mound, held);
+        // And a basin is calm: the voice hardly raises it.
+        lift *= (1.0 + alone * shape) * (1.0 - alone * held * (0.14 + 0.20 * drive));
+    }
     // Drawn in, the same vapour stands higher.
     lift *= 1.0 + 1.5 * sin(PI * cond);
     lift = mix(BED * (1.0 + 0.9 * level + 0.30 * s2.x) * (1.0 + 0.22 * thick), lift, awake);
@@ -397,13 +451,14 @@ void main() {
     // warm wisp holds together until countdownAlpha dissolves it or voice lifts it back.
     float keep = mix(0.46 - 0.10 * thick - 0.12 * level,
                      0.37 - 0.08 * drive - 0.12 * thick + 0.12 * (sm - 0.55) - 0.14 * front - 0.05 * held, awake)
+               - alone * (0.05 + 0.06 * mound * (1.0 - held) + 0.10 * front)
                + 1.35 * gone + 0.12 * waneAmt + 0.18 * waneAmt * waneAmt
                - 0.28 * wispOn * wispZone * (1.0 - gone) - 0.30 * sin(PI * cond);
 
     // The far sheet: broad, slow, standing a little higher than the rest.
     vec2 w = p + stir * 0.70;
     vec3 nf = vapour3(vec2(w.x * 1.25 + time * 0.050, (w.y - roll) * 3.30 + time * 0.012));
-    float df = stand(nf.x, bank(y < 0.0 ? y / (hup * 1.50) : y / (hdn * 1.30)) * open, keep + 0.04);
+    float df = stand(nf.x, bank(y < 0.0 ? y / (hup * 1.50) : y / (hdn * 1.30)) * open, keep + 0.04 + alone * (0.06 * drive + 0.05 * held));
 
     // The middle sheet: the body of the bank, sheared as it goes.
     w = p + stir;
@@ -430,7 +485,29 @@ void main() {
     float own = (0.46 + 0.50 * exp(-(sq(p.x - cx) / 0.55 + sq(y) / 0.034)) + 0.16 * exp(-(sq(p.x - cx) / 0.080 + sq(y) / 0.0070)))
               * (0.82 + 0.46 * drive) * mix(1.0, 0.86 + 0.20 * deep, held) * (1.14 - 0.26 * sm);
     float lamp = mix(0.05 + 1.05 * min(lit, 1.0), own + 0.95 * lit, awake);
-    lamp *= 1.0 + 1.0 * front + 0.9 * sin(PI * cond) + 0.35 * waneAmt * waneAmt + 0.32 * duskAmt;
+    lamp *= 1.0 + (1.0 + 0.2 * alone) * front + 0.9 * sin(PI * cond) + 0.35 * waneAmt * waneAmt + 0.32 * duskAmt;
+    // The hearth: a light inside the bank, where a bead's would have fallen on
+    // it. It breathes; speech widens it and sends it through the four colours;
+    // latched it is wider still and steady. Waiting, it goes down into the
+    // wisp, and released it is out before the mist is.
+    float glow = 0.0, heart = 0.0, aura = 0.0, pearl = 0.0;
+    vec3 hearthCol = vec3(1.0);
+    if (alone > 0.001) {
+        float hx = p.x - cx;
+        float wide = 0.34 + 0.17 * drive + 0.13 * held;
+        float tall = 0.052 + 0.050 * drive + 0.008 * held;
+        float lit0 = mix(0.62 + 0.16 * deep + 0.46 * drive + 0.20 * level, 1.00 + 0.10 * deep + 0.12 * drive, held);
+        float burn = alone * lit0 * (1.0 - smoothstep(0.04, 0.55, waneAmt)) * sq(1.0 - gone);
+        glow = burn * exp(-(sq(hx / wide) + sq((y + 0.010) / tall)));
+        heart = burn * exp(-(sq(hx / (0.40 * wide)) + sq(y / (0.42 * tall))));
+        aura = burn * exp(-(sq(hx / (1.45 * wide)) + sq((y + 0.045) / (2.7 * tall))));
+        // Latched, the core: a spindle of light lying in the hollow of the basin.
+        pearl = burn * held * (0.88 + 0.12 * deep) * exp(-(sq(hx / 0.19) + sq((y - 0.004) / 0.0150)));
+        lamp += 0.78 * glow + 0.46 * heart;
+        // Its colour: at rest the two in the middle; speaking, it swings out to all four.
+        float swing = (0.12 + 0.60 * drive * (1.0 - held)) * sin(time * 0.90 + 0.6) + 0.08 * sin(time * 0.31);
+        hearthCol = four(swing, 0.0);
+    }
     // Follow-up dissipation: the shrinking mist concentrates into a warm glowing wisp at centre.
     float wispHeart = (0.50 * wispOn + 0.68 * duskAmt)
                     * exp(-(sq((p.x - wispX) / (0.30 + 0.14 * day)) + sq(y / 0.068)));
@@ -462,6 +539,10 @@ void main() {
     // A colour in mist is a little purer than the same colour as a surface.
     vec3 tintN = clamp(mix(vec3(dot(pool, LUMA)), pool, 1.16), 0.0, 1.0);
     vec3 tintF = clamp(mix(vec3(dot(far, LUMA)), far, 1.16), 0.0, 1.0);
+    // What the hearth lights takes the hearth's colour.
+    vec3 tintH = clamp(mix(vec3(dot(hearthCol, LUMA)), hearthCol, 1.16), 0.0, 1.0);
+    tintN = mix(tintN, tintH, clamp(0.66 * glow, 0.0, 0.78));
+    tintF = mix(tintF, tintH, clamp(0.44 * glow, 0.0, 0.60));
 
     // How much light each sheet stops.
     float body = 1.0 + 0.30 * thick;
@@ -543,11 +624,15 @@ void main() {
         vec3 white = mix(vec3(1.0, 0.98, 0.94), tintN, 0.50);
         // What a bead's light falls on is a little whiter for it.
         vec3 tN = mix(tintN, white, 0.30 * clamp(lit, 0.0, 1.0) * awake);
+        // And the heart of the hearth is whiter than the rest of it.
+        tN = mix(tN, vec3(1.0, 0.98, 0.94), clamp(0.34 * heart, 0.0, 0.50));
         // Far to near. Each sheet shines with the lantern's light and is in
         // the way of the one behind it; a near wisp is dark at its heart and
         // bright at its margin.
         vec3 l = tintF * af * lamp * (0.34 + 0.16 * rimF);
         l += tintF * haze * lamp * 0.12;
+        // The hearth's light in the air over the bank, and more of it in the vapour.
+        l += tintH * aura * (0.045 + 0.15 * (1.0 - exp(-1.4 * depth)));
         l = l * (1.0 - 0.34 * am)
           + tN * am * lamp * (0.48 + 0.14 * rimM + 0.16 * relief);
         // The silk runs inside the bank: the vapour round it holds its light,
@@ -559,7 +644,8 @@ void main() {
         l = l * (1.0 - 0.30 * ap) + mix(tintP, white, 0.26) * ap * glowP * (0.20 + 0.40 * rimP);
         // The glow that hangs in the deep of it, and the front of a word.
         l += tN * 0.10 * (1.0 - exp(-1.6 * depth)) * (0.4 + 0.6 * lamp);
-        l += (prism * 0.62 + white * crest * 0.26) * (1.0 - exp(-2.2 * depth));
+        l += (prism * (0.62 + 0.30 * alone) + white * crest * (0.26 + 0.40 * alone)) * (1.0 - exp(-2.2 * depth));
+        l += mix(tintH, vec3(1.0, 0.98, 0.94), 0.60) * pearl * 0.62;
         // Brighter is brighter in its own colour; only the hottest of it whitens.
         float hot = max(l.r, max(l.g, l.b));
         // The last trace of it is let go: a level or two of light over a wide
@@ -592,6 +678,10 @@ void main() {
         t *= 1.0 - (1.0 - pN) * WASH * 0.70 * an * (0.50 + 0.60 * rimN) * tooth;
         vec3 pP = clamp(mix(vec3(dot(tintP, LUMA)), tintP, 1.22), 0.0, 1.0);
         t *= 1.0 - (1.0 - pP) * WASH * 0.66 * ap * (0.50 + 0.60 * rimP) * tooth;
+        // The hearth: where the lantern parts the wash, a clean wash of its own
+        // colour, and latched, its core is one stroke of it.
+        vec3 pH = clamp(mix(vec3(dot(tintH, LUMA)), tintH, 1.22), 0.0, 1.0);
+        t *= 1.0 - (1.0 - pH) * WASH * clamp(0.26 * heart * (1.0 - exp(-2.2 * depth)) + 0.80 * pearl, 0.0, 0.90) * tooth;
         // A word's front is a stroke of each colour in turn.
         t *= 1.0 - (1.0 - clamp(prism, 0.0, 1.0)) * clamp(0.50 * max(prism.r, max(prism.g, prism.b)), 0.0, 0.8) * (1.0 - exp(-2.2 * depth));
         // The silk is ink, over the wash.
