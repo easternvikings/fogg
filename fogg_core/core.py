@@ -2364,9 +2364,7 @@ def open_command(app):
     wanted = _app_window_tokens(app)
     for c in _hypr_json("clients", []):
         if isinstance(c, dict) and {(c.get("class") or "").lower(), (c.get("initialClass") or "").lower()} & wanted:
-            if is_omarchy():
-                return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{c["address"]}" }})']
-            return ["hyprctl", "dispatch", "focuswindow", f'address:{c["address"]}']
+            return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{c["address"]}" }})']
     target = app["id"]
     if app.get("path") and not re.fullmatch(r"[A-Za-z0-9._@-]+", target):
         target = app["path"]
@@ -2815,23 +2813,36 @@ def _is_fast_launcher_cmd(argv):
     return base in ("uwsm-app", "gtk-launch", "xdg-open", "omarchy-agent-prompt") or base.startswith("omarchy-launch-")
 
 
-def _hyprlua_dispatch_fallback(expr):
-    """Translate Omarchy Hyprlua dispatcher expressions to standard Hyprland dispatch args."""
+def _hyprlua_dispatch_fallbacks(expr):
+    """Return ordered fallback Hyprland dispatch args for Omarchy/Hyprlua expressions.
+
+    Tries standalone Hyprland 0.57+ Lua (`hl.dsp.*`) before legacy Hyprlang dispatchers.
+    """
     import re
     s = str(expr or "").strip()
     m_ws = re.fullmatch(r"o\.workspaces\.focus\(\s*(\d+)\s*\)", s)
     if m_ws:
-        return ["workspace", m_ws.group(1)]
+        n = m_ws.group(1)
+        return [[f"hl.dsp.focus({{ workspace = {n} }})"], ["workspace", n]]
     if s == "hl.dsp.window.close()":
-        return ["killactive", ""]
+        return [["killactive", ""]]
+    m_cls = re.search(r'hl\.dsp\.window\.close\(\{\s*window\s*=\s*"([^"]+)"\s*\}\)', s)
+    if m_cls:
+        return [["closewindow", m_cls.group(1)]]
     if s.startswith("hl.dsp.window.fullscreen("):
-        return ["fullscreen", "0"]
+        return [["fullscreen", "0"]]
     if s.startswith("hl.dsp.window.float("):
-        return ["togglefloating", ""]
+        return [["togglefloating", ""]]
     m_foc = re.search(r'hl\.dsp\.focus\(\{\s*window\s*=\s*"([^"]+)"\s*\}\)', s)
     if m_foc:
-        return ["focuswindow", m_foc.group(1)]
-    return None
+        return [["focuswindow", m_foc.group(1)]]
+    return []
+
+
+def _hyprlua_dispatch_fallback(expr):
+    """Return the primary fallback dispatch args for a Hyprlua expression, or None."""
+    fbs = _hyprlua_dispatch_fallbacks(expr)
+    return fbs[0] if fbs else None
 
 
 def _resolve_standalone_argv(argv, *, ensure_dirs=False):
@@ -2941,21 +2952,31 @@ def run_command(argv):
     import subprocess
     if argv and len(argv) >= 3 and os.path.basename(str(argv[0])) == "hyprctl" and argv[1] == "dispatch":
         raw_expr = " ".join(str(a) for a in argv[2:])
+        fbs = _hyprlua_dispatch_fallbacks(raw_expr)
         out = _hypr_ipc("dispatch " + raw_expr)
         if out is not None:
             if out.strip().lower().startswith("ok"):
                 return
-            fb = _hyprlua_dispatch_fallback(raw_expr)
-            if fb:
+            for fb in fbs:
                 fb_expr = " ".join(p for p in fb if p)
                 out2 = _hypr_ipc("dispatch " + fb_expr)
                 if out2 is not None and out2.strip().lower().startswith("ok"):
                     return
             raise Problem("hyprctl failed")
-        # Fallback to hyprctl CLI when IPC socket is unavailable; retry with standard dispatcher if Hyprlua fails.
-        fb = _hyprlua_dispatch_fallback(raw_expr)
-        if fb and not is_omarchy():
-            argv = ["hyprctl", "dispatch", *[p for p in fb if p]]
+        if fbs:
+            candidates = [argv] + [["hyprctl", "dispatch", *[p for p in fb if p]] for fb in fbs]
+            if not is_omarchy() and raw_expr.startswith("o."):
+                candidates = candidates[1:] + candidates[:1]
+            for cand in candidates:
+                try:
+                    r = subprocess.run(cand, capture_output=True, text=True, timeout=2)
+                    if r.returncode == 0 and _hypr_reply_ok(r.stdout):
+                        return
+                except FileNotFoundError:
+                    raise Problem(f"Command not found: {cand[0]}") from None
+                except subprocess.SubprocessError:
+                    continue
+            raise Problem("hyprctl failed")
     else:
         resolved = _resolve_standalone_argv(argv, ensure_dirs=True)
         if resolved is None:

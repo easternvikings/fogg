@@ -352,14 +352,52 @@ class StandaloneCompatTests(unittest.TestCase):
             orig = ["omarchy-audio-output-volume", "raise"]
             self.assertEqual(fogg._resolve_standalone_argv(orig), orig)
 
-        # Hyprlua dispatcher translations to standard Hyprland dispatchers.
-        self.assertEqual(fogg._hyprlua_dispatch_fallback("o.workspaces.focus(3)"), ["workspace", "3"])
+        # Hyprlua dispatcher translations try standalone Hyprland 0.57+ Lua first, then legacy Hyprlang.
+        self.assertEqual(
+            fogg._hyprlua_dispatch_fallbacks("o.workspaces.focus(3)"),
+            [["hl.dsp.focus({ workspace = 3 })"], ["workspace", "3"]],
+        )
         self.assertEqual(fogg._hyprlua_dispatch_fallback("hl.dsp.window.close()"), ["killactive", ""])
         self.assertEqual(fogg._hyprlua_dispatch_fallback('hl.dsp.window.fullscreen({ mode = "fullscreen" })'), ["fullscreen", "0"])
         self.assertEqual(fogg._hyprlua_dispatch_fallback('hl.dsp.window.float({ action = "toggle" })'), ["togglefloating", ""])
         self.assertEqual(fogg._hyprlua_dispatch_fallback('hl.dsp.focus({ window = "address:0x1234" })'), ["focuswindow", "address:0x1234"])
 
-        # open_command falls back to gtk-launch and standard focuswindow on standalone Hyprland.
+        # run_command on Hyprland 0.57+ Lua falls back from o.workspaces.focus(2) -> hl.dsp.focus({ workspace = 2 }).
+        ipc_seen = []
+
+        def _fake_ipc_057(cmd, timeout=1.5):
+            ipc_seen.append(cmd)
+            if "o.workspaces.focus" in cmd:
+                return "error: attempt to index a nil value (global 'o')"
+            if "hl.dsp.focus({ workspace = 2 })" in cmd:
+                return "ok"
+            return "error"
+
+        with mock.patch.object(fogg, "_hypr_ipc", side_effect=_fake_ipc_057):
+            fogg.run_command(["hyprctl", "dispatch", "o.workspaces.focus(2)"])
+        self.assertEqual(ipc_seen, [
+            "dispatch o.workspaces.focus(2)",
+            "dispatch hl.dsp.focus({ workspace = 2 })",
+        ])
+
+        # run_command on legacy Hyprland <0.57 falls through to `dispatch workspace 2`.
+        ipc_legacy = []
+
+        def _fake_ipc_legacy(cmd, timeout=1.5):
+            ipc_legacy.append(cmd)
+            if cmd == "dispatch workspace 2":
+                return "ok"
+            return "Invalid dispatcher"
+
+        with mock.patch.object(fogg, "_hypr_ipc", side_effect=_fake_ipc_legacy):
+            fogg.run_command(["hyprctl", "dispatch", "o.workspaces.focus(2)"])
+        self.assertEqual(ipc_legacy, [
+            "dispatch o.workspaces.focus(2)",
+            "dispatch hl.dsp.focus({ workspace = 2 })",
+            "dispatch workspace 2",
+        ])
+
+        # open_command falls back to gtk-launch when uwsm-app is absent, and emits hl.dsp.focus (with focuswindow fallback in run_command).
         with mock.patch.dict(os.environ, {"FOGG_DISTRO": "arch"}), \
              mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/gtk-launch" if c == "gtk-launch" else None), \
              mock.patch.object(fogg, "_hypr_json", return_value=[]):
@@ -369,7 +407,7 @@ class StandaloneCompatTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FOGG_DISTRO": "arch"}), \
              mock.patch.object(fogg, "_hypr_json", return_value=[{"class": "firefox", "address": "0xabc"}]):
             cmd = fogg.open_command({"id": "firefox.desktop", "wmclass": "firefox"})
-            self.assertEqual(cmd, ["hyprctl", "dispatch", "focuswindow", "address:0xabc"])
+            self.assertEqual(cmd, ["hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:0xabc" })'])
 
     def test_device_run_standalone_dnd_brightness_bluetooth_fallbacks(self):
         # 1. makoctl DND fallback when omarchy-shell is absent.

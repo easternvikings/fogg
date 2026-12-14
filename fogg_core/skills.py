@@ -1606,8 +1606,13 @@ def windows_run(cfg, op="focus", query="", workspace=None, silent=False, window=
         if hit and hit["address"] != (window or focused_window()).get("address", ""):
             _hypr_dispatch(f'hl.dsp.focus({{ window = "address:{hit["address"]}" }})',
                            fallback=["dispatch", "focuswindow", f"address:{hit['address']}"])
-        if not _hypr_dispatch(f"o.workspaces.move_window({ws}, false)" if silent else f"o.workspaces.move_window({ws})",
-                              fallback=["dispatch", "movetoworkspacesilent" if silent else "movetoworkspace", str(ws)]):
+        if not (
+            _hypr_dispatch(
+                f"o.workspaces.move_window({ws}, false)" if silent else f"o.workspaces.move_window({ws})",
+                fallback=f'hl.dsp.window.move({{ workspace = "{ws}", follow = {"false" if silent else "true"} }})',
+            )
+            or _hypr_dispatch(["dispatch", "movetoworkspacesilent" if silent else "movetoworkspace", str(ws)])
+        ):
             raise Problem(f"Could not move {target_name} to workspace {ws}")
         return _act(f"Moved to workspace {ws}", silent=True)
 
@@ -1619,7 +1624,10 @@ def windows_run(cfg, op="focus", query="", workspace=None, silent=False, window=
             addr, short = hit["address"], _friendly_window_name(hit)
             if dry:
                 return _act(f"Would close {short}", window_address=addr)
-            if not _hypr_dispatch(["dispatch", "closewindow", f"address:{addr}"]):
+            if not _hypr_dispatch(
+                f'hl.dsp.window.close({{ window = "address:{addr}" }})',
+                fallback=["dispatch", "closewindow", f"address:{addr}"],
+            ):
                 raise Problem(f"Could not close {short}")
             return _act(f"Closed {short}", window_address=addr, silent=True)
         if dry:
