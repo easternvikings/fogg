@@ -1056,8 +1056,8 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
             shipped = tomllib.load(fh)
         self.assertEqual(shipped["subtitles"]["transducer_final_model"], "off")
         self.assertEqual(shipped["typing"]["delay_ms"], 0)
-        self.assertIs(shipped["sounds"]["enabled"], True)
-        self.assertIs(shipped["sounds"]["dictation"], True)
+        self.assertIs(shipped["sounds"]["enabled"], False)
+        self.assertIs(shipped["sounds"]["dictation"], False)
         with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
             settings_src = fh.read()
         self.assertIn("Subtle cues for dictation, wake word, and errors", settings_src)

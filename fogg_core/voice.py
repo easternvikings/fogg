@@ -1880,10 +1880,10 @@ def cue(cfg, name):
     import wave
 
     c = cfg.get("sounds", {}) if isinstance(cfg, dict) else {}
-    if not c.get("enabled", True) or name not in CUES:
+    if not c.get("enabled", False) or name not in CUES:
         return
     is_dictate = name.startswith("dictate_")
-    if is_dictate and not c.get("dictation", True):
+    if is_dictate and not c.get("dictation", False):
         return
     try:
         vol = max(0.0, min(1.0, float(c.get("volume", 0.5))))

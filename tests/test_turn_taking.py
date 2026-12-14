@@ -311,11 +311,13 @@ class TestTurnTaking(unittest.TestCase):
     def test_cue_is_made_once_and_can_be_switched_off(self):
         with mock.patch.object(fogg, "spawn") as m_spawn, \
              mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/pw-play" if b == "pw-play" else None):
-            fogg.cue({}, "awake")
-            fogg.cue({"sounds": {"volume": 0.2}}, "awake")
+            fogg.cue({}, "awake")  # sounds are off by default
+            fogg.cue({"sounds": {"enabled": True}}, "awake")
+            fogg.cue({"sounds": {"enabled": True, "volume": 0.2}}, "awake")
             fogg.cue({"sounds": {"enabled": False}}, "awake")
-            fogg.cue({"sounds": {"volume": 0.0}}, "awake")
-            fogg.cue({}, "no-such-cue")
+            fogg.cue({"sounds": {"enabled": True, "volume": 0.0}}, "awake")
+            fogg.cue({"sounds": {"enabled": True}}, "dictate_start")  # dictation cues off by default
+            fogg.cue({"sounds": {"enabled": True}}, "no-such-cue")
         self.assertEqual(m_spawn.call_count, 2)
         argv = m_spawn.call_args[0][0]
         self.assertEqual(argv[:5], ["pw-play", "--latency", "15ms", "--volume", "0.2"])
@@ -368,7 +370,7 @@ class TestTurnTaking(unittest.TestCase):
         # paplay fallback honors volume scaling and low latency when pw-play is absent.
         with mock.patch.object(fogg, "spawn") as m_pa, \
              mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/paplay" if b == "paplay" else None):
-            fogg.cue({"sounds": {"enabled": True, "volume": 0.5}}, "dictate_clipboard")
+            fogg.cue({"sounds": {"enabled": True, "dictation": True, "volume": 0.5}}, "dictate_clipboard")
         m_pa.assert_called_once()
         pa_argv = m_pa.call_args[0][0]
         self.assertEqual(pa_argv[0], "paplay")

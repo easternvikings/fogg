@@ -1485,7 +1485,7 @@ def run_app(argv: list[str]) -> int:
             g_audio.add(followup_pause_row)
             _on_pause_toggled(pause_on)
 
-            cues_on = bool(self._get("sounds", "enabled", True))
+            cues_on = bool(self._get("sounds", "enabled", False))
             cue_vol_row, _, _ = self._slider_row(
                 "Cue Volume", "",
                 "sounds", "volume", 0.5, 0.0, 1.0, 0.05, lambda v: f"{int(round(float(v) * 100))}%",
@@ -1494,7 +1494,7 @@ def run_app(argv: list[str]) -> int:
             )
             g_audio.add(self._switch_row(
                 "Sound Cues", "Subtle cues for dictation, wake word, and errors",
-                "sounds", "enabled", True, extra_cb=lambda on: cue_vol_row.set_visible(bool(on)), initial=cues_on,
+                "sounds", "enabled", False, extra_cb=lambda on: cue_vol_row.set_visible(bool(on)), initial=cues_on,
                 shortcut="Alt+C",
             ))
             g_audio.add(cue_vol_row)
