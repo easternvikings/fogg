@@ -1,6 +1,6 @@
 # Fogg
 
-Offline voice dictation and screen-aware voice commands for Omarchy (`easternvikings.fogg`).
+Offline voice dictation and screen-aware voice commands for Omarchy and Hyprland (`easternvikings.fogg`).
 
 ```bash
 omarchy plugin add https://github.com/easternvikings/fogg --enable
@@ -31,7 +31,14 @@ Standard plugin install needs no setup script. Run `install.sh` anytime to add g
 ~/.config/omarchy/plugins/easternvikings.fogg/install.sh
 ```
 
-From a local git checkout outside `omarchy-shell`, run `./install.sh --standalone`.
+### Standalone Hyprland (Arch, CachyOS, EndeavourOS & NixOS)
+
+- **Arch / CachyOS / EndeavourOS:** install the prebuilt release package (pulls all core official-repo deps automatically; add `quickshell` from AUR/CachyOS repos for the floating orb and `gtk4 libadwaita python-gobject` for Settings UI):
+  ```bash
+  curl -fL https://github.com/easternvikings/fogg/releases/latest/download/fogg-any.pkg.tar.zst -o /tmp/fogg.pkg.tar.zst && sudo pacman -U /tmp/fogg.pkg.tar.zst && fogg init
+  ```
+- **NixOS:** add `inputs.fogg.url = "github:easternvikings/fogg";` and enable `fogg.nixosModules.default` (`programs.fogg.enable = true;`) and/or `fogg.homeManagerModules.default` (`services.fogg = { enable = true; hyprland.enable = true; };`), or run `nix run github:easternvikings/fogg` (bundles native Nix `sherpa-onnx` + `quickshell`, zero `uv` wheels needed for default STT).
+- **Local checkout:** run `./install.sh --standalone` (manage standalone Hyprland Lua `fogg.lua` or `fogg.conf` bindings anytime with `fogg keys install|remove|snippet`).
 
 ## Models
 
