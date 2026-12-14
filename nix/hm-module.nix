@@ -34,8 +34,12 @@ let
       cfg.hyprland.configType
     else if hasHmHyprlandConfigType then
       config.wayland.windowManager.hyprland.configType
+    else if hasHmHyprland then
+      "hyprlang"
+    else if (pkgs ? hyprland && lib.versionAtLeast (pkgs.hyprland.version or "0") "0.57.0") then
+      "lua"
     else
-      "lua";
+      "hyprlang";
 
   luaKeySpec =
     mod: key: if mod == "" then key else "${mod} + ${key}";
@@ -45,9 +49,9 @@ let
     -- Fogg voice layer (managed by Home Manager: services.fogg.hyprland)
     local fogg = ${builtins.toJSON foggBin}
     hl.bind(${builtins.toJSON (luaKeySpec cfg.hyprland.talkMod cfg.hyprland.talkKey)}, hl.dsp.exec_cmd(fogg .. " down"), { ignore_mods = true, description = "Fogg: talk key" })
-    hl.bind(${builtins.toJSON (luaKeySpec cfg.hyprland.talkMod cfg.hyprland.talkKey)}, hl.dsp.exec_cmd(fogg .. " up"), { ignore_mods = true, release = true, description = "Fogg: talk key released" })
+    hl.bind(${builtins.toJSON (luaKeySpec cfg.hyprland.talkMod cfg.hyprland.talkKey)}, hl.dsp.exec_cmd(fogg .. " up"), { ignore_mods = true, release = true, transparent = true, non_consuming = true, description = "Fogg: talk key released" })
     hl.bind(${builtins.toJSON (luaKeySpec cfg.hyprland.dictateMod cfg.hyprland.dictateKey)}, hl.dsp.exec_cmd(fogg .. " dictate down"), { ignore_mods = true, non_consuming = true, description = "Fogg: dictation" })
-    hl.bind(${builtins.toJSON (luaKeySpec cfg.hyprland.dictateMod cfg.hyprland.dictateKey)}, hl.dsp.exec_cmd(fogg .. " dictate up"), { ignore_mods = true, non_consuming = true, release = true, description = "Fogg: dictation released" })
+    hl.bind(${builtins.toJSON (luaKeySpec cfg.hyprland.dictateMod cfg.hyprland.dictateKey)}, hl.dsp.exec_cmd(fogg .. " dictate up"), { ignore_mods = true, non_consuming = true, release = true, transparent = true, description = "Fogg: dictation released" })
     -- <<< fogg
   '';
 
@@ -124,7 +128,9 @@ in
         default = "auto";
         description = ''
           Hyprland config syntax to generate. `"auto"` follows
-          `wayland.windowManager.hyprland.configType` when present, otherwise `"lua"`.
+          `wayland.windowManager.hyprland.configType` when present, defaults to
+          `"hyprlang"` on legacy Home Manager modules without `configType`, and
+          otherwise detects from `pkgs.hyprland` (`"lua"` on 0.57+).
         '';
       };
 
