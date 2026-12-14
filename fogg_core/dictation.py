@@ -170,14 +170,44 @@ def dictation_settings(cfg):
     }
 
 
+def _clean_dictation_vocab_terms(cfg, *, target=None, repo_info=None):
+    """Collect ordered user + active repo terms so Clean Dictation preserves exact spelling/casing."""
+    vs_fn = globals().get("vocabulary_settings")
+    if not callable(vs_fn):
+        return []
+    vs = vs_fn(cfg)
+    if not vs.get("enabled"):
+        return []
+    terms = list(vs.get("words") or []) + list((vs.get("replacements") or {}).values())
+    if vs.get("include_repo") and int(vs.get("repo_max_words") or 0) > 0:
+        rinfo = repo_info
+        if not isinstance(rinfo, dict):
+            rv_fn = globals().get("active_repo_vocab_info")
+            rinfo = rv_fn(cfg, window=target) if callable(rv_fn) else {}
+        if isinstance(rinfo, dict):
+            terms += list(rinfo.get("canonical_terms") or [])
+            terms += list(rinfo.get("words") or [])[:min(16, int(vs["repo_max_words"]))]
+    out, seen = [], set()
+    for t in terms:
+        s = " ".join(str(t or "").split()).strip()
+        low = s.lower()
+        if s and low not in seen:
+            seen.add(low)
+            out.append(s)
+            if len(out) >= 24:
+                break
+    return out
+
+
 def _clean_dictation_text(cfg, text, *, target=None, mode=None, profile=None,
-                          provider=None, model=None, timeout_s=None, ds=None):
+                          provider=None, model=None, timeout_s=None, ds=None, repo_info=None):
     """Run opt-in Clean Dictation post-pass with lazy router/provider loading and safe fallback."""
     mod = _clean_dictation_mod()
     ds = ds or dictation_settings(cfg)
     eff_mode = ds["clean_mode"] if mode is None else mode
     ask_fn = None
     providers_mod = None
+    vocab_terms = None
     if eff_mode != "rules":
         if not callable(globals().get("ask_text")) and callable(globals().get("_fogg_load_parts")):
             try:
@@ -191,10 +221,12 @@ def _clean_dictation_text(cfg, text, *, target=None, mode=None, profile=None,
                 providers_mod = prov_fn()
             except Exception:
                 providers_mod = None
+        vocab_terms = _clean_dictation_vocab_terms(cfg, target=target, repo_info=repo_info)
     return mod.clean_dictation(
         cfg,
         text,
         window=target,
+        vocab_terms=vocab_terms,
         mode=eff_mode,
         profile=ds["clean_profile"] if profile is None else profile,
         provider=ds["clean_provider"] if provider is None else provider,
@@ -1488,9 +1520,9 @@ def _start_deferred_dictate_audio_hold(cfg, session, stop_event):
     return t
 
 
-def _dictation_hint(cfg):
-    """Bias dictation with custom vocabulary & apps, without Fogg's wake-word hint."""
-    return build_stt_hint(cfg, "")
+def _dictation_hint(cfg, window=None):
+    """Bias dictation with custom vocabulary, active repo terms & apps, without Fogg's wake-word hint."""
+    return build_stt_hint(cfg, "", window=window)
 
 
 DICTATE_LOCK_IN_MS = 280  # how long the orb holds its lock-in burst before it dissolves
@@ -1600,8 +1632,12 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
 
     t0 = time.monotonic()
     heard = (text or "").strip()
+    repo_info = None
     if heard:
-        heard = apply_vocabulary(cfg, heard).strip()
+        rv_fn = globals().get("active_repo_vocab_info")
+        if callable(rv_fn):
+            repo_info = rv_fn(cfg, window=target or None)
+        heard = apply_vocabulary(cfg, heard, window=target or None, repo_info=repo_info).strip()
     heard_ms = int(finalize_ms) if finalize_ms is not None else int((time.monotonic() - t0) * 1000)
 
     if not heard:
@@ -1628,9 +1664,9 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
     clean_res = None
     if ds["clean"]:
         _emit_dictate_overlay("thinking", spark=spark, mode="dictate", kind="clean", text="Polishing…")
-        clean_res = _clean_dictation_text(cfg, heard, target=target, ds=ds)
+        clean_res = _clean_dictation_text(cfg, heard, target=target, ds=ds, repo_info=repo_info)
         if clean_res.text:
-            heard = clean_res.text
+            heard = apply_vocabulary(cfg, clean_res.text, window=target or None, repo_info=repo_info).strip() or clean_res.text
 
     out_text = heard + ds["trailing"]
     output_used = ds["output"]
@@ -2074,7 +2110,7 @@ def cmd_dictate_worker(cfg, session):
         # Skip Whisper-only `_dictation_hint()` (`desktop_apps` scan) in streaming transducer mode.
         cfg_backend = str((cfg.get("subtitles") or {}).get("backend", "transducer")).strip().lower()
         skip_hint = bool(ep_streaming is True or (ep_streaming is None and cfg_backend == "transducer"))
-        hint_override = "" if skip_hint else _dictation_hint(cfg)
+        hint_override = "" if skip_hint else _dictation_hint(cfg, window=target_win or None)
 
         live_kw = {
             "emit_partials": (want_partials and live_typer is None),
@@ -2093,6 +2129,7 @@ def cmd_dictate_worker(cfg, session):
                 ("streaming", ep_streaming),
                 ("loaded", ep_loaded),
                 ("warming_cb", _on_warming),
+                ("window", target_win if target_win else None),
             ):
                 if opt_v is not None and (has_varkw or opt_k in sig_params):
                     live_kw[opt_k] = opt_v
@@ -2387,16 +2424,21 @@ def _cmd_dictate_clean(cfg, rest):
             )
             return 1
         win = focused_window() if prof_override in (None, "auto") else None
+        rv_fn = globals().get("active_repo_vocab_info")
+        rinfo = rv_fn(cfg, window=win) if callable(rv_fn) else None
+        prepared = apply_vocabulary(cfg, sample, window=win, repo_info=rinfo)
         res = _clean_dictation_text(
             cfg,
-            sample,
+            prepared,
             target=win,
             mode=mode_override,
             profile=prof_override,
             provider=prov_override,
             model=model_override,
+            repo_info=rinfo,
         )
-        print(res.text)
+        final_out = apply_vocabulary(cfg, res.text, window=win, repo_info=rinfo) if res.text else res.text
+        print(final_out)
         via = res.used
         if res.used == "llm" and res.provider:
             via = f"llm:{res.provider}" + (f"/{res.model}" if res.model else "")

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import os
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 
 CLEAN_MODES = ("auto", "llm", "rules")
@@ -479,7 +479,12 @@ _PROFILE_INSTRUCTIONS = {
 }
 
 
-def build_clean_prompt(raw_text: str, profile: str = "prose", window: dict[str, Any] | None = None) -> tuple[str, str]:
+def build_clean_prompt(
+    raw_text: str,
+    profile: str = "prose",
+    window: dict[str, Any] | None = None,
+    vocab_terms: Sequence[str] | None = None,
+) -> tuple[str, str]:
     """Return `(system_prompt, user_prompt)` for anti-hallucination Clean Dictation."""
     prof = profile if profile in _PROFILE_INSTRUCTIONS else "prose"
     app_hint = ""
@@ -487,6 +492,28 @@ def build_clean_prompt(raw_text: str, profile: str = "prose", window: dict[str, 
         cls = str(window.get("class") or "").strip()
         if cls:
             app_hint = f" Focused app: {cls[:60]}."
+    vocab_line = ""
+    if vocab_terms:
+        chosen: list[str] = []
+        seen: set[str] = set()
+        used = 0
+        for raw_term in vocab_terms:
+            s = " ".join(str(raw_term or "").split()).strip()
+            low = s.lower()
+            if not s or len(s) > 40 or low in seen:
+                continue
+            extra = (2 if chosen else 0) + len(s)
+            if used + extra > 240 or len(chosen) >= 24:
+                break
+            seen.add(low)
+            chosen.append(s)
+            used += extra
+        if chosen:
+            vocab_line = (
+                "\n- Preserve exact spelling and casing of these custom/project terms if mentioned: "
+                + ", ".join(chosen)
+                + "."
+            )
     system_prompt = (
         "You are a strict speech-to-text cleanup filter. "
         "Your ONLY job is to clean the dictated text inside <transcript>...</transcript> "
@@ -497,7 +524,7 @@ def build_clean_prompt(raw_text: str, profile: str = "prose", window: dict[str, 
         "- Remove spoken hesitation fillers (um, uh, er), stutters, and abandoned false starts/self-corrections "
         "(keep only what the speaker meant to say).\n"
         "- Preserve exact meaning, names, numbers, URLs, file paths, flags, and technical terms. Never invent facts.\n"
-        f"- {_PROFILE_INSTRUCTIONS[prof]}{app_hint}"
+        f"- {_PROFILE_INSTRUCTIONS[prof]}{app_hint}{vocab_line}"
     )
     user_prompt = f"<transcript>\n{str(raw_text or '').strip()}\n</transcript>"
     return system_prompt, user_prompt
@@ -688,6 +715,7 @@ def clean_dictation(
     text: str,
     *,
     window: dict[str, Any] | None = None,
+    vocab_terms: Sequence[str] | None = None,
     mode: str | None = None,
     profile: str | None = None,
     provider: str | None = None,
@@ -763,7 +791,12 @@ def clean_dictation(
         providers_mod=providers_mod,
         local_reachable_fn=local_reachable_fn,
     )
-    sys_prompt, usr_prompt = build_clean_prompt(raw, profile=eff_profile, window=window)
+    sys_prompt, usr_prompt = build_clean_prompt(
+        raw,
+        profile=eff_profile,
+        window=window,
+        vocab_terms=vocab_terms,
+    )
     max_tokens = min(1024, max(128, int(len(raw.split()) * 2.5) + 96))
     deadline = t0 + eff_timeout
     last_reason = "llm_unavailable"
