@@ -2851,6 +2851,7 @@ def _resolve_standalone_argv(argv, *, ensure_dirs=False):
 
     if base == "omarchy-audio-output-volume":
         change = str(argv[1] if len(argv) > 1 else "").strip().lower()
+        is_placeholder = change.startswith("{") and change.endswith("}")
         if shutil.which("wpctl"):
             if change == "raise":
                 return ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"]
@@ -2858,6 +2859,8 @@ def _resolve_standalone_argv(argv, *, ensure_dirs=False):
                 return ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]
             if change == "mute-toggle":
                 return ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]
+            if is_placeholder:
+                return ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", change]
         if shutil.which("pactl"):
             if change == "raise":
                 return ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"]
@@ -2865,6 +2868,8 @@ def _resolve_standalone_argv(argv, *, ensure_dirs=False):
                 return ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
             if change == "mute-toggle":
                 return ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]
+            if is_placeholder:
+                return ["pactl", "set-sink-volume", "@DEFAULT_SINK@", change]
         return None
 
     if base == "omarchy-shell" and len(argv) >= 3 and str(argv[1]) == "media":
@@ -4753,19 +4758,23 @@ def _extract_lua_fogg_targets(expr, home_dir=None):
     targets = []
     home = os.path.expanduser(home_dir or "~")
 
-    # 1. os.getenv("HOME") .. "/..." or paths.home .. "/..."
-    for m in re.finditer(
-        r"""(?:os\.getenv\(\s*["']HOME["']\s*\)|paths\.home)\s*\.\.\s*["'](/[^"']*?fogg)["']""",
-        expr,
-    ):
+    # 1. os.getenv("HOME") .. "/...", (os.getenv("HOME") or "") .. "/...", or paths.home .. "/..."
+    home_concat_pat = (
+        r"""(?:\(\s*)?(?:os\.getenv\(\s*["']HOME["']\s*\)(?:\s+or\s+(?:""|''))?|paths\.home)\s*\)?"""
+        r"""\s*\.\.\s*["'](/[^"']*?fogg)["']"""
+    )
+    for m in re.finditer(home_concat_pat, expr):
         cand = os.path.join(home, m.group(1).lstrip("/"))
         if cand not in targets:
             targets.append(cand)
 
-    # 2. Quoted explicit paths or bare "fogg" outside predicate calls like o.cmd_present(...) / io.open(...)
-    cleaned = re.sub(r"""(?:o\.cmd_present|o\.cmd_missing|io\.open|os\.getenv)\s*\([^)]*\)""", "", expr)
-    for m in re.finditer(r"""["']([^"']+)["']""", cleaned):
-        val = m.group(1).strip()
+    # 2. Quoted explicit paths or bare "fogg" outside predicate calls and HOME concatenations
+    cleaned = re.sub(home_concat_pat, "", expr)
+    cleaned = re.sub(r"""(?:o\.cmd_present|o\.cmd_missing|_fogg_exists|io\.open|os\.getenv)\s*\([^)]*\)""", "", cleaned)
+    for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'', cleaned):
+        val = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+        if not val:
+            continue
         if val == "fogg":
             if "fogg" not in targets:
                 targets.append("fogg")

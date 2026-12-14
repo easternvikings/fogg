@@ -259,6 +259,14 @@ class StandaloneCompatTests(unittest.TestCase):
             self.assertIn('require("fogg")', ml_txt)
             self.assertIn('hl.opt("general:gaps_in", 5)', ml_txt)
 
+            # Standalone fogg.lua must NOT trigger false-positive broken bindings when ~/.local/bin/fogg exists
+            # and /usr/bin/fogg does not exist (the ./install.sh --standalone layout).
+            standalone_home = os.path.join(self.tmp.name, "standalone-home")
+            local_fogg = self._make_exec(os.path.join("standalone-home", ".local", "bin", "fogg"))
+            with mock.patch("shutil.which", return_value=None):
+                broken_ok = fogg.diagnose_hyprland_fogg_bindings(fogg_lua_path=fogg_lua, home_dir=standalone_home)
+            self.assertEqual(broken_ok, [], msg=f"unexpected false-positive broken bind for {local_fogg}: {broken_ok}")
+
             # Diagnose & repair broken path in fogg.lua keeps pure standalone hl.bind syntax.
             with open(fogg_lua, "w", encoding="utf-8") as fh:
                 fh.write('-- >>> fogg\nlocal fogg_bin = "/nonexistent/stale/fogg"\nhl.bind("ALT + Alt_R", hl.dsp.exec_cmd(fogg_bin .. " down"), {})\n-- <<< fogg\n')
@@ -439,7 +447,8 @@ class StandaloneCompatTests(unittest.TestCase):
             rc = fogg.cmd_check(cfg)
         out = buf.getvalue()
         self.assertEqual(rc, 0, msg=out)
-        self.assertIn("standalone fallback", out)
+        self.assertIn("route volume: wpctl (standalone fallback)", out)
+        self.assertIn("route open_url: xdg-open (standalone fallback)", out)
         self.assertIn("optional on standalone Hyprland", out)
 
     def test_uninstall_script_cleans_standalone_hyprland_files(self):
