@@ -2170,6 +2170,8 @@ class TestDesktopSkills(unittest.TestCase):
             wake_src = f.read()
         with open(os.path.join(HERE, "fogg_core", "core.py"), encoding="utf-8") as f:
             core_src = f.read()
+        with open(os.path.join(HERE, "fogg_core", "commands.py"), encoding="utf-8") as f:
+            core_src += "\n" + f.read()
 
         # Minimal opacity fade only: no extra wisp shader or sunrise mist effect.
         self.assertFalse(os.path.exists(os.path.join(HERE, "overlay", "wisp.frag")))
