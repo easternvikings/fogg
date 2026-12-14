@@ -318,6 +318,27 @@ class StandaloneCompatTests(unittest.TestCase):
                 ["gtk-launch", "firefox.desktop"],
             )
 
+        # Read-only resolution (ensure_dirs=False, used by cmd_check) must not create ~/Pictures.
+        fake_home = os.path.join(self.tmp.name, "no-pics-home")
+        os.makedirs(fake_home, exist_ok=True)
+        with mock.patch.dict(os.environ, {"HOME": fake_home}), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/grim" if c == "grim" else None):
+            cmd = fogg._resolve_standalone_argv(["omarchy-capture-screenshot", "fullscreen"])
+            self.assertEqual(cmd[0], "grim")
+            self.assertFalse(os.path.exists(os.path.join(fake_home, "Pictures")))
+            cmd2 = fogg._resolve_standalone_argv(["omarchy-capture-screenshot", "fullscreen"], ensure_dirs=True)
+            self.assertEqual(cmd2[0], "grim")
+            self.assertTrue(os.path.isdir(os.path.join(fake_home, "Pictures")))
+
+        # start_background_voice_install honors FOGG_BIN wrapper when set.
+        fake_bin = self._make_exec("bg-nix-fogg", "#!/bin/sh\nexit 0\n")
+        with mock.patch.dict(os.environ, {"FOGG_BIN": fake_bin}), \
+             mock.patch.object(fogg, "is_voice_installing", return_value=False), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/systemd-run" if c == "systemd-run" else None), \
+             mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0)) as m_srun:
+            self.assertTrue(fogg.start_background_voice_install())
+            self.assertIn(fake_bin, m_srun.call_args[0][0])
+
         # When omarchy-* binary IS present, original argv is preserved untouched.
         with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/omarchy-audio-output-volume" if c == "omarchy-audio-output-volume" else None):
             orig = ["omarchy-audio-output-volume", "raise"]

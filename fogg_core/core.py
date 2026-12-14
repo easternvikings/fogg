@@ -2834,7 +2834,7 @@ def _hyprlua_dispatch_fallback(expr):
     return None
 
 
-def _resolve_standalone_argv(argv):
+def _resolve_standalone_argv(argv, *, ensure_dirs=False):
     """Translate missing Omarchy-only route commands to standard Hyprland/Linux tools.
 
     Returns the original `argv` unchanged whenever `argv[0]` is already available on PATH.
@@ -2898,7 +2898,8 @@ def _resolve_standalone_argv(argv):
             return ["hyprshot", "-m", mode]
         if shutil.which("grim"):
             pics = os.path.expanduser("~/Pictures")
-            os.makedirs(pics, exist_ok=True)
+            if ensure_dirs:
+                os.makedirs(pics, exist_ok=True)
             out_file = os.path.join(pics, f"screenshot-{time.strftime('%Y%m%d-%H%M%S')}.png")
             return ["grim", out_file]
         return None
@@ -2951,7 +2952,7 @@ def run_command(argv):
         if fb and not is_omarchy():
             argv = ["hyprctl", "dispatch", *[p for p in fb if p]]
     else:
-        resolved = _resolve_standalone_argv(argv)
+        resolved = _resolve_standalone_argv(argv, ensure_dirs=True)
         if resolved is None:
             raise Problem(f"Command not found: {argv[0]}")
         argv = resolved

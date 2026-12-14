@@ -2357,7 +2357,12 @@ def start_background_voice_install(*, here=None):
     if is_voice_installing():
         return True
     base = os.path.realpath(here or HERE)
-    fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(base, "fogg")
+    if here is None and not IS_DEV_SANDBOX and os.environ.get("FOGG_BIN"):
+        fogg_bin = fogg_executable()
+    elif not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg"):
+        fogg_bin = "/usr/bin/fogg"
+    else:
+        fogg_bin = os.path.join(base, "fogg")
     if not os.path.isfile(fogg_bin):
         fogg_bin = os.path.join(base, "fogg")
     os.makedirs(STATE_DIR, exist_ok=True)
