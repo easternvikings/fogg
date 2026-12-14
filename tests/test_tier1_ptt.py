@@ -625,7 +625,8 @@ class TestTier1PttOptimizations(unittest.TestCase):
         ):
             fp = mock.MagicMock()
             fp.wait.side_effect = subprocess.TimeoutExpired(fast_cmd, 0.03)
-            with mock.patch("subprocess.Popen", return_value=fp):
+            with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 mock.patch("subprocess.Popen", return_value=fp):
                 fogg.run_command(fast_cmd)
             fp.wait.assert_called_once_with(timeout=0.03)
 
@@ -639,7 +640,8 @@ class TestTier1PttOptimizations(unittest.TestCase):
         ):
             np = mock.MagicMock()
             np.wait.return_value = 0
-            with mock.patch("subprocess.Popen", return_value=np):
+            with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 mock.patch("subprocess.Popen", return_value=np):
                 fogg.run_command(normal_cmd)
             np.wait.assert_called_once_with(timeout=0.8)
 

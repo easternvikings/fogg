@@ -1063,7 +1063,8 @@ class TestLogInspectionAndVoiceHarness(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_open_command_uses_full_path_for_spaced_desktop_filenames(self):
-        with mock.patch("subprocess.run", return_value=mock.MagicMock(stdout="[]")):
+        with mock.patch("subprocess.run", return_value=mock.MagicMock(stdout="[]")), \
+             mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "uwsm-app" else None):
             normal = fogg.open_command({"id": "chromium.desktop", "path": "/usr/share/applications/chromium.desktop", "wmclass": "chromium"})
             spaced = fogg.open_command({"id": "Sample Game Classic.desktop", "path": "/home/user/.local/share/applications/Sample Game Classic.desktop", "wmclass": ""})
         self.assertEqual(normal, ["uwsm-app", "--", "chromium.desktop"])

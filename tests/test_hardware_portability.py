@@ -741,6 +741,7 @@ class TestAltGrXWaylandAudioAndOverlayContracts(unittest.TestCase):
             raise SystemExit(0)
 
         with mock.patch.object(fogg, "overlay_claim", return_value=True), \
+             mock.patch.object(fogg, "find_quickshell_bin", return_value="/usr/bin/qs"), \
              mock.patch.object(fogg, "load_config", return_value={"overlay": {"software": False}}), \
              mock.patch.object(fogg, "detect_gpu_info", return_value={"software_only": True}), \
              mock.patch.dict(os.environ, {}, clear=False), \
