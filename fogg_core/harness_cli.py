@@ -3360,22 +3360,90 @@ def cmd_setup(cfg, argv):
     return cmd_tutorial(cfg, argv)
 
 
+def _print_repo_vocab_details(info):
+    root = info.get("repo_root")
+    branch = info.get("branch") or "(detached)"
+    source = info.get("source") or "unknown"
+    cache_state = info.get("cache_state") or "unknown"
+    scan_ms = float(info.get("scan_ms") or 0.0)
+    words = list(info.get("words") or [])
+    canon = list(info.get("canonical_terms") or [])
+    sources = info.get("sources") or {}
+    print(f"Active repo: {root}")
+    print(f"Branch: {branch} (source={source}, cache={cache_state}, scan={scan_ms:.2f}ms)")
+    if sources:
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(sources.items()))
+        print(f"Sources: {breakdown}")
+    print(f"Boosted words ({len(words)}): " + (", ".join(words) if words else "(none)"))
+    if canon:
+        print(f"Safe canonical terms ({len(canon)}): {', '.join(canon[:20])}" + ("…" if len(canon) > 20 else ""))
+
+
 def cmd_vocab(cfg, argv):
-    """fogg vocab [list | add WORD... | remove WORD... | replace MISHEARD CANONICAL | unreplace MISHEARD | test TEXT...]"""
+    """fogg vocab [list | add WORD... | remove WORD... | replace MISHEARD CANONICAL | unreplace MISHEARD | test TEXT... | repo [status|scan [PATH]|on|off]]"""
     what, rest = (argv[0], argv[1:]) if argv else ("list", [])
     vs = vocabulary_settings(cfg)
     if what == "list":
         apps = _vocab_app_names(cfg, limit=25) if vs["include_apps"] else []
-        print(f"Custom vocabulary: {'on' if vs['enabled'] else 'off'} (include_apps={'on' if vs['include_apps'] else 'off'})")
+        rinfo = active_repo_vocab_info(cfg) if vs["include_repo"] else {}
+        print(
+            f"Custom vocabulary: {'on' if vs['enabled'] else 'off'} "
+            f"(include_apps={'on' if vs['include_apps'] else 'off'}, "
+            f"include_repo={'on' if vs['include_repo'] else 'off'}, "
+            f"repo_max_words={vs['repo_max_words']})"
+        )
         print("Words:", ", ".join(vs["words"]) if vs["words"] else "(none)")
         if vs["replacements"]:
             print("Replacements:\n" + "\n".join(f"  {k!r} -> {v!r}" for k, v in sorted(vs["replacements"].items())))
         else:
             print("Replacements: (none)")
+        if rinfo.get("repo_root"):
+            rwords = list(rinfo.get("words") or [])
+            br = f" [{rinfo['branch']}]" if rinfo.get("branch") else ""
+            print(
+                f"Active repo ({rinfo.get('repo_name') or rinfo['repo_root']}{br}, {len(rwords)} words): "
+                + (", ".join(rwords[:12]) + ("…" if len(rwords) > 12 else "") if rwords else "(none)")
+            )
         if apps:
             print(f"Auto-included apps ({len(apps)}): {', '.join(apps[:12])}" + ("…" if len(apps) > 12 else ""))
-        print(f"Effective STT hint: {build_stt_hint(cfg, subtitles_settings(cfg)['hint'])!r}")
+        print(f"Effective STT hint: {build_stt_hint(cfg, subtitles_settings(cfg)['hint'], repo_info=rinfo if rinfo else None)!r}")
         return 0
+    if what == "repo":
+        sub = (rest[0].strip().lower() if rest else "status")
+        if sub in ("on", "enable", "true"):
+            apply_setting("vocabulary", "include_repo", True)
+            print(f"Repo-aware auto-hotwords: on (max {vs['repo_max_words']} words).")
+            return 0
+        if sub in ("off", "disable", "false"):
+            apply_setting("vocabulary", "include_repo", False)
+            print("Repo-aware auto-hotwords: off.")
+            return 0
+        if sub == "status":
+            print(
+                f"Repo-aware auto-hotwords: {'on' if (vs['enabled'] and vs['include_repo']) else 'off'} "
+                f"(max_words={vs['repo_max_words']}, ttl={vs['repo_ttl_s']}s)"
+            )
+            info = active_repo_vocab_info(cfg)
+            if info.get("repo_root"):
+                _print_repo_vocab_details(info)
+            else:
+                print("Active repo: (none — focused window is not in a git repo)")
+                last = repo_vocab_last_summary(cfg)
+                if last and last.get("repo_root"):
+                    br = f" [{last['branch']}]" if last.get("branch") else ""
+                    print(f"Last synced repo: {last['repo_root']}{br} ({len(last.get('words') or [])} words)")
+            return 0
+        if sub == "scan":
+            target_path = rest[1] if len(rest) >= 2 else None
+            info = repo_vocab_scan(cfg, path=target_path, force=True)
+            if not info:
+                where = target_path or "focused window or current directory"
+                print(f"No git repository found for {where}.", file=sys.stderr)
+                return 1
+            _print_repo_vocab_details(info)
+            return 0
+        print("Usage: fogg vocab repo [status|scan [PATH]|on|off]", file=sys.stderr)
+        return 1
     if what == "add" and rest:
         words, seen, added = list(vs["words"]), {w.lower() for w in vs["words"]}, []
         for s in _as_str_list(",".join(rest)):
@@ -3408,7 +3476,7 @@ def cmd_vocab(cfg, argv):
         sample = " ".join(rest).strip()
         print(f"Input:  {sample}\nOutput: {apply_vocabulary(cfg, sample)}")
         return 0
-    print("Usage: fogg vocab [list|add|remove|replace|unreplace|test]", file=sys.stderr)
+    print("Usage: fogg vocab [list|add|remove|replace|unreplace|test|repo]", file=sys.stderr)
     return 1
 
 
@@ -4778,9 +4846,10 @@ HELP_SECTIONS = (
             ),
             (
                 "vocab",
-                "Manage custom words and STT replacements",
+                "Manage custom words, repo auto-hotwords, and STT replacements",
                 (
                     "fogg vocab [list | test TEXT...]",
+                    "fogg vocab repo [status | scan [PATH] | on | off]",
                     "fogg vocab add WORD... | remove WORD...",
                     "fogg vocab replace MISHEARD CANONICAL | unreplace MISHEARD",
                 ),

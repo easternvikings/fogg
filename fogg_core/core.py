@@ -186,7 +186,7 @@ SETTING_RULES = {
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
         ("speech", "fast_path"), ("speech", "talkback"),
-        ("vocabulary", "enabled"), ("vocabulary", "include_apps"),
+        ("vocabulary", "enabled"), ("vocabulary", "include_apps"), ("vocabulary", "include_repo"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
         ("wake", "enabled"), ("wake", "gpu"),
@@ -196,11 +196,13 @@ SETTING_RULES = {
         ("dictation", "enabled"), ("dictation", "live_type"),
     )},
     **{k: ("list_str", None, None, None) for k in (
-        ("audio", "ignore"), ("vocabulary", "words"), ("keys", "double_tap"),
+        ("audio", "ignore"), ("vocabulary", "words"), ("vocabulary", "repo_paths"), ("keys", "double_tap"),
         ("safety", "confirm_routes"), ("safety", "confirm_actions"), ("safety", "extra_patterns"),
         ("overlay", "colors"), ("wake", "words"),
     )},
     ("vocabulary", "replacements"): ("dict_str", None, None, None),
+    ("vocabulary", "repo_max_words"): ("int", 0, 128, None),
+    ("vocabulary", "repo_ttl_s"): ("int", 5, 3600, None),
     ("wake", "barge_in"): ("barge_in", None, None, None),
     ("wake", "barge_x"): ("float", 1.0, 10.0, 2),
     ("voice", "backend"): ("voice_backend", None, None, None),
@@ -2263,13 +2265,73 @@ Multiple separate requests only: {"steps":[{"route":...},{"route":...}]}."""
 
 def focused_window():
     w = _hypr_json("activewindow", {})
+    raw_pid = w.get("pid", 0)
+    try:
+        pid = int(raw_pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
     return {
         "class": w.get("class", ""),
         "title": w.get("title", ""),
         "address": w.get("address", ""),
+        "pid": pid,
         "xwayland": bool(w.get("xwayland", False)),
         "tags": list(w.get("tags") or []),
     }
+
+
+_ORIG_FOCUSED_WINDOW = focused_window
+
+
+def _focused_window_fast():
+    """Fast, zero-subprocess focused window lookup for hotword paths (~0.06 ms via Hyprland socket).
+
+    Honors mocks on `focused_window` in tests; otherwise queries Hyprland's AF_UNIX socket
+    directly and returns `{}` when unavailable rather than spawning a slow `hyprctl` subprocess.
+    """
+    if focused_window is not _ORIG_FOCUSED_WINDOW:
+        return focused_window()
+    raw = _hypr_ipc("j/activewindow", timeout=0.15)
+    if not raw:
+        return {}
+    import json
+    try:
+        w = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(w, dict):
+        return {}
+    raw_pid = w.get("pid", 0)
+    try:
+        pid = int(raw_pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    return {
+        "class": w.get("class", ""),
+        "title": w.get("title", ""),
+        "address": w.get("address", ""),
+        "pid": pid,
+        "xwayland": bool(w.get("xwayland", False)),
+        "tags": list(w.get("tags") or []),
+    }
+
+
+_REPO_VOCAB_MOD = None
+
+
+def _get_repo_vocab_module():
+    """Lazily load `fogg_core.repo_vocab` without slowing startup or hot keypresses."""
+    global _REPO_VOCAB_MOD
+    if _REPO_VOCAB_MOD is not None:
+        return _REPO_VOCAB_MOD
+    import importlib
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:
+        _REPO_VOCAB_MOD = importlib.import_module("fogg_core.repo_vocab")
+    except Exception:
+        _REPO_VOCAB_MOD = None
+    return _REPO_VOCAB_MOD
 
 
 def vocabulary_settings(cfg):
@@ -2283,13 +2345,109 @@ def vocabulary_settings(cfg):
     raw_rep = v.get("replacements") or {}
     replacements = ({str(k).strip(): str(val).strip() for k, val in raw_rep.items()
                      if str(k).strip() and str(val).strip()} if isinstance(raw_rep, dict) else {})
+    try:
+        repo_max_words = max(0, min(128, int(v.get("repo_max_words", 64))))
+    except (TypeError, ValueError):
+        repo_max_words = 64
+    try:
+        repo_ttl_s = max(5, min(3600, int(v.get("repo_ttl_s", 60))))
+    except (TypeError, ValueError):
+        repo_ttl_s = 60
     return {
         "enabled": bool(v.get("enabled", True)),
         "include_apps": bool(v.get("include_apps", True)),
+        "include_repo": bool(v.get("include_repo", True)),
+        "repo_max_words": repo_max_words,
+        "repo_ttl_s": repo_ttl_s,
+        "repo_paths": _as_str_list(v.get("repo_paths") or []),
         "words": words,
         "replacements": replacements,
         "max_hint_chars": max(60, min(400, int(v.get("max_hint_chars", 220)))),
     }
+
+
+def active_repo_vocab_info(cfg, *, window=None, allow_bg_refresh=True, force=False):
+    """Return active git repo vocabulary metadata & bounded terms (0ms cached, never raises)."""
+    vs = vocabulary_settings(cfg)
+    empty = {
+        "repo_root": None,
+        "repo_name": "",
+        "branch": "",
+        "head_sig": "",
+        "words": [],
+        "canonical_terms": [],
+        "cache_state": "disabled" if not (vs["enabled"] and vs["include_repo"]) else "none",
+        "scan_ms": 0.0,
+        "scanned_at": 0.0,
+        "sources": {},
+        "source": "disabled" if not (vs["enabled"] and vs["include_repo"]) else "none",
+    }
+    if not vs["enabled"] or not vs["include_repo"] or vs["repo_max_words"] <= 0:
+        return empty
+    rv = _get_repo_vocab_module()
+    if rv is None:
+        return empty
+    try:
+        win = window if window is not None else _focused_window_fast()
+        return rv.active_repo_vocab(
+            win,
+            max_words=vs["repo_max_words"],
+            ttl_s=vs["repo_ttl_s"],
+            fallback_paths=vs["repo_paths"],
+            cache_dir=RUN,
+            allow_bg_refresh=allow_bg_refresh,
+            force=force,
+        )
+    except Exception:
+        return empty
+
+
+def repo_vocab_scan(cfg, path=None, *, force=True):
+    """Scan an explicit path (or active repo / cwd fallback) for `fogg vocab repo scan`."""
+    vs = vocabulary_settings(cfg)
+    rv = _get_repo_vocab_module()
+    if rv is None:
+        return None
+    root = None
+    source = "explicit"
+    if path:
+        root = rv.find_git_root(path)
+    else:
+        det = rv.detect_active_repo(
+            _focused_window_fast(),
+            fallback_paths=vs["repo_paths"],
+            cache_dir=RUN,
+        )
+        root = det.get("repo_root")
+        source = det.get("source", "none")
+        if not root:
+            root = rv.find_git_root(os.getcwd())
+            source = "cwd" if root else "none"
+    if not root:
+        return None
+    limit = vs["repo_max_words"] if vs["repo_max_words"] > 0 else 64
+    info = rv.get_repo_vocab(
+        root,
+        max_words=limit,
+        ttl_s=vs["repo_ttl_s"],
+        cache_dir=RUN,
+        allow_bg_refresh=False,
+        force=force,
+    )
+    info["source"] = source
+    return info
+
+
+def repo_vocab_last_summary(cfg):
+    """Non-blocking cache-only summary of the most recently synced repo (for UI status)."""
+    vs = vocabulary_settings(cfg)
+    rv = _get_repo_vocab_module()
+    if rv is None:
+        return None
+    try:
+        return rv.cached_last_repo_summary(max_words=max(1, vs["repo_max_words"]), cache_dir=RUN)
+    except Exception:
+        return None
 
 
 def _vocab_app_names(cfg, limit=20):
@@ -2314,18 +2472,28 @@ def _vocab_app_names(cfg, limit=20):
     return names
 
 
-def build_stt_hotwords(cfg, *, limit=40):
-    """Return deduplicated custom vocabulary & app phrases for streaming transducer hotword biasing."""
+def build_stt_hotwords(cfg, *, limit=None, window=None, repo_info=None):
+    """Return deduplicated custom vocabulary, active repo terms, and app phrases for STT hotword biasing.
+
+    Priority order: active tour terms > user explicit `[vocabulary].words` & replacements >
+    active repo terms (capped at `repo_max_words`) > installed desktop app names.
+    """
     vs = vocabulary_settings(cfg)
     _tour_fn = globals().get("active_orb_tour_stt_terms")
     tour_terms = _tour_fn() if callable(_tour_fn) else []
     if not vs["enabled"] and not tour_terms:
         return []
-    raw_terms = list(tour_terms)
-    if vs["enabled"]:
-        raw_terms += list(vs["words"]) + list(vs["replacements"].values()) + (
-            _vocab_app_names(cfg) if vs["include_apps"] else []
-        )
+    user_terms = list(vs["words"]) + list(vs["replacements"].values()) if vs["enabled"] else []
+    repo_terms = []
+    if vs["enabled"] and vs["include_repo"] and vs["repo_max_words"] > 0:
+        rinfo = repo_info if isinstance(repo_info, dict) else active_repo_vocab_info(cfg, window=window)
+        repo_terms = list(rinfo.get("words") or [])[:vs["repo_max_words"]]
+    app_terms = _vocab_app_names(cfg) if (vs["enabled"] and vs["include_apps"]) else []
+    raw_terms = list(tour_terms) + user_terms + repo_terms + app_terms
+    if limit is None:
+        eff_limit = min(128, max(40, len(tour_terms) + len(user_terms) + vs["repo_max_words"] + (20 if vs["include_apps"] else 0)))
+    else:
+        eff_limit = max(1, int(limit))
     out, seen = [], set()
     for t in raw_terms:
         s = " ".join(str(t or "").split()).strip()
@@ -2333,13 +2501,13 @@ def build_stt_hotwords(cfg, *, limit=40):
         if s and len(s) <= 48 and low not in seen:
             seen.add(low)
             out.append(s)
-            if len(out) >= max(1, int(limit)):
+            if len(out) >= eff_limit:
                 break
     return out
 
 
-def build_stt_hint(cfg, base_hint="", max_chars=None):
-    """Compose a concise Whisper initial_prompt combining `base_hint` with custom vocabulary and app names."""
+def build_stt_hint(cfg, base_hint="", max_chars=None, *, window=None, repo_info=None):
+    """Compose a concise Whisper initial_prompt combining `base_hint` with custom, repo, and app vocabulary."""
     vs = vocabulary_settings(cfg)
     base = " ".join(str(base_hint or "").split())
     _tour_fn = globals().get("active_orb_tour_stt_terms")
@@ -2350,7 +2518,16 @@ def build_stt_hint(cfg, base_hint="", max_chars=None):
     terms, seen, base_low = [], set(), base.lower()
     raw_terms = list(tour_terms)
     if vs["enabled"]:
-        raw_terms += list(vs["words"]) + list(vs["replacements"].values()) + (_vocab_app_names(cfg) if vs["include_apps"] else [])
+        repo_terms = []
+        if vs["include_repo"] and vs["repo_max_words"] > 0:
+            rinfo = repo_info if isinstance(repo_info, dict) else active_repo_vocab_info(cfg, window=window)
+            repo_terms = list(rinfo.get("words") or [])[:vs["repo_max_words"]]
+        raw_terms += (
+            list(vs["words"])
+            + list(vs["replacements"].values())
+            + repo_terms
+            + (_vocab_app_names(cfg) if vs["include_apps"] else [])
+        )
     for t in raw_terms:
         s = " ".join(str(t or "").split())
         low = s.lower()
@@ -2372,7 +2549,7 @@ def build_stt_hint(cfg, base_hint="", max_chars=None):
     return (prefix + ", ".join(chosen) + ".") if chosen else base
 
 
-def apply_vocabulary(cfg, text):
+def apply_vocabulary(cfg, text, *, window=None, repo_info=None):
     """Apply deterministic custom-vocabulary replacements and canonical casing right after STT."""
     import re
     if not text or not isinstance(text, str):
@@ -2387,11 +2564,22 @@ def apply_vocabulary(cfg, text):
         return re.sub(pre + re.escape(src) + post, lambda _m: dst, s, flags=re.IGNORECASE)
 
     out = text
+    user_covered = set()
     for src in sorted(vs["replacements"], key=len, reverse=True):
         if src and vs["replacements"][src]:
+            user_covered.add(src.lower())
+            user_covered.add(vs["replacements"][src].lower())
             out = _sub_word(out, src, vs["replacements"][src])
     for word in sorted((w for w in vs["words"] if len(w) >= 3 and any(c.isupper() for c in w)), key=len, reverse=True):
+        user_covered.add(word.lower())
         out = _sub_word(out, word, word)
+    if vs["include_repo"] and vs["repo_max_words"] > 0:
+        rv = _get_repo_vocab_module()
+        if rv is not None:
+            rinfo = repo_info if isinstance(repo_info, dict) else active_repo_vocab_info(cfg, window=window)
+            canon = rinfo.get("canonical_terms") or ()
+            if canon:
+                out = rv.canonicalize_repo_terms(out, canon, skip_lower=user_covered)
     return out
 
 

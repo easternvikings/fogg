@@ -3693,7 +3693,7 @@ class LiveSubtitles:
     def __init__(self, cfg, session, emit_partials=True, defer_emit=False, *,
                  mode="fogg", emit_levels=False, hint_override=None, max_seconds=58,
                  on_partial=None, endpoint=None, streaming=None, loaded=None,
-                 warming_cb=None, spark=None):
+                 warming_cb=None, spark=None, window=None):
         import threading
         self.cfg, self.session, self.ss = cfg, session, subtitles_settings(cfg)
         self.emit_partials = bool(emit_partials)
@@ -3707,6 +3707,8 @@ class LiveSubtitles:
         self._init_loaded = loaded
         self._warming_cb = warming_cb
         self._external_spark = spark
+        self._window = window
+        self._repo_info = None
         self.last_text = ""
         self.final_ok = False
         self._stop, self._lock = threading.Event(), threading.Lock()
@@ -3832,10 +3834,15 @@ class LiveSubtitles:
         self._worker.start()
         return True
 
+    def _snapshot_repo_vocab(self):
+        if self._repo_info is None:
+            self._repo_info = active_repo_vocab_info(self.cfg, window=self._window)
+        return self._repo_info
+
     def _effective_hint(self):
         if self.hint_override is not None:
             return str(self.hint_override)
-        return build_stt_hint(self.cfg, self.ss["hint"])
+        return build_stt_hint(self.cfg, self.ss["hint"], repo_info=self._snapshot_repo_vocab())
 
     def _chunk_is_loud(self, rms):
         """Adaptive RMS voice-activity detector that distinguishes speech from room noise.
@@ -3977,6 +3984,7 @@ class LiveSubtitles:
         live_max_seg_bytes = int(bps * 26.0)
         live_window_bytes = int(bps * 24.0)
         max_chars, hint, timeout_s = self.ss["max_chars"], self._effective_hint(), self.ss["timeout_s"]
+        repo_info = self._snapshot_repo_vocab()
         owns_spark = False
         spark = None
         if self.emit_partials:
@@ -4049,11 +4057,11 @@ class LiveSubtitles:
                         if has_stt_repetition_loop(raw_text):
                             self._had_partial_loop = True
                             cleaned = sanitize_stt_repetition(raw_text)
-                            cand = apply_vocabulary(self.cfg, cleaned) if cleaned else ""
+                            cand = apply_vocabulary(self.cfg, cleaned, repo_info=repo_info) if cleaned else ""
                             # Never overwrite good live captions with a Whisper repetition loop.
                             text = "" if (not cand or (seg_text and len(cand) < len(seg_text))) else cand
                         else:
-                            text = apply_vocabulary(self.cfg, raw_text)
+                            text = apply_vocabulary(self.cfg, raw_text, repo_info=repo_info)
                         infer_ok = True
                     except Exception:
                         text = ""
@@ -4100,7 +4108,8 @@ class LiveSubtitles:
         max_chars = self.ss["max_chars"]
         timeout_s = max(4.0, float(self.ss["timeout_s"]))
         start_timeout = max(12.0, timeout_s)
-        hotwords = build_stt_hotwords(self.cfg)
+        repo_info = self._snapshot_repo_vocab()
+        hotwords = build_stt_hotwords(self.cfg, repo_info=repo_info)
         owns_spark = False
         if self._external_spark is not None:
             spark = self._external_spark
@@ -4156,7 +4165,7 @@ class LiveSubtitles:
                         pcm_in = self._normalize_stream_chunk(chunk) if self._use_norm else chunk
                         raw_text = client.send_chunk(pcm_in)
                         if raw_text:
-                            text = apply_vocabulary(self.cfg, raw_text)
+                            text = apply_vocabulary(self.cfg, raw_text, repo_info=repo_info)
                             with self._lock:
                                 if text != self.last_text:
                                     self.last_text = text
@@ -4280,12 +4289,13 @@ class LiveSubtitles:
             silent_bytes = self._silent_pcm_bytes
             last_speech_total = self._last_speech_total
 
+        repo_info = self._snapshot_repo_vocab()
         if stream_ok:
             try:
                 final_timeout = max(15.0, float(self.ss["timeout_s"]))
                 trailing_in = self._normalize_stream_chunk(trailing) if (self._use_norm and trailing) else trailing
                 raw_final = client.finish(trailing_in, timeout=final_timeout)
-                final_text = apply_vocabulary(self.cfg, raw_final).strip() if raw_final else ""
+                final_text = apply_vocabulary(self.cfg, raw_final, repo_info=repo_info).strip() if raw_final else ""
                 self.final_ok = True
                 if final_text:
                     self.last_text, self._last_inferred_total = final_text, total
@@ -4319,7 +4329,7 @@ class LiveSubtitles:
             )
             if gap <= int(bps * 0.08) or trailing_silent:
                 self.final_ok = True
-                return apply_vocabulary(self.cfg, self.last_text)
+                return apply_vocabulary(self.cfg, self.last_text, repo_info=repo_info)
         if (full_buffer_partial and not self.last_text
                 and self._last_ok_total > 0 and (total - self._last_ok_total) <= int(bps * 0.08)):
             self.final_ok = True
@@ -4346,7 +4356,7 @@ class LiveSubtitles:
                             raw_piece = sanitize_stt_repetition(retry_piece or raw_piece)
                     except Exception:
                         raw_piece = sanitize_stt_repetition(raw_piece)
-                piece = apply_vocabulary(self.cfg, raw_piece) if raw_piece else ""
+                piece = apply_vocabulary(self.cfg, raw_piece, repo_info=repo_info) if raw_piece else ""
                 any_ok = True
                 if piece:
                     parts.append(piece)
@@ -4360,7 +4370,7 @@ class LiveSubtitles:
         except Exception:
             pass
         fallback = sanitize_stt_repetition(self.last_text) if self.last_text else ""
-        return apply_vocabulary(self.cfg, fallback) if fallback else ""
+        return apply_vocabulary(self.cfg, fallback, repo_info=repo_info) if fallback else ""
 
 
 def _stt_unit_path():

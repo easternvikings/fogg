@@ -1669,6 +1669,14 @@ def run_app(argv: list[str]) -> int:
             )
             vocab_words_row._entry.connect("changed", lambda _e: self._refresh_vocab_test())
 
+            self._vocab_repo_row = self._switch_row(
+                "Repo-Aware Auto-Hotwords", self._vocab_repo_subtitle(),
+                "vocabulary", "include_repo", True,
+                extra_cb=lambda _v: (self._refresh_vocab_repo_status(), self._refresh_vocab_test()),
+                initial=bool(vb["include_repo"]),
+                shortcut="Alt+G",
+            )
+
             self._vocab_reps: dict[str, str] = dict(vb["replacements"])
             self._vocab_rep_rows: list[Adw.ActionRow] = []
             self._vocab_reps_exp = self._expander_row("Mishearing Replacements", self._vocab_reps_summary(), shortcut="Alt+R")
@@ -1677,6 +1685,12 @@ def run_app(argv: list[str]) -> int:
                 "vocabulary", "include_apps", True, extra_cb=lambda _v: self._refresh_vocab_test(),
                 shortcut="Alt+I", expander=self._vocab_reps_exp,
             ))
+            self._vocab_repo_max_row = self._spin_row(
+                "Max Repo Hotwords", "Cap auto-synced codebase terms boosted after your custom words",
+                "vocabulary", "repo_max_words", 64, 0, 128, step=8, expander=self._vocab_reps_exp,
+            )
+            self._vocab_repo_max_row.connect("notify::value", lambda _r, _p: self._refresh_vocab_repo_status())
+            self._vocab_reps_exp.add_row(self._vocab_repo_max_row)
             self._vocab_test_entry = self._input_row(
                 "Test Phrase", placeholder="Type a phrase to preview corrections…",
                 shortcut="Alt+T", expander=self._vocab_reps_exp,
@@ -1704,7 +1718,9 @@ def run_app(argv: list[str]) -> int:
 
             def _sync_vocab_deps(on: bool):
                 vocab_words_row.set_visible(bool(on))
+                self._vocab_repo_row.set_visible(bool(on))
                 self._vocab_reps_exp.set_visible(bool(on))
+                self._refresh_vocab_repo_status()
 
             g_speech.add(self._switch_row(
                 "Custom Vocabulary", "Bias recognition for your names, projects, and apps",
@@ -1712,6 +1728,7 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+V",
             ))
             g_speech.add(vocab_words_row)
+            g_speech.add(self._vocab_repo_row)
             g_speech.add(self._vocab_reps_exp)
             _sync_vocab_deps(vocab_on)
             page.add(g_speech)
@@ -1802,11 +1819,32 @@ def run_app(argv: list[str]) -> int:
                 self._rebuild_vocab_rep_rows()
                 self._refresh_vocab_test()
 
+        def _vocab_repo_subtitle(self) -> str:
+            vb = self.fogg.vocabulary_settings(self.cfg)
+            if not vb["include_repo"]:
+                return "Off — only your custom words and installed apps are boosted"
+            max_w = int(round(self._vocab_repo_max_row.get_value())) if hasattr(self, "_vocab_repo_max_row") else vb["repo_max_words"]
+            summary = self.fogg.repo_vocab_last_summary(self.cfg)
+            if summary and summary.get("repo_root"):
+                name = summary.get("repo_name") or os.path.basename(summary["repo_root"])
+                br = f" ({summary['branch']})" if summary.get("branch") else ""
+                count = min(max_w, len(summary.get("words") or []))
+                return f"Syncing focused git repo · last: {name}{br} ({count} words, max {max_w})"
+            return f"Auto-boost technical terms from the focused git repo (max {max_w} words, cached)"
+
+        def _refresh_vocab_repo_status(self) -> None:
+            vb = self.fogg.vocabulary_settings(self.cfg)
+            if hasattr(self, "_vocab_repo_row"):
+                self._vocab_repo_row.set_subtitle(GLib.markup_escape_text(self._vocab_repo_subtitle()))
+            if hasattr(self, "_vocab_repo_max_row"):
+                self._vocab_repo_max_row.set_sensitive(bool(vb["include_repo"]))
+
         def _sync_vocab_from_cfg(self) -> None:
             fresh = dict(self.fogg.vocabulary_settings(self.cfg)["replacements"])
             if fresh != self._vocab_reps:
                 self._vocab_reps = fresh
                 self._rebuild_vocab_rep_rows()
+            self._refresh_vocab_repo_status()
             self._refresh_vocab_test()
 
         def _refresh_vocab_test(self) -> None:

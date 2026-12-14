@@ -1165,7 +1165,7 @@ def _extract_hotwords_from_prompt(prompt: str) -> list[str]:
         if t and len(t) <= 40 and t.lower() not in seen:
             seen.add(t.lower())
             terms.append(t)
-    return terms[:40]
+    return terms[:128]
 
 
 def _apply_terminal_punctuation(raw_text: str, punct_fn) -> str:

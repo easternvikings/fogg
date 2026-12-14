@@ -131,6 +131,9 @@ max_seconds = 300           # safety cap for latched hands-free dictation
 [vocabulary]
 enabled = true
 include_apps = true         # include installed desktop app names in STT hotwords and Whisper hints
+include_repo = true         # auto-sync technical terms from the active focused git repo (0ms cached, non-blocking refresh)
+repo_max_words = 64         # max auto-extracted repo terms boosted after your custom words
+repo_ttl_s = 60             # seconds before a cached repo scan refreshes in the background
 words = ["Fogg", "Omarchy", "Hyprland", "Wayland", "PipeWire", "T3 Code", "VoxType"]
 replacements = { "omarchi" = "Omarchy", "o marchi" = "Omarchy", "amarchy" = "Omarchy", "a marchi" = "Omarchy", "hyperland" = "Hyprland", "pipe wire" = "PipeWire", "t three code" = "T3 Code", "vox type" = "VoxType" }
 
