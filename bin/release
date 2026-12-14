@@ -328,13 +328,19 @@ EOF
 )" """)
     print()
     print("  3. ONLY AFTER the marketplace labels the commit `approved-and-verified`,")
-    print("     create the single git tag and GitHub Release on the verified SHA:")
+    print("     tag the verified SHA, build the Arch package assets, and publish the GitHub Release:")
     print('     SHA="$(git rev-parse origin/master)"')
     print(f'     git tag -a v{ver} "$SHA" -m {shlex.quote(tag_msg)} && git push origin v{ver}')
+    out_dir = f"/tmp/fogg-release-v{ver}"
+    print(f"     ./bin/aur-release --version {ver} --build-pkg --out-dir {out_dir}")
     notes_arg = shlex.quote(hook_text) if hook_text else '"..."'
-    print(f"     gh release create v{ver} --title {shlex.quote(f'Fogg v{ver}')} --notes {notes_arg}")
+    print(
+        f"     gh release create v{ver} --title {shlex.quote(f'Fogg v{ver}')} "
+        f"--notes {notes_arg} {out_dir}/fogg-{ver}-1-any.pkg.tar.zst "
+        f"{out_dir}/fogg-any.pkg.tar.zst {out_dir}/SHA256SUMS"
+    )
     print()
-    print("  4. Publish the matching release to the AUR (`paru -S fogg` / `yay -S fogg`):")
+    print("  4. Optional — publish the matching release to the AUR (`paru -S fogg` / `yay -S fogg`):")
     print(f"     ./bin/aur-release --version {ver} --test-build --write")
     print("     # Then follow the printed ssh://aur@aur.archlinux.org/fogg.git push steps.")
     return 0

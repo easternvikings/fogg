@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Safe, dry-by-default AUR package preparer for Fogg (`aur/PKGBUILD`).
+"""Safe, dry-by-default Arch/AUR package builder & preflight for Fogg (`aur/PKGBUILD`).
 
 Computes the exact SHA-256 of the GitHub release tag tarball `v<ver>.tar.gz`
 (or a local `git archive` tarball when testing pre-tag with `--local-tarball`),
-updates `aur/PKGBUILD` and `aur/.SRCINFO`, optionally test-builds the package
-in a temporary directory (`--test-build`), and prints the exact commands to
-push to `ssh://aur@aur.archlinux.org/fogg.git`. Never pushes automatically.
+optionally builds `fogg-<ver>-<pkgrel>-any.pkg.tar.zst` + `fogg-any.pkg.tar.zst`
++ `SHA256SUMS` for attaching to a GitHub Release (`--build-pkg --out-dir DIR`),
+updates `aur/PKGBUILD` and `aur/.SRCINFO` (`--write`), and prints exact manual
+commands to publish to `ssh://aur@aur.archlinux.org/fogg.git`. Never pushes.
 
 Usage:
-    ./bin/aur-release [--version X.Y.Z] [--pkgrel N] [--local-tarball] [--test-build] [--write]
+    ./bin/aur-release [--version X.Y.Z] [--pkgrel N] [--local-tarball]
+                      [--test-build | --build-pkg] [--out-dir DIR] [--write]
 """
 
 import hashlib
@@ -56,6 +58,7 @@ def parse_args(argv):
         "pkgrel": "1",
         "local_tarball": False,
         "test_build": False,
+        "out_dir": None,
         "write": False,
         "help": False,
     }
@@ -67,8 +70,12 @@ def parse_args(argv):
             return opts
         if a == "--local-tarball":
             opts["local_tarball"] = True
-        elif a == "--test-build":
+        elif a in ("--test-build", "--build-pkg"):
             opts["test_build"] = True
+        elif a == "--out-dir" and i + 1 < len(argv):
+            opts["out_dir"] = os.path.abspath(argv[i + 1])
+            opts["test_build"] = True
+            i += 1
         elif a == "--write":
             opts["write"] = True
         elif a == "--version" and i + 1 < len(argv):
@@ -142,8 +149,9 @@ def main(argv):
             return 1
         srcinfo = r_src.stdout
 
+        exported_assets = []
         if opts["test_build"]:
-            print("Running makepkg test build in temp dir ...")
+            print("Running makepkg build in temp dir ...")
             r_build = subprocess.run(
                 ["makepkg", "-f", "--nodeps", "--skippgpcheck"],
                 cwd=tmp,
@@ -151,10 +159,36 @@ def main(argv):
                 text=True,
             )
             if r_build.returncode != 0:
-                print(f"makepkg test build failed:\n{r_build.stdout}\n{r_build.stderr}", file=sys.stderr)
+                print(f"makepkg build failed:\n{r_build.stdout}\n{r_build.stderr}", file=sys.stderr)
                 return 1
-            built = [f for f in os.listdir(tmp) if f.startswith(f"fogg-{ver}-") and ".pkg.tar." in f]
-            print(f"  ✓  Test build succeeded: {', '.join(built)}")
+            built = sorted(
+                f for f in os.listdir(tmp)
+                if f.startswith(f"fogg-{ver}-") and ".pkg.tar." in f and not f.endswith(".sig")
+            )
+            if not built:
+                print("makepkg succeeded but no fogg-*.pkg.tar.* archive was found.", file=sys.stderr)
+                return 1
+            print(f"  ✓  Package build succeeded: {', '.join(built)}")
+
+            if opts["out_dir"]:
+                os.makedirs(opts["out_dir"], exist_ok=True)
+                pkg_name = built[0]
+                ext = pkg_name.split(".pkg.tar.", 1)[1]
+                alias_name = f"fogg-any.pkg.tar.{ext}"
+                src_pkg = os.path.join(tmp, pkg_name)
+                dst_ver = os.path.join(opts["out_dir"], pkg_name)
+                dst_alias = os.path.join(opts["out_dir"], alias_name)
+                shutil.copy2(src_pkg, dst_ver)
+                shutil.copy2(src_pkg, dst_alias)
+                pkg_sha = sha256_file(dst_ver)
+                sums_path = os.path.join(opts["out_dir"], "SHA256SUMS")
+                with open(sums_path, "w", encoding="utf-8") as fh:
+                    fh.write(f"{pkg_sha}  {pkg_name}\n")
+                    fh.write(f"{pkg_sha}  {alias_name}\n")
+                exported_assets = [dst_ver, dst_alias, sums_path]
+                print(f"  ✓  Exported GitHub Release assets to {opts['out_dir']}:")
+                for p in exported_assets:
+                    print(f"       • {os.path.basename(p)}")
 
         if opts["write"]:
             if opts["local_tarball"]:
