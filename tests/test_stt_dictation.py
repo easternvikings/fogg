@@ -1739,9 +1739,8 @@ class TestTextboxInjectionAndOmarchyCompat(unittest.TestCase):
         self.assertEqual(stats["keys"], len("hello world from omarchy") * 2)
         self.assertEqual(stats["modifiers"], 0)
         self.assertEqual(stats["destroyed"], 1)
-        # Client modifiers re-cleared before every delta while the dictation modifier is held,
-        # so a re-sent Ctrl can never turn a typed comma into Ctrl+, (app Settings).
-        self.assertEqual(m_clear.call_count, 3)
+        # Client modifiers cleared ONCE per held session, not on every delta.
+        m_clear.assert_called_once()
 
     def test_wayland_vk_rotates_write_once_for_hyprland_ime_and_multibatch_unicode(self):
         """Regression test for Hyprland CInputMethodKeyboardGrabV2::sendKeyboardData caching.
@@ -2002,7 +2001,7 @@ class TestTextboxInjectionAndOmarchyCompat(unittest.TestCase):
             self.assertTrue(prev_creates and prev_keymaps and prev_creates[-1] == prev_keymaps[-1],
                             f"Rotation must create+keymap fresh vk before destroying {old_vid}: {ops}")
         # Client modifiers cleared once per live vk activation while Left Alt held (and never after release).
-        self.assertGreaterEqual(len(st_live["clear_calls_at_op"]), len(st_live["vk_keymap_counts"]))
+        self.assertEqual(len(st_live["clear_calls_at_op"]), len(st_live["vk_keymap_counts"]))
         self.assertTrue(all(kc not in (1, 15, 29, 42, 54, 56) for kc in st_live["keycodes"]))
 
         # 3. Single-shot multi-batch stress test: >130 distinct ASCII + multilingual + emoji chars
