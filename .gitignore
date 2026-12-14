@@ -6,3 +6,14 @@ pkgbuild/src/
 pkgbuild/pkg/
 pkgbuild/*.pkg.tar.*
 pkgbuild/*.log
+.env
+.env.*
+!.env.example
+to-do/
+todo/
+private/
+internal/
+drafts/
+*.pem
+*.key
+stripe_links.json

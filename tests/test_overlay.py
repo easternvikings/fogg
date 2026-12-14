@@ -479,7 +479,7 @@ class TestLiveWorkVisibility(unittest.TestCase):
         p_safe = fogg._harness_build_approval_payload(
             cfg_base,
             {"tool_name": "Bash", "input": {"command": "playerctl pause", "description": "Pause music"}},
-            cwd="/home/teo", heard="pause music",
+            cwd="/home/user", heard="pause music",
         )
         self.assertFalse(p_safe["destructive"])
         self.assertTrue(p_safe["allow_task_option"])
@@ -489,7 +489,7 @@ class TestLiveWorkVisibility(unittest.TestCase):
         p_del = fogg._harness_build_approval_payload(
             cfg_base,
             {"tool_name": "Bash", "input": {"command": "rm -rf ~/Downloads/old"}},
-            cwd="/home/teo", heard="delete old downloads",
+            cwd="/home/user", heard="delete old downloads",
         )
         self.assertTrue(p_del["destructive"])
         self.assertFalse(p_del["allow_task_option"])

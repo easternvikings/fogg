@@ -330,6 +330,91 @@ def check_manifest_and_packaging():
     return True
 
 
+_HYGIENE_FORBIDDEN_DIRS = ("to-do/", "todo/", "private/", "internal/", "drafts/")
+_HYGIENE_FORBIDDEN_NAMES = {"credentials.json", "stripe_links.json"}
+_HYGIENE_GENERIC_USERS = {
+    "user", "users", "you", "yourname", "username", "example",
+    "alice", "bob", "foo", "bar", "runner", "builder", "arch",
+    "linux", "dev", "me", "name",
+}
+_HYGIENE_HOME_RE = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:home|Users)/([A-Za-z][A-Za-z0-9._-]{1,31})(?=/|[\"'`\s)\],;:]|$)"
+)
+_HYGIENE_SECRET_PATTERNS = (
+    ("private key block", re.compile("-" * 5 + r"BEGIN [A-Z0-9 ]*PRIVATE KEY" + "-" * 5)),
+    ("GitHub token", re.compile(r"\b" + "gh" + r"p_[A-Za-z0-9]{30,}\b")),
+    ("GitHub fine-grained token", re.compile(r"\b" + "github_" + r"pat_[A-Za-z0-9_]{30,}\b")),
+    ("Stripe live key", re.compile(r"\b" + "(?:sk|rk)_" + r"live_[A-Za-z0-9]{20,}\b")),
+    ("Anthropic API key", re.compile(r"\b" + "sk-" + r"ant-[A-Za-z0-9_-]{20,}\b")),
+    ("OpenAI project key", re.compile(r"\b" + "sk-" + r"proj-[A-Za-z0-9_-]{20,}\b")),
+    ("Google API key", re.compile(r"\b" + "AI" + r"za[0-9A-Za-z_-]{35}\b")),
+    ("AWS access key", re.compile(r"\b" + "AK" + r"IA[0-9A-Z]{16}\b")),
+)
+
+
+def _hygiene_forbidden_path_reason(rel):
+    low = rel.lower()
+    for prefix in _HYGIENE_FORBIDDEN_DIRS:
+        if low.startswith(prefix) or f"/{prefix}" in low:
+            return f"internal directory ({prefix})"
+    base = os.path.basename(low)
+    if base in _HYGIENE_FORBIDDEN_NAMES:
+        return f"forbidden local/secret file ({base})"
+    if base == ".env" or (base.startswith(".env.") and base not in (".env.example", ".env.sample")):
+        return f"environment secrets file ({base})"
+    if base.endswith((".pem", ".key")) or base.startswith(("id_rsa", "id_ed25519")):
+        return f"key/certificate file ({base})"
+    return ""
+
+
+def check_public_hygiene():
+    r = subprocess.run(
+        ["git", "-C", REPO_ROOT, "ls-files", "-z"],
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        ui_note("Not a git checkout; skipping public-repo hygiene check")
+        return True
+    tracked = [p.decode("utf-8", "replace") for p in r.stdout.split(b"\0") if p]
+    errs = []
+    for rel in tracked:
+        reason = _hygiene_forbidden_path_reason(rel)
+        if reason:
+            errs.append(f"Forbidden tracked path {rel}: {reason}")
+            continue
+        full = os.path.join(REPO_ROOT, rel)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        try:
+            with open(full, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        if b"\0" in raw[:8192]:
+            continue
+        text = raw.decode("utf-8", "replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for m in _HYGIENE_HOME_RE.finditer(line):
+                user = m.group(1)
+                if user.lower() not in _HYGIENE_GENERIC_USERS:
+                    errs.append(
+                        f"{rel}:{lineno}: hardcoded personal home path ({m.group(0)}) — use ~, $HOME, or /home/user"
+                    )
+                    break
+            for label, pat in _HYGIENE_SECRET_PATTERNS:
+                if pat.search(line):
+                    errs.append(f"{rel}:{lineno}: possible leaked {label}")
+                    break
+    if errs:
+        for e in errs[:25]:
+            ui_fail(f"Public hygiene: {e}")
+        if len(errs) > 25:
+            ui_fail(f"Public hygiene: ... (+{len(errs) - 25} more)")
+        return False
+    ui_ok(f"Public-repo hygiene verified ({len(tracked)} tracked files)")
+    return True
+
+
 def check_omarchy_plugin():
     omarchy_bin = shutil.which("omarchy")
     if not omarchy_bin:
@@ -497,6 +582,7 @@ def main(argv):
     ok = check_shader_freshness(fix=fix_shader) and ok
     ok = check_qml_bundle(fix=fix_qml) and ok
     ok = check_manifest_and_packaging() and ok
+    ok = check_public_hygiene() and ok
     if not quick:
         ok = check_omarchy_plugin() and ok
         ok = check_qml_syntax() and ok

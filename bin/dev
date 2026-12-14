@@ -496,9 +496,16 @@ EOF
 
   cat > "$hooks_dir/pre-push" <<'EOF'
 #!/bin/bash
-# FOGG_MANAGED_HOOK — guard accidental unbatched pushes to origin/master
+# FOGG_MANAGED_HOOK — guard accidental unbatched pushes to origin/master + public hygiene
 set -euo pipefail
 REMOTE_NAME="${1:-}"
+REMOTE_URL="${2:-}"
+INPUT="$(cat)"
+
+if [[ -x "$HOME/.local/bin/git-public-hygiene" ]]; then
+  "$HOME/.local/bin/git-public-hygiene" pre-push "$REMOTE_NAME" "$REMOTE_URL" <<< "$INPUT"
+fi
+
 if [[ "${FOGG_ALLOW_MASTER_PUSH:-0}" == "1" ]]; then
   exit 0
 fi
@@ -509,7 +516,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     echo "  FOGG_ALLOW_MASTER_PUSH=1 git push origin master" >&2
     exit 1
   fi
-done
+done <<< "$INPUT"
 EOF
   chmod 755 "$hooks_dir/pre-push"
 

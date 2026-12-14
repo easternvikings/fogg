@@ -2336,7 +2336,7 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
 
     def test_unhandled_crash_in_handle_and_finish_never_crashes_and_redacts_secrets(self):
         cfg = self._cfg()
-        secret = "sk-ant-supersecretkey1234567890"
+        secret = "sk-" + "ant-supersecretkey1234567890"
         with mock.patch.object(fogg, "decide", return_value=([("harness", {"task": "explode"})], {"model_ms": 10})), \
              mock.patch.object(fogg, "harness_run", side_effect=KeyError(f"boom {secret}")):
             ev = fogg.handle(cfg, "do something", window={"class": "foot", "title": "~"})

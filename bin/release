@@ -228,6 +228,25 @@ def main(argv):
         if r_chk.returncode != 0:
             issues.append("./bin/check failed")
 
+    # Audit full outgoing commit history (catches internal/secret files committed then deleted)
+    rc_hist, hist_out, _ = git("log", "--name-only", "--pretty=format:", "origin/master..HEAD")
+    if rc_hist == 0 and hist_out:
+        bad_hist = sorted({
+            p.strip()
+            for p in hist_out.splitlines()
+            if p.strip() and (
+                p.strip().lower().startswith(("to-do/", "todo/", "private/", "internal/", "drafts/"))
+                or os.path.basename(p.strip().lower()) in (".env", "credentials.json", "stripe_links.json")
+                or os.path.basename(p.strip().lower()).endswith((".pem", ".key"))
+            )
+        })
+        if bad_hist:
+            issues.append(
+                "Outgoing history (origin/master..HEAD) contains forbidden internal/secret path(s): "
+                + ", ".join(bad_hist[:6])
+                + " — scrub from branch history before pushing to public master"
+            )
+
     if opts["preview"] and ver:
         preview_cmd = [os.path.join(REPO_ROOT, "fogg"), "updates", "preview", "--version", ver]
         if hook_text:

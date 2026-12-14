@@ -567,7 +567,7 @@ class TestThreeTierMemory(unittest.TestCase):
         s1 = fogg.memory_update_slot(
             cfg,
             goal="Fix blurry external monitor scaling in Hyprland",
-            cwd="/home/teo/.config/hypr",
+            cwd="/home/user/.config/hypr",
             provider="claude",
             session_id="sid-1",
             files_touched=["monitors.conf"],
