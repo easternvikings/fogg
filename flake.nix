@@ -118,7 +118,7 @@
                     };
                     xdg.configHome = hmLib.mkOption {
                       type = hmLib.types.str;
-                      default = "/home/test/.config";
+                      default = "/home/user/.config";
                     };
                     xdg.configFile = hmLib.mkOption {
                       type = hmLib.types.attrsOf hmLib.types.anything;
@@ -239,9 +239,9 @@
             grep -Fq 'non_consuming = true, release = true, transparent = true' <<< ${lib.escapeShellArg hmLua.xdg.configFile."hypr/fogg.lua".text}
             grep -Fq 'require("fogg")' <<< ${lib.escapeShellArg hmLua.wayland.windowManager.hyprland.extraConfig}
             grep -Fq 'bindi  = ALT, Alt_R' <<< ${lib.escapeShellArg hmConf.xdg.configFile."hypr/fogg.conf".text}
-            grep -Fq 'source = /home/test/.config/hypr/fogg.conf' <<< ${lib.escapeShellArg hmConf.wayland.windowManager.hyprland.extraConfig}
+            grep -Fq 'source = /home/user/.config/hypr/fogg.conf' <<< ${lib.escapeShellArg hmConf.wayland.windowManager.hyprland.extraConfig}
             grep -Fq 'bindi  = ALT, Alt_R' <<< ${lib.escapeShellArg hmLegacy.xdg.configFile."hypr/fogg.conf".text}
-            grep -Fq 'source = /home/test/.config/hypr/fogg.conf' <<< ${lib.escapeShellArg hmLegacy.wayland.windowManager.hyprland.extraConfig}
+            grep -Fq 'source = /home/user/.config/hypr/fogg.conf' <<< ${lib.escapeShellArg hmLegacy.wayland.windowManager.hyprland.extraConfig}
 
             touch "$out"
           '';
