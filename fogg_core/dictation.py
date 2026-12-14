@@ -997,7 +997,8 @@ def return_to(target):
         now = focused_window()
         if now["address"] == target["address"]:
             return now
-        _hypr_dispatch_cmd(f'hl.dsp.focus({{ window = "address:{target["address"]}" }})', timeout=2)
+        if not _hypr_dispatch_cmd(f'hl.dsp.focus({{ window = "address:{target["address"]}" }})', timeout=2):
+            _hypr_dispatch_cmd(f'focuswindow address:{target["address"]}', timeout=2)
         time.sleep(0.06)
     now = focused_window()
     if now["address"] != target["address"]:
@@ -1884,7 +1885,7 @@ def _after_dictate_start(cfg, session, target, *, play_start_cue=False, warming=
     # Spawn `_dictate_worker` BEFORE overlay IPC so worker boot & `parec` startup
     # overlap with Quickshell's UI frame (0 ms overlay latency on the mic-open path).
     if read("recording") == session and read("rec_kind") == "dictate":
-        spawn([os.path.join(HERE, "fogg"), "_dictate_worker", session], "worker.log")
+        spawn([fogg_executable(), "_dictate_worker", session], "worker.log")
     fields = {"mode": "dictate", "style": style_of(cfg)}
     if warming:
         fields["warming"] = True

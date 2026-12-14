@@ -61,9 +61,16 @@ def voice_settings(cfg):
     except Problem:
         backend = DEFAULT_VOICE_BACKEND
     default_py = os.path.join(DATA_DIR, "voice-venv", "bin", "python")
+    env_voice_py = str(os.environ.get("FOGG_VOICE_PYTHON") or "").strip()
+    if env_voice_py:
+        exp_env_py = os.path.expanduser(env_voice_py)
+        if os.path.isfile(exp_env_py) and os.access(exp_env_py, os.X_OK):
+            default_py = exp_env_py
     raw_py = str(v.get("python") or "").strip()
     prod_default_py = os.path.expanduser("~/.local/share/fogg/voice-venv/bin/python")
     if IS_DEV_SANDBOX and (not raw_py or os.path.expanduser(raw_py) == prod_default_py):
+        py_bin = default_py
+    elif env_voice_py and (not raw_py or os.path.expanduser(raw_py) == prod_default_py):
         py_bin = default_py
     else:
         py_bin = os.path.expanduser(raw_py or default_py)
@@ -1255,87 +1262,95 @@ def install_voice(cfg, *, start=True, backend=None):
 
     _write_voice_install_progress(True, 3, stage="starting", label="Preparing Kokoro voice runtime…")
     try:
-        os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
-        if not os.path.isfile(py_path):
-            if uv_bin:
-                print("Creating Python 3.12 voice runtime…", flush=True)
-                try:
-                    _run_stage(
-                        [uv_bin, "venv", "--python", "3.12", venv_dir],
-                        "Could not create voice venv",
-                        stage="venv", label="Creating Python 3.12 runtime…",
-                        pct_start=4, pct_end=15, expected_s=10.0,
-                    )
-                except Problem as uv_exc:
-                    py_exe, seen_ver = _find_compatible_python()
-                    if py_exe:
-                        print(f"uv could not fetch Python 3.12; falling back to {os.path.basename(py_exe)}…", flush=True)
+        env_voice_py = str(os.environ.get("FOGG_VOICE_PYTHON") or "").strip()
+        preprovisioned = bool(
+            env_voice_py
+            and os.path.abspath(os.path.expanduser(env_voice_py)) == py_path
+            and os.path.isfile(py_path)
+            and os.access(py_path, os.X_OK)
+        )
+        if not preprovisioned:
+            os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+            if not os.path.isfile(py_path):
+                if uv_bin:
+                    print("Creating Python 3.12 voice runtime…", flush=True)
+                    try:
                         _run_stage(
-                            [py_exe, "-m", "venv", venv_dir],
+                            [uv_bin, "venv", "--python", "3.12", venv_dir],
                             "Could not create voice venv",
-                            stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
+                            stage="venv", label="Creating Python 3.12 runtime…",
                             pct_start=4, pct_end=15, expected_s=10.0,
                         )
-                    elif seen_ver and seen_ver >= (3, 14):
-                        raise Problem(_python_compat_error("Kokoro voice", seen_ver, uv_failed=True)) from uv_exc
-                    else:
-                        raise
-            else:
-                py_exe, seen_ver = _find_compatible_python()
-                if not py_exe:
-                    if seen_ver and seen_ver >= (3, 14):
-                        raise Problem(_python_compat_error("Kokoro voice", seen_ver, uv_failed=False))
-                    py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
-                print(f"Creating voice runtime with {os.path.basename(py_exe)}…", flush=True)
+                    except Problem as uv_exc:
+                        py_exe, seen_ver = _find_compatible_python()
+                        if py_exe:
+                            print(f"uv could not fetch Python 3.12; falling back to {os.path.basename(py_exe)}…", flush=True)
+                            _run_stage(
+                                [py_exe, "-m", "venv", venv_dir],
+                                "Could not create voice venv",
+                                stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
+                                pct_start=4, pct_end=15, expected_s=10.0,
+                            )
+                        elif seen_ver and seen_ver >= (3, 14):
+                            raise Problem(_python_compat_error("Kokoro voice", seen_ver, uv_failed=True)) from uv_exc
+                        else:
+                            raise
+                else:
+                    py_exe, seen_ver = _find_compatible_python()
+                    if not py_exe:
+                        if seen_ver and seen_ver >= (3, 14):
+                            raise Problem(_python_compat_error("Kokoro voice", seen_ver, uv_failed=False))
+                        py_exe = next((shutil.which(c) for c in ("python3.12", "python3.11", "python3.13", "python3") if shutil.which(c)), sys.executable)
+                    print(f"Creating voice runtime with {os.path.basename(py_exe)}…", flush=True)
+                    _run_stage(
+                        [py_exe, "-m", "venv", venv_dir],
+                        "Could not create voice venv",
+                        stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
+                        pct_start=4, pct_end=15, expected_s=10.0,
+                    )
+
+            py_path = os.path.join(venv_dir, "bin", "python")
+            if not os.path.isfile(py_path):
+                raise Problem(f"Voice runtime python missing after venv creation: {py_path}")
+
+            def _pip_install(args, label, *, stage, pct_start, pct_end, expected_s):
+                print(f"Installing {label}…", flush=True)
+                if uv_bin:
+                    cmd = [uv_bin, "pip", "install", "--python", py_path, *args]
+                else:
+                    cmd = [py_path, "-m", "pip", "install", *args]
                 _run_stage(
-                    [py_exe, "-m", "venv", venv_dir],
-                    "Could not create voice venv",
-                    stage="venv", label=f"Creating {os.path.basename(py_exe)} runtime…",
-                    pct_start=4, pct_end=15, expected_s=10.0,
+                    cmd, f"Could not install {label}",
+                    stage=stage, label=f"Installing {label}…",
+                    pct_start=pct_start, pct_end=pct_end, expected_s=expected_s,
                 )
 
-        py_path = os.path.join(venv_dir, "bin", "python")
-        if not os.path.isfile(py_path):
-            raise Problem(f"Voice runtime python missing after venv creation: {py_path}")
-
-        def _pip_install(args, label, *, stage, pct_start, pct_end, expected_s):
-            print(f"Installing {label}…", flush=True)
-            if uv_bin:
-                cmd = [uv_bin, "pip", "install", "--python", py_path, *args]
-            else:
-                cmd = [py_path, "-m", "pip", "install", *args]
-            _run_stage(
-                cmd, f"Could not install {label}",
-                stage=stage, label=f"Installing {label}…",
-                pct_start=pct_start, pct_end=pct_end, expected_s=expected_s,
-            )
-
-        if req_backend == "pytorch":
-            if has_cuda:
-                _pip_install(["torch"], "PyTorch (CUDA)", stage="torch", pct_start=15, pct_end=56, expected_s=45.0)
+            if req_backend == "pytorch":
+                if has_cuda:
+                    _pip_install(["torch"], "PyTorch (CUDA)", stage="torch", pct_start=15, pct_end=56, expected_s=45.0)
+                else:
+                    _pip_install(
+                        ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
+                        "PyTorch (CPU)",
+                        stage="torch", pct_start=15, pct_end=56, expected_s=22.0,
+                    )
+                _pip_install(
+                    [
+                        "kokoro>=0.9.4",
+                        "espeakng-loader",
+                        "phonemizer-fork",
+                        "numpy",
+                        "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+                    ],
+                    "Kokoro-82M TTS",
+                    stage="kokoro", pct_start=56, pct_end=84, expected_s=22.0,
+                )
             else:
                 _pip_install(
-                    ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
-                    "PyTorch (CPU)",
-                    stage="torch", pct_start=15, pct_end=56, expected_s=22.0,
+                    ["kokoro-onnx", "espeakng-loader", "numpy"],
+                    "Kokoro ONNX TTS (CPU)",
+                    stage="kokoro-onnx", pct_start=15, pct_end=84, expected_s=12.0,
                 )
-            _pip_install(
-                [
-                    "kokoro>=0.9.4",
-                    "espeakng-loader",
-                    "phonemizer-fork",
-                    "numpy",
-                    "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
-                ],
-                "Kokoro-82M TTS",
-                stage="kokoro", pct_start=56, pct_end=84, expected_s=22.0,
-            )
-        else:
-            _pip_install(
-                ["kokoro-onnx", "espeakng-loader", "numpy"],
-                "Kokoro ONNX TTS (CPU)",
-                stage="kokoro-onnx", pct_start=15, pct_end=84, expected_s=12.0,
-            )
 
         if start:
             _write_voice_install_progress(True, 85, stage="start", label="Starting Kokoro voice server…")

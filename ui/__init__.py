@@ -7,7 +7,8 @@ import subprocess
 import tomllib
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-FOGG_BIN = os.path.join(HERE, "fogg")
+FOGG_SCRIPT = os.path.join(HERE, "fogg")
+FOGG_BIN = os.environ.get("FOGG_BIN") or FOGG_SCRIPT
 THEME_CURRENT_DIR = os.path.expanduser("~/.local/state/omarchy/current")
 THEME_DIR = os.path.join(THEME_CURRENT_DIR, "theme")
 THEME_COLORS_PATH = os.path.join(THEME_DIR, "colors.toml")
@@ -33,13 +34,13 @@ _FOGG_MOD_CACHE = {}
 
 
 def load_fogg():
-    mod = _FOGG_MOD_CACHE.get(FOGG_BIN)
+    mod = _FOGG_MOD_CACHE.get(FOGG_SCRIPT)
     if mod is None:
-        loader = importlib.machinery.SourceFileLoader("fogg_cli_mod", FOGG_BIN)
+        loader = importlib.machinery.SourceFileLoader("fogg_cli_mod", FOGG_SCRIPT)
         spec = importlib.util.spec_from_loader("fogg_cli_mod", loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
-        _FOGG_MOD_CACHE[FOGG_BIN] = mod
+        _FOGG_MOD_CACHE[FOGG_SCRIPT] = mod
     return mod
 
 
@@ -224,6 +225,12 @@ def build_t3_action_argv(t3_status: dict) -> tuple[str, list[str]]:
         xdg_term = shutil.which("xdg-terminal-exec")
         if xdg_term:
             return ("install", [xdg_term, "-e", "bash", "-c", shell_body])
+        for term, flag in (("ghostty", "-e"), ("kitty", "--"), ("alacritty", "-e"), ("wezterm", "start")):
+            tbin = shutil.which(term)
+            if tbin:
+                if term == "wezterm":
+                    return ("install", [tbin, "start", "--", "bash", "-c", shell_body])
+                return ("install", [tbin, flag, "bash", "-c", shell_body])
     browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
     if browser:
         return ("url", [browser, str(t3_status.get("url") or "https://t3.codes")])

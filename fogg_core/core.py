@@ -112,6 +112,115 @@ FRAME_S = FRAME / RATE
 AEC_SOURCE = "fogg-echo-cancel-source"
 HYPR_BINDINGS_LUA = os.path.expanduser("~/.config/hypr/bindings.lua")
 HYPR_BINDINGS_CONF = os.path.expanduser("~/.config/hypr/bindings.conf")
+HYPR_FOGG_LUA = os.path.expanduser("~/.config/hypr/fogg.lua")
+HYPR_MAIN_LUA = os.path.expanduser("~/.config/hypr/hyprland.lua")
+HYPR_FOGG_CONF = os.path.expanduser("~/.config/hypr/fogg.conf")
+HYPR_MAIN_CONF = os.path.expanduser("~/.config/hypr/hyprland.conf")
+
+
+def fogg_executable():
+    """Return the preferred Fogg CLI entrypoint (honors FOGG_BIN wrapper on NixOS)."""
+    env_bin = str(os.environ.get("FOGG_BIN") or "").strip()
+    if env_bin and not IS_DEV_SANDBOX:
+        expanded = os.path.expanduser(env_bin)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    return os.path.join(HERE, "fogg")
+
+
+def _read_os_release(path="/etc/os-release"):
+    info = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln or ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                info[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return info
+
+
+def is_omarchy(os_release_path="/etc/os-release"):
+    """True when running inside an Omarchy desktop environment."""
+    import shutil
+    env_distro = str(os.environ.get("FOGG_DISTRO") or "").strip().lower()
+    if env_distro:
+        return env_distro == "omarchy"
+    if shutil.which("omarchy-shell") or shutil.which("omarchy"):
+        return True
+    if os.path.isdir("/usr/share/omarchy") or os.path.isdir(os.path.expanduser("~/.local/state/omarchy")):
+        return True
+    osr = _read_os_release(os_release_path)
+    return str(osr.get("ID") or "").strip().lower() == "omarchy"
+
+
+def detect_distro(os_release_path="/etc/os-release"):
+    """Detect normalized Linux distro identifier (omarchy, nixos, cachyos, endeavouros, arch, ...)."""
+    env_distro = str(os.environ.get("FOGG_DISTRO") or "").strip().lower()
+    if env_distro:
+        return env_distro
+    osr = _read_os_release(os_release_path)
+    did = str(osr.get("ID") or "").strip().lower()
+    if did == "nixos" or (os_release_path == "/etc/os-release" and os.path.exists("/etc/NIXOS")):
+        return "nixos"
+    if is_omarchy(os_release_path):
+        return "omarchy"
+    if did in ("cachyos", "endeavouros", "arch"):
+        return did
+    if did:
+        return did
+    id_like = str(osr.get("ID_LIKE") or "").lower().split()
+    if "arch" in id_like:
+        return "arch"
+    return "linux"
+
+
+def is_nixos(os_release_path="/etc/os-release"):
+    """True when running on NixOS."""
+    return detect_distro(os_release_path) == "nixos"
+
+
+def pkg_install_hint(pkg, *, aur=False, nix_attr=None):
+    """Return a distro-aware package installation hint string."""
+    import shutil
+    distro = detect_distro()
+    if distro == "omarchy" and shutil.which("omarchy-pkg-add"):
+        return f"omarchy-pkg-add {pkg}"
+    if distro == "nixos":
+        attr = nix_attr or pkg
+        return f"add {attr} to your NixOS / Home Manager packages (or run: nix profile install nixpkgs#{attr})"
+    if aur:
+        if shutil.which("paru"):
+            return f"paru -S {pkg}"
+        if shutil.which("yay"):
+            return f"yay -S {pkg}"
+        return f"install {pkg} from the AUR (e.g. paru -S {pkg} or yay -S {pkg})"
+    if shutil.which("pacman"):
+        return f"sudo pacman -S {pkg}"
+    return f"install {pkg}"
+
+
+def find_quickshell_bin():
+    """Locate the Quickshell executable (`FOGG_QUICKSHELL_BIN`, `qs`, or `quickshell`)."""
+    import shutil
+    env_qs = str(os.environ.get("FOGG_QUICKSHELL_BIN") or "").strip()
+    if env_qs:
+        expanded = os.path.expanduser(env_qs)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+        if shutil.which(env_qs):
+            return env_qs
+    if shutil.which("qs"):
+        return "qs"
+    if shutil.which("quickshell"):
+        return "quickshell"
+    return None
 
 
 class Problem(Exception):
@@ -1247,6 +1356,18 @@ def _hypr_ipc(cmd, timeout=1.5):
             pass
 
 
+def _hypr_reply_ok(text):
+    """True when a Hyprland IPC/CLI reply indicates success (or silent exit-0)."""
+    low = str(text or "").strip().lower()
+    if not low:
+        return True
+    if low.startswith("ok"):
+        return True
+    if any(bad in low for bad in ("unknown request", "invalid dispatcher", "invalid", "error", "couldn't")):
+        return False
+    return True
+
+
 def _hypr_eval(lua_code, timeout=1.5):
     """Evaluate Hyprland Lua via direct IPC socket with `hyprctl eval` fallback."""
     import subprocess
@@ -1258,7 +1379,7 @@ def _hypr_eval(lua_code, timeout=1.5):
     try:
         r = subprocess.run(["hyprctl", "eval", lua_code],
                            capture_output=True, text=True, timeout=timeout)
-        return r.returncode == 0
+        return r.returncode == 0 and _hypr_reply_ok(r.stdout)
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1274,7 +1395,7 @@ def _hypr_dispatch_cmd(arg, timeout=1.5):
     try:
         r = subprocess.run(["hyprctl", "dispatch", arg],
                            capture_output=True, text=True, timeout=timeout)
-        return r.returncode == 0
+        return r.returncode == 0 and _hypr_reply_ok(r.stdout)
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1452,6 +1573,8 @@ def _install_arch_package(pkg, *, title=""):
     import shlex
     import shutil
     import subprocess
+    if is_nixos() or (not shutil.which("pacman") and not shutil.which("omarchy-pkg-add")):
+        raise Problem(f"Missing package {pkg}: {pkg_install_hint(pkg)}")
     if shutil.which("pacman"):
         if subprocess.run(["pacman", "-Q", "--", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return
@@ -1536,14 +1659,28 @@ def _download_file(url, dest, *, label="", timeout=30, sha256=""):
 def _install_and_start_unit(unit, unit_file, desc, exec_start, restart_mode="on-failure",
                             restart_sec=2, after="graphical-session.target", restart=False,
                             err_label="service", prevent_exit_status=None):
+    import errno
     os.makedirs(os.path.dirname(unit_file), exist_ok=True)
     extra_svc = f"RestartPreventExitStatus={prevent_exit_status}\n" if prevent_exit_status is not None else ""
-    with open(unit_file, "w", encoding="utf-8") as f:
-        f.write(f"[Unit]\nDescription={desc}\nPartOf=graphical-session.target\nAfter={after}\n\n"
-                f"[Service]\nExecStart={exec_start}\nRestart={restart_mode}\nRestartSec={restart_sec}\n{extra_svc}\n"
-                "[Install]\nWantedBy=graphical-session.target\n")
+    readonly_managed = os.path.islink(unit_file) and os.path.realpath(unit_file).startswith("/nix/store/")
+    if not readonly_managed:
+        try:
+            with open(unit_file, "w", encoding="utf-8") as f:
+                f.write(f"[Unit]\nDescription={desc}\nPartOf=graphical-session.target\nAfter={after}\n\n"
+                        f"[Service]\nExecStart={exec_start}\nRestart={restart_mode}\nRestartSec={restart_sec}\n{extra_svc}\n"
+                        "[Install]\nWantedBy=graphical-session.target\n")
+        except OSError as exc:
+            if os.path.exists(unit_file) and exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+                readonly_managed = True
+            else:
+                raise
     _systemctl("daemon-reload")
-    r = _systemctl("restart", unit) if restart else _systemctl("enable", "--now", unit)
+    if restart:
+        r = _systemctl("restart", unit)
+    else:
+        r = _systemctl("enable", "--now", unit)
+        if r.returncode != 0 and readonly_managed:
+            r = _systemctl("start", unit)
     if r.returncode != 0:
         raise Problem(r.stderr.strip() or f"Could not {'restart' if restart else 'start'} {err_label}")
 
@@ -1859,7 +1996,7 @@ def overlay_start():
             # starting it again changes nothing. A fresh one takes the socket back.
             subprocess.run(["systemctl", "--user", "restart", UNIT], capture_output=True)
             return _overlay_answers()
-        child = spawn([os.path.join(HERE, "fogg"), "overlay"], "overlay.log")
+        child = spawn([fogg_executable(), "overlay"], "overlay.log")
         if _overlay_answers():
             return True
         # Never leave behind an overlay that nobody can talk to.
@@ -2011,7 +2148,7 @@ def after_start(cfg, session, carrying=False, *, barge_hold=False, was_speaking=
         return
     # Spawn `_worker` BEFORE overlay IPC so worker boot & `parec` startup
     # overlap with Quickshell's UI frame (0 ms overlay latency on the mic-open path).
-    spawn([os.path.join(HERE, "fogg"), "_worker", session], "worker.log")
+    spawn([fogg_executable(), "_worker", session], "worker.log")
     style = style_of(cfg)
     if barge_hold:
         if was_speaking and reply_ctx:
@@ -2223,13 +2360,24 @@ def _app_matches_window(app, win):
 def open_command(app):
     """The command that brings `app` up: focus its window if it has one, else start it."""
     import re
+    import shutil
     wanted = _app_window_tokens(app)
     for c in _hypr_json("clients", []):
         if isinstance(c, dict) and {(c.get("class") or "").lower(), (c.get("initialClass") or "").lower()} & wanted:
-            return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{c["address"]}" }})']
+            if is_omarchy():
+                return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{c["address"]}" }})']
+            return ["hyprctl", "dispatch", "focuswindow", f'address:{c["address"]}']
     target = app["id"]
     if app.get("path") and not re.fullmatch(r"[A-Za-z0-9._@-]+", target):
         target = app["path"]
+    if shutil.which("uwsm-app"):
+        return ["uwsm-app", "--", target]
+    if shutil.which("gtk-launch") and app.get("id") and re.fullmatch(r"[A-Za-z0-9._@-]+", str(app["id"])):
+        return ["gtk-launch", str(app["id"])]
+    if shutil.which("gio") and app.get("path"):
+        return ["gio", "launch", str(app["path"])]
+    if shutil.which("xdg-open") and (app.get("path") or target):
+        return ["xdg-open", str(app.get("path") or target)]
     return ["uwsm-app", "--", target]
 
 
@@ -2664,18 +2812,149 @@ def _is_fast_launcher_cmd(argv):
     if not argv:
         return False
     base = os.path.basename(str(argv[0]))
-    return base in ("uwsm-app", "omarchy-agent-prompt") or base.startswith("omarchy-launch-")
+    return base in ("uwsm-app", "gtk-launch", "xdg-open", "omarchy-agent-prompt") or base.startswith("omarchy-launch-")
+
+
+def _hyprlua_dispatch_fallback(expr):
+    """Translate Omarchy Hyprlua dispatcher expressions to standard Hyprland dispatch args."""
+    import re
+    s = str(expr or "").strip()
+    m_ws = re.fullmatch(r"o\.workspaces\.focus\(\s*(\d+)\s*\)", s)
+    if m_ws:
+        return ["workspace", m_ws.group(1)]
+    if s == "hl.dsp.window.close()":
+        return ["killactive", ""]
+    if s.startswith("hl.dsp.window.fullscreen("):
+        return ["fullscreen", "0"]
+    if s.startswith("hl.dsp.window.float("):
+        return ["togglefloating", ""]
+    m_foc = re.search(r'hl\.dsp\.focus\(\{\s*window\s*=\s*"([^"]+)"\s*\}\)', s)
+    if m_foc:
+        return ["focuswindow", m_foc.group(1)]
+    return None
+
+
+def _resolve_standalone_argv(argv):
+    """Translate missing Omarchy-only route commands to standard Hyprland/Linux tools.
+
+    Returns the original `argv` unchanged whenever `argv[0]` is already available on PATH.
+    Returns a fallback argv list when `argv[0]` is missing and a standard equivalent is available,
+    or None if no fallback binary exists on the system.
+    """
+    import shutil
+    if not argv:
+        return argv
+    cmd0 = str(argv[0])
+    if shutil.which(cmd0):
+        return argv
+    base = os.path.basename(cmd0)
+
+    if base == "omarchy-audio-output-volume":
+        change = str(argv[1] if len(argv) > 1 else "").strip().lower()
+        if shutil.which("wpctl"):
+            if change == "raise":
+                return ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"]
+            if change == "lower":
+                return ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]
+            if change == "mute-toggle":
+                return ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]
+        if shutil.which("pactl"):
+            if change == "raise":
+                return ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"]
+            if change == "lower":
+                return ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
+            if change == "mute-toggle":
+                return ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]
+        return None
+
+    if base == "omarchy-shell" and len(argv) >= 3 and str(argv[1]) == "media":
+        act = str(argv[2]).strip()
+        if shutil.which("playerctl"):
+            mapping = {"playPause": "play-pause", "next": "next", "previous": "previous"}
+            p_act = mapping.get(act, act.lower())
+            return ["playerctl", p_act]
+        return None
+
+    if base == "omarchy-launch-browser":
+        if shutil.which("xdg-open"):
+            return ["xdg-open", *[str(a) for a in argv[1:]]]
+        return None
+
+    if base == "omarchy-launch-terminal":
+        rest = [str(a) for a in argv[1:]]
+        if shutil.which("xdg-terminal-exec"):
+            return ["xdg-terminal-exec", "-e", *rest] if rest else ["xdg-terminal-exec"]
+        for term, flag in (("foot", "-e"), ("ghostty", "-e"), ("kitty", "--"), ("alacritty", "-e"), ("wezterm", "start")):
+            if shutil.which(term):
+                if term == "wezterm":
+                    return ([term, "start", "--", *rest] if rest else [term])
+                return ([term, flag, *rest] if rest else [term])
+        return None
+
+    if base == "omarchy-capture-screenshot":
+        what = str(argv[1] if len(argv) > 1 else "smart").strip().lower()
+        if shutil.which("hyprshot"):
+            mode = "output" if what == "fullscreen" else "region"
+            return ["hyprshot", "-m", mode]
+        if shutil.which("grim"):
+            pics = os.path.expanduser("~/Pictures")
+            os.makedirs(pics, exist_ok=True)
+            out_file = os.path.join(pics, f"screenshot-{time.strftime('%Y%m%d-%H%M%S')}.png")
+            return ["grim", out_file]
+        return None
+
+    if base == "omarchy-system-lock":
+        for locker in (["hyprlock"], ["swaylock"], ["loginctl", "lock-session"]):
+            if shutil.which(locker[0]):
+                return locker
+        return None
+
+    if base == "omarchy-toggle-nightlight":
+        if shutil.which("hyprsunset"):
+            return ["bash", "-c", "pkill -x hyprsunset || hyprsunset -t 4000 >/dev/null 2>&1 &"]
+        if shutil.which("gammastep"):
+            return ["bash", "-c", "pkill -x gammastep || gammastep -O 4000 >/dev/null 2>&1 &"]
+        return None
+
+    if base == "uwsm-app" and len(argv) >= 3 and str(argv[1]) == "--":
+        target = str(argv[2])
+        extra = [str(a) for a in argv[3:]]
+        if target.endswith(".desktop") and shutil.which("gtk-launch"):
+            return ["gtk-launch", target, *extra]
+        if shutil.which(target):
+            return [target, *extra]
+        if shutil.which("xdg-open"):
+            return ["xdg-open", *(extra or [target])]
+        return None
+
+    return argv
 
 
 def run_command(argv):
     """Start a route's command; report a failure if it dies right away."""
     import subprocess
     if argv and len(argv) >= 3 and os.path.basename(str(argv[0])) == "hyprctl" and argv[1] == "dispatch":
-        out = _hypr_ipc("dispatch " + " ".join(str(a) for a in argv[2:]))
+        raw_expr = " ".join(str(a) for a in argv[2:])
+        out = _hypr_ipc("dispatch " + raw_expr)
         if out is not None:
-            if not out.strip().lower().startswith("ok"):
-                raise Problem("hyprctl failed")
-            return
+            if out.strip().lower().startswith("ok"):
+                return
+            fb = _hyprlua_dispatch_fallback(raw_expr)
+            if fb:
+                fb_expr = " ".join(p for p in fb if p)
+                out2 = _hypr_ipc("dispatch " + fb_expr)
+                if out2 is not None and out2.strip().lower().startswith("ok"):
+                    return
+            raise Problem("hyprctl failed")
+        # Fallback to hyprctl CLI when IPC socket is unavailable; retry with standard dispatcher if Hyprlua fails.
+        fb = _hyprlua_dispatch_fallback(raw_expr)
+        if fb and not is_omarchy():
+            argv = ["hyprctl", "dispatch", *[p for p in fb if p]]
+    else:
+        resolved = _resolve_standalone_argv(argv)
+        if resolved is None:
+            raise Problem(f"Command not found: {argv[0]}")
+        argv = resolved
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
         with open(os.path.join(STATE_DIR, "commands.log"), "ab") as out:
@@ -4496,26 +4775,37 @@ def _extract_lua_fogg_targets(expr, home_dir=None):
     return targets
 
 
-def diagnose_hyprland_fogg_bindings(lua_path=None, conf_path=None, *, home_dir=None):
+def diagnose_hyprland_fogg_bindings(lua_path=None, conf_path=None, *, home_dir=None, fogg_conf_path=None, fogg_lua_path=None):
     """Inspect Hyprland bindings files for Fogg shortcuts pointing to a missing executable.
 
     Returns a list of dicts describing broken targets (empty when all bindings resolve cleanly).
     """
     import re
     lua_file = os.path.expanduser(lua_path) if lua_path is not None else HYPR_BINDINGS_LUA
+    fogg_lua_file = os.path.expanduser(fogg_lua_path) if fogg_lua_path is not None else HYPR_FOGG_LUA
     conf_file = os.path.expanduser(conf_path) if conf_path is not None else HYPR_BINDINGS_CONF
+    fogg_file = os.path.expanduser(fogg_conf_path) if fogg_conf_path is not None else HYPR_FOGG_CONF
 
     targets_to_scan = []
-    if lua_path is not None or conf_path is not None:
+    if lua_path is not None or conf_path is not None or fogg_conf_path is not None or fogg_lua_path is not None:
         if lua_path is not None and os.path.isfile(lua_file):
             targets_to_scan.append(("lua", lua_file))
+        if fogg_lua_path is not None and os.path.isfile(fogg_lua_file):
+            targets_to_scan.append(("lua", fogg_lua_file))
+        if fogg_conf_path is not None and os.path.isfile(fogg_file):
+            targets_to_scan.append(("conf", fogg_file))
         if conf_path is not None and os.path.isfile(conf_file):
             targets_to_scan.append(("conf", conf_file))
     else:
         if os.path.isfile(lua_file):
             targets_to_scan.append(("lua", lua_file))
-        elif os.path.isfile(conf_file):
-            targets_to_scan.append(("conf", conf_file))
+        else:
+            if os.path.isfile(fogg_lua_file):
+                targets_to_scan.append(("lua", fogg_lua_file))
+            if os.path.isfile(fogg_file):
+                targets_to_scan.append(("conf", fogg_file))
+            if os.path.isfile(conf_file):
+                targets_to_scan.append(("conf", conf_file))
 
     broken = []
     seen = set()

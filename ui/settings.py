@@ -2641,8 +2641,9 @@ def run_app(argv: list[str]) -> int:
                 dictation_style_opts,
                 cur_dictation_style,
             ))
+            on_omarchy = bool(self.fogg.is_omarchy()) if hasattr(self.fogg, "is_omarchy") else True
             orb_theme_opts = [
-                ("Omarchy Theme (Auto)", "omarchy"),
+                ("Omarchy Theme (Auto)" if on_omarchy else "System Theme (Auto / Classic)", "omarchy"),
                 ("Classic Prism", "classic"),
                 ("Custom Colors", "custom"),
             ]
@@ -2651,7 +2652,11 @@ def run_app(argv: list[str]) -> int:
                 cur_orb_theme = "omarchy"
             orb_theme_row = self._combo_row(
                 "Orb Theme",
-                "Adapts the spark orb and caption bubble live to the active Omarchy theme",
+                (
+                    "Adapts the spark orb and caption bubble live to the active Omarchy theme"
+                    if on_omarchy
+                    else "Adapts to the desktop theme when present, otherwise uses Classic Prism"
+                ),
                 "overlay", "theme",
                 orb_theme_opts,
                 cur_orb_theme,
@@ -2659,7 +2664,7 @@ def run_app(argv: list[str]) -> int:
             )
             g_main.add(orb_theme_row)
             self._add_rows(g_main, [
-                ("combo", "Top-Bar Icon", "Monochrome adapts to the active Omarchy theme", "overlay", "tray_icon", [
+                ("combo", "Top-Bar Icon", "Monochrome adapts to the active desktop theme", "overlay", "tray_icon", [
                     ("Monochrome (Theme-adaptive)", "monochrome"),
                     ("Color (Spark Orb)", "color"),
                 ], "monochrome", {"shortcut": "Alt+I"}),

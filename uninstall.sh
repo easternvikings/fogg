@@ -137,26 +137,44 @@ rm -f "$HOME/.local/share/applications/fogg-settings.desktop"
 rm -f "$HOME/.local/share/applications/fogg-setup.desktop"
 rm -f "$HOME/.local/share/applications/fogg-tutorial.desktop"
 
-# Cleanly remove Fogg's fenced Hyprland keybinding block if installed by `fogg init`.
+# Cleanly remove Fogg's fenced Hyprland keybinding block(s) if installed by `fogg init` / `fogg keys install`.
 python3 - <<'PY' || true
-import os, re, shutil, subprocess
+import errno, os, re, shutil, subprocess
 removed = False
-for path, start, end in (
-    (os.path.expanduser("~/.config/hypr/bindings.lua"), "-- >>> fogg", "-- <<< fogg"),
-    (os.path.expanduser("~/.config/hypr/bindings.conf"), "# >>> fogg", "# <<< fogg"),
-):
+targets = (
+    (os.path.expanduser("~/.config/hypr/bindings.lua"), "-- >>> fogg", "-- <<< fogg", False),
+    (os.path.expanduser("~/.config/hypr/fogg.lua"), "-- >>> fogg", "-- <<< fogg", True),
+    (os.path.expanduser("~/.config/hypr/hyprland.lua"), "-- >>> fogg", "-- <<< fogg", False),
+    (os.path.expanduser("~/.config/hypr/fogg.conf"), "# >>> fogg", "# <<< fogg", True),
+    (os.path.expanduser("~/.config/hypr/hyprland.conf"), "# >>> fogg", "# <<< fogg", False),
+    (os.path.expanduser("~/.config/hypr/bindings.conf"), "# >>> fogg", "# <<< fogg", False),
+)
+for path, start, end, unlink_if_empty in targets:
     if not os.path.isfile(path):
         continue
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        orig = fh.read()
+    if os.path.islink(path) and os.path.realpath(path).startswith("/nix/store/"):
+        continue
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            orig = fh.read()
+    except OSError:
+        continue
     pat = re.compile(r"\n?" + re.escape(start) + r".*?" + re.escape(end) + r"\n?", re.DOTALL)
     updated, count = pat.subn("\n", orig)
     if count > 0:
         updated = updated.strip("\n") + ("\n" if updated.strip() else "")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(updated)
-        removed = True
-        print(f"Removed Fogg keybindings from {path}.")
+        try:
+            if unlink_if_empty and not updated.strip():
+                os.unlink(path)
+                print(f"Removed {path}.")
+            else:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+                print(f"Removed Fogg keybindings from {path}.")
+            removed = True
+        except OSError as exc:
+            if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                raise
 if removed and shutil.which("hyprctl"):
     subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
 PY

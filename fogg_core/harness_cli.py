@@ -1613,7 +1613,7 @@ def cmd_tray(argv):
     if what in ("start", "restart"):
         _install_and_start_unit(
             TRAY_UNIT, _tray_unit_path(), "Fogg tray: persistent top-bar icon and menu",
-            f"{os.path.join(HERE, 'fogg')} tray run", restart=(what == "restart"), err_label="tray service",
+            f"{fogg_executable()} tray run", restart=(what == "restart"), err_label="tray service",
         )
         print(f"Tray service {'started' if what == 'start' else 'restarted'} ({TRAY_UNIT}).")
         return 0
@@ -2136,7 +2136,7 @@ def setup_wizard_run(cfg, command="", target="", dry=False, source="voice", wind
 
     if not alive:
         if cmd == "open":
-            argv = [os.path.join(HERE, "fogg"), "setup"]
+            argv = [fogg_executable(), "setup"]
             if dry:
                 return _act("Would open Fogg Setup")
             spawn(argv)
@@ -2936,8 +2936,15 @@ def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
                     time.sleep(0.15)
                 return True
 
-    if os.path.isfile(_unit_path(UNIT)) or os.path.isfile(f"/usr/lib/systemd/user/{UNIT}"):
+    if (
+        os.path.isfile(_unit_path(UNIT))
+        or os.path.islink(_unit_path(UNIT))
+        or os.path.isfile(f"/usr/lib/systemd/user/{UNIT}")
+        or os.path.isfile(f"/etc/systemd/user/{UNIT}")
+    ):
         r = _systemctl("enable", "--now", UNIT)
+        if r.returncode != 0:
+            r = _systemctl("start", UNIT)
         if r.returncode == 0:
             deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
@@ -3063,7 +3070,14 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         broken_binds = diagnose_hyprland_fogg_bindings()
         bound_already = bool(keys_info["talk_bound"]) or ui_onb.check_hyprland_binding()
         use_lua = os.path.isfile(ui_onb.HYPR_BINDINGS_LUA_PATH)
-        bind_file_label = "~/.config/hypr/bindings.lua" if use_lua else "~/.config/hypr/bindings.conf"
+        use_standalone_lua = (not use_lua) and (
+            os.path.isfile(ui_onb.HYPR_MAIN_LUA_PATH) or os.path.isfile(ui_onb.HYPR_FOGG_LUA_PATH)
+        )
+        bind_file_label = (
+            "~/.config/hypr/bindings.lua"
+            if use_lua
+            else ("~/.config/hypr/fogg.lua" if use_standalone_lua else "~/.config/hypr/fogg.conf")
+        )
         if broken_binds:
             b0 = broken_binds[0]
             short_f = b0["file"].replace(os.path.expanduser("~"), "~", 1)
@@ -3116,11 +3130,21 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
                 if res.get("reload_error"):
                     output_fn(_format_init_row("!", "Hyprland keys", f"saved to {res['path']}, reload failed: {res['reload_error']}", kind="warn", color=color))
                 else:
-                    output_fn(_format_init_row("✓", "Hyprland keys", f"Right Alt (talk) · Left Alt (dictation) in {bind_file_label}", kind="ok", color=color))
+                    saved_lbl = str(res.get("path") or bind_file_label).replace(os.path.expanduser("~"), "~", 1)
+                    if res.get("source_added"):
+                        src_name = os.path.basename(str(res.get("source_path") or "hyprland.conf"))
+                        saved_lbl += f" (loaded from {src_name})"
+                    output_fn(_format_init_row("✓", "Hyprland keys", f"Right Alt (talk) · Left Alt (dictation) in {saved_lbl}", kind="ok", color=color))
+                    if res.get("source_skipped") and res.get("source_hint"):
+                        output_fn(_format_init_row("•", "Hyprland include", res["source_hint"], kind="muted", color=color))
                     keys_info = resolve_primary_keys()
             else:
                 output_fn(_format_init_row("•", "Hyprland keys", "Skipped keybinding — add your own snippet anytime:", kind="muted", color=color))
-                snip = ui_onb.hyprland_lua_binding_snippet() if use_lua else ui_onb.hyprland_binding_snippet()
+                snip = (
+                    ui_onb.hyprland_lua_binding_snippet()
+                    if use_lua
+                    else (ui_onb.hyprland_standalone_lua_binding_snippet() if use_standalone_lua else ui_onb.hyprland_binding_snippet())
+                )
                 for ln in snip.strip().splitlines():
                     output_fn(f"      {ln}")
 
@@ -3226,7 +3250,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     _emit_after(_ctrl_line("Fogg bar icon", "Switch models, voice speed, wake word, or Settings"))
 
     if will_launch_tour:
-        fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(HERE, "fogg")
+        fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and not os.environ.get("FOGG_BIN") and os.path.isfile("/usr/bin/fogg")) else fogg_executable()
         spark_star = _fg_rgb(47, 213, 255, "✦", bold=True, color=color)
         _emit_after("")
         _emit_after(f"  {spark_star} " + _bold_txt("Look down — the Fogg orb is rising to walk you through setup by voice.", color=color))
@@ -3327,7 +3351,7 @@ def cmd_tutorial(cfg, argv):
                     return 0
                 is_tty = bool(sys.stdout is not None and sys.stdout.isatty())
                 if is_tty and not want_fg:
-                    fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and os.path.isfile("/usr/bin/fogg")) else os.path.join(HERE, "fogg")
+                    fogg_bin = "/usr/bin/fogg" if (not IS_DEV_SANDBOX and not os.environ.get("FOGG_BIN") and os.path.isfile("/usr/bin/fogg")) else fogg_executable()
                     spawn([fogg_bin, "tutorial", "--foreground"])
                     broken_binds = diagnose_hyprland_fogg_bindings()
                     if broken_binds:
@@ -4340,8 +4364,44 @@ def cmd_bug(argv):
 
 
 def cmd_keys(cfg, argv):
-    """fogg keys [status | active-press <deactivate|interrupt|toggle> | double-tap <mute_voice|command|off|toggle> | double-ms <ms> | tap-ms <ms>]"""
+    """fogg keys [status | install | remove | snippet | active-press <deactivate|interrupt|toggle> | double-tap <mute_voice|command|off|toggle> | double-ms <ms> | tap-ms <ms>]"""
     op = (argv[0] if argv else "status").strip().lower()
+    if op in ("install", "remove", "snippet"):
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from ui import onboarding as ui_onb
+        if op == "snippet":
+            if os.path.isfile(ui_onb.HYPR_BINDINGS_LUA_PATH):
+                snip = ui_onb.hyprland_lua_binding_snippet()
+            elif os.path.isfile(ui_onb.HYPR_MAIN_LUA_PATH) or os.path.isfile(ui_onb.HYPR_FOGG_LUA_PATH):
+                snip = ui_onb.hyprland_standalone_lua_binding_snippet()
+            else:
+                snip = ui_onb.hyprland_binding_snippet()
+            print(snip.rstrip())
+            return 0
+        if IS_DEV_SANDBOX and "--force" not in argv:
+            print("Skipped in dev sandbox (pass --force to modify live Hyprland bindings).")
+            return 0
+        reload_hypr = "--no-reload" not in argv
+        if op == "install":
+            res = ui_onb.install_hyprland_binding(reload_hypr=reload_hypr)
+            short_p = str(res.get("path") or "").replace(os.path.expanduser("~"), "~", 1)
+            status_lbl = "already present in" if res.get("already_present") else "installed to"
+            src_short = str(res.get("source_path") or "").replace(os.path.expanduser("~"), "~", 1)
+            extra = f" (loaded from {src_short})" if (res.get("source_added") and src_short) else ""
+            print(f"Hyprland keybindings {status_lbl} {short_p}{extra}.")
+            if res.get("source_skipped") and res.get("source_hint"):
+                print(f"Note: {res['source_hint']}")
+            if res.get("reload_error"):
+                print(f"Warning: hyprctl reload failed: {res['reload_error']}", file=sys.stderr)
+            return 0
+        rem = ui_onb.remove_hyprland_binding(reload_hypr=reload_hypr)
+        if rem.get("removed"):
+            short_ps = ", ".join(p.replace(os.path.expanduser("~"), "~", 1) for p in rem["paths"])
+            print(f"Removed Fogg keybindings from {short_ps}.")
+        else:
+            print("No Fogg Hyprland keybindings found.")
+        return 0
     val = " ".join(argv[1:]).strip() if len(argv) > 1 else ""
     res = activation_key_run(cfg, op=op, value=val, dry=False)
     if res.get("label"):
@@ -4428,6 +4488,8 @@ def _status_cache_signature(cfg):
     return [
         _file_mtime_ns(cfg.get("_path") if isinstance(cfg, dict) else ""),
         _file_mtime_ns(HYPR_BINDINGS_LUA),
+        _file_mtime_ns(HYPR_FOGG_LUA),
+        _file_mtime_ns(HYPR_FOGG_CONF),
         _file_mtime_ns(HYPR_BINDINGS_CONF),
         prov,
         str(prov_tbl.get("model") or ""),
@@ -4610,6 +4672,8 @@ def status_snapshot(cfg, *, light=False):
         "t3_project_title": t3_settings(cfg)["project_title"],
         **cached_plugin_update_summary(),
         "env": RUNTIME_ENV,
+        "distro": detect_distro(),
+        "is_omarchy": is_omarchy(),
         "is_dev_sandbox": IS_DEV_SANDBOX,
         "profile": PROFILE,
         "install_dir": HERE,
@@ -4710,7 +4774,7 @@ def cmd_overlay():
     # The overlay binds the socket this install talks to: the dev sandbox's when
     # run from a checkout, and never the installed overlay's.
     os.environ["FOGG_RUNTIME_DIR"] = RUN
-    os.environ["FOGG_BIN"] = os.path.join(HERE, "fogg")
+    os.environ["FOGG_BIN"] = fogg_executable()
     try:
         software = bool(load_config().get("overlay", {}).get("software", False))
     except Problem:
@@ -4728,7 +4792,10 @@ def cmd_overlay():
         mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
         if os.path.exists(mesa):
             os.environ["__EGL_VENDOR_LIBRARY_FILENAMES"] = mesa
-    os.execvp("qs", ["qs", "-p", os.path.join(HERE, "overlay")])
+    qs_bin = find_quickshell_bin()
+    if not qs_bin:
+        raise Problem(f"Quickshell (qs) not found: {pkg_install_hint('quickshell', aur=True, nix_attr='quickshell')}")
+    os.execvp(qs_bin, [qs_bin, "-p", os.path.join(HERE, "overlay")])
 
 
 _HELP_COL_WIDTH = 13

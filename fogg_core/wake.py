@@ -1638,7 +1638,7 @@ def _spawn_reply_window(cfg, event, res, window_s, clear_ms, f_label, keep_audio
         kind=res["kind"], heard=heard_line, clear_ms=clear_ms, confirm=is_confirm, bug_id=bug_id,
     ))
     try:
-        spawn([os.path.join(HERE, "fogg"), "_reply", reply_session], "reply.log")
+        spawn([fogg_executable(), "_reply", reply_session], "reply.log")
     except OSError:
         remove("reply_handoff.json")
         if read("reply_listen") == reply_session:
@@ -4592,7 +4592,7 @@ def cmd_wake(argv, cfg=None):
                 ensure_stt_ready_background(c)
         _install_and_start_unit(
             WAKE_UNIT, _unit_path(WAKE_UNIT), 'Fogg wake word: listens for "Fogg"',
-            f"{os.path.join(HERE, 'fogg')} listen", restart_mode="on-failure", restart_sec=3,
+            f"{fogg_executable()} listen", restart_mode="on-failure", restart_sec=3,
             after=f"graphical-session.target {STT_UNIT}", err_label="the listener",
             prevent_exit_status=78,
         )
@@ -4729,7 +4729,7 @@ def cmd_check(cfg):
             line(True, f"native STT active ({stt_ep})")
     else:
         line(False, "speech backend (fogg-stt is not running)", stt_fix_hint)
-    line(bool(shutil.which("wtype")), "wtype (types text)", "omarchy pkg add wtype")
+    line(bool(shutil.which("wtype")), "wtype (types text)", pkg_install_hint("wtype"))
     client = model_client(cfg)
     if client.provider == "claude":
         ok_cli, label, hint = client.check()
@@ -4748,8 +4748,11 @@ def cmd_check(cfg):
         line(ok_m, label, hint)
     overlay_hint = (
         f"./bin/dev overlay (or systemctl --user start {UNIT})"
-        if IS_DEV_SANDBOX else
-        f"omarchy plugin enable easternvikings.fogg (or systemctl --user start {UNIT})"
+        if IS_DEV_SANDBOX else (
+            f"omarchy plugin enable easternvikings.fogg (or systemctl --user start {UNIT})"
+            if is_omarchy() else
+            f"systemctl --user start {UNIT}"
+        )
     )
     line(
         overlay_send({"state": "ping"}),
@@ -4846,10 +4849,32 @@ def cmd_check(cfg):
                 f"Install T3 Code ({t3s['install_hint']}) or a terminal + coding CLI for fallback"
             )
             line(False, f"self-improve dev mode (repo {si['repo']})", hint)
+    _omarchy_optional_bins = {
+        "omarchy-agent-prompt",
+        "omarchy-reminder",
+        "omarchy-toggle-nightlight",
+        "omarchy-capture-screenshot",
+        "omarchy-system-lock",
+        "omarchy-launch-browser",
+        "omarchy-launch-terminal",
+        "omarchy-audio-output-volume",
+        "omarchy-shell",
+    }
+    on_omarchy = is_omarchy()
     for name, route in routes.items():
         if "run" in route:
-            cmd = os.path.expanduser(route["run"][0])
-            line(bool(shutil.which(cmd)), f"route {name}: {route['run'][0]}", "command not found")
+            raw_cmd = route["run"][0]
+            cmd = os.path.expanduser(raw_cmd)
+            if shutil.which(cmd):
+                line(True, f"route {name}: {raw_cmd}")
+            else:
+                fb = _resolve_standalone_argv(route["run"])
+                if fb and fb is not route["run"] and shutil.which(str(fb[0])):
+                    line(True, f"route {name}: {fb[0]} (standalone fallback)")
+                elif not on_omarchy and os.path.basename(cmd) in _omarchy_optional_bins:
+                    print(f"  --   route {name}: {raw_cmd} (optional on standalone Hyprland)")
+                else:
+                    line(False, f"route {name}: {raw_cmd}", "command not found")
     return 0 if ok else 1
 
 

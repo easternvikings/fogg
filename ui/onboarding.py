@@ -11,6 +11,7 @@ offers a single button to launch `fogg init` in Omarchy's floating terminal.
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import shlex
@@ -48,6 +49,10 @@ SETUP_MIN_SIZE = (360, 420)
 
 HYPR_BINDINGS_PATH = os.path.expanduser("~/.config/hypr/bindings.conf")
 HYPR_BINDINGS_LUA_PATH = os.path.expanduser("~/.config/hypr/bindings.lua")
+HYPR_FOGG_LUA_PATH = os.path.expanduser("~/.config/hypr/fogg.lua")
+HYPR_MAIN_LUA_PATH = os.path.expanduser("~/.config/hypr/hyprland.lua")
+HYPR_FOGG_CONF_PATH = os.path.expanduser("~/.config/hypr/fogg.conf")
+HYPR_MAIN_CONF_PATH = os.path.expanduser("~/.config/hypr/hyprland.conf")
 
 FOGG_LUA_MARKER_START = "-- >>> fogg"
 FOGG_LUA_MARKER_END = "-- <<< fogg"
@@ -63,10 +68,20 @@ FOGG_LUA_BIN_EXPR = (
 
 
 def _default_fogg_exec() -> str:
+    env_bin = str(os.environ.get("FOGG_BIN") or "").strip()
+    if env_bin:
+        exp = os.path.expanduser(env_bin)
+        if os.path.isfile(exp) and os.access(exp, os.X_OK):
+            return exp
     if os.path.isfile("/usr/bin/fogg"):
         return "fogg"
     found = shutil.which("fogg")
-    if found and os.path.dirname(found) in ("/usr/bin", "/usr/local/bin"):
+    if found and os.path.dirname(found) in (
+        "/usr/bin",
+        "/usr/local/bin",
+        "/run/current-system/sw/bin",
+        os.path.expanduser("~/.nix-profile/bin"),
+    ):
         return "fogg"
     return "~/.local/bin/fogg"
 
@@ -82,6 +97,50 @@ def hyprland_binding_snippet() -> str:
         f"bindni = ALT, Alt_L, exec, {fogg_exec} dictate down\n"
         f"bindrni = ALT, Alt_L, exec, {fogg_exec} dictate up\n"
         f"{FOGG_CONF_MARKER_END}\n"
+    )
+
+
+def hyprland_standalone_lua_binding_snippet() -> str:
+    """Recommended pure-Hyprland 0.57+ Lua keybinding snippet (no Omarchy `o.*` globals)."""
+    env_bin = str(os.environ.get("FOGG_BIN") or "").strip()
+    if env_bin and os.path.isfile(os.path.expanduser(env_bin)) and os.access(os.path.expanduser(env_bin), os.X_OK):
+        bin_expr = json.dumps(os.path.expanduser(env_bin))
+    else:
+        bin_expr = (
+            '(_fogg_exists("/usr/bin/fogg") and "/usr/bin/fogg")'
+            ' or (_fogg_exists((os.getenv("HOME") or "") .. "/.local/bin/fogg")'
+            ' and ((os.getenv("HOME") or "") .. "/.local/bin/fogg"))'
+            ' or "fogg"'
+        )
+    return (
+        f"{FOGG_LUA_MARKER_START}\n"
+        "-- Fogg voice layer (Right Alt = Fogg, Left Alt = plain STT dictation)\n"
+        'local function _fogg_exists(p) local f = io.open(p, "r"); if f then f:close(); return true end; return false end\n'
+        f"local fogg_bin = {bin_expr}\n"
+        'hl.bind("ALT + Alt_R", hl.dsp.exec_cmd(fogg_bin .. " down"), {\n'
+        '  description = "Fogg: Right Alt talk key (tap: latch, hold: push-to-talk)",\n'
+        "  ignore_mods = true,\n"
+        "})\n"
+        'hl.bind("ALT + Alt_R", hl.dsp.exec_cmd(fogg_bin .. " up"), {\n'
+        '  description = "Fogg: Right Alt released",\n'
+        "  release = true,\n"
+        "  transparent = true,\n"
+        "  ignore_mods = true,\n"
+        "  non_consuming = true,\n"
+        "})\n"
+        'hl.bind("ALT + Alt_L", hl.dsp.exec_cmd(fogg_bin .. " dictate down"), {\n'
+        '  description = "Fogg: Left Alt dictation (tap: latch, hold: push-to-talk)",\n'
+        "  ignore_mods = true,\n"
+        "  non_consuming = true,\n"
+        "})\n"
+        'hl.bind("ALT + Alt_L", hl.dsp.exec_cmd(fogg_bin .. " dictate up"), {\n'
+        '  description = "Fogg: Left Alt released",\n'
+        "  release = true,\n"
+        "  transparent = true,\n"
+        "  ignore_mods = true,\n"
+        "  non_consuming = true,\n"
+        "})\n"
+        f"{FOGG_LUA_MARKER_END}\n"
     )
 
 
@@ -182,7 +241,11 @@ def repair_broken_hyprland_binding(
         if any(it.get("in_fenced_block") for it in items):
             m_start = FOGG_LUA_MARKER_START if dialect == "lua" else FOGG_CONF_MARKER_START
             m_end = FOGG_LUA_MARKER_END if dialect == "lua" else FOGG_CONF_MARKER_END
-            snippet = (hyprland_lua_binding_snippet() if dialect == "lua" else hyprland_binding_snippet()).rstrip("\n")
+            if dialect == "lua":
+                standalone_lua = os.path.basename(fp) in ("fogg.lua", "hyprland.lua")
+                snippet = (hyprland_standalone_lua_binding_snippet() if standalone_lua else hyprland_lua_binding_snippet()).rstrip("\n")
+            else:
+                snippet = hyprland_binding_snippet().rstrip("\n")
             pat = re.compile(re.escape(m_start) + r".*?" + re.escape(m_end), re.DOTALL)
             updated, _ = pat.subn(lambda _m: snippet, updated)
 
@@ -243,22 +306,139 @@ def repair_broken_hyprland_binding(
     }
 
 
+def _display_hypr_source_path(fogg_conf_path: str) -> str:
+    abs_p = os.path.abspath(os.path.expanduser(fogg_conf_path))
+    home = os.path.abspath(os.path.expanduser("~"))
+    if abs_p == os.path.join(home, ".config", "hypr", "fogg.conf"):
+        return "~/.config/hypr/fogg.conf"
+    if abs_p.startswith(home + os.sep):
+        return "~" + abs_p[len(home):]
+    return abs_p
+
+
+def _hypr_conf_sources_fogg(text: str, fogg_conf_path: str) -> bool:
+    base = os.path.basename(fogg_conf_path)
+    for raw in (text or "").splitlines():
+        code = raw.split("#", 1)[0].strip()
+        if not code:
+            continue
+        if re.match(r"^source\s*=\s*.*" + re.escape(base) + r"\s*$", code):
+            return True
+    return False
+
+
+def _ensure_hyprland_source_line(hypr_conf_path: str, fogg_conf_path: str) -> dict[str, Any]:
+    """Add a fenced `source = ...` line in hyprland.conf if it exists and is writable."""
+    import errno
+    main_conf = os.path.expanduser(hypr_conf_path)
+    source_ref = _display_hypr_source_path(fogg_conf_path)
+    hint = f"Add `source = {source_ref}` to {main_conf}"
+    if not os.path.isfile(main_conf):
+        return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_conf, "source_hint": hint}
+    try:
+        with open(main_conf, "r", encoding="utf-8", errors="replace") as fh:
+            orig = fh.read()
+    except OSError:
+        return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_conf, "source_hint": hint}
+    if _hypr_conf_sources_fogg(orig, fogg_conf_path):
+        return {"source_added": False, "source_present": True, "source_skipped": False, "source_path": main_conf, "source_hint": ""}
+    if os.path.islink(main_conf) and os.path.realpath(main_conf).startswith("/nix/store/"):
+        return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_conf, "source_hint": hint}
+    prefix = "" if (not orig or orig.endswith("\n")) else "\n"
+    sep = "\n" if orig.strip() else ""
+    block = f"{FOGG_CONF_MARKER_START}\nsource = {source_ref}\n{FOGG_CONF_MARKER_END}\n"
+    try:
+        with open(main_conf, "a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}{sep}{block}")
+        return {"source_added": True, "source_present": True, "source_skipped": False, "source_path": main_conf, "source_hint": ""}
+    except OSError as exc:
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_conf, "source_hint": hint}
+        raise
+
+
+def _hypr_lua_requires_fogg(text: str, fogg_lua_path: str) -> bool:
+    stem = os.path.splitext(os.path.basename(fogg_lua_path))[0]
+    base = os.path.basename(fogg_lua_path)
+    for raw in (text or "").splitlines():
+        code = raw.split("--", 1)[0].strip()
+        if not code:
+            continue
+        if re.search(r"""\brequire\s*\(?\s*["']""" + re.escape(stem) + r"""["']\s*\)?""", code):
+            return True
+        if re.search(r"""\bdofile\s*\([^)]*""" + re.escape(base) + r"""["']""", code):
+            return True
+    return False
+
+
+def _ensure_hyprland_lua_require_line(hypr_lua_path: str, fogg_lua_path: str) -> dict[str, Any]:
+    """Add a fenced `require("fogg")` line in hyprland.lua if it exists and is writable."""
+    import errno
+    main_lua = os.path.expanduser(hypr_lua_path)
+    stem = os.path.splitext(os.path.basename(fogg_lua_path))[0]
+    hint = f'Add `require("{stem}")` to {main_lua}'
+    if not os.path.isfile(main_lua):
+        return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_lua, "source_hint": hint}
+    try:
+        with open(main_lua, "r", encoding="utf-8", errors="replace") as fh:
+            orig = fh.read()
+    except OSError:
+        return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_lua, "source_hint": hint}
+    if _hypr_lua_requires_fogg(orig, fogg_lua_path):
+        return {"source_added": False, "source_present": True, "source_skipped": False, "source_path": main_lua, "source_hint": ""}
+    if os.path.islink(main_lua) and os.path.realpath(main_lua).startswith("/nix/store/"):
+        return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_lua, "source_hint": hint}
+    prefix = "" if (not orig or orig.endswith("\n")) else "\n"
+    sep = "\n" if orig.strip() else ""
+    block = f'{FOGG_LUA_MARKER_START}\nrequire("{stem}")\n{FOGG_LUA_MARKER_END}\n'
+    try:
+        with open(main_lua, "a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}{sep}{block}")
+        return {"source_added": True, "source_present": True, "source_skipped": False, "source_path": main_lua, "source_hint": ""}
+    except OSError as exc:
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            return {"source_added": False, "source_present": False, "source_skipped": True, "source_path": main_lua, "source_hint": hint}
+        raise
+
+
 def remove_hyprland_binding(
     bindings_path: str | None = None,
     *,
     reload_hypr: bool = True,
     lua_path: str = HYPR_BINDINGS_LUA_PATH,
+    fogg_conf_path: str | None = None,
+    hypr_conf_path: str | None = None,
+    fogg_lua_path: str | None = None,
+    hypr_lua_path: str | None = None,
 ) -> dict[str, Any]:
-    """Remove Fogg's fenced keybinding block from bindings.lua or bindings.conf if present."""
+    """Remove Fogg's fenced keybinding block from bindings.lua, fogg.lua/hyprland.lua, fogg.conf/hyprland.conf, or bindings.conf."""
+    import errno
     targets: list[str]
+    fogg_lua_resolved = os.path.expanduser(fogg_lua_path or HYPR_FOGG_LUA_PATH)
+    main_lua_resolved = os.path.expanduser(hypr_lua_path or HYPR_MAIN_LUA_PATH)
+    fogg_conf_resolved = os.path.expanduser(fogg_conf_path or HYPR_FOGG_CONF_PATH)
+    main_conf_resolved = os.path.expanduser(hypr_conf_path or HYPR_MAIN_CONF_PATH)
     if bindings_path is not None:
         targets = [os.path.expanduser(bindings_path)]
     else:
-        targets = [os.path.expanduser(lua_path), os.path.expanduser(HYPR_BINDINGS_PATH)]
+        targets = [
+            os.path.expanduser(lua_path),
+            fogg_lua_resolved,
+            main_lua_resolved,
+            fogg_conf_resolved,
+            main_conf_resolved,
+            os.path.expanduser(HYPR_BINDINGS_PATH),
+        ]
 
     removed_paths: list[str] = []
+    seen_targets: set[str] = set()
+    removable_dropins = {os.path.abspath(fogg_conf_resolved), os.path.abspath(fogg_lua_resolved)}
     for target in targets:
-        if not os.path.isfile(target):
+        norm = os.path.abspath(target)
+        if norm in seen_targets or not os.path.isfile(target):
+            continue
+        seen_targets.add(norm)
+        if os.path.islink(target) and os.path.realpath(target).startswith("/nix/store/"):
             continue
         try:
             with open(target, "r", encoding="utf-8", errors="replace") as fh:
@@ -273,9 +453,17 @@ def remove_hyprland_binding(
         if count <= 0:
             continue
         updated = updated.strip("\n") + ("\n" if updated.strip() else "")
-        with open(target, "w", encoding="utf-8") as fh:
-            fh.write(updated)
-        removed_paths.append(target)
+        try:
+            if norm in removable_dropins and not updated.strip():
+                os.unlink(target)
+            else:
+                with open(target, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+            removed_paths.append(target)
+        except OSError as exc:
+            if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+                continue
+            raise
 
     reloaded = False
     if removed_paths and reload_hypr and shutil.which("hyprctl"):
@@ -368,12 +556,20 @@ def check_hyprland_binding(
     bindings_path: str | None = None,
     *,
     lua_path: str = HYPR_BINDINGS_LUA_PATH,
+    fogg_conf_path: str | None = None,
+    fogg_lua_path: str | None = None,
 ) -> bool:
     """Return True if a Fogg talk-key binding is active in Hyprland or present in config."""
     if bindings_path is None:
         if detect_hyprland_talk_key() is not None:
             return True
         if os.path.isfile(lua_path) and _has_fogg_binding_in_file(lua_path):
+            return True
+        flua = os.path.expanduser(fogg_lua_path or HYPR_FOGG_LUA_PATH)
+        if os.path.isfile(flua) and _has_fogg_binding_in_file(flua):
+            return True
+        fconf = os.path.expanduser(fogg_conf_path or HYPR_FOGG_CONF_PATH)
+        if os.path.isfile(fconf) and _has_fogg_binding_in_file(fconf):
             return True
         return _has_fogg_binding_in_file(HYPR_BINDINGS_PATH)
     return _has_fogg_binding_in_file(os.path.expanduser(bindings_path))
@@ -384,14 +580,38 @@ def install_hyprland_binding(
     *,
     reload_hypr: bool = True,
     lua_path: str = HYPR_BINDINGS_LUA_PATH,
+    fogg_conf_path: str | None = None,
+    hypr_conf_path: str | None = None,
+    fogg_lua_path: str | None = None,
+    hypr_lua_path: str | None = None,
 ) -> dict[str, Any]:
-    """Append the recommended Fogg talk-key binding to Hyprland Lua or hyprlang config if absent."""
+    """Install Fogg keybindings into Omarchy's bindings.lua, standalone Hyprland 0.57+ fogg.lua, or legacy fogg.conf."""
+    use_fogg_conf = False
+    use_fogg_lua = False
+    use_standalone_lua = False
     if bindings_path is None:
-        use_lua = os.path.isfile(os.path.expanduser(lua_path))
-        target = os.path.expanduser(lua_path if use_lua else HYPR_BINDINGS_PATH)
+        omarchy_lua = os.path.expanduser(lua_path)
+        main_lua = os.path.expanduser(hypr_lua_path or HYPR_MAIN_LUA_PATH)
+        dropin_lua = os.path.expanduser(fogg_lua_path or HYPR_FOGG_LUA_PATH)
+        if os.path.isfile(omarchy_lua):
+            use_lua = True
+            target = omarchy_lua
+        elif os.path.isfile(main_lua) or os.path.isfile(dropin_lua):
+            use_lua = True
+            use_fogg_lua = True
+            use_standalone_lua = True
+            target = dropin_lua
+        elif os.path.isfile(HYPR_BINDINGS_PATH) and _has_fogg_binding_in_file(HYPR_BINDINGS_PATH):
+            use_lua = False
+            target = os.path.expanduser(HYPR_BINDINGS_PATH)
+        else:
+            use_lua = False
+            target = os.path.expanduser(fogg_conf_path or HYPR_FOGG_CONF_PATH)
+            use_fogg_conf = True
     else:
         target = os.path.expanduser(bindings_path)
         use_lua = target.endswith(".lua")
+        use_standalone_lua = use_lua and os.path.basename(target) in ("fogg.lua", "hyprland.lua")
 
     existing = ""
     try:
@@ -412,8 +632,16 @@ def install_hyprland_binding(
         except Exception as e:
             return False, str(e)[:140]
 
+    def _ensure_include() -> dict[str, Any]:
+        if use_fogg_lua:
+            return _ensure_hyprland_lua_require_line(hypr_lua_path or HYPR_MAIN_LUA_PATH, target)
+        if use_fogg_conf:
+            return _ensure_hyprland_source_line(hypr_conf_path or HYPR_MAIN_CONF_PATH, target)
+        return {}
+
     already = ("fogg down" in existing) or ("fogg" in existing and '" down"' in existing)
     if already:
+        src_info = _ensure_include()
         reloaded, reload_err = _reload()
         return {
             "installed": True,
@@ -422,15 +650,22 @@ def install_hyprland_binding(
             "reload_error": reload_err,
             "path": target,
             "dialect": "lua" if use_lua else "conf",
+            **src_info,
         }
 
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
     prefix = "" if (not existing or existing.endswith("\n")) else "\n"
     sep = "\n" if existing.strip() else ""
-    snippet = hyprland_lua_binding_snippet() if use_lua else hyprland_binding_snippet()
+    if use_standalone_lua:
+        snippet = hyprland_standalone_lua_binding_snippet()
+    elif use_lua:
+        snippet = hyprland_lua_binding_snippet()
+    else:
+        snippet = hyprland_binding_snippet()
     with open(target, "a", encoding="utf-8") as fh:
         fh.write(f"{prefix}{sep}{snippet}")
 
+    src_info = _ensure_include()
     reloaded, reload_err = _reload()
     return {
         "installed": True,
@@ -439,6 +674,7 @@ def install_hyprland_binding(
         "reload_error": reload_err,
         "path": target,
         "dialect": "lua" if use_lua else "conf",
+        **src_info,
     }
 
 
@@ -644,13 +880,20 @@ def _setup_extra_css(theme: dict[str, str]) -> str:
 
 
 def _launch_init_terminal(fogg_bin: str) -> None:
-    """Open `fogg init` inside Omarchy's native floating terminal."""
+    """Open `fogg init` inside a floating/native terminal."""
     quoted = shlex.quote(fogg_bin)
     if shutil.which("omarchy-launch-floating-terminal-with-presentation"):
         run_bg(["omarchy-launch-floating-terminal-with-presentation", f"{quoted} init"])
     elif shutil.which("xdg-terminal-exec"):
         run_bg(["xdg-terminal-exec", "--app-id=org.omarchy.terminal", "--title=Fogg Setup", "-e", fogg_bin, "init"])
     else:
+        for term, flag in (("foot", "-e"), ("ghostty", "-e"), ("kitty", "--"), ("alacritty", "-e"), ("wezterm", "start")):
+            if shutil.which(term):
+                if term == "wezterm":
+                    run_bg([term, "start", "--", fogg_bin, "init"])
+                else:
+                    run_bg([term, flag, fogg_bin, "init"])
+                return
         run_bg(["foot", "-e", fogg_bin, "init"])
 
 

@@ -1476,7 +1476,7 @@ def _hypr_dispatch(cmd, fallback=None):
             continue
         try:
             r = subprocess.run(["hyprctl", *parts], capture_output=True, text=True, timeout=2)
-            if r.returncode == 0 and "invalid" not in (r.stdout or "").lower():
+            if r.returncode == 0 and _hypr_reply_ok(r.stdout):
                 return True
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -2050,7 +2050,7 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
             return _ans("Fogg Settings is already open.")
         if dry:
             return _act(f"Would open Fogg Settings ({page})")
-        spawn([os.path.join(HERE, "fogg"), "settings", "--page", page])
+        spawn([fogg_executable(), "settings", "--page", page])
         return _act(f"Fogg Settings · {page}")
 
     if ctrl in ("history", "chat_history", "conversation", "chat"):
@@ -2095,9 +2095,18 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
             return _act(f"Audio · {hit['description'][:48]}")
         if dry:
             return _act("Would switch audio output")
-        _run_checked(["omarchy-audio-output-switch"], "Could not switch audio output", require_bin="omarchy-audio-output-switch")
-        _notify_system_ui(refresh_indicators=True)
-        return _act("Audio output switched")
+        if shutil.which("omarchy-audio-output-switch"):
+            _run_checked(["omarchy-audio-output-switch"], "Could not switch audio output", require_bin="omarchy-audio-output-switch")
+            _notify_system_ui(refresh_indicators=True)
+            return _act("Audio output switched")
+        sinks, _ = _list_audio_sinks()
+        if len(sinks) < 2:
+            raise Problem("No alternate audio output found")
+        cur_idx = next((i for i, s in enumerate(sinks) if s.get("default")), 0)
+        nxt = sinks[(cur_idx + 1) % len(sinks)]
+        _run_checked(["pactl", "set-default-sink", nxt["name"]], "Could not switch audio output", require_bin="pactl")
+        _notify_system_ui(icon="volume-medium", message=nxt["description"], refresh_indicators=True)
+        return _act(f"Audio · {nxt['description'][:48]}")
 
     if ctrl in ("mic", "microphone", "input"):
         if act == "status":
@@ -2116,42 +2125,123 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
         return _act("Mic muted" if mic_is_muted() else "Mic on")
 
     if ctrl == "brightness":
-        if not shutil.which("omarchy-brightness-display"):
-            raise Problem("omarchy-brightness-display not found")
         num_m = re.search(r"(\d+)", tgt)
         num = max(1, min(100, int(num_m.group(1)))) if num_m else None
-        if act == "status":
-            val = (subprocess.run(["omarchy-brightness-display", "--no-osd"], capture_output=True, text=True, timeout=4).stdout or "").strip()
-            return _ans(f"Display brightness is {val}." if val else "Could not read display brightness.")
-        arg = (f"+{num or 10}%" if act == "up" else f"{num or 10}%-" if act == "down"
-               else act if act in ("on", "off") else f"{num}%" if num is not None else "")
-        if not arg:
-            raise Problem("Specify brightness up, down, or a percentage")
-        if dry:
-            return _act(f"Would set brightness {arg}")
-        _run_checked(["omarchy-brightness-display", arg], "Could not adjust brightness", timeout=5)
-        return _act(f"Brightness · {arg}")
+        if shutil.which("omarchy-brightness-display"):
+            if act == "status":
+                val = (subprocess.run(["omarchy-brightness-display", "--no-osd"], capture_output=True, text=True, timeout=4).stdout or "").strip()
+                return _ans(f"Display brightness is {val}." if val else "Could not read display brightness.")
+            arg = (f"+{num or 10}%" if act == "up" else f"{num or 10}%-" if act == "down"
+                   else act if act in ("on", "off") else f"{num}%" if num is not None else "")
+            if not arg:
+                raise Problem("Specify brightness up, down, or a percentage")
+            if dry:
+                return _act(f"Would set brightness {arg}")
+            _run_checked(["omarchy-brightness-display", arg], "Could not adjust brightness", timeout=5)
+            return _act(f"Brightness · {arg}")
+        if shutil.which("brightnessctl"):
+            if act == "status":
+                cur_r = subprocess.run(["brightnessctl", "get"], capture_output=True, text=True, timeout=3)
+                max_r = subprocess.run(["brightnessctl", "max"], capture_output=True, text=True, timeout=3)
+                try:
+                    pct = int(round(100 * int(cur_r.stdout.strip()) / max(1, int(max_r.stdout.strip()))))
+                    return _ans(f"Display brightness is {pct}%.")
+                except (ValueError, ZeroDivisionError):
+                    return _ans("Could not read display brightness.")
+            arg = (f"+{num or 10}%" if act == "up" else f"{num or 10}%-" if act == "down"
+                   else "100%" if act == "on" else "1%" if act == "off"
+                   else f"{num}%" if num is not None else "")
+            if not arg:
+                raise Problem("Specify brightness up, down, or a percentage")
+            if dry:
+                return _act(f"Would set brightness {arg}")
+            _run_checked(["brightnessctl", "set", arg], "Could not adjust brightness", timeout=5)
+            return _act(f"Brightness · {arg}")
+        raise Problem(f"No brightness tool found ({pkg_install_hint('brightnessctl')})")
 
     if ctrl in ("dnd", "notifications", "do_not_disturb"):
-        if act == "status":
-            st = (subprocess.run(["omarchy-shell", "notifications", "isDnd"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
-            return _ans(f"Do not disturb is {st or 'unknown'}.")
-        if act == "dismiss":
+        if shutil.which("omarchy-shell"):
+            if act == "status":
+                st = (subprocess.run(["omarchy-shell", "notifications", "isDnd"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
+                return _ans(f"Do not disturb is {st or 'unknown'}.")
+            if act == "dismiss":
+                if dry:
+                    return _act("Would dismiss notifications")
+                subprocess.run(["omarchy-shell", "notifications", "dismissAll"], capture_output=True, text=True, timeout=3)
+                return _act("Notifications dismissed")
+            if act in ("on", "off"):
+                if dry:
+                    return _act(f"Would turn do not disturb {act}")
+                subprocess.run(["omarchy-shell", "notifications", "setDnd", act], capture_output=True, text=True, timeout=3)
+                _notify_system_ui(refresh_indicators=True)
+                return _act(f"Do not disturb {act}")
             if dry:
-                return _act("Would dismiss notifications")
-            subprocess.run(["omarchy-shell", "notifications", "dismissAll"], capture_output=True, text=True, timeout=3)
-            return _act("Notifications dismissed")
-        if act in ("on", "off"):
-            if dry:
-                return _act(f"Would turn do not disturb {act}")
-            subprocess.run(["omarchy-shell", "notifications", "setDnd", act], capture_output=True, text=True, timeout=3)
+                return _act("Would toggle do not disturb")
+            st = (subprocess.run(["omarchy-shell", "notifications", "toggleDnd"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
             _notify_system_ui(refresh_indicators=True)
-            return _act(f"Do not disturb {act}")
-        if dry:
-            return _act("Would toggle do not disturb")
-        st = (subprocess.run(["omarchy-shell", "notifications", "toggleDnd"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
-        _notify_system_ui(refresh_indicators=True)
-        return _act(f"Do not disturb {st}" if st in ("on", "off") else "Do not disturb toggled")
+            return _act(f"Do not disturb {st}" if st in ("on", "off") else "Do not disturb toggled")
+        if shutil.which("swaync-client"):
+            if act == "status":
+                out = (subprocess.run(["swaync-client", "-D"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
+                st = "on" if out == "true" else ("off" if out == "false" else "unknown")
+                return _ans(f"Do not disturb is {st}.")
+            if act == "dismiss":
+                if dry:
+                    return _act("Would dismiss notifications")
+                subprocess.run(["swaync-client", "-C"], capture_output=True, text=True, timeout=3)
+                return _act("Notifications dismissed")
+            if act in ("on", "off"):
+                if dry:
+                    return _act(f"Would turn do not disturb {act}")
+                subprocess.run(["swaync-client", "-dn" if act == "on" else "-df"], capture_output=True, text=True, timeout=3)
+                return _act(f"Do not disturb {act}")
+            if dry:
+                return _act("Would toggle do not disturb")
+            out = (subprocess.run(["swaync-client", "-d"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
+            st = "on" if out == "true" else ("off" if out == "false" else "")
+            return _act(f"Do not disturb {st}" if st else "Do not disturb toggled")
+        if shutil.which("makoctl"):
+            if act == "status":
+                out = (subprocess.run(["makoctl", "mode"], capture_output=True, text=True, timeout=3).stdout or "").lower()
+                st = "on" if "do-not-disturb" in out else "off"
+                return _ans(f"Do not disturb is {st}.")
+            if act == "dismiss":
+                if dry:
+                    return _act("Would dismiss notifications")
+                subprocess.run(["makoctl", "dismiss", "-a"], capture_output=True, text=True, timeout=3)
+                return _act("Notifications dismissed")
+            if act in ("on", "off"):
+                if dry:
+                    return _act(f"Would turn do not disturb {act}")
+                subprocess.run(["makoctl", "mode", "-a" if act == "on" else "-r", "do-not-disturb"], capture_output=True, text=True, timeout=3)
+                return _act(f"Do not disturb {act}")
+            if dry:
+                return _act("Would toggle do not disturb")
+            out = (subprocess.run(["makoctl", "mode", "-t", "do-not-disturb"], capture_output=True, text=True, timeout=3).stdout or "").lower()
+            st = "on" if "do-not-disturb" in out else "off"
+            return _act(f"Do not disturb {st}")
+        if shutil.which("dunstctl"):
+            if act == "status":
+                out = (subprocess.run(["dunstctl", "is-paused"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
+                st = "on" if out == "true" else ("off" if out == "false" else "unknown")
+                return _ans(f"Do not disturb is {st}.")
+            if act == "dismiss":
+                if dry:
+                    return _act("Would dismiss notifications")
+                subprocess.run(["dunstctl", "close-all"], capture_output=True, text=True, timeout=3)
+                return _act("Notifications dismissed")
+            if act in ("on", "off"):
+                if dry:
+                    return _act(f"Would turn do not disturb {act}")
+                subprocess.run(["dunstctl", "set-paused", "true" if act == "on" else "false"], capture_output=True, text=True, timeout=3)
+                return _act(f"Do not disturb {act}")
+            if dry:
+                return _act("Would toggle do not disturb")
+            subprocess.run(["dunstctl", "set-paused", "toggle"], capture_output=True, text=True, timeout=3)
+            out = (subprocess.run(["dunstctl", "is-paused"], capture_output=True, text=True, timeout=3).stdout or "").strip().lower()
+            st = "on" if out == "true" else ("off" if out == "false" else "")
+            return _act(f"Do not disturb {st}" if st else "Do not disturb toggled")
+        raise Problem("No notification daemon found (supported: omarchy-shell, swaync, mako, dunst)")
 
     if ctrl == "bluetooth":
         if act in ("list", "status"):
@@ -2160,7 +2250,10 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
         if act in ("on", "off") and not tgt:
             if dry:
                 return _act(f"Would turn Bluetooth {act}")
-            _run_checked(["omarchy-bluetooth-power", act], f"Could not turn Bluetooth {act}", timeout=5, require_bin="omarchy-bluetooth-power")
+            if shutil.which("omarchy-bluetooth-power"):
+                _run_checked(["omarchy-bluetooth-power", act], f"Could not turn Bluetooth {act}", timeout=5, require_bin="omarchy-bluetooth-power")
+            else:
+                _run_checked(["bluetoothctl", "power", act], f"Could not turn Bluetooth {act}", timeout=5, require_bin="bluetoothctl")
             _notify_system_ui(icon="bluetooth", message=f"Bluetooth {act}", refresh_indicators=True)
             return _act(f"Bluetooth {act}")
         bt_act = "disconnect" if act == "disconnect" else "connect"
@@ -2169,8 +2262,12 @@ def device_run(cfg, control, action="", target="", dry=False, window=None):
             raise Problem(f"No paired Bluetooth device matching {tgt or 'that'}")
         if dry:
             return _act(f"Would {bt_act} {hit['name']}")
-        _run_checked(["omarchy-bluetooth-device", bt_act, hit["mac"]], f"Could not {bt_act} {hit['name']}",
-                     timeout=25, require_bin="omarchy-bluetooth-device")
+        if shutil.which("omarchy-bluetooth-device"):
+            _run_checked(["omarchy-bluetooth-device", bt_act, hit["mac"]], f"Could not {bt_act} {hit['name']}",
+                         timeout=25, require_bin="omarchy-bluetooth-device")
+        else:
+            _run_checked(["bluetoothctl", bt_act, hit["mac"]], f"Could not {bt_act} {hit['name']}",
+                         timeout=25, require_bin="bluetoothctl")
         verb = "Disconnected" if bt_act == "disconnect" else "Connected"
         _notify_system_ui(icon="bluetooth", message=f"{verb} {hit['name']}", refresh_indicators=True)
         return _act(f"Bluetooth · {verb} {hit['name']}")

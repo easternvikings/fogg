@@ -2,7 +2,7 @@
 pkgname=fogg
 pkgver=1.2.9
 pkgrel=1
-pkgdesc="Offline voice dictation and AI voice commands for Omarchy"
+pkgdesc="Offline voice dictation and AI voice commands for Hyprland and Omarchy"
 arch=('any')
 url="https://github.com/easternvikings/fogg"
 license=('MIT')
@@ -13,16 +13,19 @@ depends=(
 )
 optdepends=(
   'whisper-cpp: optional native C++ speech recognition server (fogg-stt.service)'
-  'python-gobject: GTK4 Settings, approval cards, and tutorial UI'
+  'python-gobject: GTK4 Settings, approval cards, tray icon, and tutorial UI'
   'gtk4: GTK4 Settings, approval cards, and tutorial UI'
   'libadwaita: Libadwaita Settings, approval cards, and tutorial UI'
   'ggml-vulkan: universal GPU acceleration for whisper-cpp (NVIDIA, AMD, Intel, Apple, Qualcomm)'
   'ggml-cuda: CUDA GPU acceleration for whisper-cpp on NVIDIA GPUs'
-  'uv: zero-sudo Python 3.12 runtime manager for Kokoro TTS and faster-whisper'
-  'quickshell: standalone spark overlay'
-  'grim: Hyprland screen capture for vision route'
+  'uv: zero-sudo Python 3.12 runtime manager for sherpa-onnx streaming STT, faster-whisper, and Kokoro TTS'
+  'quickshell: standalone spark overlay (fogg-overlay.service)'
+  'grim: Hyprland screen capture for vision route and standalone screenshots'
   'pipewire: echo-cancelled microphone and media control'
-  'playerctl: MPRIS media pause/resume while speaking'
+  'playerctl: MPRIS media control and auto-pause while speaking'
+  'wireplumber: wpctl volume and microphone mute controls'
+  'xdg-utils: xdg-open fallback for opening folders and URLs on standalone Hyprland'
+  'brightnessctl: standalone display brightness control'
 )
 
 _src_dir() {
@@ -73,6 +76,7 @@ package() {
   # Core executable & top-level runtime files
   install -Dm755 "$src/fogg" "$dest/fogg"
   install -Dm755 "$src/install.sh" "$dest/install.sh"
+  [[ -f "$src/uninstall.sh" ]] && install -Dm755 "$src/uninstall.sh" "$dest/uninstall.sh"
   install -Dm644 "$src/providers.py" "$dest/providers.py"
   install -Dm644 "$src/config.toml" "$dest/config.toml"
   install -Dm644 "$src/manifest.json" "$dest/manifest.json"

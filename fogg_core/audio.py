@@ -4385,12 +4385,23 @@ STT_DEFAULT_USERSPACE_MODEL = "base.en"
 STT_AUTO_RETRY_COOLDOWN_S = 300
 
 
+def _env_python_override(*var_names):
+    for var in var_names:
+        raw = str(os.environ.get(var) or "").strip()
+        if not raw:
+            continue
+        expanded = os.path.expanduser(raw)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    return ""
+
+
 def stt_userspace_venv_dir():
     return os.path.join(DATA_DIR, "stt-venv")
 
 
 def stt_userspace_python():
-    return os.path.join(stt_userspace_venv_dir(), "bin", "python")
+    return _env_python_override("FOGG_STT_PYTHON") or os.path.join(stt_userspace_venv_dir(), "bin", "python")
 
 
 def stt_userspace_server_script():
@@ -4402,7 +4413,11 @@ def stt_userspace_ready_marker():
 
 
 def stt_userspace_installed():
-    if not (os.path.isfile(stt_userspace_server_script()) and os.path.isfile(stt_userspace_python())):
+    if not os.path.isfile(stt_userspace_server_script()):
+        return False
+    if _env_python_override("FOGG_STT_PYTHON"):
+        return True
+    if not os.path.isfile(stt_userspace_python()):
         return False
     marker = _read_json(stt_userspace_ready_marker(), default={})
     return isinstance(marker, dict) and marker.get("packages") == list(STT_UV_PACKAGES)
@@ -4624,9 +4639,10 @@ def _python_compat_error(component, ver, *, uv_failed=False):
             f"Could not download Python 3.12 via uv and {ver_txt} is not yet supported for {component}. "
             "Check your internet connection and retry, or install python312."
         )
+    uv_hint = pkg_install_hint("uv") if is_nixos() else "sudo pacman -S uv"
     return (
         f"{ver_txt} is not yet supported for {component} wheels and 'uv' is not installed. "
-        "Install uv (`sudo pacman -S uv`) so Fogg can provision Python 3.12 automatically, or install python312."
+        f"Install uv (`{uv_hint}`) so Fogg can provision Python 3.12 automatically, or install python312."
     )
 
 
@@ -4641,6 +4657,15 @@ def install_userspace_stt():
     marker_path = stt_userspace_ready_marker()
     if not os.path.isfile(server_script):
         raise Problem(f"Missing user-space STT server script: {server_script}")
+
+    if _env_python_override("FOGG_STT_PYTHON"):
+        _run_userspace_stt_step(
+            [py_path, "-c", "import faster_whisper, numpy"],
+            "Pre-provisioned FOGG_STT_PYTHON dependencies failed to load",
+            stage="verify", label="Verifying local Whisper runtime…",
+            pct_start=60, pct_end=74,
+        )
+        return py_path
 
     try:
         if os.path.lexists(marker_path):
@@ -4959,7 +4984,7 @@ def ensure_stt_ready_background(cfg, *, allow_dev=False, force=False):
         return False
     if not force and prog.get("error") and (time.time() - int(prog.get("updated_at") or 0)) < STT_AUTO_RETRY_COOLDOWN_S:
         return False
-    fogg_bin = os.path.join(HERE, "fogg")
+    fogg_bin = fogg_executable()
     if not os.path.isfile(fogg_bin):
         return False
     _ensure_private_run_dir()
@@ -5178,7 +5203,10 @@ def stt_transducer_venv_dir():
 
 
 def stt_transducer_python():
-    return os.path.join(stt_transducer_venv_dir(), "bin", "python")
+    return (
+        _env_python_override("FOGG_STT_TRANSDUCER_PYTHON", "FOGG_STT_PYTHON")
+        or os.path.join(stt_transducer_venv_dir(), "bin", "python")
+    )
 
 
 def stt_transducer_ready_marker():
@@ -5186,7 +5214,11 @@ def stt_transducer_ready_marker():
 
 
 def stt_transducer_installed():
-    if not (os.path.isfile(stt_userspace_server_script()) and os.path.isfile(stt_transducer_python())):
+    if not os.path.isfile(stt_userspace_server_script()):
+        return False
+    if _env_python_override("FOGG_STT_TRANSDUCER_PYTHON", "FOGG_STT_PYTHON"):
+        return True
+    if not os.path.isfile(stt_transducer_python()):
         return False
     marker = _read_json(stt_transducer_ready_marker(), default={})
     return isinstance(marker, dict) and marker.get("packages") == list(STT_TRANSDUCER_UV_PACKAGES)
@@ -5287,56 +5319,65 @@ def install_transducer_stt(cfg=None, *, download_models=True):
     if not os.path.isfile(server_script):
         raise Problem(f"Missing STT server script: {server_script}")
 
-    try:
-        if os.path.lexists(marker_path):
-            os.unlink(marker_path)
-    except OSError:
-        pass
-
-    uv_bin = _find_uv_bin()
-    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
-    if not os.path.isfile(py_path):
-        if uv_bin:
-            _run_userspace_stt_step(
-                [uv_bin, "venv", "--python", "3.12", venv_dir],
-                "Could not create streaming Transducer runtime",
-                stage="venv", label="Preparing streaming Transducer runtime…",
-                pct_start=6, pct_end=22,
-            )
-        else:
-            py_exe, seen_ver = _find_compatible_python()
-            if not py_exe:
-                if seen_ver and seen_ver >= (3, 14):
-                    raise Problem(_python_compat_error("streaming Transducer", seen_ver, uv_failed=False))
-                py_exe = sys.executable
-            _run_userspace_stt_step(
-                [py_exe, "-m", "venv", venv_dir],
-                "Could not create streaming Transducer runtime",
-                stage="venv", label="Preparing streaming Transducer runtime…",
-                pct_start=6, pct_end=22,
-            )
-
-    if uv_bin:
-        cmd = [uv_bin, "pip", "install", "--python", py_path, *STT_TRANSDUCER_UV_PACKAGES]
+    env_override = bool(_env_python_override("FOGG_STT_TRANSDUCER_PYTHON", "FOGG_STT_PYTHON"))
+    if env_override:
+        _run_userspace_stt_step(
+            [py_path, "-c", "import sherpa_onnx, numpy"],
+            "Pre-provisioned streaming Transducer dependencies failed to load",
+            stage="verify", label="Verifying sherpa-onnx runtime…",
+            pct_start=50, pct_end=64,
+        )
     else:
-        cmd = [py_path, "-m", "pip", "install", *STT_TRANSDUCER_UV_PACKAGES]
-    _run_userspace_stt_step(
-        cmd,
-        "Could not install sherpa-onnx",
-        stage="packages", label="Installing sherpa-onnx streaming runtime…",
-        pct_start=24, pct_end=58,
-    )
-    _run_userspace_stt_step(
-        [py_path, "-c", "import sherpa_onnx, numpy"],
-        "Streaming Transducer dependencies failed to load",
-        stage="verify", label="Verifying sherpa-onnx runtime…",
-        pct_start=58, pct_end=64,
-    )
-    _write_json_atomic(
-        marker_path,
-        {"packages": list(STT_TRANSDUCER_UV_PACKAGES), "verified_at": int(time.time())},
-        mode=0o600,
-    )
+        try:
+            if os.path.lexists(marker_path):
+                os.unlink(marker_path)
+        except OSError:
+            pass
+
+        uv_bin = _find_uv_bin()
+        os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+        if not os.path.isfile(py_path):
+            if uv_bin:
+                _run_userspace_stt_step(
+                    [uv_bin, "venv", "--python", "3.12", venv_dir],
+                    "Could not create streaming Transducer runtime",
+                    stage="venv", label="Preparing streaming Transducer runtime…",
+                    pct_start=6, pct_end=22,
+                )
+            else:
+                py_exe, seen_ver = _find_compatible_python()
+                if not py_exe:
+                    if seen_ver and seen_ver >= (3, 14):
+                        raise Problem(_python_compat_error("streaming Transducer", seen_ver, uv_failed=False))
+                    py_exe = sys.executable
+                _run_userspace_stt_step(
+                    [py_exe, "-m", "venv", venv_dir],
+                    "Could not create streaming Transducer runtime",
+                    stage="venv", label="Preparing streaming Transducer runtime…",
+                    pct_start=6, pct_end=22,
+                )
+
+        if uv_bin:
+            cmd = [uv_bin, "pip", "install", "--python", py_path, *STT_TRANSDUCER_UV_PACKAGES]
+        else:
+            cmd = [py_path, "-m", "pip", "install", *STT_TRANSDUCER_UV_PACKAGES]
+        _run_userspace_stt_step(
+            cmd,
+            "Could not install sherpa-onnx",
+            stage="packages", label="Installing sherpa-onnx streaming runtime…",
+            pct_start=24, pct_end=58,
+        )
+        _run_userspace_stt_step(
+            [py_path, "-c", "import sherpa_onnx, numpy"],
+            "Streaming Transducer dependencies failed to load",
+            stage="verify", label="Verifying sherpa-onnx runtime…",
+            pct_start=58, pct_end=64,
+        )
+        _write_json_atomic(
+            marker_path,
+            {"packages": list(STT_TRANSDUCER_UV_PACKAGES), "verified_at": int(time.time())},
+            mode=0o600,
+        )
 
     if download_models:
         models_root = os.path.join(DATA_DIR, "models", "sherpa-onnx")

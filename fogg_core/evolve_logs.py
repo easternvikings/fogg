@@ -1575,7 +1575,7 @@ def evolve_enqueue(cfg, request, heard, window=None, new_thread=False, title="",
     pfile = os.path.join(STATE_DIR, f"evolve-pending-{ts}-{os.getpid()}.json")
     with open(pfile, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
-    spawn([os.path.join(HERE, "fogg"), "evolve", "_send", pfile], "evolve.log")
+    spawn([fogg_executable(), "evolve", "_send", pfile], "evolve.log")
     return pfile
 
 

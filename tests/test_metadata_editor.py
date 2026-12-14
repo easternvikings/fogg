@@ -99,7 +99,7 @@ class TestMetadataStoreParsersAndSerializers(unittest.TestCase):
         parsed = ms.parse_pkgbuild(raw)
         self.assertEqual(parsed["pkgname"], "fogg")
         self.assertEqual(len(parsed["depends"]), 3)
-        self.assertEqual(len(parsed["optdepends"]), 11)
+        self.assertEqual(len(parsed["optdepends"]), 14)
         self.assertIn("fogg-stt.service", parsed["optdepends"][0]["reason"])
         self.assertIn("NVIDIA, AMD", parsed["optdepends"][4]["reason"])
 

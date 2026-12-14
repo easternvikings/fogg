@@ -75,6 +75,10 @@ def load_fogg_module():
     mod.HYPR_BINDINGS_LUA = os.path.join(_TEST_SANDBOX.name, "hypr", "bindings.lua")
     mod.OMARCHY_PLUGINS_DIR = os.path.join(_TEST_SANDBOX.name, "omarchy-plugins")
     mod.HYPR_BINDINGS_CONF = os.path.join(_TEST_SANDBOX.name, "hypr", "bindings.conf")
+    mod.HYPR_FOGG_LUA = os.path.join(_TEST_SANDBOX.name, "hypr", "fogg.lua")
+    mod.HYPR_MAIN_LUA = os.path.join(_TEST_SANDBOX.name, "hypr", "hyprland.lua")
+    mod.HYPR_FOGG_CONF = os.path.join(_TEST_SANDBOX.name, "hypr", "fogg.conf")
+    mod.HYPR_MAIN_CONF = os.path.join(_TEST_SANDBOX.name, "hypr", "hyprland.conf")
     return mod
 
 

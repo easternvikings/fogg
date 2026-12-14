@@ -51,24 +51,85 @@ if [[ -z "$here" || ! -f "$here/fogg" || ! -f "$here/manifest.json" ]]; then
   exit 1
 fi
 
+_detect_distro() {
+  if [[ -n "${FOGG_DISTRO:-}" ]]; then
+    printf '%s\n' "${FOGG_DISTRO,,}"
+    return
+  fi
+  if [[ -f /etc/NIXOS ]]; then
+    printf 'nixos\n'
+    return
+  fi
+  local id=""
+  if [[ -r /etc/os-release ]]; then
+    id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-}")"
+    id="${id,,}"
+  fi
+  if [[ "$id" == "nixos" ]]; then
+    printf 'nixos\n'
+  elif command -v omarchy >/dev/null 2>&1 || command -v omarchy-shell >/dev/null 2>&1 || [[ -d /usr/share/omarchy ]]; then
+    printf 'omarchy\n'
+  elif [[ -n "$id" ]]; then
+    printf '%s\n' "$id"
+  else
+    printf 'linux\n'
+  fi
+}
+
+_pkg_hint() {
+  local pkg="$1" aur="${2:-0}" nix_attr="${3:-$1}"
+  case "$DISTRO" in
+    omarchy)
+      if command -v omarchy-pkg-add >/dev/null 2>&1; then
+        printf 'omarchy-pkg-add %s\n' "$pkg"
+        return
+      fi
+      ;;
+    nixos)
+      printf 'add %s to your NixOS / Home Manager packages (or run: nix profile install nixpkgs#%s)\n' "$nix_attr" "$nix_attr"
+      return
+      ;;
+  esac
+  if [[ "$aur" == "1" ]]; then
+    if command -v paru >/dev/null 2>&1; then
+      printf 'paru -S %s\n' "$pkg"
+    elif command -v yay >/dev/null 2>&1; then
+      printf 'yay -S %s\n' "$pkg"
+    else
+      printf 'install %s from the AUR (e.g. paru -S %s)\n' "$pkg" "$pkg"
+    fi
+  elif command -v pacman >/dev/null 2>&1; then
+    printf 'sudo pacman -S %s\n' "$pkg"
+  else
+    printf 'install %s\n' "$pkg"
+  fi
+}
+
+DISTRO="$(_detect_distro)"
+
 command -v python3 >/dev/null || { echo "Missing required command: python3" >&2; exit 1; }
 if ! command -v wtype >/dev/null 2>&1; then
-  echo "==> Installing missing dependency: wtype"
-  if command -v omarchy-pkg-add >/dev/null 2>&1; then
-    omarchy-pkg-add wtype || true
-  elif command -v pacman >/dev/null 2>&1; then
-    sudo pacman -S --needed --noconfirm wtype || true
+  if [[ "$DISTRO" != "nixos" ]]; then
+    echo "==> Installing missing dependency: wtype"
+    if command -v omarchy-pkg-add >/dev/null 2>&1; then
+      omarchy-pkg-add wtype || true
+    elif command -v pacman >/dev/null 2>&1; then
+      sudo pacman -S --needed --noconfirm wtype || true
+    fi
   fi
-  command -v wtype >/dev/null || { echo "Missing required command: wtype (install with: sudo pacman -S wtype)" >&2; exit 1; }
+  command -v wtype >/dev/null || { echo "Missing required command: wtype ($(_pkg_hint wtype))" >&2; exit 1; }
 fi
 
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.config/fogg/routes.d ~/.config/systemd/user
 
-if [[ ! -f /usr/bin/fogg ]]; then
+if [[ -n "${FOGG_BIN:-}" && -x "${FOGG_BIN}" ]]; then
+  FOGG_RUN="$FOGG_BIN"
+elif [[ -f /usr/bin/fogg ]]; then
+  FOGG_RUN="/usr/bin/fogg"
+else
   ln -sfn "$here/fogg" ~/.local/bin/fogg
+  FOGG_RUN="$here/fogg"
 fi
-FOGG_RUN="$here/fogg"
-[[ -f /usr/bin/fogg ]] && FOGG_RUN="/usr/bin/fogg"
 
 rm -f ~/.local/share/icons/hicolor/scalable/apps/fogg-muted-symbolic.svg
 for icon in "$here"/assets/icons/fogg*-symbolic.svg; do
@@ -159,9 +220,27 @@ elif command -v omarchy-plugin-list >/dev/null 2>&1 && command -v jq >/dev/null 
 fi
 
 if (( STANDALONE )) || (( ! OMARCHY_PLUGIN_ACTIVE )); then
-  command -v qs >/dev/null || { echo "Missing required command for standalone overlay: qs (Quickshell)" >&2; exit 1; }
+  QS_BIN=""
+  if [[ -n "${FOGG_QUICKSHELL_BIN:-}" && -x "${FOGG_QUICKSHELL_BIN}" ]]; then
+    QS_BIN="$FOGG_QUICKSHELL_BIN"
+  elif command -v qs >/dev/null 2>&1; then
+    QS_BIN="$(command -v qs)"
+  elif command -v quickshell >/dev/null 2>&1; then
+    QS_BIN="$(command -v quickshell)"
+  fi
+  [[ -n "$QS_BIN" ]] || { echo "Missing required command for standalone overlay: qs / quickshell ($(_pkg_hint quickshell 1 quickshell))" >&2; exit 1; }
 
-  cat > ~/.config/systemd/user/fogg-overlay.service <<EOF
+  _write_user_unit() {
+    local dest="$1"
+    if [[ -L "$dest" ]] && [[ "$(readlink -f "$dest" 2>/dev/null || true)" == /nix/store/* ]]; then
+      echo "Kept Nix-managed unit: $dest"
+      cat >/dev/null
+      return 0
+    fi
+    cat > "$dest"
+  }
+
+  _write_user_unit ~/.config/systemd/user/fogg-overlay.service <<EOF
 [Unit]
 Description=Fogg overlay: the spark shown while Fogg listens
 PartOf=graphical-session.target
@@ -176,7 +255,7 @@ RestartSec=2
 WantedBy=graphical-session.target
 EOF
 
-  cat > ~/.config/systemd/user/fogg-tray.service <<EOF
+  _write_user_unit ~/.config/systemd/user/fogg-tray.service <<EOF
 [Unit]
 Description=Fogg tray: persistent top-bar icon and menu
 PartOf=graphical-session.target
@@ -191,12 +270,15 @@ RestartSec=2
 WantedBy=graphical-session.target
 EOF
 
-  systemctl --user daemon-reload
-  systemctl --user enable --quiet fogg-overlay.service fogg-tray.service
-  systemctl --user restart fogg-overlay.service fogg-tray.service
-  echo "Started standalone overlay (fogg-overlay.service) and tray icon (fogg-tray.service)."
-  for _ in $(seq 30); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.1; done
-  sleep 0.3
+  if systemctl --user daemon-reload >/dev/null 2>&1; then
+    systemctl --user enable --quiet fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
+    systemctl --user restart fogg-overlay.service fogg-tray.service >/dev/null 2>&1 || true
+    echo "Started standalone overlay (fogg-overlay.service) and tray icon (fogg-tray.service)."
+    for _ in $(seq 30); do [[ -S ${XDG_RUNTIME_DIR:-/run/user/$UID}/fogg/overlay.sock ]] && break; sleep 0.1; done
+    sleep 0.3
+  else
+    echo "Installed standalone units (fogg-overlay.service, fogg-tray.service); start them once your user systemd session is active."
+  fi
 else
   STOPPED_STANDALONE_OV=0
   if systemctl --user is-active --quiet fogg-overlay.service 2>/dev/null; then
