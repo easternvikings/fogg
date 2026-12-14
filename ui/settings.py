@@ -1648,6 +1648,59 @@ def run_app(argv: list[str]) -> int:
             g_mic.add(aec_row)
             page.add(g_mic)
 
+            g_dict = Adw.PreferencesGroup(title="Dictation")
+            ds_cur = self.fogg.dictation_settings(self.cfg)
+            clean_on = bool(ds_cur["clean"])
+            clean_mode_row = self._combo_row(
+                "Clean Mode",
+                "Auto uses a running local LLM first, then your active Fogg provider, with instant local rules fallback",
+                "dictation", "clean_mode", [
+                    ("Auto (Local LLM → Fogg Provider → Rules)", "auto"),
+                    ("LLM Polish (Configured Provider)", "llm"),
+                    ("Local Rules Only (0 ms, Zero LLM)", "rules"),
+                ], "auto",
+            )
+            clean_profile_row = self._combo_row(
+                "App Formatting Profile",
+                "Adapts tone, punctuation, and technical preservation to the focused window",
+                "dictation", "clean_profile", [
+                    ("Auto (Detect from Focused Window)", "auto"),
+                    ("Code / Terminal / IDE", "code"),
+                    ("Chat (Slack, Discord, Telegram)", "chat"),
+                    ("Email & Docs (Lists & Paragraphs)", "email"),
+                    ("General Prose", "prose"),
+                ], "auto",
+            )
+            clean_provider_row = self._combo_row(
+                "Clean Dictation Provider",
+                "Optional provider override for Clean Dictation (Inherit uses Auto / active Fogg model)",
+                "dictation", "clean_provider",
+                provider_combo_options(include_inherit=True), "",
+            )
+
+            def _sync_clean_deps(on: bool):
+                vis = bool(on)
+                clean_mode_row.set_visible(vis)
+                clean_profile_row.set_visible(vis)
+                clean_provider_row.set_visible(vis)
+
+            self._clean_dict_row = self._switch_row(
+                "Clean Dictation",
+                "Opt-in post-pass on release: removes fillers, fixes self-corrections, and adapts to the focused app (live captions while speaking)",
+                "dictation", "clean", False,
+                extra_cb=_sync_clean_deps,
+                initial=clean_on,
+            )
+            g_dict.add(self._clean_dict_row)
+            g_dict.add(clean_mode_row)
+            g_dict.add(clean_profile_row)
+            g_dict.add(clean_provider_row)
+            _sync_clean_deps(clean_on)
+            self._external_reload_hooks.append(
+                lambda: _sync_clean_deps(bool(self.fogg.dictation_settings(self.cfg)["clean"]))
+            )
+            page.add(g_dict)
+
             g_speech = Adw.PreferencesGroup(title="Subtitles &amp; Vocabulary")
             g_speech.add(self._switch_row(
                 "Live Subtitles", "Show words live above the spark while speaking",

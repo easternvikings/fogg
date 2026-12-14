@@ -5,6 +5,64 @@
 # types the finalized transcript directly at the cursor.
 
 
+_CLEAN_DICTATION_MOD = None
+
+_DICTATION_CLEAN_MODE_MAP = {
+    "auto": "auto",
+    "smart": "auto",
+    "default": "auto",
+    "llm": "llm",
+    "ai": "llm",
+    "model": "llm",
+    "rules": "rules",
+    "local_rules": "rules",
+    "local-rules": "rules",
+    "localrules": "rules",
+    "local": "rules",
+    "fast": "rules",
+    "deterministic": "rules",
+    "offline": "rules",
+}
+
+_DICTATION_CLEAN_PROFILE_MAP = {
+    "auto": "auto",
+    "smart": "auto",
+    "default": "auto",
+    "code": "code",
+    "coding": "code",
+    "terminal": "code",
+    "ide": "code",
+    "dev": "code",
+    "prompt": "code",
+    "chat": "chat",
+    "messaging": "chat",
+    "message": "chat",
+    "casual": "chat",
+    "email": "email",
+    "mail": "email",
+    "docs": "email",
+    "doc": "email",
+    "document": "email",
+    "notes": "email",
+    "prose": "prose",
+    "writing": "prose",
+    "plain": "prose",
+    "general": "prose",
+}
+
+
+def _clean_dictation_mod():
+    """Lazily load `fogg_core.clean_dictation` (0 ms cost when clean dictation is off)."""
+    global _CLEAN_DICTATION_MOD
+    if _CLEAN_DICTATION_MOD is not None:
+        return _CLEAN_DICTATION_MOD
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fogg_core.clean_dictation as _mod
+    _CLEAN_DICTATION_MOD = _mod
+    return _mod
+
+
 def _parse_dictation_output(raw):
     s = str(raw if raw is not None else "type").strip().lower().replace("-", "_").replace(" ", "_")
     if s in ("type", "cursor", "typing", "keyboard", "direct"):
@@ -28,6 +86,47 @@ def _parse_dictation_trailing(raw):
     return s
 
 
+def _parse_dictation_clean_mode(raw):
+    if raw is None or str(raw).strip() == "":
+        return "auto"
+    s = str(raw).strip().lower().replace(" ", "_")
+    if s in _DICTATION_CLEAN_MODE_MAP:
+        return _DICTATION_CLEAN_MODE_MAP[s]
+    raise Problem(f"Invalid clean dictation mode: {raw!r} (expected 'auto', 'llm', or 'rules').")
+
+
+def _parse_dictation_clean_profile(raw):
+    if raw is None or str(raw).strip() == "":
+        return "auto"
+    s = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    if s in _DICTATION_CLEAN_PROFILE_MAP:
+        return _DICTATION_CLEAN_PROFILE_MAP[s]
+    raise Problem(
+        f"Invalid clean dictation profile: {raw!r} "
+        "(expected 'auto', 'code', 'chat', 'email', or 'prose')."
+    )
+
+
+def _parse_dictation_clean_provider(raw):
+    s = str(raw if raw is not None else "").strip().lower()
+    if s in ("", "auto", "default", "none", "inherit"):
+        return ""
+    prov_fn = globals().get("_providers")
+    if not callable(prov_fn) and callable(globals().get("_fogg_load_parts")):
+        _fogg_load_parts(("router.py",))
+        prov_fn = globals().get("_providers")
+    if callable(prov_fn):
+        p = prov_fn()
+        canon = p.PROVIDER_ALIASES.get(s, s)
+        if canon in p.PROVIDERS:
+            return canon
+        raise Problem(
+            f"Unknown clean dictation provider {raw!r}. "
+            f"Use auto/blank or one of: {', '.join(p.PROVIDER_ORDER)}."
+        )
+    return s
+
+
 def dictation_settings(cfg):
     """Normalized [dictation] configuration."""
     d = cfg.get("dictation", {}) if isinstance(cfg, dict) else {}
@@ -40,13 +139,70 @@ def dictation_settings(cfg):
         max_seconds = max(10, min(3600, int(d.get("max_seconds", 300))))
     except (TypeError, ValueError):
         max_seconds = 300
+    try:
+        clean_mode = _parse_dictation_clean_mode(d.get("clean_mode", "auto"))
+    except Problem:
+        clean_mode = "auto"
+    try:
+        clean_profile = _parse_dictation_clean_profile(d.get("clean_profile", "auto"))
+    except Problem:
+        clean_profile = "auto"
+    clean_provider = str(d.get("clean_provider") or "").strip().lower()
+    if clean_provider in ("auto", "default", "none", "inherit"):
+        clean_provider = ""
+    clean_model = str(d.get("clean_model") or "").strip()
+    try:
+        clean_timeout_s = round(max(1.0, min(30.0, float(d.get("clean_timeout_s", 6.0)))), 1)
+    except (TypeError, ValueError):
+        clean_timeout_s = 6.0
     return {
         "enabled": bool(d.get("enabled", True)),
         "output": output,
         "live_type": bool(d.get("live_type", True)),
         "trailing": trailing,
         "max_seconds": max_seconds,
+        "clean": bool(d.get("clean", False)),
+        "clean_mode": clean_mode,
+        "clean_profile": clean_profile,
+        "clean_provider": clean_provider,
+        "clean_model": clean_model,
+        "clean_timeout_s": clean_timeout_s,
     }
+
+
+def _clean_dictation_text(cfg, text, *, target=None, mode=None, profile=None,
+                          provider=None, model=None, timeout_s=None, ds=None):
+    """Run opt-in Clean Dictation post-pass with lazy router/provider loading and safe fallback."""
+    mod = _clean_dictation_mod()
+    ds = ds or dictation_settings(cfg)
+    eff_mode = ds["clean_mode"] if mode is None else mode
+    ask_fn = None
+    providers_mod = None
+    if eff_mode != "rules":
+        if not callable(globals().get("ask_text")) and callable(globals().get("_fogg_load_parts")):
+            try:
+                _fogg_load_parts(("router.py",))
+            except Exception:
+                pass
+        ask_fn = globals().get("ask_text")
+        prov_fn = globals().get("_providers")
+        if callable(prov_fn):
+            try:
+                providers_mod = prov_fn()
+            except Exception:
+                providers_mod = None
+    return mod.clean_dictation(
+        cfg,
+        text,
+        window=target,
+        mode=eff_mode,
+        profile=ds["clean_profile"] if profile is None else profile,
+        provider=ds["clean_provider"] if provider is None else provider,
+        model=ds["clean_model"] if model is None else model,
+        timeout_s=ds["clean_timeout_s"] if timeout_s is None else timeout_s,
+        ask_fn=ask_fn,
+        providers_mod=providers_mod,
+    )
 
 
 # Real evdev keycodes for special editing keys so Chromium/Electron/Firefox/GTK/Qt
@@ -1469,6 +1625,13 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
             _dictate_idle_or_restore(cfg, reason="cancel", spark=spark)
         return
 
+    clean_res = None
+    if ds["clean"]:
+        _emit_dictate_overlay("thinking", spark=spark, mode="dictate", kind="clean", text="Polishing…")
+        clean_res = _clean_dictation_text(cfg, heard, target=target, ds=ds)
+        if clean_res.text:
+            heard = clean_res.text
+
     out_text = heard + ds["trailing"]
     output_used = ds["output"]
     has_live_task = callable(globals().get("tasks_list")) and bool(tasks_list())
@@ -1568,8 +1731,8 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
 
     _schedule_audio_release(cfg, delay_s=0.12)
 
-    # Privacy: never log raw dictated text — only word/char counts and timing.
-    log_event(
+    # Privacy: never log raw or cleaned dictated text — only word/char counts and timing.
+    log_kw = dict(
         mode="dictate",
         words=len(heard.split()),
         chars=len(heard),
@@ -1577,6 +1740,16 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
         heard_ms=heard_ms,
         via="dictate",
     )
+    if clean_res is not None:
+        log_kw.update(
+            clean=True,
+            clean_used=clean_res.used,
+            clean_profile=clean_res.profile,
+            clean_ms=clean_res.elapsed_ms,
+        )
+        if clean_res.fallback:
+            log_kw["clean_fallback"] = clean_res.fallback_reason or "fallback"
+    log_event(**log_kw)
 
 
 def _signal_dictation_worker(session):
@@ -1888,7 +2061,10 @@ def cmd_dictate_worker(cfg, session):
                     target_win = parsed
             except ValueError:
                 pass
-        if ds["output"] == "type" and ds["live_type"] and not target_win.get("xwayland"):
+        # When clean dictation is enabled, stream live partials to the Spark caption bubble
+        # while speaking, then inject the polished text in one instant burst on release
+        # (avoiding messy multi-line BackSpace rewrites in terminals/editors).
+        if ds["output"] == "type" and ds["live_type"] and not ds["clean"] and not target_win.get("xwayland"):
             # Lazy init (<0.05 ms, zero subprocesses): keeps `on_partial` bound directly to `live_typer.feed`.
             live_typer = LiveCursorTyper(cfg, target_win, spark=shared_spark)
 
@@ -1952,8 +2128,11 @@ def cmd_dictate_worker(cfg, session):
                 # it self-releases when it observes `stop_audio_defer`.
                 stop_audio_defer.set()
                 write("claimed", session)
-                # The key is up: trigger Instant Snap on the orb immediately while finalization runs.
-                _emit_dictate_overlay("thinking", spark=shared_spark, mode="dictate", kind="polish")
+                if ds["clean"]:
+                    _emit_dictate_overlay("thinking", spark=shared_spark, mode="dictate", kind="clean", text="Polishing…")
+                else:
+                    # The key is up: trigger Instant Snap on the orb immediately while finalization runs.
+                    _emit_dictate_overlay("thinking", spark=shared_spark, mode="dictate", kind="polish")
                 final_text = ""
                 stream_confirmed_empty = False
                 finalize_ms = None
@@ -2015,8 +2194,19 @@ def cmd_dictate_worker(cfg, session):
     return 0
 
 
+def _clean_dictation_status_line(ds):
+    state = "on" if ds["clean"] else "off"
+    prov_part = f", provider {ds['clean_provider']}" if ds["clean_provider"] else ""
+    model_part = f", model {ds['clean_model']}" if ds["clean_model"] else ""
+    return (
+        f"Clean dictation is {state} "
+        f"(mode {ds['clean_mode']}, profile {ds['clean_profile']}{prov_part}{model_part}, "
+        f"timeout {ds['clean_timeout_s']:.1f}s)."
+    )
+
+
 def dictation_run(cfg, op="status", value="", dry=False):
-    """Voice & CLI helper to inspect or configure dictation output or state."""
+    """Voice & CLI helper to inspect or configure dictation output, clean formatting, or state."""
     ds = dictation_settings(cfg)
     act = str(op or "status").strip().lower().replace("-", "_").replace(" ", "_")
     val = str(value or "").strip()
@@ -2028,8 +2218,81 @@ def dictation_run(cfg, op="status", value="", dry=False):
         keys = detect_dictation_keys()
         key_part = ", ".join(keys) if keys else "not bound"
         state = "on" if ds["enabled"] else "off"
-        live_part = ", live typing on" if (ds["output"] == "type" and ds["live_type"]) else ""
-        return _ans(f"Dictation is {state} ({key_part}), output {ds['output']}{live_part}.")
+        live_part = ", live typing on" if (ds["output"] == "type" and ds["live_type"] and not ds["clean"]) else ""
+        clean_part = (
+            f", clean dictation on ({ds['clean_mode']}/{ds['clean_profile']})"
+            if ds["clean"]
+            else ", clean dictation off"
+        )
+        return _ans(f"Dictation is {state} ({key_part}), output {ds['output']}{live_part}{clean_part}.")
+
+    if act in ("clean_status",):
+        return _ans(_clean_dictation_status_line(ds))
+
+    if act in ("clean", "clean_dictation", "polish", "format"):
+        low = val.lower().replace("-", "_").replace(" ", "_")
+        if low in ("status", "show", "get", "check"):
+            return _ans(_clean_dictation_status_line(ds))
+        if low in ("", "toggle", "flip", "switch"):
+            want = not ds["clean"]
+        elif low in ("on", "true", "1", "yes", "enable", "enabled", "clean"):
+            want = True
+        elif low in ("off", "false", "0", "no", "disable", "disabled", "raw"):
+            want = False
+        else:
+            raise Problem(
+                f"Invalid clean dictation setting: {value!r} (expected on, off, toggle, or status)."
+            )
+        if dry:
+            return _ans(f"Would turn clean dictation {'on' if want else 'off'}.")
+        update_config({("dictation", "clean"): want})
+        if isinstance(cfg, dict):
+            cfg.setdefault("dictation", {})["clean"] = want
+        if want:
+            return _ans(f"Clean dictation is on (mode {ds['clean_mode']}, profile {ds['clean_profile']}).")
+        return _ans("Switched to raw dictation.")
+
+    if act == "raw":
+        if dry:
+            return _ans("Would switch to raw dictation.")
+        update_config({("dictation", "clean"): False})
+        if isinstance(cfg, dict):
+            cfg.setdefault("dictation", {})["clean"] = False
+        return _ans("Switched to raw dictation.")
+
+    if act in ("clean_mode",):
+        if not val:
+            return _ans(f"Clean dictation mode is {ds['clean_mode']}.")
+        mode_val = _parse_dictation_clean_mode(val)
+        if dry:
+            return _ans(f"Would set clean dictation mode to {mode_val}.")
+        update_config({("dictation", "clean_mode"): mode_val})
+        if isinstance(cfg, dict):
+            cfg.setdefault("dictation", {})["clean_mode"] = mode_val
+        return _ans(f"Clean dictation mode set to {mode_val}.")
+
+    if act in ("clean_profile", "profile"):
+        if not val:
+            return _ans(f"Clean dictation profile is {ds['clean_profile']}.")
+        prof_val = _parse_dictation_clean_profile(val)
+        if dry:
+            return _ans(f"Would set clean dictation profile to {prof_val}.")
+        update_config({("dictation", "clean_profile"): prof_val})
+        if isinstance(cfg, dict):
+            cfg.setdefault("dictation", {})["clean_profile"] = prof_val
+        return _ans(f"Clean dictation profile set to {prof_val}.")
+
+    if act in ("clean_provider",):
+        if not val:
+            cur = ds["clean_provider"] or "auto"
+            return _ans(f"Clean dictation provider is {cur}.")
+        prov_val = _parse_dictation_clean_provider(val)
+        if dry:
+            return _ans(f"Would set clean dictation provider to {prov_val or 'auto'}.")
+        update_config({("dictation", "clean_provider"): prov_val})
+        if isinstance(cfg, dict):
+            cfg.setdefault("dictation", {})["clean_provider"] = prov_val
+        return _ans(f"Clean dictation provider set to {prov_val or 'auto'}.")
 
     if act in ("live", "live_type", "live_typing"):
         want = not ds["live_type"] if not val else val.lower() in ("on", "true", "1", "yes", "enable", "enabled")
@@ -2061,8 +2324,95 @@ def dictation_run(cfg, op="status", value="", dry=False):
     raise Problem(f"Unknown dictation operation: {op}")
 
 
+def _cmd_dictate_clean(cfg, rest):
+    """Handle `fogg dictate clean [on|off|toggle|status|profile|mode|provider|test ...]`."""
+    sub = (rest[0] if rest else "status").strip().lower()
+    tail = rest[1:]
+    if sub in ("on", "off", "toggle", "status"):
+        res = dictation_run(cfg, op="clean", value=sub, dry=False)
+        if res.get("label"):
+            print(res["label"])
+        return 0
+    if sub == "profile":
+        val = " ".join(tail).strip()
+        res = dictation_run(cfg, op="clean_profile", value=val, dry=False)
+        if res.get("label"):
+            print(res["label"])
+        return 0
+    if sub == "mode":
+        val = " ".join(tail).strip()
+        res = dictation_run(cfg, op="clean_mode", value=val, dry=False)
+        if res.get("label"):
+            print(res["label"])
+        return 0
+    if sub == "provider":
+        val = " ".join(tail).strip()
+        res = dictation_run(cfg, op="clean_provider", value=val, dry=False)
+        if res.get("label"):
+            print(res["label"])
+        return 0
+    if sub == "test":
+        prof_override = None
+        mode_override = None
+        prov_override = None
+        model_override = None
+        words = []
+        i = 0
+        while i < len(tail):
+            tok = tail[i]
+            if tok == "--profile" and i + 1 < len(tail):
+                prof_override = _parse_dictation_clean_profile(tail[i + 1])
+                i += 2
+            elif tok == "--mode" and i + 1 < len(tail):
+                mode_override = _parse_dictation_clean_mode(tail[i + 1])
+                i += 2
+            elif tok == "--provider" and i + 1 < len(tail):
+                prov_override = _parse_dictation_clean_provider(tail[i + 1])
+                i += 2
+            elif tok == "--model" and i + 1 < len(tail):
+                model_override = tail[i + 1].strip()
+                i += 2
+            elif tok == "--":
+                words.extend(tail[i + 1:])
+                break
+            else:
+                words.append(tok)
+                i += 1
+        sample = " ".join(words).strip()
+        if not sample:
+            print(
+                "Usage: fogg dictate clean test [--profile auto|code|chat|email|prose] "
+                "[--mode auto|llm|rules] TEXT...",
+                file=sys.stderr,
+            )
+            return 1
+        win = focused_window() if prof_override in (None, "auto") else None
+        res = _clean_dictation_text(
+            cfg,
+            sample,
+            target=win,
+            mode=mode_override,
+            profile=prof_override,
+            provider=prov_override,
+            model=model_override,
+        )
+        print(res.text)
+        via = res.used
+        if res.used == "llm" and res.provider:
+            via = f"llm:{res.provider}" + (f"/{res.model}" if res.model else "")
+        elif res.fallback and res.fallback_reason:
+            via = f"rules (fallback: {res.fallback_reason})"
+        print(f"[clean: profile={res.profile} via={via} {res.elapsed_ms}ms]", file=sys.stderr)
+        return 0
+    print(
+        "Usage: fogg dictate clean [on|off|toggle|status|profile <NAME>|mode <MODE>|provider <NAME>|test TEXT...]",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def cmd_dictate(cfg, argv):
-    """fogg dictate down | up | toggle | cancel | output [type|clipboard] | status"""
+    """fogg dictate down | up | toggle | cancel | output [type|clipboard] | clean [...] | status"""
     sub = (argv[0] if argv else "status").strip().lower()
     rest = argv[1:]
     if sub == "down":
@@ -2073,11 +2423,16 @@ def cmd_dictate(cfg, argv):
         return cmd_dictate_toggle(cfg)
     if sub == "cancel":
         return cmd_dictate_cancel(cfg)
+    if sub == "clean":
+        return _cmd_dictate_clean(cfg, rest)
     if sub in ("output", "status", "on", "off", "live"):
         val = " ".join(rest).strip()
         res = dictation_run(cfg, op=sub, value=val, dry=False)
         if res.get("label"):
             print(res["label"])
         return 0
-    print("Usage: fogg dictate down|up|toggle|cancel|output [type|clipboard]|live [on|off]|status", file=sys.stderr)
+    print(
+        "Usage: fogg dictate down|up|toggle|cancel|output [type|clipboard]|live [on|off]|clean [on|off|toggle|status|profile|mode|test]|status",
+        file=sys.stderr,
+    )
     return 1

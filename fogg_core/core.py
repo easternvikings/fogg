@@ -193,7 +193,7 @@ SETTING_RULES = {
         ("harness", "enabled"), ("harness", "confirm_destructive"), ("harness", "allow_bypass_permissions"),
         ("vision", "enabled"), ("vision", "include_cursor"),
         ("hud", "enabled"),
-        ("dictation", "enabled"), ("dictation", "live_type"),
+        ("dictation", "enabled"), ("dictation", "live_type"), ("dictation", "clean"),
     )},
     **{k: ("list_str", None, None, None) for k in (
         ("audio", "ignore"), ("vocabulary", "words"), ("vocabulary", "repo_paths"), ("keys", "double_tap"),
@@ -294,6 +294,10 @@ SETTING_RULES = {
     ("dictation", "output"): ("dictation_output", None, None, None),
     ("dictation", "trailing"): ("dictation_trailing", None, None, None),
     ("dictation", "max_seconds"): ("int", 10, 3600, None),
+    ("dictation", "clean_mode"): ("dictation_clean_mode", None, None, None),
+    ("dictation", "clean_profile"): ("dictation_clean_profile", None, None, None),
+    ("dictation", "clean_provider"): ("dictation_clean_provider", None, None, None),
+    ("dictation", "clean_timeout_s"): ("float", 1.0, 30.0, 1),
     ("memory", "enabled"): ("bool", None, None, None),
     ("memory", "working_slots"): ("int", 1, 10, None),
     ("memory", "working_ttl_s"): ("int", 0, 86400, None),
@@ -484,6 +488,12 @@ def normalize_setting(section, key, value):
         return _parse_dictation_output(value)
     if kind == "dictation_trailing":
         return _parse_dictation_trailing(value)
+    if kind == "dictation_clean_mode":
+        return _parse_dictation_clean_mode(value)
+    if kind == "dictation_clean_profile":
+        return _parse_dictation_clean_profile(value)
+    if kind == "dictation_clean_provider":
+        return _parse_dictation_clean_provider(value)
     if kind == "voice_backend":
         return _parse_voice_backend(value)
     if kind == "subtitles_backend":

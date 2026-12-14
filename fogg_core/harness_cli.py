@@ -4761,13 +4761,14 @@ HELP_SECTIONS = (
             ),
             (
                 "dictate",
-                "Plain speech-to-text dictation at the cursor",
+                "Speech-to-text dictation at cursor (raw or clean)",
                 (
                     "fogg dictate down | up | toggle | cancel",
                     "fogg dictate output [type | clipboard]",
+                    "fogg dictate clean [on | off | toggle | status | profile <NAME> | mode <MODE> | test TEXT...]",
                     "fogg dictate status",
                 ),
-                "Zero LLM calls; streams live captions and types or copies the transcript (default key: Left Alt).",
+                "Raw zero-LLM dictation by default (Left Alt). Enable `fogg dictate clean on` for opt-in app-aware filler/self-correction polish.",
                 ("dictate",),
             ),
             (

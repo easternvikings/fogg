@@ -245,10 +245,21 @@ class TestDictationMode(unittest.TestCase):
         ds = fogg.dictation_settings({})
         self.assertTrue(ds["enabled"])
         self.assertTrue(ds["live_type"])
-        self.assertEqual(set(ds.keys()), {"enabled", "output", "live_type", "trailing", "max_seconds"})
+        self.assertFalse(ds["clean"])
+        self.assertEqual(
+            set(ds.keys()),
+            {
+                "enabled", "output", "live_type", "trailing", "max_seconds",
+                "clean", "clean_mode", "clean_profile", "clean_provider",
+                "clean_model", "clean_timeout_s",
+            },
+        )
         self.assertEqual(ds["output"], "type")
         self.assertEqual(ds["trailing"], "")
         self.assertEqual(ds["max_seconds"], 300)
+        self.assertEqual(ds["clean_mode"], "auto")
+        self.assertEqual(ds["clean_profile"], "auto")
+        self.assertEqual(ds["clean_timeout_s"], 6.0)
 
         self.assertEqual(fogg.normalize_setting("dictation", "output", "copy"), "clipboard")
         self.assertEqual(fogg.normalize_setting("dictation", "trailing", "space"), " ")

@@ -1226,6 +1226,26 @@ _FAST_PATH_TALKBACK = {
     "disable talkback": "off",
 }
 
+_FAST_PATH_DICTATION = {
+    "turn on clean dictation": {"op": "clean", "value": "on"},
+    "turn clean dictation on": {"op": "clean", "value": "on"},
+    "enable clean dictation": {"op": "clean", "value": "on"},
+    "clean dictation on": {"op": "clean", "value": "on"},
+    "switch to clean dictation": {"op": "clean", "value": "on"},
+    "use clean dictation": {"op": "clean", "value": "on"},
+    "turn off clean dictation": {"op": "clean", "value": "off"},
+    "turn clean dictation off": {"op": "clean", "value": "off"},
+    "disable clean dictation": {"op": "clean", "value": "off"},
+    "clean dictation off": {"op": "clean", "value": "off"},
+    "switch to raw dictation": {"op": "clean", "value": "off"},
+    "use raw dictation": {"op": "clean", "value": "off"},
+    "raw dictation": {"op": "clean", "value": "off"},
+    "raw dictation on": {"op": "clean", "value": "off"},
+    "toggle clean dictation": {"op": "clean", "value": "toggle"},
+    "clean dictation status": {"op": "clean", "value": "status"},
+    "dictation status": {"op": "status"},
+}
+
 _FAST_PATH_WAKE_WORD = {
     "wake word on": "on",
     "turn on wake word": "on",
@@ -2405,6 +2425,21 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             return [("stay", {"state": _FAST_PATH_STAY[phrase]})]
     if phrase in _FAST_PATH_TALKBACK and "talkback" in routes:
         return [("talkback", {"state": _FAST_PATH_TALKBACK[phrase]})]
+    if "dictation" in routes:
+        if phrase in _FAST_PATH_DICTATION:
+            return [("dictation", dict(_FAST_PATH_DICTATION[phrase]))]
+        m_dp = re.fullmatch(
+            r"(?:set\s+)?clean\s+dictation\s+profile\s+(?:to\s+)?(auto|code|chat|email|prose)",
+            phrase,
+        )
+        if m_dp:
+            return [("dictation", {"op": "profile", "value": m_dp.group(1)})]
+        m_dm = re.fullmatch(
+            r"(?:set\s+)?clean\s+dictation\s+mode\s+(?:to\s+)?(auto|llm|rules|local\s+rules)",
+            phrase,
+        )
+        if m_dm:
+            return [("dictation", {"op": "mode", "value": m_dm.group(1).replace(" ", "_")})]
     if phrase in _FAST_PATH_WAKE_WORD and "wake_word" in routes:
         return [("wake_word", {"state": _FAST_PATH_WAKE_WORD[phrase]})]
     if phrase in _FAST_PATH_CLIPBOARD and "clipboard" in routes:
