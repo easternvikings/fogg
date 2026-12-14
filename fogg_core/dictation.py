@@ -1094,7 +1094,10 @@ class LiveCursorTyper:
             if not suffix:
                 return True
             mods_held = not _live_type_modifiers_clear(key_is_modifier=self._uses_modifier())
-            need_clear = bool(mods_held and not self._mods_cleared)
+            # Re-clear before every chunk while a modifier is physically held: the compositor
+            # can re-send held modifier bits between chunks, and a leaked Ctrl turns a
+            # transcribed comma into Ctrl+, (opening the focused app's Settings).
+            need_clear = bool(mods_held)
             if not mods_held:
                 self._mods_cleared = False
             try:
