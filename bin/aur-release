@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Safe, dry-by-default AUR package preparer for Fogg (`aur/PKGBUILD`).
+
+Computes the exact SHA-256 of the GitHub release tag tarball `v<ver>.tar.gz`
+(or a local `git archive` tarball when testing pre-tag with `--local-tarball`),
+updates `aur/PKGBUILD` and `aur/.SRCINFO`, optionally test-builds the package
+in a temporary directory (`--test-build`), and prints the exact commands to
+push to `ssh://aur@aur.archlinux.org/fogg.git`. Never pushes automatically.
+
+Usage:
+    ./bin/aur-release [--version X.Y.Z] [--pkgrel N] [--local-tarball] [--test-build] [--write]
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+AUR_DIR = os.path.join(REPO_ROOT, "aur")
+AUR_PKGBUILD = os.path.join(AUR_DIR, "PKGBUILD")
+AUR_SRCINFO = os.path.join(AUR_DIR, ".SRCINFO")
+AUR_INSTALL = os.path.join(AUR_DIR, "fogg.install")
+AUR_REMOTE = "ssh://aur@aur.archlinux.org/fogg.git"
+TARBALL_URL_TMPL = "https://github.com/easternvikings/fogg/archive/refs/tags/v{ver}.tar.gz"
+
+
+def read_manifest_version():
+    with open(os.path.join(REPO_ROOT, "manifest.json"), encoding="utf-8") as fh:
+        return str(json.load(fh).get("version") or "").strip()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def render_pkgbuild(raw, ver, pkgrel, sha256):
+    out = re.sub(r"^pkgver=.*$", f"pkgver={ver}", raw, count=1, flags=re.M)
+    out = re.sub(r"^pkgrel=.*$", f"pkgrel={pkgrel}", out, count=1, flags=re.M)
+    out = re.sub(r"^sha256sums=\(.*?\)$", f"sha256sums=('{sha256}')", out, count=1, flags=re.M)
+    return out
+
+
+def parse_args(argv):
+    opts = {
+        "version": None,
+        "pkgrel": "1",
+        "local_tarball": False,
+        "test_build": False,
+        "write": False,
+        "help": False,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            opts["help"] = True
+            return opts
+        if a == "--local-tarball":
+            opts["local_tarball"] = True
+        elif a == "--test-build":
+            opts["test_build"] = True
+        elif a == "--write":
+            opts["write"] = True
+        elif a == "--version" and i + 1 < len(argv):
+            opts["version"] = argv[i + 1].lstrip("v")
+            i += 1
+        elif a == "--pkgrel" and i + 1 < len(argv):
+            opts["pkgrel"] = argv[i + 1]
+            i += 1
+        else:
+            raise ValueError(f"Unknown option: {a}")
+        i += 1
+    return opts
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if opts["help"]:
+        print(__doc__.strip())
+        return 0
+
+    ver = opts["version"] or read_manifest_version()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+        print(f"Invalid version: {ver!r}", file=sys.stderr)
+        return 1
+    if not re.fullmatch(r"\d+", str(opts["pkgrel"])):
+        print(f"Invalid pkgrel: {opts['pkgrel']!r}", file=sys.stderr)
+        return 1
+
+    with open(AUR_PKGBUILD, encoding="utf-8") as fh:
+        raw_pb = fh.read()
+
+    with tempfile.TemporaryDirectory(prefix="fogg-aur-") as tmp:
+        tarball_name = f"fogg-{ver}.tar.gz"
+        tarball_path = os.path.join(tmp, tarball_name)
+
+        if opts["local_tarball"]:
+            r = subprocess.run(
+                ["git", "-C", REPO_ROOT, "archive", "--format=tar.gz", f"--prefix=fogg-{ver}/", "-o", tarball_path, "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode != 0:
+                print(f"git archive failed: {r.stderr.strip()}", file=sys.stderr)
+                return 1
+            source_desc = "local git archive (HEAD)"
+        else:
+            url = TARBALL_URL_TMPL.format(ver=ver)
+            print(f"Fetching {url} ...")
+            try:
+                urllib.request.urlretrieve(url, tarball_path)
+            except Exception as exc:
+                print(f"Failed to fetch {url}: {exc}\n(Tag v{ver} must exist on GitHub first, or pass --local-tarball for a local test build.)", file=sys.stderr)
+                return 1
+            source_desc = url
+
+        digest = sha256_file(tarball_path)
+        updated_pb = render_pkgbuild(raw_pb, ver, opts["pkgrel"], digest)
+
+        pb_tmp = os.path.join(tmp, "PKGBUILD")
+        with open(pb_tmp, "w", encoding="utf-8") as fh:
+            fh.write(updated_pb)
+        shutil.copy2(AUR_INSTALL, os.path.join(tmp, "fogg.install"))
+
+        r_src = subprocess.run(["makepkg", "--printsrcinfo"], cwd=tmp, capture_output=True, text=True)
+        if r_src.returncode != 0:
+            print(f"makepkg --printsrcinfo failed:\n{r_src.stderr}", file=sys.stderr)
+            return 1
+        srcinfo = r_src.stdout
+
+        if opts["test_build"]:
+            print("Running makepkg test build in temp dir ...")
+            r_build = subprocess.run(
+                ["makepkg", "-f", "--nodeps", "--skippgpcheck"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
+            if r_build.returncode != 0:
+                print(f"makepkg test build failed:\n{r_build.stdout}\n{r_build.stderr}", file=sys.stderr)
+                return 1
+            built = [f for f in os.listdir(tmp) if f.startswith(f"fogg-{ver}-") and ".pkg.tar." in f]
+            print(f"  ✓  Test build succeeded: {', '.join(built)}")
+
+        if opts["write"]:
+            if opts["local_tarball"]:
+                print("Refusing --write with --local-tarball (aur/PKGBUILD sha256sums must match the published GitHub tag tarball).", file=sys.stderr)
+                return 2
+            with open(AUR_PKGBUILD, "w", encoding="utf-8") as fh:
+                fh.write(updated_pb)
+            with open(AUR_SRCINFO, "w", encoding="utf-8") as fh:
+                fh.write(srcinfo)
+            print(f"  ✓  Updated {os.path.relpath(AUR_PKGBUILD, REPO_ROOT)} and {os.path.relpath(AUR_SRCINFO, REPO_ROOT)}")
+
+    print()
+    print(f"AUR Package Preflight: fogg {ver}-{opts['pkgrel']}")
+    print("=" * 60)
+    print(f"Source:   {source_desc}")
+    print(f"SHA-256:  {digest}")
+    print(f"Remote:   {AUR_REMOTE}")
+    print()
+    print("Publish steps (explicit manual push — never runs automatically):")
+    print(f"  1. Ensure GitHub tag v{ver} is published, then update aur/PKGBUILD + aur/.SRCINFO:")
+    print(f"       ./bin/aur-release --version {ver} --test-build --write")
+    print("  2. Clone/update the AUR repo and push:")
+    print(f"       git clone {AUR_REMOTE} /tmp/aur-fogg")
+    print("       cp aur/PKGBUILD aur/fogg.install aur/.SRCINFO /tmp/aur-fogg/")
+    print(f"       git -C /tmp/aur-fogg add PKGBUILD fogg.install .SRCINFO")
+    print(f"       git -C /tmp/aur-fogg commit -m 'Release fogg {ver}-{opts['pkgrel']}'")
+    print("       git -C /tmp/aur-fogg push origin master")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

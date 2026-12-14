@@ -333,6 +333,10 @@ EOF
     print(f'     git tag -a v{ver} "$SHA" -m {shlex.quote(tag_msg)} && git push origin v{ver}')
     notes_arg = shlex.quote(hook_text) if hook_text else '"..."'
     print(f"     gh release create v{ver} --title {shlex.quote(f'Fogg v{ver}')} --notes {notes_arg}")
+    print()
+    print("  4. Publish the matching release to the AUR (`paru -S fogg` / `yay -S fogg`):")
+    print(f"     ./bin/aur-release --version {ver} --test-build --write")
+    print("     # Then follow the printed ssh://aur@aur.archlinux.org/fogg.git push steps.")
     return 0
 
 

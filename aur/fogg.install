@@ -1,0 +1,16 @@
+post_install() {
+  cat <<'EOF'
+==> Fogg installed to /usr/lib/fogg (/usr/bin/fogg).
+==> Run `fogg init` to download the 75 MB offline speech model and set up Hyprland bindings.
+==> Optional: install `quickshell` (floating orb) and `gtk4 libadwaita python-gobject` (Settings UI),
+    then enable user services:
+      systemctl --user enable --now fogg-overlay.service fogg-tray.service
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Fogg upgraded. Restart active user services if running:
+      systemctl --user try-restart fogg-overlay.service fogg-tray.service fogg-listen.service fogg-stt.service
+EOF
+}

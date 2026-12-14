@@ -68,6 +68,7 @@ def check_python_syntax():
     files = [
         os.path.join(REPO_ROOT, "fogg"),
         os.path.join(REPO_ROOT, "providers.py"),
+        os.path.join(REPO_ROOT, "bin", "aur-release"),
         os.path.join(REPO_ROOT, "bin", "check"),
         os.path.join(REPO_ROOT, "bin", "metadata"),
         os.path.join(REPO_ROOT, "bin", "release"),
@@ -277,13 +278,14 @@ def check_manifest_and_packaging():
         if not os.path.isfile(os.path.join(REPO_ROOT, req_file)):
             errs.append(f"Missing required root file: {req_file}")
 
-    pkgbuild_path = os.path.join(REPO_ROOT, "pkgbuild", "PKGBUILD")
-    if os.path.isfile(pkgbuild_path):
-        with open(pkgbuild_path, encoding="utf-8") as fh:
-            pb = fh.read()
-        m = re.search(r"^pkgver=([^\s#]+)", pb, re.M)
-        if m and m.group(1) != ver:
-            errs.append(f"pkgbuild/PKGBUILD pkgver ({m.group(1)}) != manifest.json version ({ver})")
+    for pb_rel in ("pkgbuild/PKGBUILD", "aur/PKGBUILD"):
+        pkgbuild_path = os.path.join(REPO_ROOT, pb_rel)
+        if os.path.isfile(pkgbuild_path):
+            with open(pkgbuild_path, encoding="utf-8") as fh:
+                pb = fh.read()
+            m = re.search(r"^pkgver=([^\s#]+)", pb, re.M)
+            if m and m.group(1) != ver:
+                errs.append(f"{pb_rel} pkgver ({m.group(1)}) != manifest.json version ({ver})")
 
     releases_path = os.path.join(REPO_ROOT, "releases.json")
     if os.path.isfile(releases_path):
