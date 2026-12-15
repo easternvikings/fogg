@@ -23,6 +23,13 @@ def last_bug_path():
     return os.path.join(STATE_DIR, "last_bug.json")
 
 
+def _harden_bug_report_storage():
+    """Ensure STATE_DIR and both existing/new bug report files are owner-only (0700/0600)."""
+    _harden_private_path(STATE_DIR, is_dir=True)
+    _harden_private_path(bug_reports_path(), is_dir=False)
+    _harden_private_path(last_bug_path(), is_dir=False)
+
+
 def _bug_repo_url():
     """Return fogg's GitHub HTTPS URL from git remote origin, falling back to default."""
     import re
@@ -132,8 +139,9 @@ def record_bug_report(cfg, *, kind="bug", error="", error_type="", heard="", win
     if isinstance(extra, dict) and extra:
         report["extra"] = extra
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        _append_jsonl(bug_reports_path(), report)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        _harden_bug_report_storage()
+        _append_jsonl(bug_reports_path(), report, mode=0o600)
         _write_json_atomic(last_bug_path(), report, mode=0o600, indent=2)
     except OSError:
         pass
@@ -143,6 +151,7 @@ def record_bug_report(cfg, *, kind="bug", error="", error_type="", heard="", win
 def load_bug_reports(limit=20):
     """Return recent saved bug reports, newest first."""
     import json
+    _harden_bug_report_storage()
     items = []
     try:
         with open(bug_reports_path(), encoding="utf-8", errors="replace") as f:
@@ -168,6 +177,7 @@ def load_bug_reports(limit=20):
 
 def latest_bug_report(only_open=False):
     """Return the most recent saved bug report (or None)."""
+    _harden_bug_report_storage()
     last = _read_json(last_bug_path(), default=None)
     if isinstance(last, dict) and last.get("id"):
         if not only_open or last.get("status", "open") != "reported":

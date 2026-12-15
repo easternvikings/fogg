@@ -171,8 +171,61 @@ class CleanDictationEngineTests(unittest.TestCase):
             self.assertEqual(res.profile, "code")
             self.assertFalse(res.fallback)
 
-    def test_auto_mode_prefers_reachable_local_then_configured_provider(self):
-        cfg = {"model": {"provider": "claude", "local": {"endpoint": "http://127.0.0.1:11434/v1"}}}
+    def test_auto_mode_requires_cloud_consent_and_prefers_local_first(self):
+        cfg_local_only = {"model": {"provider": "claude", "fallback": "auto", "local": {"endpoint": "http://127.0.0.1:11434/v1"}}}
+        # Default (clean_allow_cloud=False): never includes cloud providers in auto or llm mode.
+        self.assertEqual(
+            cd.resolve_clean_targets(cfg_local_only, mode="auto", local_reachable_fn=lambda _c: True),
+            [("local", "")],
+        )
+        self.assertEqual(
+            cd.resolve_clean_targets(cfg_local_only, mode="auto", local_reachable_fn=lambda _c: False),
+            [],
+        )
+        self.assertEqual(
+            cd.resolve_clean_targets(cfg_local_only, mode="auto", provider="openai", model="gpt-4.1-mini", local_reachable_fn=lambda _c: True),
+            [],
+        )
+        # Non-loopback "local" endpoint is rejected without cloud consent.
+        cfg_remote_ep = {"model": {"provider": "local", "local": {"endpoint": "https://api.example.com/v1"}}}
+        self.assertEqual(cd.resolve_clean_targets(cfg_remote_ep, mode="llm"), [])
+
+        # Without consent, auto falls back to local rules without invoking ask_fn for cloud.
+        blocked_ask = mock.Mock(side_effect=AssertionError("cloud ask must not run without consent"))
+        res_blocked = cd.clean_dictation(
+            cfg_local_only,
+            "um, check the the logs",
+            window={"class": "foot"},
+            mode="auto",
+            ask_fn=blocked_ask,
+            local_reachable_fn=lambda _c: False,
+        )
+        blocked_ask.assert_not_called()
+        self.assertEqual(res_blocked.used, "rules")
+        self.assertTrue(res_blocked.fallback)
+        self.assertEqual(res_blocked.fallback_reason, "cloud_consent_required")
+
+        # When local IS reachable without cloud consent, model.fallback is forced "off" to prevent silent cloud escalation.
+        seen_cfgs = []
+
+        def _local_ask(call_cfg, _sys, _usr, **kw):
+            seen_cfgs.append(call_cfg)
+            return ("Check the logs.", {"provider": "local", "model": "llama3"})
+
+        res_loc = cd.clean_dictation(
+            cfg_local_only,
+            "um check the logs",
+            window={"class": "foot"},
+            mode="auto",
+            ask_fn=_local_ask,
+            local_reachable_fn=lambda _c: True,
+        )
+        self.assertEqual(res_loc.used, "llm")
+        self.assertEqual(res_loc.provider, "local")
+        self.assertEqual(seen_cfgs[0]["model"]["fallback"], "off")
+
+        # Explicit cloud consent (dictation.clean_allow_cloud=True): local first, then configured cloud provider.
+        cfg = {**cfg_local_only, "dictation": {"clean_allow_cloud": True}}
         self.assertEqual(
             cd.resolve_clean_targets(cfg, mode="auto", local_reachable_fn=lambda _c: True),
             [("local", ""), ("claude", "")],
@@ -210,7 +263,7 @@ class CleanDictationEngineTests(unittest.TestCase):
         self.assertFalse(res.fallback)
 
     def test_timeout_error_and_guardrail_fallback_never_lose_words(self):
-        cfg = {"model": {"provider": "claude"}, "dictation": {"clean_timeout_s": 2.0}}
+        cfg = {"model": {"provider": "claude"}, "dictation": {"clean_timeout_s": 2.0, "clean_allow_cloud": True}}
 
         res_timeout = cd.clean_dictation(
             cfg,
@@ -292,6 +345,7 @@ class DictationIntegrationTests(unittest.TestCase):
                 "trailing": "\n",
                 "clean": True,
                 "clean_mode": "llm",
+                "clean_allow_cloud": True,
                 "clean_profile": "auto",
             },
             "model": {"provider": "claude"},
@@ -335,6 +389,7 @@ class DictationIntegrationTests(unittest.TestCase):
                 "trailing": " ",
                 "clean": True,
                 "clean_mode": "llm",
+                "clean_allow_cloud": True,
                 "clean_profile": "email",
             },
             "model": {"provider": "claude"},

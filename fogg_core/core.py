@@ -1175,7 +1175,10 @@ def speaking_kind():
 
 
 def log_event(**event):
-    _append_jsonl(LOG, event)
+    _harden_private_path(STATE_DIR, is_dir=True)
+    _harden_private_path(os.path.join(STATE_DIR, "bugs.jsonl"), is_dir=False)
+    _harden_private_path(os.path.join(STATE_DIR, "last_bug.json"), is_dir=False)
+    _append_jsonl(LOG, event, mode=0o600)
 
 
 def _read_json(filepath, default=None):
@@ -1286,12 +1289,44 @@ def _write_json_atomic(filepath, data, mode=None, indent=None):
     os.replace(tmp, filepath)
 
 
-def _append_jsonl(filepath, entry):
+def _harden_private_path(filepath, *, is_dir=False):
+    """Tighten permissions on a local state/diagnostic path without following symlinks."""
+    if not filepath:
+        return
+    try:
+        if os.path.islink(filepath):
+            return
+        if is_dir and os.path.isdir(filepath):
+            os.chmod(filepath, 0o700)
+        elif (not is_dir) and os.path.isfile(filepath):
+            os.chmod(filepath, 0o600)
+    except OSError:
+        pass
+
+
+def _append_jsonl(filepath, entry, *, mode=0o600):
     import json
-    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    parent = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if parent == os.path.abspath(STATE_DIR):
+        _harden_private_path(parent, is_dir=True)
     record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **entry}
-    with open(filepath, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(filepath, flags, mode)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def _read_toggle(filepath, default):

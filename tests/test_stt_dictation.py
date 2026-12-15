@@ -246,12 +246,13 @@ class TestDictationMode(unittest.TestCase):
         self.assertTrue(ds["enabled"])
         self.assertTrue(ds["live_type"])
         self.assertFalse(ds["clean"])
+        self.assertFalse(ds["clean_allow_cloud"])
         self.assertEqual(
             set(ds.keys()),
             {
                 "enabled", "output", "live_type", "trailing", "max_seconds",
                 "clean", "clean_mode", "clean_profile", "clean_provider",
-                "clean_model", "clean_timeout_s",
+                "clean_model", "clean_allow_cloud", "clean_timeout_s",
             },
         )
         self.assertEqual(ds["output"], "type")

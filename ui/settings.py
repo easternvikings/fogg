@@ -1651,11 +1651,12 @@ def run_app(argv: list[str]) -> int:
             g_dict = Adw.PreferencesGroup(title="Dictation")
             ds_cur = self.fogg.dictation_settings(self.cfg)
             clean_on = bool(ds_cur["clean"])
+            clean_cloud_on = bool(ds_cur.get("clean_allow_cloud", False))
             clean_mode_row = self._combo_row(
                 "Clean Mode",
-                "Auto uses a running local LLM first, then your active Fogg provider, with instant local rules fallback",
+                "Auto uses a running local LLM first, then instant local rules. Only falls back to a cloud provider when Allow Cloud Polish is explicitly enabled below",
                 "dictation", "clean_mode", [
-                    ("Auto (Local LLM → Fogg Provider → Rules)", "auto"),
+                    ("Auto (Local LLM → Rules; Cloud if Allowed)", "auto"),
                     ("LLM Polish (Configured Provider)", "llm"),
                     ("Local Rules Only (0 ms, Zero LLM)", "rules"),
                 ], "auto",
@@ -1673,31 +1674,95 @@ def run_app(argv: list[str]) -> int:
             )
             clean_provider_row = self._combo_row(
                 "Clean Dictation Provider",
-                "Optional provider override for Clean Dictation (Inherit uses Auto / active Fogg model)",
+                "Optional provider override for Clean Dictation (cloud providers require Allow Cloud Polish)",
                 "dictation", "clean_provider",
                 provider_combo_options(include_inherit=True), "",
             )
 
+            clean_cloud_row = Adw.SwitchRow(
+                title="Allow Cloud Polish",
+                subtitle=(
+                    "Off by default (offline/local only). When enabled, Clean Dictation may transmit your full "
+                    "dictated transcript, focused app class, and extracted project vocabulary to your configured "
+                    "cloud provider when no local LLM is available"
+                ),
+            )
+            clean_cloud_row.set_active(clean_cloud_on)
+            _cloud_prompting = {"busy": False}
+
+            def _sync_clean_cloud_from_cfg() -> None:
+                _cloud_prompting["busy"] = True
+                try:
+                    clean_cloud_row.set_active(bool(self.fogg.dictation_settings(self.cfg).get("clean_allow_cloud", False)))
+                finally:
+                    _cloud_prompting["busy"] = False
+
+            def _on_clean_cloud_active(row, _pspec) -> None:
+                if self._loading or _cloud_prompting["busy"]:
+                    return
+                want = bool(row.get_active())
+                if not want:
+                    self._queue_save(("dictation", "clean_allow_cloud"), False, immediate=True)
+                    return
+                # Require explicit consent before allowing external transfer of dictated transcripts.
+                _cloud_prompting["busy"] = True
+                try:
+                    row.set_active(False)
+                finally:
+                    _cloud_prompting["busy"] = False
+                dlg = Adw.AlertDialog(
+                    heading="Allow Cloud Transfer for Clean Dictation?",
+                    body=(
+                        "Standard dictation stays 100% offline. Enabling Cloud Polish allows Clean Dictation "
+                        "to send the following data to your configured cloud LLM provider when a local LLM is unavailable:\n\n"
+                        "• Your full dictated transcript\n"
+                        "• The focused application class\n"
+                        "• Extracted project vocabulary terms\n\n"
+                        "Leave this off to keep Clean Dictation strictly local (local LLM + instant local rules)."
+                    ),
+                )
+                dlg.add_response("cancel", "Keep Local Only")
+                dlg.add_response("allow", "Allow Cloud Transfer")
+                dlg.set_response_appearance("allow", Adw.ResponseAppearance.SUGGESTED)
+                dlg.set_default_response("cancel")
+                dlg.set_close_response("cancel")
+
+                def _on_cloud_consent(_d, resp):
+                    if resp == "allow":
+                        _cloud_prompting["busy"] = True
+                        try:
+                            clean_cloud_row.set_active(True)
+                        finally:
+                            _cloud_prompting["busy"] = False
+                        self._queue_save(("dictation", "clean_allow_cloud"), True, immediate=True)
+
+                dlg.connect("response", _on_cloud_consent)
+                dlg.present(self)
+
+            clean_cloud_row.connect("notify::active", _on_clean_cloud_active)
+
             def _sync_clean_deps(on: bool):
                 vis = bool(on)
                 clean_mode_row.set_visible(vis)
+                clean_cloud_row.set_visible(vis)
                 clean_profile_row.set_visible(vis)
                 clean_provider_row.set_visible(vis)
 
             self._clean_dict_row = self._switch_row(
                 "Clean Dictation",
-                "Opt-in post-pass on release: removes fillers, fixes self-corrections, and adapts to the focused app (live captions while speaking)",
+                "Opt-in post-pass on release: removes fillers, fixes self-corrections, and adapts to the focused app (stays local/offline unless Allow Cloud Polish is enabled)",
                 "dictation", "clean", False,
                 extra_cb=_sync_clean_deps,
                 initial=clean_on,
             )
             g_dict.add(self._clean_dict_row)
             g_dict.add(clean_mode_row)
+            g_dict.add(clean_cloud_row)
             g_dict.add(clean_profile_row)
             g_dict.add(clean_provider_row)
             _sync_clean_deps(clean_on)
             self._external_reload_hooks.append(
-                lambda: _sync_clean_deps(bool(self.fogg.dictation_settings(self.cfg)["clean"]))
+                lambda: (_sync_clean_deps(bool(self.fogg.dictation_settings(self.cfg)["clean"])), _sync_clean_cloud_from_cfg())
             )
             page.add(g_dict)
 

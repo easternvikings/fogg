@@ -649,6 +649,29 @@ class CleanResult:
     elapsed_ms: int = 0
 
 
+def _is_loopback_endpoint(endpoint: str) -> bool:
+    """Return True only when endpoint targets the local loopback interface."""
+    import urllib.parse
+    ep = str(endpoint or "").strip()
+    if not ep:
+        return True  # default local provider endpoint is http://127.0.0.1:11434/v1
+    try:
+        host = (urllib.parse.urlparse(ep).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def is_local_clean_provider(cfg: dict[str, Any], provider: str) -> bool:
+    """Return True only when `provider` stays strictly on the local machine."""
+    if str(provider or "").strip().lower() != "local":
+        return False
+    m = cfg.get("model") if isinstance(cfg, dict) else None
+    loc = m.get("local") if isinstance(m, dict) else None
+    ep = str(loc.get("endpoint") or "").strip() if isinstance(loc, dict) else ""
+    return _is_loopback_endpoint(ep)
+
+
 def _local_server_reachable(cfg: dict[str, Any], providers_mod: Any = None) -> bool:
     if os.environ.get("FOGG_NO_LOCAL_PROBE"):
         return False
@@ -657,7 +680,7 @@ def _local_server_reachable(cfg: dict[str, Any], providers_mod: Any = None) -> b
     if not isinstance(loc, dict):
         return False
     endpoint = str(loc.get("endpoint") or "").strip()
-    if not endpoint:
+    if not endpoint or not _is_loopback_endpoint(endpoint):
         return False
     probe = getattr(providers_mod, "_local_endpoint_tcp_reachable", None) if providers_mod is not None else None
     if callable(probe):
@@ -674,21 +697,34 @@ def resolve_clean_targets(
     mode: str = "auto",
     provider: str = "",
     model: str = "",
+    allow_cloud: bool | None = None,
     providers_mod: Any = None,
     local_reachable_fn: Callable[[dict[str, Any]], bool] | None = None,
 ) -> list[tuple[str, str]]:
     """Return ordered `(provider, model)` candidates to try for LLM clean dictation.
 
-    Returns `[]` when `mode == "rules"`.
+    Returns `[]` when `mode == "rules"`, and omits all non-local/cloud providers
+    unless `allow_cloud=True` (explicit user consent via `dictation.clean_allow_cloud`).
     """
     norm_mode = normalize_clean_mode(mode, default="auto")
     if norm_mode == "rules":
         return []
 
+    if allow_cloud is None:
+        d = cfg.get("dictation") if isinstance(cfg, dict) else None
+        eff_allow_cloud = bool(d.get("clean_allow_cloud", False)) if isinstance(d, dict) else False
+    else:
+        eff_allow_cloud = bool(allow_cloud)
+
+    def _permitted(cands: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        if eff_allow_cloud:
+            return cands
+        return [(p, m) for (p, m) in cands if is_local_clean_provider(cfg, p)]
+
     explicit_prov = str(provider or "").strip()
     explicit_model = str(model or "").strip()
     if explicit_prov:
-        return [(explicit_prov, explicit_model)]
+        return _permitted([(explicit_prov, explicit_model)])
 
     configured_prov = ""
     if isinstance(cfg, dict):
@@ -696,18 +732,19 @@ def resolve_clean_targets(
     configured_prov = configured_prov or "claude"
 
     if norm_mode == "llm":
-        return [(configured_prov, explicit_model)]
+        return _permitted([(configured_prov, explicit_model)])
 
-    # norm_mode == "auto": prefer fast reachable local Ollama/llama.cpp when running,
-    # then seamlessly fall back to the configured Fogg provider if local isn't running or errors.
+    # norm_mode == "auto": prefer fast reachable local Ollama/llama.cpp when running.
+    # Only include a non-local/cloud configured provider when the user has explicitly
+    # granted cloud-transfer consent (`dictation.clean_allow_cloud = true`).
     is_local_up = (
         bool(local_reachable_fn(cfg))
         if callable(local_reachable_fn)
         else _local_server_reachable(cfg, providers_mod=providers_mod)
     )
     if is_local_up and configured_prov != "local":
-        return [("local", ""), (configured_prov, explicit_model)]
-    return [(configured_prov, explicit_model)]
+        return _permitted([("local", ""), (configured_prov, explicit_model)])
+    return _permitted([(configured_prov, explicit_model)])
 
 
 def clean_dictation(
@@ -720,6 +757,7 @@ def clean_dictation(
     profile: str | None = None,
     provider: str | None = None,
     model: str | None = None,
+    allow_cloud: bool | None = None,
     timeout_s: float | None = None,
     ask_fn: Callable[..., tuple[str, dict[str, Any]] | str] | None = None,
     providers_mod: Any = None,
@@ -783,14 +821,26 @@ def clean_dictation(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
         )
 
+    eff_allow_cloud = bool(d.get("clean_allow_cloud", False)) if allow_cloud is None else bool(allow_cloud)
     targets = resolve_clean_targets(
         cfg,
         mode=eff_mode,
         provider=eff_provider,
         model=eff_model,
+        allow_cloud=eff_allow_cloud,
         providers_mod=providers_mod,
         local_reachable_fn=local_reachable_fn,
     )
+    if not targets:
+        return CleanResult(
+            text=fallback_text,
+            profile=eff_profile,
+            mode=eff_mode,
+            used="rules",
+            fallback=True,
+            fallback_reason="cloud_consent_required" if not eff_allow_cloud else "llm_unavailable",
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
     sys_prompt, usr_prompt = build_clean_prompt(
         raw,
         profile=eff_profile,
@@ -806,9 +856,15 @@ def clean_dictation(
         if rem <= 0.15:
             last_reason = "timeout"
             break
+        # Prevent ModelClient auto-fallback from silently escalating a local request to a cloud provider.
+        call_cfg = cfg
+        if not eff_allow_cloud and isinstance(cfg, dict):
+            m_copy = dict(cfg.get("model") or {})
+            m_copy["fallback"] = "off"
+            call_cfg = {**cfg, "model": m_copy}
         try:
             reply = ask_fn(
-                cfg,
+                call_cfg,
                 sys_prompt,
                 usr_prompt,
                 max_tokens=max_tokens,

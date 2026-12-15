@@ -2539,6 +2539,24 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         m_fb.assert_called_once()
         self.assertEqual(res_fb.get("bug_report_action"), "github")
 
+        # Private crash reports & diagnostic files: both newly created and pre-existing
+        # world-readable files + STATE_DIR are tightened to 0600/0700 on standard runtime paths.
+        os.chmod(self.state_dir, 0o755)
+        bp = fogg.bug_reports_path()
+        lp = fogg.last_bug_path()
+        os.chmod(bp, 0o644)
+        os.chmod(lp, 0o644)
+        os.chmod(self.log_path, 0o644)
+        fogg.log_event(heard="probe")
+        self.assertEqual(os.stat(self.state_dir).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(bp).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(lp).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.log_path).st_mode & 0o777, 0o600)
+        os.chmod(bp, 0o644)
+        fogg.record_bug_report(cfg, kind="error", error="perm test")
+        self.assertEqual(os.stat(bp).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(lp).st_mode & 0o777, 0o600)
+
         # CLI open --bug ID / list / show / copy / clear / help.
         copied = []
         opened = []
