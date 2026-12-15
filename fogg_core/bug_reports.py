@@ -1,6 +1,18 @@
 # ------------------------------------------------------------ bug reports --
 
 BUG_REPORT_REPO_URL = "https://github.com/easternvikings/fogg"
+BUG_REPORT_MAX_BODY_CHARS = 4800
+BUG_REPORT_MAX_PREVIEW_CHARS = 18000
+
+
+def _bound_bug_report_body(body, max_chars=BUG_REPORT_MAX_BODY_CHARS):
+    """Cap rendered bug report markdown once so preview and outbound payload match exactly."""
+    text = str(body or "")
+    limit = max(256, int(max_chars))
+    if len(text) <= limit:
+        return text
+    suffix = "\n\n*(truncated)*\n"
+    return text[: max(0, limit - len(suffix))].rstrip() + suffix
 
 
 def bug_reports_path():
@@ -304,31 +316,37 @@ def format_bug_report_markdown(report=None, *, notes="", summary_override="", in
                 f"*(Omitted sensitive fields by default: {', '.join(omitted)}. "
                 "Pass `--include-diagnostics` to attach them.)*"
             )
-    return "\n\n".join(parts).strip() + "\n"
+    return _bound_bug_report_body("\n\n".join(parts).strip() + "\n")
 
 
-def build_github_issue_url(report=None, *, notes="", summary_override="", include_diagnostics=False, repo_url=None):
+def build_github_issue_url(report=None, *, notes="", summary_override="", include_diagnostics=False,
+                           repo_url=None, body_override=None):
     """Build a browser-safe pre-filled GitHub new-issue URL for a bug report."""
     import urllib.parse
     rep = report if isinstance(report, dict) else {}
     base = (repo_url or _bug_repo_url()).rstrip("/")
     title = _redact_log_text(str(summary_override or rep.get("summary") or "Bug report from Fogg").strip())[:120]
-    body = format_bug_report_markdown(
-        rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
-    )
-    if len(body) > 4800:
-        body = body[:4760].rstrip() + "\n\n*(truncated for URL length)*\n"
+    if body_override is not None:
+        body = _bound_bug_report_body(body_override)
+    else:
+        body = format_bug_report_markdown(
+            rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
+        )
     qs = urllib.parse.urlencode({"title": title, "body": body})
     return f"{base}/issues/new?{qs}"
 
 
-def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include_diagnostics=False):
+def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include_diagnostics=False,
+                     body_override=None):
     """Send a captured (or manual) bug report directly to T3 Code via evolve_enqueue."""
     rep = report if isinstance(report, dict) else {}
-    md = format_bug_report_markdown(
-        rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
-    )
-    summary = str(summary_override or rep.get("summary") or "Investigate Fogg bug").strip()
+    if body_override is not None:
+        md = _bound_bug_report_body(body_override)
+    else:
+        md = format_bug_report_markdown(
+            rep, notes=notes, summary_override=summary_override, include_diagnostics=include_diagnostics,
+        )
+    summary = _redact_log_text(str(summary_override or rep.get("summary") or "Investigate Fogg bug").strip())[:120]
     short = summary.replace("Crash: ", "").replace("Timeout: ", "").replace("Error: ", "").strip()[:42]
     req = (
         f"Investigate and fix this Fogg bug report, add a regression test, and verify the fix:\n\n{md}"
@@ -336,8 +354,8 @@ def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include
     pfile = evolve_enqueue(
         cfg,
         request=req,
-        heard=str(notes or (rep.get("heard") if include_diagnostics else "") or summary),
-        window=(rep.get("window") if include_diagnostics and isinstance(rep.get("window"), dict) else {}),
+        heard=summary,
+        window={},
         new_thread=True,
         title=f"Fogg · Fix: {short or 'bug'}",
         is_bug_report=True,
@@ -495,6 +513,8 @@ def _confirm_bug_report_send(destination, destination_detail, report_md, *, reas
     approval_avail = globals().get("_harness_can_prompt_gui")
     prompt_ui = globals().get("_harness_prompt_approval")
     if callable(approval_avail) and callable(prompt_ui) and approval_avail():
+        if len(preview) > BUG_REPORT_MAX_PREVIEW_CHARS:
+            return False
         desc = f"Send bug report to {destination} ({destination_detail})"
         if reason:
             desc = f"{reason} {desc}"
@@ -502,7 +522,7 @@ def _confirm_bug_report_send(destination, destination_detail, report_md, *, reas
             "tool_name": f"Send Bug Report ({destination})",
             "description": desc,
             "command": destination_detail,
-            "detail": preview[:4000],
+            "detail": preview,
             "path": "",
             "cwd": "",
             "heard": "",
@@ -599,7 +619,8 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False, *,
             )
         try:
             submit_bug_to_t3(
-                cfg, rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
+                cfg, rep, notes=clean_notes, summary_override=summary_ov,
+                include_diagnostics=inc_diag, body_override=md,
             )
             return _ans("Sent the bug report to T3 Code to investigate and fix.",
                         bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
@@ -615,7 +636,8 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False, *,
         rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
     )
     url = build_github_issue_url(
-        rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
+        rep, notes=clean_notes, summary_override=summary_ov,
+        include_diagnostics=inc_diag, body_override=md,
     )
     if dry:
         return _ans(f"Would open GitHub issue: {url[:80]}",

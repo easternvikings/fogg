@@ -2459,6 +2459,46 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
             self.assertTrue(fogg._confirm_bug_report_send("GitHub", "https://example.com/issues/new", md))
         self.assertIn("https://example.com/issues/new", m_ui_app.call_args[0][0]["detail"])
 
+        # Long diagnostic report (>4000 chars) is bounded once so GUI preview is NEVER clipped
+        # and matches the exact outbound GitHub URL body and T3 Code payload byte-for-byte.
+        import urllib.parse
+        long_tb = ("Traceback line " + ("x" * 70) + "\n") * 120
+        rep_long = fogg.record_bug_report(
+            cfg, kind="bug", error="Long crash", error_type="RuntimeError",
+            heard="spoken phrase", route="harness",
+            window={"class": "foot", "title": "Terminal"}, traceback_text=long_tb,
+        )
+        # Force traceback > 4500 chars directly on report dict to test >4000 char boundary.
+        rep_long["traceback"] = "A" * 5200 + "TAIL_MARKER_END"
+        md_long = fogg.format_bug_report_markdown(rep_long, include_diagnostics=True)
+        self.assertGreater(len(md_long), 4000)
+        self.assertLessEqual(len(md_long), fogg.BUG_REPORT_MAX_BODY_CHARS)
+        self.assertNotIn("TAIL_MARKER_END", md_long)
+        with mock.patch("sys.stdin", io.StringIO("")), \
+             mock.patch("sys.stdout", io.StringIO("")), \
+             mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=True), \
+             mock.patch.object(fogg, "_harness_prompt_approval", return_value={"decision": "allow"}) as m_long_ui, \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "spawn") as m_long_spawn, \
+             mock.patch.object(fogg, "find_bug_report", return_value=rep_long):
+            res_long = fogg.bug_report_run(cfg, op="github", bug_id=rep_long["id"], include_diagnostics=True)
+        self.assertEqual(res_long.get("bug_report_action"), "github")
+        shown_detail = m_long_ui.call_args[0][0]["detail"]
+        self.assertIn(md_long.strip(), shown_detail)
+        sent_url = m_long_spawn.call_args[0][0][1]
+        parsed_body = urllib.parse.parse_qs(urllib.parse.urlparse(sent_url).query)["body"][0]
+        self.assertEqual(parsed_body, md_long)
+
+        with mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_t3_long, \
+             mock.patch.object(fogg, "find_bug_report", return_value=rep_long):
+            res_t3_long = fogg.bug_report_run(
+                cfg, op="t3", bug_id=rep_long["id"], include_diagnostics=True,
+                confirm_fn=lambda *a, **kw: True,
+            )
+        self.assertEqual(res_t3_long.get("bug_report_action"), "t3")
+        self.assertTrue(m_t3_long.call_args.kwargs["request"].endswith(md_long))
+        self.assertEqual(m_t3_long.call_args.kwargs["window"], {})
+
         with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
              mock.patch.object(fogg, "_confirm_bug_report_send", return_value=False), \
              mock.patch.object(fogg, "spawn") as m_denied:
