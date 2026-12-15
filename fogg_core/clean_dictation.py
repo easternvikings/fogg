@@ -654,6 +654,18 @@ def is_cloud_clean_allowed(value: Any) -> bool:
     return value is True
 
 
+def is_cloud_model_name(model: str) -> bool:
+    """Return True when a model identifier explicitly targets a cloud/remote model (e.g. Ollama `-cloud`/`:cloud`)."""
+    raw = str(model or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith(("http://", "https://")):
+        return True
+    if raw.endswith((":cloud", "-cloud", "/cloud")) or raw.startswith("cloud/") or ":cloud-" in raw or "-cloud:" in raw:
+        return True
+    return False
+
+
 def _is_loopback_endpoint(endpoint: str) -> bool:
     """Return True only when endpoint is empty (default 127.0.0.1) or targets strict loopback over http(s)."""
     import ipaddress
@@ -667,6 +679,8 @@ def _is_loopback_endpoint(endpoint: str) -> bool:
         return False
     if p.scheme not in ("http", "https"):
         return False
+    if p.path.rstrip("/") not in ("", "/v1"):
+        return False
     host = (p.hostname or "").strip().lower()
     if not host:
         return False
@@ -678,14 +692,19 @@ def _is_loopback_endpoint(endpoint: str) -> bool:
         return False
 
 
-def is_local_clean_provider(cfg: dict[str, Any], provider: str) -> bool:
-    """Return True only when `provider` stays strictly on the local machine."""
+def is_local_clean_provider(cfg: dict[str, Any], provider: str, model: str = "") -> bool:
+    """Return True only when `provider` (and its target model) stays strictly on the local machine."""
     if str(provider or "").strip().lower() != "local":
         return False
     m = cfg.get("model") if isinstance(cfg, dict) else None
     loc = m.get("local") if isinstance(m, dict) else None
     ep = str(loc.get("endpoint") or "").strip() if isinstance(loc, dict) else ""
-    return _is_loopback_endpoint(ep)
+    if not _is_loopback_endpoint(ep):
+        return False
+    eff_model = str(model or "").strip() or (str(loc.get("model") or "").strip() if isinstance(loc, dict) else "")
+    if is_cloud_model_name(eff_model):
+        return False
+    return True
 
 
 def _local_server_reachable(cfg: dict[str, Any], providers_mod: Any = None) -> bool:
@@ -735,7 +754,7 @@ def resolve_clean_targets(
     def _permitted(cands: list[tuple[str, str]]) -> list[tuple[str, str]]:
         if eff_allow_cloud:
             return cands
-        return [(p, m) for (p, m) in cands if is_local_clean_provider(cfg, p)]
+        return [(p, m) for (p, m) in cands if is_local_clean_provider(cfg, p, m)]
 
     explicit_prov = str(provider or "").strip()
     explicit_model = str(model or "").strip()
@@ -905,7 +924,10 @@ def clean_dictation(
             last_reason = "timeout"
             continue
         except Exception as exc:
-            last_reason = f"error:{type(exc).__name__}"
+            if type(exc).__name__ == "UnverifiedLocalInferenceError":
+                last_reason = "unverified_local_inference"
+            else:
+                last_reason = f"error:{type(exc).__name__}"
             continue
 
         ok, validated = validate_clean_output(raw, reply_text, profile=eff_profile)

@@ -2211,6 +2211,179 @@ _LOCAL_ONLY_OPENER = urllib.request.build_opener(
 )
 
 
+class UnverifiedLocalInferenceError(urllib.error.URLError):
+    """Raised when local-only mode cannot prove the loopback backend runs strictly local inference."""
+
+
+def is_cloud_model_name(model: str) -> bool:
+    """Return True when a model identifier explicitly targets a cloud/remote model (e.g. Ollama `-cloud`/`:cloud`)."""
+    raw = str(model or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith(("http://", "https://")):
+        return True
+    if raw.endswith((":cloud", "-cloud", "/cloud")) or raw.startswith("cloud/") or ":cloud-" in raw or "-cloud:" in raw:
+        return True
+    return False
+
+
+def _has_remote_model_metadata(obj) -> bool:
+    """Return True if an Ollama/server metadata object declares any non-empty remote_host or remote_model."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if kl in ("remote_host", "remote_model"):
+                if isinstance(v, str):
+                    if v.strip():
+                        return True
+                elif v:
+                    return True
+            if _has_remote_model_metadata(v):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _has_remote_model_metadata(item):
+                return True
+    return False
+
+
+def _local_json_request(url: str, *, method: str = "GET", payload: dict | None = None, timeout: float = 1.0) -> tuple[int, dict | None]:
+    """Perform a direct loopback JSON HTTP request (no proxy, no redirects) returning `(status, json_dict_or_None)`."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _open_http_request(req, timeout=timeout, local_only=True) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read()
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        return int(status), parsed if isinstance(parsed, dict) else None
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), None
+
+
+def verify_local_inference_backend(endpoint: str, model: str, *, timeout: float = 1.5) -> str:
+    """Fail-closed verification that `(endpoint, model)` executes strictly local inference.
+
+    Protects local-only Clean Dictation against Ollama Cloud models (`-cloud`/`:cloud` or
+    local aliases with `remote_host`/`remote_model`) and arbitrary loopback cloud proxies.
+    Returns `"ollama"` or `"llama.cpp"` on positive proof; raises `UnverifiedLocalInferenceError` otherwise.
+    """
+    ep = str(endpoint or "").strip().rstrip("/")
+    model_clean = str(model or "").strip()
+    if not model_clean or is_cloud_model_name(model_clean):
+        raise UnverifiedLocalInferenceError(
+            f"Refused cloud or empty model {model_clean!r} in local-only mode"
+        )
+    scheme, _connect_ip, port, host_header = _validate_loopback_target(ep + "/chat/completions")
+    p = urllib.parse.urlsplit(ep)
+    if p.path.rstrip("/") not in ("", "/v1"):
+        raise UnverifiedLocalInferenceError(
+            f"Refused non-standard local endpoint path {p.path!r} in local-only mode"
+        )
+    origin = f"{scheme}://{host_header}"
+    probe_timeout = max(0.3, min(float(timeout), 1.5))
+
+    # 1. Ollama server check (`GET /api/tags` + `POST /api/show`).
+    try:
+        tags_status, tags_data = _local_json_request(origin + "/api/tags", method="GET", timeout=probe_timeout)
+    except Exception as exc:
+        raise UnverifiedLocalInferenceError(f"Local inference probe failed for {origin}: {exc}") from None
+
+    if tags_status == 200 and isinstance(tags_data, dict) and isinstance(tags_data.get("models"), list):
+        targets = {model_clean}
+        if ":" not in model_clean:
+            targets.add(f"{model_clean}:latest")
+        matched = None
+        for entry in tags_data["models"]:
+            if not isinstance(entry, dict):
+                continue
+            ename = str(entry.get("name") or "").strip()
+            emodel = str(entry.get("model") or "").strip()
+            if ename in targets or emodel in targets:
+                matched = entry
+                break
+        if matched is None:
+            raise UnverifiedLocalInferenceError(
+                f"Refused Ollama model {model_clean!r}: not present in local /api/tags inventory"
+            )
+        if _has_remote_model_metadata(matched):
+            raise UnverifiedLocalInferenceError(
+                f"Refused Ollama cloud/remote model {model_clean!r} in local-only mode"
+            )
+        size = matched.get("size")
+        digest = str(matched.get("digest") or "").strip()
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0 or not digest:
+            raise UnverifiedLocalInferenceError(
+                f"Refused Ollama model {model_clean!r}: missing local weight size/digest"
+            )
+        try:
+            show_status, show_data = _local_json_request(
+                origin + "/api/show",
+                method="POST",
+                payload={"model": model_clean},
+                timeout=probe_timeout,
+            )
+        except Exception as exc:
+            raise UnverifiedLocalInferenceError(f"Ollama /api/show verification failed: {exc}") from None
+        if show_status != 200 or not isinstance(show_data, dict):
+            raise UnverifiedLocalInferenceError(
+                f"Refused Ollama model {model_clean!r}: /api/show did not return model metadata"
+            )
+        if _has_remote_model_metadata(show_data):
+            raise UnverifiedLocalInferenceError(
+                f"Refused Ollama cloud/remote model {model_clean!r} (/api/show reported remote metadata)"
+            )
+        modelfile = show_data.get("modelfile")
+        if isinstance(modelfile, str):
+            for ln in modelfile.splitlines():
+                s = ln.strip().lower()
+                if s.startswith(("from http://", "from https://")):
+                    raise UnverifiedLocalInferenceError(
+                        f"Refused Ollama model {model_clean!r}: Modelfile references remote source"
+                    )
+        details = show_data.get("details")
+        if not isinstance(details, dict) or not (
+            str(details.get("format") or "").strip() or str(details.get("family") or "").strip()
+        ):
+            raise UnverifiedLocalInferenceError(
+                f"Refused Ollama model {model_clean!r}: /api/show lacks local model details"
+            )
+        return "ollama"
+
+    # 2. llama.cpp (`llama-server`) check (`GET /props`).
+    try:
+        props_status, props_data = _local_json_request(origin + "/props", method="GET", timeout=probe_timeout)
+    except Exception as exc:
+        raise UnverifiedLocalInferenceError(f"Local llama-server probe failed for {origin}: {exc}") from None
+
+    if props_status == 200 and isinstance(props_data, dict):
+        if _has_remote_model_metadata(props_data):
+            raise UnverifiedLocalInferenceError(
+                f"Refused loopback server at {origin}: /props reported remote metadata"
+            )
+        slots = props_data.get("total_slots")
+        gen = props_data.get("default_generation_settings")
+        mpath = props_data.get("model_path")
+        mpath_ok = (mpath is None) or (
+            isinstance(mpath, str)
+            and bool(mpath.strip())
+            and not mpath.strip().lower().startswith(("http://", "https://"))
+        )
+        if (
+            isinstance(slots, int)
+            and not isinstance(slots, bool)
+            and slots >= 1
+            and isinstance(gen, dict)
+            and mpath_ok
+        ):
+            return "llama.cpp"
+
+    raise UnverifiedLocalInferenceError(
+        f"Refused unverified loopback inference server at {origin} for model {model_clean!r} in local-only mode"
+    )
+
+
 def _open_http_request(req, *, timeout, local_only=False):
     if local_only:
         url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
@@ -3749,13 +3922,19 @@ class OpenAICompatAdapter(BaseAdapter):
 
     def _send(self, body: dict, headers: dict, *, timeout_s=None, stop=None, on_delta=None) -> tuple[str, dict]:
         streaming = on_delta is not None
-        url = self.settings["endpoint"].rstrip("/") + "/chat/completions"
+        endpoint = self.settings["endpoint"].rstrip("/")
+        url = endpoint + "/chat/completions"
         force_local = bool(getattr(self.client, "local_only", False))
         local_only = force_local or (self.provider_id == "local" and is_loopback_url(url))
-        if force_local and not is_loopback_url(url):
-            raise urllib.error.URLError(f"Refused non-loopback endpoint in local-only mode: {url}")
+        eff_timeout = self._effective_timeout(timeout_s)
+        if force_local:
+            verify_local_inference_backend(
+                endpoint,
+                str(body.get("model") or self._effective_model() or ""),
+                timeout=min(eff_timeout, 1.5),
+            )
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
-        with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
+        with _urlopen_interruptible(req, timeout=eff_timeout,
                                     stop=stop, talked_on_cls=self.client.talked_on_cls,
                                     local_only=local_only) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
@@ -3866,12 +4045,18 @@ class OpenAICompatAdapter(BaseAdapter):
 
     def _send_responses(self, body: dict, headers: dict, *, timeout_s=None, stop=None, on_delta=None) -> tuple[str, dict]:
         streaming = on_delta is not None
-        url = self.settings["endpoint"].rstrip("/") + "/responses"
+        endpoint = self.settings["endpoint"].rstrip("/")
+        url = endpoint + "/responses"
         force_local = bool(getattr(self.client, "local_only", False))
-        if force_local and not is_loopback_url(url):
-            raise urllib.error.URLError(f"Refused non-loopback endpoint in local-only mode: {url}")
+        eff_timeout = self._effective_timeout(timeout_s)
+        if force_local:
+            verify_local_inference_backend(
+                endpoint,
+                str(body.get("model") or self._effective_model() or ""),
+                timeout=min(eff_timeout, 1.5),
+            )
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
-        with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
+        with _urlopen_interruptible(req, timeout=eff_timeout,
                                     stop=stop, talked_on_cls=self.client.talked_on_cls,
                                     local_only=force_local) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()

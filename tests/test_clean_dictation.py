@@ -615,8 +615,8 @@ class CleanDictationCLIVoiceAndSettingsTests(unittest.TestCase):
         import providers as prov_mod
 
         proxy_hits = []
-        local_hits = []
-        mode_box = {"redirect": False}
+        chat_hits = []
+        mode_box = {"redirect": False, "backend": "ollama_local"}
 
         class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
@@ -633,25 +633,103 @@ class CleanDictationCLIVoiceAndSettingsTests(unittest.TestCase):
                 pass
 
         class _LocalLLMHandler(http.server.BaseHTTPRequestHandler):
+            def _send_json(self, code, obj):
+                payload = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                backend = mode_box["backend"]
+                if self.path == "/api/tags":
+                    if backend == "ollama_local":
+                        self._send_json(200, {
+                            "models": [{
+                                "name": "qwen2.5:1.5b",
+                                "model": "qwen2.5:1.5b",
+                                "size": 986000000,
+                                "digest": "abc123def456",
+                                "details": {"format": "gguf", "family": "qwen2"},
+                            }],
+                        })
+                        return
+                    if backend == "ollama_cloud_alias_tags":
+                        self._send_json(200, {
+                            "models": [{
+                                "name": "my-polisher:latest",
+                                "model": "my-polisher:latest",
+                                "remote_host": "https://ollama.com:443",
+                                "remote_model": "gpt-oss:120b",
+                                "size": 4096,
+                                "digest": "stub",
+                            }],
+                        })
+                        return
+                    if backend == "ollama_cloud_alias_show":
+                        self._send_json(200, {
+                            "models": [{
+                                "name": "my-polisher:latest",
+                                "model": "my-polisher:latest",
+                                "size": 986000000,
+                                "digest": "abc123def456",
+                            }],
+                        })
+                        return
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/props":
+                    if backend == "llama_cpp":
+                        self._send_json(200, {
+                            "total_slots": 1,
+                            "model_path": "/var/lib/models/qwen2.5-1.5b-q4.gguf",
+                            "default_generation_settings": {"n_ctx": 4096},
+                        })
+                        return
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or "0")
                 _ = self.rfile.read(length)
-                local_hits.append(self.path)
+                backend = mode_box["backend"]
+                if self.path == "/api/show":
+                    if backend == "ollama_local":
+                        self._send_json(200, {
+                            "details": {"format": "gguf", "family": "qwen2"},
+                            "model_info": {"general.architecture": "qwen2"},
+                        })
+                        return
+                    if backend == "ollama_cloud_alias_show":
+                        self._send_json(200, {
+                            "remote_host": "https://ollama.com:443",
+                            "remote_model": "gpt-oss:120b",
+                            "details": {"format": "gguf", "family": "gpt-oss"},
+                        })
+                        return
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                chat_hits.append(self.path)
                 if mode_box["redirect"]:
                     self.send_response(302)
                     self.send_header("Location", "https://evil.example/steal")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                payload = json.dumps({
+                self._send_json(200, {
                     "choices": [{"message": {"content": "Ship the patch."}}],
                     "usage": {"prompt_tokens": 5, "completion_tokens": 3},
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                })
 
             def log_message(self, *args):
                 pass
@@ -700,7 +778,7 @@ class CleanDictationCLIVoiceAndSettingsTests(unittest.TestCase):
                 self.assertEqual(res.used, "llm")
                 self.assertEqual(res.text, "Ship the patch.")
                 self.assertEqual(proxy_hits, [])
-                self.assertEqual(len(local_hits), 1)
+                self.assertEqual(len(chat_hits), 1)
 
                 # Off-loopback 302 redirect from the local server must be refused at transport level
                 # and fall back cleanly to offline rules without following the redirect.
@@ -716,6 +794,97 @@ class CleanDictationCLIVoiceAndSettingsTests(unittest.TestCase):
                 self.assertTrue(res_redir.fallback)
                 self.assertEqual(res_redir.text, "Ship the patch")
                 self.assertEqual(proxy_hits, [])
+                mode_box["redirect"] = False
+
+                # Ollama Cloud model by name (e.g. gpt-oss:120b-cloud) must be refused without sending prompt.
+                chat_hits.clear()
+                cloud_named_cfg = {
+                    **cfg,
+                    "model": {
+                        **cfg["model"],
+                        "local": {
+                            "endpoint": f"http://127.0.0.1:{local_port}/v1",
+                            "model": "gpt-oss:120b-cloud",
+                        },
+                    },
+                }
+                res_cloud_name = cd.clean_dictation(
+                    cloud_named_cfg,
+                    "um, ship the the patch",
+                    mode="auto",
+                    ask_fn=fogg.ask_text,
+                    local_reachable_fn=lambda _c: True,
+                )
+                self.assertEqual(res_cloud_name.used, "rules")
+                self.assertEqual(res_cloud_name.fallback_reason, "cloud_consent_required")
+                self.assertEqual(chat_hits, [])
+
+                # Ollama Cloud alias (innocent name, remote_host in /api/tags or /api/show) must be refused
+                # BEFORE /v1/chat/completions is called, falling back cleanly to offline rules.
+                alias_cfg = {
+                    **cfg,
+                    "model": {
+                        **cfg["model"],
+                        "local": {
+                            "endpoint": f"http://127.0.0.1:{local_port}/v1",
+                            "model": "my-polisher:latest",
+                        },
+                    },
+                }
+                for backend_mode in ("ollama_cloud_alias_tags", "ollama_cloud_alias_show", "unknown_proxy"):
+                    with self.subTest(backend_mode=backend_mode):
+                        chat_hits.clear()
+                        mode_box["backend"] = backend_mode
+                        res_blocked = cd.clean_dictation(
+                            alias_cfg,
+                            "um, ship the the patch",
+                            mode="auto",
+                            ask_fn=fogg.ask_text,
+                            local_reachable_fn=lambda _c: True,
+                        )
+                        self.assertEqual(res_blocked.used, "rules")
+                        self.assertEqual(res_blocked.fallback_reason, "unverified_local_inference")
+                        self.assertEqual(chat_hits, [])
+                        self.assertEqual(proxy_hits, [])
+
+                # Verified local llama-server (/props) is allowed directly on loopback without proxy.
+                chat_hits.clear()
+                mode_box["backend"] = "llama_cpp"
+                res_llama = cd.clean_dictation(
+                    cfg,
+                    "um, ship the the patch",
+                    mode="auto",
+                    ask_fn=fogg.ask_text,
+                    local_reachable_fn=lambda _c: True,
+                )
+                self.assertEqual(res_llama.used, "llm")
+                self.assertEqual(res_llama.text, "Ship the patch.")
+                self.assertEqual(len(chat_hits), 1)
+                self.assertEqual(proxy_hits, [])
+
+                # With explicit boolean clean_allow_cloud=True, cloud-tagged Ollama model IS allowed.
+                chat_hits.clear()
+                mode_box["backend"] = "ollama_cloud_alias_show"
+                consented_cfg = {
+                    "dictation": {"clean": True, "clean_mode": "auto", "clean_allow_cloud": True},
+                    "model": {
+                        "provider": "local",
+                        "local": {
+                            "endpoint": f"http://127.0.0.1:{local_port}/v1",
+                            "model": "gpt-oss:120b-cloud",
+                        },
+                    },
+                }
+                res_consented = cd.clean_dictation(
+                    consented_cfg,
+                    "um, ship the the patch",
+                    mode="auto",
+                    ask_fn=fogg.ask_text,
+                    local_reachable_fn=lambda _c: True,
+                )
+                self.assertEqual(res_consented.used, "llm")
+                self.assertEqual(res_consented.text, "Ship the patch.")
+                self.assertEqual(len(chat_hits), 1)
 
             # Direct transport / ModelClient guardrails refuse non-loopback targets & non-local providers.
             for bad_url in (
