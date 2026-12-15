@@ -33,12 +33,8 @@ Standard plugin install needs no setup script. Run `install.sh` anytime to add g
 
 ### Standalone Hyprland (Arch, CachyOS, EndeavourOS & NixOS)
 
-- **Arch / CachyOS / EndeavourOS:** install the prebuilt release package (pulls all core official-repo deps automatically; add `quickshell` from AUR/CachyOS repos for the floating orb and `gtk4 libadwaita python-gobject` for Settings UI):
-  ```bash
-  curl -fL https://github.com/easternvikings/fogg/releases/latest/download/fogg-any.pkg.tar.zst -o /tmp/fogg.pkg.tar.zst && sudo pacman -U /tmp/fogg.pkg.tar.zst && fogg init
-  ```
+- **Arch / CachyOS / EndeavourOS:** clone this repo and run `./install.sh --standalone` (user-space install, no `sudo`) or build and install the Arch package directly from source (`cd pkgbuild && makepkg -si && fogg init`). Core runtime deps: `python uv wtype wl-clipboard pipewire wireplumber xdg-utils grim playerctl` (optional: `quickshell` for the floating orb, `gtk4 libadwaita python-gobject` for Settings UI; manage Hyprland `fogg.lua` / `fogg.conf` bindings with `fogg keys install|remove|snippet`).
 - **NixOS:** add `inputs.fogg.url = "github:easternvikings/fogg";` and enable `fogg.nixosModules.default` (`programs.fogg.enable = true;`) and/or `fogg.homeManagerModules.default` (`services.fogg = { enable = true; hyprland.enable = true; };`), or run `nix run github:easternvikings/fogg` (bundles native Nix `sherpa-onnx` + `quickshell`, zero `uv` wheels needed for default STT).
-- **Local checkout:** run `./install.sh --standalone` (manage standalone Hyprland Lua `fogg.lua` or `fogg.conf` bindings anytime with `fogg keys install|remove|snippet`).
 
 ## Models
 
