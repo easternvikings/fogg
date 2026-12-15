@@ -434,6 +434,9 @@ def _hygiene_forbidden_path_reason(rel):
 
 
 def check_public_hygiene():
+    if not shutil.which("git"):
+        ui_note("git not installed; skipping public-repo hygiene check")
+        return True
     r = subprocess.run(
         ["git", "-C", REPO_ROOT, "ls-files", "-z"],
         capture_output=True,
