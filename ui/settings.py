@@ -1651,7 +1651,7 @@ def run_app(argv: list[str]) -> int:
             g_dict = Adw.PreferencesGroup(title="Dictation")
             ds_cur = self.fogg.dictation_settings(self.cfg)
             clean_on = bool(ds_cur["clean"])
-            clean_cloud_on = bool(ds_cur.get("clean_allow_cloud", False))
+            clean_cloud_on = ds_cur.get("clean_allow_cloud", False) is True
             clean_mode_row = self._combo_row(
                 "Clean Mode",
                 "Auto uses a running local LLM first, then instant local rules. Only falls back to a cloud provider when Allow Cloud Polish is explicitly enabled below",
@@ -1693,7 +1693,7 @@ def run_app(argv: list[str]) -> int:
             def _sync_clean_cloud_from_cfg() -> None:
                 _cloud_prompting["busy"] = True
                 try:
-                    clean_cloud_row.set_active(bool(self.fogg.dictation_settings(self.cfg).get("clean_allow_cloud", False)))
+                    clean_cloud_row.set_active(self.fogg.dictation_settings(self.cfg).get("clean_allow_cloud", False) is True)
                 finally:
                     _cloud_prompting["busy"] = False
 

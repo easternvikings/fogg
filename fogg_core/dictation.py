@@ -163,7 +163,7 @@ def dictation_settings(cfg):
         "max_seconds": max_seconds,
         "clean": bool(d.get("clean", False)),
         "clean_mode": clean_mode,
-        "clean_allow_cloud": bool(d.get("clean_allow_cloud", False)),
+        "clean_allow_cloud": d.get("clean_allow_cloud", False) is True,
         "clean_profile": clean_profile,
         "clean_provider": clean_provider,
         "clean_model": clean_model,
@@ -2238,7 +2238,7 @@ def _clean_dictation_status_line(ds):
     state = "on" if ds["clean"] else "off"
     prov_part = f", provider {ds['clean_provider']}" if ds["clean_provider"] else ""
     model_part = f", model {ds['clean_model']}" if ds["clean_model"] else ""
-    cloud_part = ", cloud allowed" if ds.get("clean_allow_cloud") else ", local only"
+    cloud_part = ", cloud allowed" if ds.get("clean_allow_cloud") is True else ", local only"
     return (
         f"Clean dictation is {state} "
         f"(mode {ds['clean_mode']}, profile {ds['clean_profile']}{prov_part}{model_part}{cloud_part}, "

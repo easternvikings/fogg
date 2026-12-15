@@ -649,17 +649,33 @@ class CleanResult:
     elapsed_ms: int = 0
 
 
+def is_cloud_clean_allowed(value: Any) -> bool:
+    """Return True only for an explicit boolean True (never truthy strings like 'false')."""
+    return value is True
+
+
 def _is_loopback_endpoint(endpoint: str) -> bool:
-    """Return True only when endpoint targets the local loopback interface."""
+    """Return True only when endpoint is empty (default 127.0.0.1) or targets strict loopback over http(s)."""
+    import ipaddress
     import urllib.parse
     ep = str(endpoint or "").strip()
     if not ep:
         return True  # default local provider endpoint is http://127.0.0.1:11434/v1
     try:
-        host = (urllib.parse.urlparse(ep).hostname or "").strip().lower()
+        p = urllib.parse.urlsplit(ep)
     except ValueError:
         return False
-    return host in ("127.0.0.1", "localhost", "::1")
+    if p.scheme not in ("http", "https"):
+        return False
+    host = (p.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def is_local_clean_provider(cfg: dict[str, Any], provider: str) -> bool:
@@ -712,9 +728,9 @@ def resolve_clean_targets(
 
     if allow_cloud is None:
         d = cfg.get("dictation") if isinstance(cfg, dict) else None
-        eff_allow_cloud = bool(d.get("clean_allow_cloud", False)) if isinstance(d, dict) else False
+        eff_allow_cloud = is_cloud_clean_allowed(d.get("clean_allow_cloud", False)) if isinstance(d, dict) else False
     else:
-        eff_allow_cloud = bool(allow_cloud)
+        eff_allow_cloud = is_cloud_clean_allowed(allow_cloud)
 
     def _permitted(cands: list[tuple[str, str]]) -> list[tuple[str, str]]:
         if eff_allow_cloud:
@@ -821,7 +837,11 @@ def clean_dictation(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
         )
 
-    eff_allow_cloud = bool(d.get("clean_allow_cloud", False)) if allow_cloud is None else bool(allow_cloud)
+    eff_allow_cloud = (
+        is_cloud_clean_allowed(d.get("clean_allow_cloud", False))
+        if allow_cloud is None
+        else is_cloud_clean_allowed(allow_cloud)
+    )
     targets = resolve_clean_targets(
         cfg,
         mode=eff_mode,
@@ -856,11 +876,13 @@ def clean_dictation(
         if rem <= 0.15:
             last_reason = "timeout"
             break
-        # Prevent ModelClient auto-fallback from silently escalating a local request to a cloud provider.
+        # Prevent ModelClient auto-fallback from silently escalating a local request to a cloud provider,
+        # and enforce direct loopback transport (no HTTP proxy, no off-loopback redirects).
         call_cfg = cfg
         if not eff_allow_cloud and isinstance(cfg, dict):
             m_copy = dict(cfg.get("model") or {})
             m_copy["fallback"] = "off"
+            m_copy["local_only"] = True
             call_cfg = {**cfg, "model": m_copy}
         try:
             reply = ask_fn(

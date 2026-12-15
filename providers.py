@@ -19,6 +19,7 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import queue
@@ -393,6 +394,65 @@ def is_local_endpoint(url: str) -> bool:
     except Exception:
         return False
     return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or host.endswith(".local")
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True only for http(s) URLs targeting a strict loopback host (never 0.0.0.0 or *.local)."""
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https"):
+        return False
+    host = (p.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_loopback_target(url: str) -> tuple[str, str, int, str]:
+    """Validate `url` resolves strictly to loopback and return `(scheme, connect_ip, port, host_header)`."""
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError as exc:
+        raise urllib.error.URLError(f"Invalid URL in local-only mode: {exc}") from None
+    if not is_loopback_url(url) or not p.hostname:
+        raise urllib.error.URLError(f"Refused non-loopback URL in local-only mode: {url}")
+    scheme = p.scheme.lower()
+    host = p.hostname
+    port = p.port or (443 if scheme == "https" else 80)
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_loopback:
+            raise urllib.error.URLError(f"Refused non-loopback address in local-only mode: {host}")
+        connect_ip = ip_obj.compressed
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise urllib.error.URLError(f"Loopback resolution failed for {host}: {exc}") from None
+        if not infos:
+            raise urllib.error.URLError(f"Loopback resolution returned no addresses for {host}")
+        resolved_ips: list[str] = []
+        for info in infos:
+            addr = info[4][0].split("%", 1)[0]
+            try:
+                addr_obj = ipaddress.ip_address(addr)
+            except ValueError:
+                raise urllib.error.URLError(f"Refused non-IP loopback resolution for {host}: {addr}") from None
+            if not addr_obj.is_loopback:
+                raise urllib.error.URLError(f"Refused non-loopback resolution for {host}: {addr}")
+            resolved_ips.append(addr_obj.compressed)
+        connect_ip = next((ip for ip in resolved_ips if ":" not in ip), resolved_ips[0])
+    default_port = 443 if scheme == "https" else 80
+    fmt_host = f"[{host}]" if ":" in host else host
+    host_header = fmt_host if port == default_port else f"{fmt_host}:{port}"
+    return scheme, connect_ip, port, host_header
 
 
 _DEFAULT_ZERO_THINK = "<think>\n\n</think>\n\n"
@@ -2050,22 +2110,35 @@ class _HTTPKeepAlivePool:
             except Exception:
                 pass
 
-    def open(self, req: urllib.request.Request, *, timeout: float):
+    def open(self, req: urllib.request.Request, *, timeout: float, local_only: bool = False):
         url = req.full_url
         p = urllib.parse.urlsplit(url)
-        if p.scheme not in ("http", "https") or not p.hostname:
-            return urllib.request.urlopen(req, timeout=timeout)
-        # Defer to urllib when a proxy env var is configured so proxy routing stays exact.
-        if any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")):
-            return urllib.request.urlopen(req, timeout=timeout)
-        port = p.port or (443 if p.scheme == "https" else 80)
-        key = (p.scheme, p.hostname, port)
+        effective_local = bool(local_only) or is_loopback_url(url)
+        host_header = ""
+        if local_only:
+            scheme, connect_ip, port, host_header = _validate_loopback_target(url)
+            connect_host = p.hostname if scheme == "https" else connect_ip
+            key = (scheme, connect_host, port)
+        else:
+            if p.scheme not in ("http", "https") or not p.hostname:
+                return urllib.request.urlopen(req, timeout=timeout)
+            # Defer to urllib when a proxy env var is configured for non-loopback hosts.
+            # Loopback URLs always connect directly so HTTP_PROXY/HTTPS_PROXY/ALL_PROXY
+            # can never intercept local model traffic.
+            if not effective_local and any(
+                os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+            ):
+                return urllib.request.urlopen(req, timeout=timeout)
+            port = p.port or (443 if p.scheme == "https" else 80)
+            key = (p.scheme, p.hostname, port)
         target = p.path or "/"
         if p.query:
             target = f"{target}?{p.query}"
         body = req.data
         method = req.get_method()
         headers = {k: v for k, v in req.header_items()}
+        if host_header and not any(k.lower() == "host" for k in headers):
+            headers["Host"] = host_header
         if body is not None and not any(k.lower() == "content-length" for k in headers):
             headers["Content-Length"] = str(len(body))
         if not any(k.lower() == "connection" for k in headers):
@@ -2084,6 +2157,17 @@ class _HTTPKeepAlivePool:
                 if reused and attempt == 0:
                     continue
                 raise
+            if 300 <= resp.status < 400:
+                loc = (resp.headers.get("Location") or "").strip()
+                resolved_loc = urllib.parse.urljoin(url, loc) if loc else ""
+                if local_only or (effective_local and (not resolved_loc or not is_loopback_url(resolved_loc))):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise urllib.error.URLError(
+                        f"Refused redirect ({resp.status}) in local-only mode"
+                    )
             if resp.status >= 400:
                 err_body = resp.read()
                 try:
@@ -2093,6 +2177,8 @@ class _HTTPKeepAlivePool:
                 import io
                 raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(err_body))
             return _PooledHTTPResponse(self, key, conn, resp, url)
+        if local_only or effective_local:
+            raise urllib.error.URLError(f"Direct loopback HTTP request failed for {url}")
         return urllib.request.urlopen(req, timeout=timeout)
 
     def close_all(self) -> None:
@@ -2112,16 +2198,36 @@ class _HTTPKeepAlivePool:
 _HTTP_POOL = _HTTPKeepAlivePool()
 
 
-def _open_http_request(req, *, timeout):
-    if urllib.request.urlopen is not _ORIG_URLOPEN or not isinstance(req, urllib.request.Request):
+class _LocalOnlyNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects in local-only mode so requests can never leave loopback."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError(f"Refused redirect ({code}) in local-only mode")
+
+
+_LOCAL_ONLY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _LocalOnlyNoRedirectHandler(),
+)
+
+
+def _open_http_request(req, *, timeout, local_only=False):
+    if local_only:
+        url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+        _validate_loopback_target(url)
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
-    return _HTTP_POOL.open(req, timeout=timeout)
+    if not isinstance(req, urllib.request.Request):
+        if local_only:
+            return _LOCAL_ONLY_OPENER.open(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _HTTP_POOL.open(req, timeout=timeout, local_only=local_only)
 
 
-def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeError, poll_s=0.05):
+def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeError, poll_s=0.05, local_only=False):
     """Open `req` via keep-alive pool (or mocked urlopen), aborting promptly if `stop()` fires."""
     if stop is None:
-        return _open_http_request(req, timeout=timeout)
+        return _open_http_request(req, timeout=timeout, local_only=local_only)
     if stop():
         raise talked_on_cls()
     done = threading.Event()
@@ -2130,7 +2236,7 @@ def _urlopen_interruptible(req, *, timeout, stop=None, talked_on_cls=RuntimeErro
 
     def _open():
         try:
-            resp = _open_http_request(req, timeout=timeout)
+            resp = _open_http_request(req, timeout=timeout, local_only=local_only)
             if cancelled.is_set():
                 try:
                     resp.close()
@@ -3644,9 +3750,14 @@ class OpenAICompatAdapter(BaseAdapter):
     def _send(self, body: dict, headers: dict, *, timeout_s=None, stop=None, on_delta=None) -> tuple[str, dict]:
         streaming = on_delta is not None
         url = self.settings["endpoint"].rstrip("/") + "/chat/completions"
+        force_local = bool(getattr(self.client, "local_only", False))
+        local_only = force_local or (self.provider_id == "local" and is_loopback_url(url))
+        if force_local and not is_loopback_url(url):
+            raise urllib.error.URLError(f"Refused non-loopback endpoint in local-only mode: {url}")
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
         with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
-                                    stop=stop, talked_on_cls=self.client.talked_on_cls) as r:
+                                    stop=stop, talked_on_cls=self.client.talked_on_cls,
+                                    local_only=local_only) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             if streaming and "text/event-stream" in ctype:
                 parts: list[str] = []
@@ -3756,9 +3867,13 @@ class OpenAICompatAdapter(BaseAdapter):
     def _send_responses(self, body: dict, headers: dict, *, timeout_s=None, stop=None, on_delta=None) -> tuple[str, dict]:
         streaming = on_delta is not None
         url = self.settings["endpoint"].rstrip("/") + "/responses"
+        force_local = bool(getattr(self.client, "local_only", False))
+        if force_local and not is_loopback_url(url):
+            raise urllib.error.URLError(f"Refused non-loopback endpoint in local-only mode: {url}")
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
         with _urlopen_interruptible(req, timeout=self._effective_timeout(timeout_s),
-                                    stop=stop, talked_on_cls=self.client.talked_on_cls) as r:
+                                    stop=stop, talked_on_cls=self.client.talked_on_cls,
+                                    local_only=force_local) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             if streaming and "text/event-stream" in ctype:
                 parts: list[str] = []
@@ -3891,8 +4006,13 @@ class OpenAICompatAdapter(BaseAdapter):
                 f"Add your key in `fogg settings --page model` or set {ks['env_var']}.",
             )
         headers = self._headers()
+        models_url = ep + "/models"
         try:
-            with urllib.request.urlopen(urllib.request.Request(ep + "/models", headers=headers), timeout=5) as r:
+            with _open_http_request(
+                urllib.request.Request(models_url, headers=headers),
+                timeout=5,
+                local_only=is_loopback_url(models_url),
+            ) as r:
                 data = json.load(r)
             ids = [x.get("id") for x in (data.get("data") or []) if isinstance(x, dict)]
             if is_local_endpoint(ep) and ids and model not in ids:
@@ -3945,8 +4065,12 @@ class ModelClient:
         self.run_dir = run_dir
         self.claude_brain_factory = claude_brain_factory
         self.talked_on_cls = talked_on_cls
-        self.allow_fallback = bool(allow_fallback)
+        m_cfg = self.cfg.get("model") if isinstance(self.cfg, dict) else None
+        self.local_only = isinstance(m_cfg, dict) and (m_cfg.get("local_only") is True)
+        self.allow_fallback = False if self.local_only else bool(allow_fallback)
         self.bypass_cooldown = bool(bypass_cooldown)
+        if self.local_only and self.provider != "local":
+            raise RuntimeError(f"Refused non-local provider {self.provider!r} in local-only mode")
         self.adapter = self._build_adapter()
 
     def _build_adapter(self) -> BaseAdapter:

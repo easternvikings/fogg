@@ -566,13 +566,181 @@ class CleanDictationCLIVoiceAndSettingsTests(unittest.TestCase):
         for token in (
             '"Clean Dictation"',
             '"Clean Mode"',
+            '"Allow Cloud Polish"',
             '"App Formatting Profile"',
             '"Clean Dictation Provider"',
             '"clean_mode"',
+            '"clean_allow_cloud"',
             '"clean_profile"',
             '"clean_provider"',
         ):
             self.assertIn(token, settings_src)
+
+    def test_cloud_consent_requires_strict_boolean_true(self):
+        # Quoted "false", "true", "1", or integer 1 must NEVER enable cloud transfer.
+        for bad_val in ("false", "False", "0", "true", "yes", 1, ["true"], {"allow": True}):
+            with self.subTest(bad_val=bad_val):
+                cfg = {
+                    "dictation": {"clean": True, "clean_mode": "auto", "clean_allow_cloud": bad_val},
+                    "model": {"provider": "claude"},
+                }
+                self.assertIs(fogg.dictation_settings(cfg)["clean_allow_cloud"], False)
+                self.assertEqual(
+                    cd.resolve_clean_targets(cfg, mode="auto", local_reachable_fn=lambda _c: False),
+                    [],
+                )
+                self.assertEqual(
+                    cd.resolve_clean_targets(
+                        cfg, mode="llm", allow_cloud=bad_val, local_reachable_fn=lambda _c: False,
+                    ),
+                    [],
+                )
+                called = []
+                res = cd.clean_dictation(
+                    cfg,
+                    "um, ship the the patch",
+                    mode="auto",
+                    ask_fn=lambda *a, **kw: called.append((a, kw)) or ("Ship the patch.", {}),
+                    local_reachable_fn=lambda _c: False,
+                )
+                self.assertEqual(called, [])
+                self.assertEqual(res.used, "rules")
+                self.assertEqual(res.fallback_reason, "cloud_consent_required")
+
+    def test_local_only_transport_bypasses_http_proxy_and_refuses_redirects(self):
+        import http.server
+        import threading
+        import urllib.error
+        import urllib.request
+        import providers as prov_mod
+
+        proxy_hits = []
+        local_hits = []
+        mode_box = {"redirect": False}
+
+        class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                proxy_hits.append(self.path)
+                self.send_response(500)
+                self.end_headers()
+
+            def do_GET(self):
+                proxy_hits.append(self.path)
+                self.send_response(500)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class _LocalLLMHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                local_hits.append(self.path)
+                if mode_box["redirect"]:
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example/steal")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = json.dumps({
+                    "choices": [{"message": {"content": "Ship the patch."}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
+        local_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LocalLLMHandler)
+        proxy_port = proxy_srv.server_address[1]
+        local_port = local_srv.server_address[1]
+        t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        t_local = threading.Thread(target=local_srv.serve_forever, daemon=True)
+        t_proxy.start()
+        t_local.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            cfg = {
+                "dictation": {"clean": True, "clean_mode": "auto", "clean_allow_cloud": False},
+                "model": {
+                    "provider": "claude",
+                    "fallback": "auto",
+                    "local": {
+                        "endpoint": f"http://127.0.0.1:{local_port}/v1",
+                        "model": "qwen2.5:1.5b",
+                    },
+                },
+            }
+            # Even with HTTP_PROXY/HTTPS_PROXY/ALL_PROXY set and NO_PROXY empty,
+            # local-only Clean Dictation must connect directly to 127.0.0.1 and never touch the proxy.
+            env_patch = {
+                "HTTP_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "https_proxy": proxy_url,
+                "ALL_PROXY": proxy_url,
+                "all_proxy": proxy_url,
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                res = cd.clean_dictation(
+                    cfg,
+                    "um, ship the the patch",
+                    mode="auto",
+                    ask_fn=fogg.ask_text,
+                    local_reachable_fn=lambda _c: True,
+                )
+                self.assertEqual(res.used, "llm")
+                self.assertEqual(res.text, "Ship the patch.")
+                self.assertEqual(proxy_hits, [])
+                self.assertEqual(len(local_hits), 1)
+
+                # Off-loopback 302 redirect from the local server must be refused at transport level
+                # and fall back cleanly to offline rules without following the redirect.
+                mode_box["redirect"] = True
+                res_redir = cd.clean_dictation(
+                    cfg,
+                    "um, ship the the patch",
+                    mode="auto",
+                    ask_fn=fogg.ask_text,
+                    local_reachable_fn=lambda _c: True,
+                )
+                self.assertEqual(res_redir.used, "rules")
+                self.assertTrue(res_redir.fallback)
+                self.assertEqual(res_redir.text, "Ship the patch")
+                self.assertEqual(proxy_hits, [])
+
+            # Direct transport / ModelClient guardrails refuse non-loopback targets & non-local providers.
+            for bad_url in (
+                "https://api.openai.com/v1/chat/completions",
+                "http://192.168.1.50:11434/v1/chat/completions",
+                "http://0.0.0.0:11434/v1/chat/completions",
+                "http://workstation.local:11434/v1/chat/completions",
+                "file:///etc/passwd",
+            ):
+                with self.subTest(bad_url=bad_url):
+                    self.assertFalse(prov_mod.is_loopback_url(bad_url))
+                    with self.assertRaises(urllib.error.URLError):
+                        prov_mod._open_http_request(
+                            urllib.request.Request(bad_url),
+                            timeout=1.0,
+                            local_only=True,
+                        )
+            with self.assertRaises(RuntimeError):
+                prov_mod.ModelClient({"model": {"provider": "claude", "local_only": True}})
+        finally:
+            prov_mod._HTTP_POOL.close_all()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            local_srv.shutdown()
+            local_srv.server_close()
 
 
 if __name__ == "__main__":
