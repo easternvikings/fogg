@@ -15,3 +15,24 @@ jobs:
           python-version: "3.12"
       - name: Run offline verification suite
         run: ./bin/check
+
+  verify-shaders:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rebuild shaders with pinned Qt 6.12.1 toolchain and verify SHA-256 digests
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src:ro" \
+            -w /src \
+            archlinux:base@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c \
+            bash -euo pipefail -c '
+              printf "Server = https://archive.archlinux.org/repos/2026/12/15/\$repo/os/\$arch\n" > /etc/pacman.d/mirrorlist
+              pacman -Syu --noconfirm --needed python qt6-shadertools
+              pkg="$(pacman -Q qt6-shadertools)"
+              ver="$(/usr/lib/qt6/bin/qsb --version)"
+              echo "Pinned shader toolchain: ${pkg} (${ver})"
+              test "${pkg}" = "qt6-shadertools 6.12.1-1"
+              test "${ver}" = "qsb 6.12.1"
+              PYTHONPYCACHEPREFIX=/tmp/pycache ./bin/check --verify-shaders --quick --skip-tests
+            '

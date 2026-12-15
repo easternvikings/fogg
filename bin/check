@@ -8,8 +8,9 @@ Options:
     --quick        Skip omarchy plugin validate and qmllint checks
     --skip-tests   Run static/syntax/shader/manifest/plugin checks only
     --serial       Run unittest discover serially instead of parallel workers
-    --fix-shader   Rebuild stale overlay/*.frag.qsb binaries if their .frag source is newer
-    --fix-qml      Rebuild content-hashed ui-<hash>/ QML bundle & manifest.json entryPoints
+    --fix-shader      Rebuild stale overlay/*.frag.qsb binaries if their .frag source is newer
+    --verify-shaders  Rebuild all overlay/*.frag in a temp dir with qsb and verify exact SHA-256 match
+    --fix-qml         Rebuild content-hashed ui-<hash>/ QML bundle & manifest.json entryPoints
     -h, --help     Show this help message
 """
 
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -131,6 +133,68 @@ def check_shader_freshness(fix=False):
     else:
         names = ", ".join(os.path.relpath(f + ".qsb", REPO_ROOT) for f in frags)
         ui_ok(f"Shader binaries fresh ({names})")
+    return True
+
+
+def verify_shaders_reproducible():
+    """Rebuild every overlay/*.frag into a temp dir with Qt6 qsb and assert byte-for-byte SHA-256 equality."""
+    qsb_bin = _find_qsb()
+    if not qsb_bin:
+        ui_fail("Qt6 qsb not found (expected /usr/lib/qt6/bin/qsb or qsb on PATH)")
+        return False
+    ver_res = subprocess.run([qsb_bin, "--version"], capture_output=True, text=True)
+    ver_str = (ver_res.stdout or ver_res.stderr or "").strip() or "unknown"
+    ui_note(f"Shader toolchain: {ver_str} ({qsb_bin})")
+
+    ov_dir = os.path.join(REPO_ROOT, "overlay")
+    frags = sorted(glob.glob(os.path.join(ov_dir, "*.frag")))
+    if not frags:
+        ui_fail("No overlay/*.frag shader sources found")
+        return False
+
+    bundle_hash = compute_qml_bundle_hash(REPO_ROOT)
+    bundle_dir = os.path.join(REPO_ROOT, f"ui-{bundle_hash}") if bundle_hash else ""
+
+    with tempfile.TemporaryDirectory(prefix="fogg-shader-verify-") as tmpdir:
+        for frag in frags:
+            rel_frag = os.path.relpath(frag, REPO_ROOT)
+            shipped = frag + ".qsb"
+            rel_qsb = rel_frag + ".qsb"
+            if not os.path.isfile(shipped):
+                ui_fail(f"Missing shipped shader binary: {rel_qsb}")
+                return False
+            rebuilt = os.path.join(tmpdir, os.path.basename(shipped))
+            r = subprocess.run([qsb_bin, "--qt6", "-o", rebuilt, frag], capture_output=True, text=True)
+            if r.returncode != 0:
+                ui_fail(f"Shader rebuild failed ({rel_frag}):\n{(r.stderr or r.stdout).strip()}")
+                return False
+            with open(rebuilt, "rb") as fh:
+                rebuilt_bytes = fh.read()
+            with open(shipped, "rb") as fh:
+                shipped_bytes = fh.read()
+            rebuilt_sha = hashlib.sha256(rebuilt_bytes).hexdigest()
+            shipped_sha = hashlib.sha256(shipped_bytes).hexdigest()
+            if rebuilt_bytes != shipped_bytes:
+                ui_fail(
+                    f"Shader digest mismatch for {rel_qsb}:\n"
+                    f"    rebuilt ({ver_str}): {rebuilt_sha}\n"
+                    f"    shipped:             {shipped_sha}"
+                )
+                return False
+            if bundle_dir and os.path.isdir(bundle_dir):
+                bundled = os.path.join(bundle_dir, rel_qsb)
+                if os.path.isfile(bundled):
+                    with open(bundled, "rb") as fh:
+                        bundled_bytes = fh.read()
+                    if bundled_bytes != rebuilt_bytes:
+                        bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
+                        ui_fail(
+                            f"Bundled shader digest mismatch for {os.path.relpath(bundled, REPO_ROOT)}:\n"
+                            f"    rebuilt ({ver_str}): {rebuilt_sha}\n"
+                            f"    bundled:             {bundled_sha}"
+                        )
+                        return False
+            ui_ok(f"Shader reproducible: {rel_frag} -> {rel_qsb} (sha256:{rebuilt_sha})")
     return True
 
 
@@ -555,6 +619,7 @@ def main(argv):
     skip_tests = False
     serial = False
     fix_shader = False
+    verify_shaders = False
     fix_qml = False
     targets = []
 
@@ -570,6 +635,8 @@ def main(argv):
             serial = True
         elif arg == "--fix-shader":
             fix_shader = True
+        elif arg == "--verify-shaders":
+            verify_shaders = True
         elif arg == "--fix-qml":
             fix_qml = True
         elif arg.startswith("-"):
@@ -582,6 +649,8 @@ def main(argv):
     ok = True
     ok = check_python_syntax() and ok
     ok = check_shader_freshness(fix=fix_shader) and ok
+    if verify_shaders:
+        ok = verify_shaders_reproducible() and ok
     ok = check_qml_bundle(fix=fix_qml) and ok
     ok = check_manifest_and_packaging() and ok
     ok = check_public_hygiene() and ok
