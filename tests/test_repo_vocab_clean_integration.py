@@ -85,6 +85,7 @@ class RepoVocabCleanDictationIntegrationTests(unittest.TestCase):
         cfg["vocabulary"]["replacements"] = {"pipe wire": "PipeWire"}
         cfg["dictation"]["clean"] = True
         cfg["dictation"]["clean_mode"] = "llm"
+        cfg["dictation"]["clean_allow_cloud"] = True
         cfg["dictation"]["clean_provider"] = "local"
         cfg["dictation"]["clean_model"] = "llama3.2"
         cfg["dictation"]["clean_profile"] = "auto"
@@ -198,6 +199,7 @@ class RepoVocabCleanDictationIntegrationTests(unittest.TestCase):
         cfg["vocabulary"]["words"] = ["Fogg", "PipeWire"]
         cfg["dictation"]["clean"] = True
         cfg["dictation"]["clean_mode"] = "llm"
+        cfg["dictation"]["clean_allow_cloud"] = True
         cfg["dictation"]["clean_provider"] = "local"
         cfg["dictation"]["clean_profile"] = "auto"
         cfg["dictation"]["output"] = "type"

@@ -654,18 +654,6 @@ def is_cloud_clean_allowed(value: Any) -> bool:
     return value is True
 
 
-def is_cloud_model_name(model: str) -> bool:
-    """Return True when a model identifier explicitly targets a cloud/remote model (e.g. Ollama `-cloud`/`:cloud`)."""
-    raw = str(model or "").strip().lower()
-    if not raw:
-        return False
-    if raw.startswith(("http://", "https://")):
-        return True
-    if raw.endswith((":cloud", "-cloud", "/cloud")) or raw.startswith("cloud/") or ":cloud-" in raw or "-cloud:" in raw:
-        return True
-    return False
-
-
 def _is_loopback_endpoint(endpoint: str) -> bool:
     """Return True only when endpoint is empty (default 127.0.0.1) or targets strict loopback over http(s)."""
     import ipaddress
@@ -692,19 +680,14 @@ def _is_loopback_endpoint(endpoint: str) -> bool:
         return False
 
 
-def is_local_clean_provider(cfg: dict[str, Any], provider: str, model: str = "") -> bool:
-    """Return True only when `provider` (and its target model) stays strictly on the local machine."""
+def is_local_clean_provider(cfg: dict[str, Any], provider: str) -> bool:
+    """Return True only when `provider` is configured as a loopback local endpoint."""
     if str(provider or "").strip().lower() != "local":
         return False
     m = cfg.get("model") if isinstance(cfg, dict) else None
     loc = m.get("local") if isinstance(m, dict) else None
     ep = str(loc.get("endpoint") or "").strip() if isinstance(loc, dict) else ""
-    if not _is_loopback_endpoint(ep):
-        return False
-    eff_model = str(model or "").strip() or (str(loc.get("model") or "").strip() if isinstance(loc, dict) else "")
-    if is_cloud_model_name(eff_model):
-        return False
-    return True
+    return _is_loopback_endpoint(ep)
 
 
 def _local_server_reachable(cfg: dict[str, Any], providers_mod: Any = None) -> bool:
@@ -738,8 +721,10 @@ def resolve_clean_targets(
 ) -> list[tuple[str, str]]:
     """Return ordered `(provider, model)` candidates to try for LLM clean dictation.
 
-    Returns `[]` when `mode == "rules"`, and omits all non-local/cloud providers
-    unless `allow_cloud=True` (explicit user consent via `dictation.clean_allow_cloud`).
+    Returns `[]` when `mode == "rules"` OR when explicit LLM-transfer consent
+    (`dictation.clean_allow_cloud = true`, strict boolean `True`) is not granted.
+    Without consent, Clean Dictation runs strictly in-process offline rules and
+    never sends transcripts to any external LLM server or cloud provider.
     """
     norm_mode = normalize_clean_mode(mode, default="auto")
     if norm_mode == "rules":
@@ -751,15 +736,13 @@ def resolve_clean_targets(
     else:
         eff_allow_cloud = is_cloud_clean_allowed(allow_cloud)
 
-    def _permitted(cands: list[tuple[str, str]]) -> list[tuple[str, str]]:
-        if eff_allow_cloud:
-            return cands
-        return [(p, m) for (p, m) in cands if is_local_clean_provider(cfg, p, m)]
+    if not eff_allow_cloud:
+        return []
 
     explicit_prov = str(provider or "").strip()
     explicit_model = str(model or "").strip()
     if explicit_prov:
-        return _permitted([(explicit_prov, explicit_model)])
+        return [(explicit_prov, explicit_model)]
 
     configured_prov = ""
     if isinstance(cfg, dict):
@@ -767,19 +750,18 @@ def resolve_clean_targets(
     configured_prov = configured_prov or "claude"
 
     if norm_mode == "llm":
-        return _permitted([(configured_prov, explicit_model)])
+        return [(configured_prov, explicit_model)]
 
-    # norm_mode == "auto": prefer fast reachable local Ollama/llama.cpp when running.
-    # Only include a non-local/cloud configured provider when the user has explicitly
-    # granted cloud-transfer consent (`dictation.clean_allow_cloud = true`).
+    # norm_mode == "auto" (with explicit consent): prefer fast reachable local Ollama/llama.cpp,
+    # falling back to the configured provider when unavailable.
     is_local_up = (
         bool(local_reachable_fn(cfg))
         if callable(local_reachable_fn)
         else _local_server_reachable(cfg, providers_mod=providers_mod)
     )
     if is_local_up and configured_prov != "local":
-        return _permitted([("local", ""), (configured_prov, explicit_model)])
-    return _permitted([(configured_prov, explicit_model)])
+        return [("local", ""), (configured_prov, explicit_model)]
+    return [(configured_prov, explicit_model)]
 
 
 def clean_dictation(
@@ -924,10 +906,7 @@ def clean_dictation(
             last_reason = "timeout"
             continue
         except Exception as exc:
-            if type(exc).__name__ == "UnverifiedLocalInferenceError":
-                last_reason = "unverified_local_inference"
-            else:
-                last_reason = f"error:{type(exc).__name__}"
+            last_reason = f"error:{type(exc).__name__}"
             continue
 
         ok, validated = validate_clean_output(raw, reply_text, profile=eff_profile)

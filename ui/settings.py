@@ -1654,11 +1654,11 @@ def run_app(argv: list[str]) -> int:
             clean_cloud_on = ds_cur.get("clean_allow_cloud", False) is True
             clean_mode_row = self._combo_row(
                 "Clean Mode",
-                "Auto uses a running local LLM first, then instant local rules. Only falls back to a cloud provider when Allow Cloud Polish is explicitly enabled below",
+                "Uses instant in-process offline rules by default (zero LLM calls). LLM polishing in Auto or LLM mode only runs after you enable Allow LLM Polish below",
                 "dictation", "clean_mode", [
-                    ("Auto (Local LLM → Rules; Cloud if Allowed)", "auto"),
-                    ("LLM Polish (Configured Provider)", "llm"),
-                    ("Local Rules Only (0 ms, Zero LLM)", "rules"),
+                    ("Auto (Offline Rules; LLM if Allowed)", "auto"),
+                    ("LLM Polish (Requires Allow LLM Polish)", "llm"),
+                    ("Offline Rules Only (0 ms, Zero LLM)", "rules"),
                 ], "auto",
             )
             clean_profile_row = self._combo_row(
@@ -1674,17 +1674,17 @@ def run_app(argv: list[str]) -> int:
             )
             clean_provider_row = self._combo_row(
                 "Clean Dictation Provider",
-                "Optional provider override for Clean Dictation (cloud providers require Allow Cloud Polish)",
+                "Optional provider override for Clean Dictation (requires Allow LLM Polish)",
                 "dictation", "clean_provider",
                 provider_combo_options(include_inherit=True), "",
             )
 
             clean_cloud_row = Adw.SwitchRow(
-                title="Allow Cloud Polish",
+                title="Allow LLM Polish",
                 subtitle=(
-                    "Off by default (offline/local only). When enabled, Clean Dictation may transmit your full "
-                    "dictated transcript, focused app class, and extracted project vocabulary to your configured "
-                    "cloud provider when no local LLM is available"
+                    "Off by default (in-process offline rules only, zero network calls). When enabled, Clean Dictation "
+                    "may transmit your full dictated transcript, focused app class, and extracted project vocabulary "
+                    "to your configured LLM server or cloud provider"
                 ),
             )
             clean_cloud_row.set_active(clean_cloud_on)
@@ -1711,18 +1711,19 @@ def run_app(argv: list[str]) -> int:
                 finally:
                     _cloud_prompting["busy"] = False
                 dlg = Adw.AlertDialog(
-                    heading="Allow Cloud Transfer for Clean Dictation?",
+                    heading="Allow LLM Transfer for Clean Dictation?",
                     body=(
-                        "Standard dictation stays 100% offline. Enabling Cloud Polish allows Clean Dictation "
-                        "to send the following data to your configured cloud LLM provider when a local LLM is unavailable:\n\n"
+                        "Standard dictation stays 100% offline. Enabling LLM Polish allows Clean Dictation "
+                        "to send the following data to your configured LLM server or cloud provider (including "
+                        "any cloud or remote RPC backend that a local server such as Ollama or llama.cpp may route to):\n\n"
                         "• Your full dictated transcript\n"
                         "• The focused application class\n"
                         "• Extracted project vocabulary terms\n\n"
-                        "Leave this off to keep Clean Dictation strictly local (local LLM + instant local rules)."
+                        "Leave this off to keep Clean Dictation strictly in-process (offline rules only, zero LLM calls)."
                     ),
                 )
-                dlg.add_response("cancel", "Keep Local Only")
-                dlg.add_response("allow", "Allow Cloud Transfer")
+                dlg.add_response("cancel", "Keep Offline Rules Only")
+                dlg.add_response("allow", "Allow LLM Transfer")
                 dlg.set_response_appearance("allow", Adw.ResponseAppearance.SUGGESTED)
                 dlg.set_default_response("cancel")
                 dlg.set_close_response("cancel")

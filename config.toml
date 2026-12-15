@@ -128,8 +128,8 @@ live_type = true            # stream words directly into the focused text box as
 trailing = ""               # optional text appended after each dictation (e.g. " " or "\n")
 max_seconds = 300           # safety cap for latched hands-free dictation
 clean = false               # opt-in post-pass formatting (removes fillers, fixes self-corrections, adapts to focused app; stays local by default)
-clean_mode = "auto"         # "auto" (local LLM -> local rules; cloud only if clean_allow_cloud = true), "llm", or "rules"
-clean_allow_cloud = false   # explicit consent to send dictated transcript, focused app class & project vocab to a cloud provider when no local LLM is running
+clean_mode = "auto"         # "auto" (in-process offline rules by default; LLM polish only if clean_allow_cloud = true), "llm", or "rules"
+clean_allow_cloud = false   # explicit boolean opt-in to send dictated transcript, focused app class & project vocab to an external LLM server or cloud provider
 clean_profile = "auto"      # "auto" (detect from focused window) | "code" | "chat" | "email" | "prose"
 clean_provider = ""         # optional provider override for clean dictation (empty = auto/configured [model].provider)
 clean_model = ""            # optional model override for clean dictation (empty = provider default)
