@@ -2293,43 +2293,61 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         self.assertEqual(last_msg["bug_id"], bid)
         self.assertIn("timed out", last_msg["text"].lower())
 
-        # Saying "report it" with self_improve off opens a pre-filled redacted GitHub issue directly (1-click, no GTK window).
+        # Saying "report it" with self_improve off previews exact report + destination locally before opening GitHub.
+        seen_confirms = []
+
+        def allow_and_record(dest, detail, md, *, reason=""):
+            seen_confirms.append((dest, detail, md, reason))
+            return True
+
         with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "_confirm_bug_report_send", side_effect=allow_and_record), \
              mock.patch.object(fogg, "spawn") as m_spawn:
             ev_yes = fogg.handle(cfg, "report it", window={"class": "t3code", "title": "T3"})
+        self.assertEqual(len(seen_confirms), 1)
+        self.assertEqual(seen_confirms[0][0], "GitHub")
+        self.assertIn("/issues/new", seen_confirms[0][1])
+        self.assertNotIn("set archive shortcut", seen_confirms[0][2])
+        self.assertNotIn("t3code", seen_confirms[0][2])
         m_spawn.assert_called_once()
         launched = m_spawn.call_args[0][0]
         self.assertEqual(launched[0], "/usr/bin/xdg-open")
         self.assertIn("/issues/new?", launched[1])
         self.assertIn("Voice+harness+timed+out", launched[1])
+        self.assertNotIn("set+archive+shortcut", launched[1])
         self.assertTrue(ev_yes["did"][0].get("silent"))
         self.assertEqual(ev_yes["did"][0].get("bug_report_action"), "github")
         self.assertEqual(fogg.latest_bug_report()["status"], "reported")
         self.assertIsNone(fogg.latest_bug_report(only_open=True))
 
-        # Re-arm offer with self_improve enabled -> saying "report it" auto-routes straight to T3 Code.
+        # Re-arm offer with self_improve enabled -> saying "report it" previews T3 Code destination and requires approval.
         cfg_si = {**cfg, "self_improve": {"enabled": True, "repo": self.tmp.name}}
         rep_si = fogg.record_bug_report(
             cfg_si, kind="timeout", error="Voice harness timed out after 120 s",
             error_type="TimeoutError", heard="retry", route="harness",
         )
         fogg._deliver_failure_gracefully(cfg_si, {"heard": "retry"}, rep_si, "That timed out. Want to report it?")
-        with mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_ev:
+        with mock.patch.object(fogg, "_confirm_bug_report_send", return_value=True) as m_conf_si, \
+             mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_ev:
             ev_si = fogg.handle(cfg_si, "report it", window={"class": "t3code", "title": "T3"})
+        m_conf_si.assert_called_once()
+        self.assertEqual(m_conf_si.call_args[0][0], "T3 Code")
         m_ev.assert_called_once()
         self.assertIn("T3 Code", ev_si["did"][0]["answer"])
         self.assertEqual(ev_si["did"][0].get("bug_report_action"), "t3")
         self.assertEqual(fogg.latest_bug_report()["status"], "reported")
         self.assertIsNone(fogg.latest_bug_report(only_open=True))
 
-        # Re-arm offer with self_improve off and explicitly say "send it to T3 Code" -> dispatches straight to evolve_enqueue.
+        # Re-arm offer with self_improve off and explicitly say "send it to T3 Code" -> previews T3 Code, then dispatches.
         rep_t3 = fogg.record_bug_report(
             cfg, kind="timeout", error="Voice harness timed out after 120 s",
             error_type="TimeoutError", heard="retry", route="harness",
         )
         fogg._deliver_failure_gracefully(cfg, {"heard": "retry"}, rep_t3, "That timed out. Want to report it?")
-        with mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_ev:
+        with mock.patch.object(fogg, "_confirm_bug_report_send", return_value=True) as m_conf_t3, \
+             mock.patch.object(fogg, "evolve_enqueue", return_value="/tmp/p.json") as m_ev:
             ev_t3 = fogg.handle(cfg, "send it to T3 Code", window={"class": "t3code", "title": "T3"})
+        m_conf_t3.assert_called_once()
         m_ev.assert_called_once()
         self.assertIn("T3 Code", ev_t3["did"][0]["answer"])
         self.assertEqual(fogg.latest_bug_report()["status"], "reported")
@@ -2386,22 +2404,98 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(HERE, "ui", "bug_report.py")))
 
         cfg = self._cfg()
+        with open(self.log_path, "a", encoding="utf-8") as lf:
+            lf.write('{"time":"2026-12-15 10:00:00","did":[{"route":"harness","error":"private recent err"}]}\n')
         rep = fogg.record_bug_report(
             cfg, kind="timeout", error="Voice harness timed out after 120 s",
             error_type="TimeoutError", heard="bind archive key", route="harness",
+            window={"class": "obsidian", "title": "Private Journal"},
+            traceback_text="Traceback (most recent call last):\n  File \"secret.py\", line 1\nTimeoutError",
         )
+        # Default formatting omits sensitive fields (spoken input, window title, traceback, recent errors).
         md = fogg.format_bug_report_markdown(rep, notes="Happened twice on T3 Code")
         self.assertIn("Happened twice on T3 Code", md)
+        self.assertNotIn("bind archive key", md)
+        self.assertNotIn("Private Journal", md)
+        self.assertNotIn("secret.py", md)
+        self.assertNotIn("private recent err", md)
+        self.assertIn("Omitted sensitive fields by default", md)
+
+        # Opting into diagnostics explicitly includes them.
+        md_full = fogg.format_bug_report_markdown(rep, notes="Happened twice on T3 Code", include_diagnostics=True)
+        self.assertIn("bind archive key", md_full)
+        self.assertIn("Private Journal", md_full)
+        self.assertIn("secret.py", md_full)
+        self.assertIn("private recent err", md_full)
+
         gh_url = fogg.build_github_issue_url(rep, notes="Happened twice on T3 Code")
         self.assertIn("/issues/new?", gh_url)
         self.assertIn("Voice+harness+timed+out", gh_url)
+        self.assertNotIn("bind+archive+key", gh_url)
+        self.assertNotIn("Private+Journal", gh_url)
+        self.assertNotIn("secret.py", gh_url)
+        self.assertNotIn("private+recent+err", gh_url)
 
-        # Auto-select T3 falls back cleanly to GitHub if T3 submit fails.
+        # Without interactive confirmation (fail-closed), bug_report_run never opens GitHub.
+        printed = []
+        self.assertFalse(fogg._confirm_bug_report_send(
+            "GitHub", "https://github.com/easternvikings/fogg/issues/new", md,
+            input_fn=lambda _: "n", output_fn=printed.append,
+        ))
+        self.assertIn("https://github.com/easternvikings/fogg/issues/new", "\n".join(printed))
+        self.assertIn("Voice harness timed out", "\n".join(printed))
+        self.assertTrue(fogg._confirm_bug_report_send(
+            "GitHub", "https://github.com/easternvikings/fogg/issues/new", md,
+            input_fn=lambda _: "yes", output_fn=lambda *_: None,
+        ))
+        with mock.patch("sys.stdin", io.StringIO("")), \
+             mock.patch("sys.stdout", io.StringIO("")), \
+             mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=False):
+            self.assertFalse(fogg._confirm_bug_report_send("GitHub", "https://example.com/issues/new", md))
+        with mock.patch("sys.stdin", io.StringIO("")), \
+             mock.patch("sys.stdout", io.StringIO("")), \
+             mock.patch.object(fogg, "_harness_can_prompt_gui", return_value=True), \
+             mock.patch.object(fogg, "_harness_prompt_approval", return_value={"decision": "allow"}) as m_ui_app:
+            self.assertTrue(fogg._confirm_bug_report_send("GitHub", "https://example.com/issues/new", md))
+        self.assertIn("https://example.com/issues/new", m_ui_app.call_args[0][0]["detail"])
+
+        with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "_confirm_bug_report_send", return_value=False), \
+             mock.patch.object(fogg, "spawn") as m_denied:
+            res_denied = fogg.bug_report_run(cfg, op="github", bug_id=rep["id"])
+        m_denied.assert_not_called()
+        self.assertEqual(res_denied.get("bug_report_action"), "cancelled")
+
+        # Auto-select T3 MUST ask again separately before switching to GitHub on failure:
+        # 1) Approve T3, deny fallback to GitHub -> does NOT open GitHub!
         cfg_si = {**cfg, "self_improve": {"enabled": True, "repo": self.tmp.name}}
+        prompts_deny_fb = []
+
+        def confirm_t3_then_deny_gh(dest, detail, body, *, reason=""):
+            prompts_deny_fb.append((dest, detail, reason))
+            return dest == "T3 Code"
+
+        with mock.patch.object(fogg, "submit_bug_to_t3", side_effect=fogg.Problem("t3 unavailable")), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
+             mock.patch.object(fogg, "spawn") as m_no_fb:
+            res_no_fb = fogg.bug_report_run(cfg_si, op="open", bug_id=rep["id"], confirm_fn=confirm_t3_then_deny_gh)
+        self.assertEqual([p[0] for p in prompts_deny_fb], ["T3 Code", "GitHub"])
+        self.assertIn("separate approval", prompts_deny_fb[1][2].lower())
+        m_no_fb.assert_not_called()
+        self.assertEqual(res_no_fb.get("bug_report_action"), "cancelled")
+
+        # 2) Approve T3, then explicitly approve GitHub fallback -> opens GitHub.
+        prompts_allow_fb = []
+
+        def confirm_both(dest, detail, body, *, reason=""):
+            prompts_allow_fb.append((dest, detail, reason))
+            return True
+
         with mock.patch.object(fogg, "submit_bug_to_t3", side_effect=fogg.Problem("t3 unavailable")), \
              mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
              mock.patch.object(fogg, "spawn") as m_fb:
-            res_fb = fogg.bug_report_run(cfg_si, op="open", bug_id=rep["id"])
+            res_fb = fogg.bug_report_run(cfg_si, op="open", bug_id=rep["id"], confirm_fn=confirm_both)
+        self.assertEqual([p[0] for p in prompts_allow_fb], ["T3 Code", "GitHub"])
         m_fb.assert_called_once()
         self.assertEqual(res_fb.get("bug_report_action"), "github")
 
@@ -2411,6 +2505,7 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf), \
              mock.patch.object(fogg, "load_config", return_value=cfg), \
+             mock.patch.object(fogg, "_confirm_bug_report_send", return_value=True), \
              mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/xdg-open" if c == "xdg-open" else None), \
              mock.patch.object(fogg, "spawn", side_effect=lambda argv, *a, **kw: opened.append(argv)), \
              mock.patch.object(fogg, "write_clipboard", side_effect=copied.append):
@@ -2418,13 +2513,17 @@ class TestCrashRecoveryAndBugReporting(unittest.TestCase):
             self.assertEqual(fogg.cmd_bug(["open", "--bug", rep["id"]]), 0)
             self.assertEqual(fogg.cmd_bug(["list"]), 0)
             self.assertEqual(fogg.cmd_bug(["show", rep["id"]]), 0)
+            self.assertEqual(fogg.cmd_bug(["show", rep["id"], "--include-diagnostics"]), 0)
             self.assertEqual(fogg.cmd_bug(["copy", rep["id"]]), 0)
             self.assertEqual(fogg.cmd_bug(["clear"]), 0)
         out_txt = buf.getvalue()
         self.assertIn("Usage: fogg bug", out_txt)
         self.assertIn(rep["id"], out_txt)
+        self.assertIn("Private Journal", out_txt)  # present from explicit --include-diagnostics
         self.assertTrue(opened and "/issues/new?" in opened[0][1])
+        self.assertNotIn("Private+Journal", opened[0][1])
         self.assertTrue(copied and "Voice harness timed out" in copied[0])
+        self.assertNotIn("Private Journal", copied[0])
         self.assertIsNone(fogg.latest_bug_report())
 
         # Tray menu only surfaces Report Last Bug contextually when an open bug exists.

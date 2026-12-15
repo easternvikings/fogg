@@ -231,8 +231,13 @@ def clear_bug_reports():
             pass
 
 
-def format_bug_report_markdown(report=None, *, notes="", summary_override="", include_diagnostics=True):
-    """Build a clean, redacted Markdown bug report for GitHub, clipboard, or T3 Code."""
+def format_bug_report_markdown(report=None, *, notes="", summary_override="", include_diagnostics=False):
+    """Build a clean, redacted Markdown bug report for GitHub, clipboard, or T3 Code.
+
+    Sensitive diagnostic fields (saved spoken input, focused window title/class,
+    full traceback, and recent Fogg event errors) are omitted by default and only
+    included when `include_diagnostics=True` is explicitly requested.
+    """
     rep = report if isinstance(report, dict) else {}
     summary = _redact_log_text(str(summary_override or rep.get("summary") or "Bug report").strip())
     clean_notes = _redact_log_text(str(notes or "").strip())
@@ -247,17 +252,13 @@ def format_bug_report_markdown(report=None, *, notes="", summary_override="", in
             details.append(f"- **Kind:** {rep['kind']}")
         if rep.get("route"):
             details.append(f"- **Route:** `{rep['route']}`")
-        if rep.get("heard"):
+        if include_diagnostics and rep.get("heard"):
             details.append(f"- **Spoken input:** `{rep['heard']}`")
         if rep.get("error_type") or rep.get("error"):
             err_line = rep.get("error") or rep.get("error_type")
             details.append(f"- **Error:** `{err_line}`")
         if details:
             parts.append("### Details\n" + "\n".join(details))
-    if include_diagnostics and rep:
-        tb = str(rep.get("traceback") or "").strip()
-        if tb:
-            parts.append(f"### Traceback\n```text\n{tb}\n```")
         ctx = rep.get("context") if isinstance(rep.get("context"), dict) else {}
         env_lines = []
         if ctx.get("provider") or ctx.get("model"):
@@ -266,11 +267,17 @@ def format_bug_report_markdown(report=None, *, notes="", summary_override="", in
             env_lines.append(f"- **Fogg commit:** `{ctx['commit']}`")
         if ctx.get("python"):
             env_lines.append(f"- **Python:** `{ctx['python']}`")
-        win = rep.get("window") if isinstance(rep.get("window"), dict) else {}
-        if win.get("class") or win.get("title"):
-            env_lines.append(f"- **Focused window:** `{win.get('class', '')}` | `{win.get('title', '')}`")
+        if include_diagnostics:
+            win = rep.get("window") if isinstance(rep.get("window"), dict) else {}
+            if win.get("class") or win.get("title"):
+                env_lines.append(f"- **Focused window:** `{win.get('class', '')}` | `{win.get('title', '')}`")
         if env_lines:
             parts.append("### Environment\n" + "\n".join(env_lines))
+    if include_diagnostics and rep:
+        tb = str(rep.get("traceback") or "").strip()
+        if tb:
+            parts.append(f"### Traceback\n```text\n{tb}\n```")
+        ctx = rep.get("context") if isinstance(rep.get("context"), dict) else {}
         rlogs = ctx.get("recent_logs") or []
         if rlogs:
             log_lines = [
@@ -280,10 +287,27 @@ def format_bug_report_markdown(report=None, *, notes="", summary_override="", in
             ]
             if log_lines:
                 parts.append("### Recent Fogg events\n" + "\n".join(log_lines))
+    elif rep:
+        omitted = []
+        if rep.get("heard"):
+            omitted.append("spoken input")
+        win = rep.get("window") if isinstance(rep.get("window"), dict) else {}
+        if win.get("class") or win.get("title"):
+            omitted.append("focused window")
+        if str(rep.get("traceback") or "").strip():
+            omitted.append("traceback")
+        ctx = rep.get("context") if isinstance(rep.get("context"), dict) else {}
+        if ctx.get("recent_logs"):
+            omitted.append("recent events")
+        if omitted:
+            parts.append(
+                f"*(Omitted sensitive fields by default: {', '.join(omitted)}. "
+                "Pass `--include-diagnostics` to attach them.)*"
+            )
     return "\n\n".join(parts).strip() + "\n"
 
 
-def build_github_issue_url(report=None, *, notes="", summary_override="", include_diagnostics=True, repo_url=None):
+def build_github_issue_url(report=None, *, notes="", summary_override="", include_diagnostics=False, repo_url=None):
     """Build a browser-safe pre-filled GitHub new-issue URL for a bug report."""
     import urllib.parse
     rep = report if isinstance(report, dict) else {}
@@ -298,7 +322,7 @@ def build_github_issue_url(report=None, *, notes="", summary_override="", includ
     return f"{base}/issues/new?{qs}"
 
 
-def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include_diagnostics=True):
+def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include_diagnostics=False):
     """Send a captured (or manual) bug report directly to T3 Code via evolve_enqueue."""
     rep = report if isinstance(report, dict) else {}
     md = format_bug_report_markdown(
@@ -312,8 +336,8 @@ def submit_bug_to_t3(cfg, report=None, *, notes="", summary_override="", include
     pfile = evolve_enqueue(
         cfg,
         request=req,
-        heard=str(notes or rep.get("heard") or summary),
-        window=rep.get("window") if isinstance(rep.get("window"), dict) else {},
+        heard=str(notes or (rep.get("heard") if include_diagnostics else "") or summary),
+        window=(rep.get("window") if include_diagnostics and isinstance(rep.get("window"), dict) else {}),
         new_thread=True,
         title=f"Fogg · Fix: {short or 'bug'}",
         is_bug_report=True,
@@ -432,8 +456,74 @@ def _recover_from_crash(cfg, exc, *, heard="", window=None, route="", by_voice=F
     return event
 
 
-def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
-    """Voice & CLI handler for 1-click bug reporting via GitHub, T3 Code, or clipboard."""
+def _bug_report_destination_info(act, *, repo_url=None):
+    """Return human-readable (label, destination_detail) for a bug report target."""
+    if act == "t3":
+        return ("T3 Code", "Local T3 Code self-improve queue")
+    base = (repo_url or _bug_repo_url()).rstrip("/")
+    return ("GitHub", f"{base}/issues/new")
+
+
+def _confirm_bug_report_send(destination, destination_detail, report_md, *, reason="",
+                             input_fn=None, output_fn=None):
+    """Show the exact bug report and destination locally and require explicit approval.
+
+    Fails closed (returns False) if denied, closed, timed out, or no interactive
+    terminal or approval dialog is available.
+    """
+    preview = (
+        f"Destination: {destination} ({destination_detail})\n"
+        + (f"Note: {reason}\n" if reason else "")
+        + "\n"
+        + report_md.strip()
+    )
+    if input_fn is not None or (
+        sys.stdin is not None and sys.stdout is not None
+        and sys.stdin.isatty() and sys.stdout.isatty()
+    ):
+        emit = output_fn or print
+        emit("")
+        emit(preview)
+        emit("")
+        prompt_fn = input_fn or input
+        try:
+            ans = str(prompt_fn(f"Send this report to {destination}? [y/N]: ") or "").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return ans in ("y", "yes")
+
+    approval_avail = globals().get("_harness_can_prompt_gui")
+    prompt_ui = globals().get("_harness_prompt_approval")
+    if callable(approval_avail) and callable(prompt_ui) and approval_avail():
+        desc = f"Send bug report to {destination} ({destination_detail})"
+        if reason:
+            desc = f"{reason} {desc}"
+        payload = {
+            "tool_name": f"Send Bug Report ({destination})",
+            "description": desc,
+            "command": destination_detail,
+            "detail": preview[:4000],
+            "path": "",
+            "cwd": "",
+            "heard": "",
+            "destructive": False,
+            "allow_task_option": False,
+            "timeout_s": 120,
+        }
+        res = prompt_ui(payload)
+        return isinstance(res, dict) and str(res.get("decision") or "").strip().lower() == "allow"
+
+    return False
+
+
+def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False, *,
+                   include_diagnostics=False, confirm_fn=None):
+    """Voice & CLI handler for bug reporting via GitHub, T3 Code, or clipboard.
+
+    Shows the exact report and destination locally for confirmation before
+    sending externally, omits sensitive diagnostics by default, and asks again
+    separately before changing destinations on error.
+    """
     import shutil
     act = str(op or "").strip().lower()
     tgt = str(target or "").strip().lower()
@@ -452,6 +542,8 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
 
     rep = find_bug_report(bug_id)
     clean_notes = str(notes or "").strip()
+    inc_diag = bool(include_diagnostics)
+    confirmer = confirm_fn if callable(confirm_fn) else _confirm_bug_report_send
 
     if act == "status":
         if not rep:
@@ -469,7 +561,7 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
     if act == "copy":
         if not rep and not clean_notes:
             return _ans("No recent bug report to copy.")
-        md = format_bug_report_markdown(rep, notes=clean_notes)
+        md = format_bug_report_markdown(rep, notes=clean_notes, include_diagnostics=inc_diag)
         if not dry:
             write_clipboard(md)
             if rep and rep.get("id"):
@@ -477,8 +569,9 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
         return _ans("Would copy the bug report." if dry else "Copied the bug report to your clipboard.",
                     bug_report_id=(rep or {}).get("id", ""), bug_report_action="copy")
 
-    # 1-click default: route straight to T3 Code in dev mode ([self_improve] enabled = true)
-    # when a bug/note exists, otherwise open a pre-filled redacted GitHub issue.
+    # Default destination: route to T3 Code in dev mode ([self_improve] enabled = true)
+    # when a bug/note exists, otherwise prepare a GitHub issue. Every external
+    # destination requires local preview + explicit approval first.
     auto_target = False
     if act == "open":
         if self_improve_enabled(cfg) and (rep or clean_notes):
@@ -487,27 +580,52 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
         else:
             act = "github"
 
+    fallback_reason = ""
     if act == "t3":
         if not rep and not clean_notes:
             return _ans("No recent bug recorded. Say what went wrong or run 'fogg bug github'.")
+        summary_ov = "" if rep else clean_notes[:90]
+        md = format_bug_report_markdown(
+            rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
+        )
         if dry:
             return _ans(f"Would send bug report to T3 Code: {(rep or {}).get('summary') or clean_notes}",
                         bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
+        dest_label, dest_detail = _bug_report_destination_info("t3")
+        if not confirmer(dest_label, dest_detail, md, reason=""):
+            return _ans(
+                "Cancelled sending bug report to T3 Code. Preview locally with 'fogg bug show'.",
+                bug_report_id=(rep or {}).get("id", ""), bug_report_action="cancelled",
+            )
         try:
-            submit_bug_to_t3(cfg, rep, notes=clean_notes,
-                             summary_override="" if rep else clean_notes[:90])
+            submit_bug_to_t3(
+                cfg, rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
+            )
             return _ans("Sent the bug report to T3 Code to investigate and fix.",
                         bug_report_id=(rep or {}).get("id", ""), bug_report_action="t3")
-        except (Problem, OSError):
+        except (Problem, OSError) as exc:
             if not auto_target:
                 raise
+            # Never switch destinations silently: require separate approval for GitHub.
+            fallback_reason = f"Sending to T3 Code failed ({exc}). Switching destination to GitHub requires separate approval."
             act = "github"
 
-    url = build_github_issue_url(rep, notes=clean_notes,
-                                 summary_override="" if rep else (clean_notes[:90] or "Bug report"))
+    summary_ov = "" if rep else (clean_notes[:90] or "Bug report")
+    md = format_bug_report_markdown(
+        rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
+    )
+    url = build_github_issue_url(
+        rep, notes=clean_notes, summary_override=summary_ov, include_diagnostics=inc_diag,
+    )
     if dry:
         return _ans(f"Would open GitHub issue: {url[:80]}",
                     bug_report_id=(rep or {}).get("id", ""), bug_report_action="github")
+    dest_label, dest_detail = _bug_report_destination_info("github")
+    if not confirmer(dest_label, dest_detail, md, reason=fallback_reason):
+        return _ans(
+            "Cancelled opening GitHub issue. Preview locally with 'fogg bug show'.",
+            bug_report_id=(rep or {}).get("id", ""), bug_report_action="cancelled",
+        )
     browser = shutil.which("omarchy-launch-browser") or shutil.which("xdg-open")
     if not browser:
         write_clipboard(url)
@@ -521,9 +639,14 @@ def bug_report_run(cfg, op="", notes="", target="", bug_id="", dry=False):
 
 def _parse_bug_cli_args(rest):
     bid, notes_parts = "", []
+    include_diagnostics = False
     i = 0
     while i < len(rest):
         tok = str(rest[i])
+        if tok in ("--include-diagnostics", "--diagnostics"):
+            include_diagnostics = True
+            i += 1
+            continue
         if tok == "--bug" and i + 1 < len(rest):
             bid = str(rest[i + 1])
             i += 2
@@ -537,12 +660,12 @@ def _parse_bug_cli_args(rest):
         else:
             notes_parts.append(tok)
         i += 1
-    return bid, " ".join(notes_parts).strip()
+    return bid, " ".join(notes_parts).strip(), include_diagnostics
 
 
 def cmd_bug(argv):
-    """fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]"""
-    usage = "Usage: fogg bug [open [--bug ID] | list [N] | show [ID] | copy [ID] | t3 [ID] | github [ID] | clear]"
+    """fogg bug [open [--bug ID] [--include-diagnostics] | list [N] | show [ID] [--include-diagnostics] | copy [ID] [--include-diagnostics] | t3 [ID] | github [ID] | clear]"""
+    usage = "Usage: fogg bug [open [--bug ID] [--include-diagnostics] | list [N] | show [ID] [--include-diagnostics] | copy [ID] [--include-diagnostics] | t3 [ID] | github [ID] | clear]"
     try:
         cfg = load_config()
     except Exception:
@@ -564,19 +687,19 @@ def cmd_bug(argv):
             print(f"{item.get('id', '-')}  [{item.get('kind', 'bug'):7}]  {item.get('time', '')}  ({st})  {item.get('summary', '')}")
         return 0
     if what == "show":
-        bid, _ = _parse_bug_cli_args(rest)
-        if not bid and rest:
+        bid, _, inc_diag = _parse_bug_cli_args(rest)
+        if not bid and rest and not str(rest[0]).startswith("-"):
             bid = rest[0]
         rep = find_bug_report(bid)
         if not rep:
             print("No saved bug reports.")
             return 0
-        print(format_bug_report_markdown(rep))
+        print(format_bug_report_markdown(rep, include_diagnostics=inc_diag))
         return 0
     if what in ("open", "submit", "report", "copy", "t3", "github", "clear", "status"):
-        bid, notes = _parse_bug_cli_args(rest)
+        bid, notes, inc_diag = _parse_bug_cli_args(rest)
         try:
-            res = bug_report_run(cfg, op=what, bug_id=bid, notes=notes)
+            res = bug_report_run(cfg, op=what, bug_id=bid, notes=notes, include_diagnostics=inc_diag)
         except Problem as e:
             print(e, file=sys.stderr)
             overlay("error", text=str(e), hold=2600)
@@ -586,6 +709,8 @@ def cmd_bug(argv):
             print(msg)
         if what in ("open", "submit", "report", "github", "t3"):
             act = res.get("bug_report_action")
+            if act == "cancelled":
+                return 0
             toast = "Sent to T3 Code" if act == "t3" else (msg or "Opened GitHub issue")
             overlay("done", text=toast, hold=1800)
         return 0
