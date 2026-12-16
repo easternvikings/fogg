@@ -457,6 +457,27 @@ def _validate_loopback_target(url: str) -> tuple[str, str, int, str]:
 
 _DEFAULT_ZERO_THINK = "<think>\n\n</think>\n\n"
 
+_CLAUDE_MODEL_FAMILIES = ("opus", "sonnet", "haiku", "fable")
+
+
+def _claude_model_family(model: str | None) -> str:
+    """Return the Claude model family ('opus', 'sonnet', 'haiku', 'fable') or ''."""
+    s = str(model or "").strip().lower()
+    if not s:
+        return ""
+    for fam in _CLAUDE_MODEL_FAMILIES:
+        if re.search(rf"(?:^|[^a-z0-9]){fam}(?:[^a-z0-9]|$)", s):
+            return fam
+    return ""
+
+
+def normalize_claude_model(model: str | None, *, default: str = "opus") -> str:
+    """Ensure Claude CLI model selections never use Fable or an implicit CLI default."""
+    cleaned = clean_model_name(model)
+    if not cleaned or cleaned.lower() == "default" or _claude_model_family(cleaned) == "fable":
+        return default
+    return cleaned
+
 
 def provider_settings(cfg: dict, provider: str | None = None) -> dict:
     """Return normalized settings dict for `provider` merged with defaults."""
@@ -470,6 +491,8 @@ def provider_settings(cfg: dict, provider: str | None = None) -> dict:
 
     endpoint = str(sec.get("endpoint") or spec["default_endpoint"]).strip()
     model = clean_model_name(sec.get("model")) or spec["default_model"]
+    if prov == "claude":
+        model = normalize_claude_model(model, default=spec["default_model"])
     api_key_env = str(sec["api_key_env"]).strip() if "api_key_env" in sec else spec["default_api_key_env"]
     api_key_file = str(sec.get("api_key_file") or "").strip()
     api_key = str(sec.get("api_key") or "").strip()
@@ -843,9 +866,56 @@ def _parse_iso_timestamp(value) -> float | None:
         return None
 
 
+def omarchy_exhausted_reason(
+    status: dict | None,
+    *,
+    provider: str = "",
+    model: str | None = None,
+) -> str:
+    """Return the active 100% quota exhaustion reason for `provider`/`model`, or ''.
+
+    Account-wide limits (e.g. `Session (5-hour)`, `Weekly (7-day)`) apply to every
+    model on the provider. Model-specific Claude buckets (e.g. `Fable Weekly`,
+    `Sonnet Weekly`, `Opus Weekly`) only apply when `model` belongs to that family.
+    """
+    if not isinstance(status, dict):
+        return ""
+    prov = normalize_provider(provider or status.get("provider") or "")
+    short_label = PROVIDERS.get(prov, {}).get("short_label") or str(status.get("name") or prov or "Provider")
+    limits = status.get("limits")
+    if isinstance(limits, list):
+        if not status.get("fresh", True):
+            return ""
+        target_fam = _claude_model_family(model) if (prov == "claude" and model) else ""
+        for lim in limits:
+            if not isinstance(lim, dict):
+                continue
+            pct = lim.get("percent")
+            if pct is None or isinstance(pct, bool):
+                continue
+            try:
+                pct_f = float(pct)
+            except (TypeError, ValueError):
+                continue
+            if pct_f < 0.995:
+                continue
+            label = str(lim.get("label") or "Usage").strip()
+            lim_fam = str(
+                lim.get("model_family") or (_claude_model_family(label) if prov == "claude" else "")
+            ).strip().lower()
+            if lim_fam and lim_fam != target_fam:
+                continue
+            return f"{short_label} {label} limit reached (100%)"
+        return ""
+    if status.get("exhausted"):
+        return str(status.get("exhausted_reason") or f"{short_label} usage limit reached (100%)")
+    return ""
+
+
 def omarchy_agent_status(
     provider: str,
     *,
+    model: str | None = None,
     usage_dir: str | None = None,
     now: float | None = None,
 ) -> dict | None:
@@ -884,10 +954,9 @@ def omarchy_agent_status(
         tok in low_st for tok in ("waiting for auth", "not signed in", "sign in", "expired", "lapsed", "refused")
     )
 
+    target_fam = _claude_model_family(model) if (prov == "claude" and model) else ""
     limits_out: list[dict] = []
     max_percent = -1.0
-    exhausted = False
-    exhausted_reason = ""
     for raw_lim in data.get("limits") or ():
         if not isinstance(raw_lim, dict):
             continue
@@ -903,14 +972,17 @@ def omarchy_agent_status(
         # Ignore a limit window whose reset time has already passed.
         if resets_ts is not None and resets_ts <= ts:
             continue
-        limits_out.append({"label": label, "percent": pct_f, "resets_at": resets_ts})
-        if pct_f > max_percent:
+        lim_fam = _claude_model_family(label) if prov == "claude" else ""
+        limits_out.append({
+            "label": label,
+            "percent": pct_f,
+            "resets_at": resets_ts,
+            "model_family": lim_fam,
+        })
+        if (not lim_fam or lim_fam == target_fam) and pct_f > max_percent:
             max_percent = pct_f
-        if fresh and pct_f >= 0.995 and not exhausted:
-            exhausted = True
-            exhausted_reason = f"{PROVIDERS[prov]['short_label']} {label} limit reached (100%)"
 
-    return {
+    out = {
         "provider": prov,
         "agent_id": agent_id,
         "name": str(data.get("name") or PROVIDERS[prov]["short_label"]),
@@ -922,9 +994,13 @@ def omarchy_agent_status(
         "fresh": fresh,
         "limits": limits_out,
         "max_percent": max_percent if max_percent >= 0 else None,
-        "exhausted": exhausted,
-        "exhausted_reason": exhausted_reason,
+        "exhausted": False,
+        "exhausted_reason": "",
     }
+    exhausted_reason = omarchy_exhausted_reason(out, provider=prov, model=model)
+    out["exhausted"] = bool(exhausted_reason)
+    out["exhausted_reason"] = exhausted_reason
+    return out
 
 
 def omarchy_agents_summary(*, usage_dir: str | None = None, now: float | None = None) -> dict[str, dict]:
@@ -1210,7 +1286,10 @@ def fallback_candidates(
         order_idx = {pid: i for i, pid in enumerate(FALLBACK_PROVIDER_ORDER)}
         return sorted(
             ready,
-            key=lambda pid: (1 if (omap.get(pid) or {}).get("exhausted") else 0, order_idx[pid]),
+            key=lambda pid: (
+                1 if omarchy_exhausted_reason(omap.get(pid), provider=pid, model=provider_default_model(cfg, pid)) else 0,
+                order_idx[pid],
+            ),
         )
     return [
         pid for pid in setting
@@ -1361,14 +1440,16 @@ def _provider_paused_state(
     pid: str,
     cds: dict[str, dict],
     omap: dict[str, dict],
+    *,
+    model: str | None = None,
 ) -> dict | None:
     if pid in cds:
         return cds[pid]
-    ost = omap.get(pid)
-    if ost and ost.get("exhausted"):
+    reason = omarchy_exhausted_reason(omap.get(pid), provider=pid, model=model)
+    if reason:
         return {
             "provider": pid,
-            "reason": ost["exhausted_reason"],
+            "reason": reason,
             "kind": "quota",
             "source": "omarchy_agents",
         }
@@ -1403,11 +1484,14 @@ def effective_model_status(
     cds = active_provider_cooldowns(run_dir) if run_dir else {}
     snap = _load_or_build_provider_ready(cfg, config_dir, run_dir) if run_dir else None
     omap = snap["omarchy_map"] if snap is not None else omarchy_agents_summary()
-    paused = _provider_paused_state(configured_prov, cds, omap)
+    paused = _provider_paused_state(configured_prov, cds, omap, model=configured_model)
     cands = fallback_candidates(
         cfg, configured_prov, config_dir, probe_local=probe_local, omarchy_map=omap, run_dir=run_dir, _ready_snap=snap,
     )
-    healthy_cands = [pid for pid in cands if _provider_paused_state(pid, cds, omap) is None]
+    healthy_cands = [
+        pid for pid in cands
+        if _provider_paused_state(pid, cds, omap, model=provider_default_model(cfg, pid)) is None
+    ]
 
     if paused is not None and healthy_cands:
         eff_prov = healthy_cands[0]
@@ -1834,6 +1918,8 @@ def resolve_provider_and_model(cfg: dict, provider: str = "", model: str = "", c
             }
         matched = _match_model_for_provider(cfg, explicit_prov, raw_model)
         chosen = matched or raw_model
+        if explicit_prov == "claude":
+            chosen = normalize_claude_model(chosen)
         return {
             "ok": True,
             "provider": explicit_prov,
@@ -2392,6 +2478,9 @@ class BaseAdapter:
 
 class ClaudeCLIAdapter(BaseAdapter):
     provider_id = "claude"
+
+    def _effective_model(self) -> str:
+        return normalize_claude_model(super()._effective_model(), default=PROVIDERS["claude"]["default_model"])
 
     def _cfg_with_overrides(self, timeout_s=None) -> dict:
         m = dict(self.cfg.get("model") or {})
@@ -4112,7 +4201,10 @@ class ModelClient:
         omap = {} if (self.bypass_cooldown and setting != "auto") else (
             snap["omarchy_map"] if snap is not None else omarchy_agents_summary()
         )
-        primary_cd = None if self.bypass_cooldown else _provider_paused_state(self.provider, cds, omap)
+        primary_model = self.model
+        primary_cd = None if self.bypass_cooldown else _provider_paused_state(
+            self.provider, cds, omap, model=primary_model,
+        )
         probe_local = (self.provider == "local") or (primary_cd is not None)
         cands = fallback_candidates(
             self.cfg, self.provider, self.config_dir,
@@ -4126,8 +4218,11 @@ class ModelClient:
         if self.bypass_cooldown:
             return all_provs, None
 
-        healthy = [p for p in all_provs if _provider_paused_state(p, cds, omap) is None]
-        paused = [p for p in all_provs if _provider_paused_state(p, cds, omap) is not None]
+        def _model_for(pid: str) -> str:
+            return primary_model if pid == self.provider else provider_default_model(self.cfg, pid)
+
+        healthy = [p for p in all_provs if _provider_paused_state(p, cds, omap, model=_model_for(p)) is None]
+        paused = [p for p in all_provs if _provider_paused_state(p, cds, omap, model=_model_for(p)) is not None]
         if healthy:
             return healthy + paused, primary_cd
         return all_provs, primary_cd
@@ -4215,7 +4310,9 @@ class ModelClient:
                     if not need_local_now and not self.bypass_cooldown:
                         cds_now = active_provider_cooldowns(self.run_dir) if self.run_dir else {}
                         omap_now = omarchy_agents_summary()
-                        need_local_now = _provider_paused_state(order[idx + 1], cds_now, omap_now) is not None
+                        next_prov = order[idx + 1]
+                        next_model = self.model if next_prov == self.provider else provider_default_model(self.cfg, next_prov)
+                        need_local_now = _provider_paused_state(next_prov, cds_now, omap_now, model=next_model) is not None
                     if need_local_now:
                         deferred_local = False
                         if _provider_ready_for_fallback(self.cfg, "local", self.config_dir, explicit=False, probe_local=True):

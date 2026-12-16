@@ -209,9 +209,12 @@ def vision_settings(cfg):
     prov = normalize_provider(raw_prov, default=provider_of(cfg)) if raw_prov else provider_of(cfg)
     default_model = provider_default_model(cfg, prov)
     fmt = "png" if str(v.get("format") or "jpeg").strip().lower() == "png" else "jpeg"
+    model = clean_model_name(v.get("model")) or default_model
+    if prov == "claude":
+        model = _providers().normalize_claude_model(model, default=default_model)
     return {
         "enabled": bool(v.get("enabled", True)), "provider": prov,
-        "model": clean_model_name(v.get("model")) or default_model,
+        "model": model,
         "effort": str(v.get("effort") or "low").strip(),
         "timeout_s": max(5.0, float(v.get("timeout_s", 25))),
         "default_scope": _normalize_vision_scope(v.get("default_scope"), "window"),
@@ -1142,9 +1145,12 @@ def web_settings(cfg):
     raw_prov = str(w.get("provider") or "").strip().lower()
     prov = normalize_provider(raw_prov, default=provider_of(cfg)) if raw_prov else provider_of(cfg)
     default_model = provider_default_web_model(cfg, prov)
+    model = clean_model_name(w.get("model")) or default_model
+    if prov == "claude":
+        model = _providers().normalize_claude_model(model, default=default_model)
     return {
         "enabled": bool(w.get("enabled", True)), "provider": prov,
-        "model": clean_model_name(w.get("model")) or default_model,
+        "model": model,
         "effort": str(w.get("effort") or "low").strip(),
         "timeout_s": max(5.0, float(w.get("timeout_s", 25))),
     }
@@ -1379,8 +1385,8 @@ def web_lookup(cfg, query, kind="auto", location="", heard="", history="", stop=
     try:
         if ws["provider"] == "claude":
             fb_cands = fallback_candidates(cfg, "claude")
-            cd = provider_paused_info("claude") if fb_cands else None
-            healthy_fb = [p for p in fb_cands if not provider_paused_info(p)]
+            cd = provider_paused_info("claude", model=ws["model"]) if fb_cands else None
+            healthy_fb = [p for p in fb_cands if not provider_paused_info(p, model=provider_default_model(cfg, p))]
             if cd and healthy_fb:
                 ans, meta = _web_via_provider(
                     healthy_fb[0], "", fallback_from="claude", fallback_reason=str(cd.get("reason") or ""),

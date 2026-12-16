@@ -3137,6 +3137,101 @@ class TestModelFallbackAndCooldown(unittest.TestCase):
             self.assertIsNotNone(st_reset)
             self.assertFalse(st_reset["exhausted"])
 
+    def test_claude_model_scoped_quota_and_opus_never_fable(self):
+        from datetime import datetime, timedelta, timezone
+
+        usage_dir = os.path.join(self.tmp.name, "omarchy-usage-scoped")
+        os.makedirs(usage_dir, exist_ok=True)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        future_iso = (now_dt + timedelta(hours=4)).isoformat()
+
+        def write_rec(agent_id, payload):
+            with open(os.path.join(usage_dir, f"{agent_id}.json"), "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+
+        # Real-world Team 5x state: Fable Weekly is 100%, but general Session/Weekly buckets are healthy.
+        write_rec("claude", {
+            "id": "claude", "name": "Claude", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [
+                {"label": "Session (5-hour)", "percent": 0.06, "resetsAt": future_iso},
+                {"label": "Weekly (7-day)", "percent": 0.62, "resetsAt": future_iso},
+                {"label": "Fable Weekly", "percent": 1.0, "resetsAt": future_iso},
+            ],
+        })
+        write_rec("agy", {
+            "id": "agy", "name": "Gemini", "ready": True, "updatedAt": now_iso,
+            "limitsStale": False, "usageStatusText": "",
+            "limits": [{"label": "Session (5-hour)", "percent": 0.02, "resetsAt": future_iso}],
+        })
+
+        fake_agy = os.path.join(self.tmp.name, "fake-agy-unused")
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 1\n")
+        os.chmod(fake_agy, 0o755)
+        fake_claude = os.path.join(self.tmp.name, "fake-claude-scoped")
+        with open(fake_claude, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(fake_claude, 0o755)
+
+        cfg = {
+            "model": {
+                "provider": "claude",
+                "fallback": "auto",
+                "claude": {"command": [fake_claude], "model": "opus"},
+                "antigravity": {"command": [fake_agy]},
+            },
+            "harness": {"model": "opus"},
+        }
+
+        # 1) Never-Fable enforcement across settings, adapters, and model resolution.
+        fable_cfg = {
+            "model": {"provider": "claude", "claude": {"model": "claude-fable-5-2"}},
+            "harness": {"model": "fable"},
+            "vision": {"model": "fable"},
+            "web": {"model": "default"},
+        }
+        self.assertEqual(fogg.provider_default_model(fable_cfg, "claude"), "opus")
+        self.assertEqual(fogg.harness_settings(fable_cfg)["model"], "opus")
+        self.assertEqual(fogg.vision_settings(fable_cfg)["model"], "opus")
+        self.assertEqual(fogg.web_settings(fable_cfg)["model"], "haiku")
+        self.assertEqual(fogg.model_client(fable_cfg, provider="claude", model="fable").model, "opus")
+        res_fable = fogg._providers().resolve_provider_and_model(cfg, "claude", "claude-fable-5-2")
+        self.assertTrue(res_fable["ok"])
+        self.assertEqual(res_fable["effective_model"], "opus")
+
+        with mock.patch.dict(os.environ, {"FOGG_OMARCHY_AGENTS_DIR": usage_dir}):
+            # 2) Fable Weekly at 100% must NOT pause Claude Opus or trigger Antigravity fallback.
+            st_gen = fogg.omarchy_agent_status("claude")
+            self.assertIsNotNone(st_gen)
+            self.assertFalse(st_gen["exhausted"])
+            self.assertAlmostEqual(st_gen["max_percent"], 0.62)
+            self.assertIsNone(fogg.provider_paused_info("claude", model="opus"))
+            eff = fogg.effective_model_status(cfg, probe_local=False)
+            self.assertEqual(eff["provider"], "claude")
+            self.assertEqual(eff["model"], "opus")
+            self.assertFalse(eff["fallback_active"])
+
+            # 3) Model-specific Opus Weekly at 100% DOES pause Opus (and falls back to Antigravity),
+            #    while leaving Sonnet unpaused.
+            write_rec("claude", {
+                "id": "claude", "name": "Claude", "ready": True, "updatedAt": now_iso,
+                "limitsStale": False, "usageStatusText": "",
+                "limits": [
+                    {"label": "Session (5-hour)", "percent": 0.10, "resetsAt": future_iso},
+                    {"label": "Opus Weekly", "percent": 1.0, "resetsAt": future_iso},
+                ],
+            })
+            paused_opus = fogg.provider_paused_info("claude", model="opus")
+            self.assertIsNotNone(paused_opus)
+            self.assertIn("Opus Weekly", paused_opus["reason"])
+            self.assertIsNone(fogg.provider_paused_info("claude", model="sonnet"))
+            eff_opus = fogg.effective_model_status(cfg, probe_local=False)
+            self.assertTrue(eff_opus["fallback_active"])
+            self.assertEqual(eff_opus["provider"], "antigravity")
+            self.assertIn("Opus Weekly", eff_opus["fallback_reason"])
+
     def test_antigravity_prewarm_brain_and_live_streaming(self):
         # Fake `agy` supporting both `--input-format stream-json --output-format stream-json`
         # (prewarmed AgyBrain) and `-p ... --output-format stream-json` (cold streaming).

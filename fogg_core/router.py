@@ -315,14 +315,15 @@ def omarchy_agents_summary():
     return _providers().omarchy_agents_summary()
 
 
-def provider_paused_info(provider):
+def provider_paused_info(provider, *, model=None):
     """Return cooldown or Omarchy Agents exhausted-quota info for `provider`, or None."""
     cd = provider_cooldown(provider)
     if cd:
         return cd
     ost = omarchy_agent_status(provider)
-    if ost and ost.get("exhausted"):
-        return {"provider": normalize_provider(provider), "reason": ost["exhausted_reason"], "kind": "quota", "source": "omarchy_agents"}
+    reason = _providers().omarchy_exhausted_reason(ost, provider=provider, model=model)
+    if reason:
+        return {"provider": normalize_provider(provider), "reason": reason, "kind": "quota", "source": "omarchy_agents"}
     return None
 
 
@@ -428,8 +429,9 @@ class Claude:
         self.log_path = os.path.join(STATE_DIR, "claude.log")
         self.log = open(self.log_path, "ab")
         prompt_text = system_prompt if system_prompt is not None else instructions(cfg, routes or {})
+        model = _providers().normalize_claude_model(c.get("model"))
         argv = claude_command(cfg) + [
-            "--print", "--model", str(c.get("model", "opus")), "--effort", str(c.get("effort", "low")),
+            "--print", "--model", model, "--effort", str(c.get("effort", "low")),
             "--system-prompt", prompt_text,
             "--tools", "", "--strict-mcp-config", "--setting-sources", "",
             "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
@@ -531,7 +533,7 @@ class ClaudeRouterPool:
         import hashlib
         c = (cfg.get("model") or {}).get("claude") or {}
         cmd = tuple(claude_command(cfg))
-        model = str(c.get("model", "opus"))
+        model = _providers().normalize_claude_model(c.get("model"))
         effort = str(c.get("effort", "low"))
         h = hashlib.sha256(str(system_prompt or "").encode("utf-8")).hexdigest()[:16]
         return (cmd, model, effort, h)

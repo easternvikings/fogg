@@ -135,9 +135,12 @@ def harness_settings(cfg):
         max_concurrent = max(1, min(5, int(h.get("max_concurrent", 3))))
     except (TypeError, ValueError):
         max_concurrent = 3
+    model = clean_model_name(h.get("model")) or default_model
+    if prov == "claude":
+        model = _providers().normalize_claude_model(model, default=default_model)
     return {
         "enabled": bool(h.get("enabled", True)), "provider": prov,
-        "model": clean_model_name(h.get("model")) or default_model,
+        "model": model,
         "effort": str(h.get("effort") or "medium").strip(),
         "permission_mode": perm,
         "requested_permission_mode": requested_perm,
@@ -1279,8 +1282,8 @@ def harness_run(cfg, task, heard="", window=None, history="", new_session=False,
         if res is None:
             if hs["provider"] == "claude":
                 fb_cands = fallback_candidates(cfg, "claude")
-                cd = provider_paused_info("claude") if fb_cands else None
-                healthy_fb = [p for p in fb_cands if not provider_paused_info(p)]
+                cd = provider_paused_info("claude", model=hs["model"]) if fb_cands else None
+                healthy_fb = [p for p in fb_cands if not provider_paused_info(p, model=provider_default_model(cfg, p))]
 
                 def _run_claude_fallback(fb_prov, reason):
                     if gate is not None:
@@ -3619,8 +3622,9 @@ def cmd_model(cfg, argv):
             print(f"Cooldown:     {client.provider} paused (~{rem_txt} left: {cd['reason']})")
         else:
             ost = omarchy_agent_status(client.provider)
-            if ost and ost.get("exhausted"):
-                print(f"Quota:        {ost['exhausted_reason']} (from Omarchy Agents)")
+            q_reason = _providers().omarchy_exhausted_reason(ost, provider=client.provider, model=client.model)
+            if q_reason:
+                print(f"Quota:        {q_reason} (from Omarchy Agents)")
         if provider_spec(eff_prov)["supports_endpoint"]:
             print(f"Endpoint:     {ps['endpoint']}")
         if ks["configured"]:
@@ -3680,7 +3684,8 @@ def cmd_model(cfg, argv):
             raise Problem(f"Unknown provider {rest[0]!r}. Choose one of: {', '.join(p.PROVIDER_ORDER)}")
         updates = {("model", "provider"): prov, **harness_provider_switch_updates(cfg, prov)}
         if len(rest) >= 2 and rest[1].strip():
-            updates[(f"model.{prov}", "model")] = rest[1].strip()
+            chosen_m = p.normalize_claude_model(rest[1].strip()) if prov == "claude" else rest[1].strip()
+            updates[(f"model.{prov}", "model")] = chosen_m
         update_config(updates)
         clear_provider_cooldown(prov)
         new_cfg = load_config()
