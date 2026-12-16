@@ -199,12 +199,16 @@ Item {
     property bool polish: false
     readonly property bool polishing: polish && isDictate && phase === "thinking"
     // Instant Snap dictation exit: 140 ms zero-spin contraction & extinguish (80 ms linear under reduceMotion).
+    // Fast-path micro-snap reuses the same contraction path at 120 ms (80 ms under reduceMotion).
     property bool snapOut: false
     property real snapT: 0
     property bool dictateReleased: false
+    property bool fastSnap: false
     readonly property real snapDur: reduceMotion ? 0.08 : 0.14
+    readonly property real fastSnapDur: reduceMotion ? 0.08 : 0.12
+    readonly property real activeSnapDur: fastSnap ? fastSnapDur : snapDur
     readonly property bool snapActive: snapOut || snapT > 0
-    readonly property real snapProgress: snapActive ? Math.max(0, Math.min(1, snapT / snapDur)) : 0
+    readonly property real snapProgress: snapActive ? Math.max(0, Math.min(1, snapT / activeSnapDur)) : 0
     readonly property real snapAlpha: {
         const e = snapProgress;
         return reduceMotion ? (1 - e) : (1 - (e * e * (3 - 2 * e)));
@@ -1181,6 +1185,7 @@ Item {
         fadeOut = 0;
         snapOut = false;
         snapT = 0;
+        fastSnap = false;
         stuckTimer.interval = 10 * 60 * 1000;
         stuckTimer.restart();
     }
@@ -1899,9 +1904,23 @@ Item {
         polish = false;
         snapOut = false;
         snapT = 0;
+        fastSnap = false;
         fadeOut = 0;
         fadingOut = true;
         phase = "idle";
+    }
+
+    function triggerTapFlash(peak, ms) {
+        flashAnim.stop();
+        if (reduceMotion) {
+            tapFlashAnim.stop();
+            spark.flash = 0;
+            return;
+        }
+        tapFlashAnim.stop();
+        tapFlashAnim.from = peak;
+        tapFlashAnim.duration = ms;
+        tapFlashAnim.restart();
     }
 
     function beginDictateSnap() {
@@ -1948,9 +1967,18 @@ Item {
         fadingOut = false;
         fadeOut = 0;
         spark.gather = 0;
+        fastSnap = false;
         snapT = 0;
         snapOut = true;
         phase = "idle";
+    }
+
+    function beginFastSnap() {
+        if (phase === "idle" && !fadingOut && !snapOut)
+            return;
+        beginDictateSnap();
+        fastSnap = true;
+        triggerTapFlash(0.28, 120);
     }
 
     function handle(line) {
@@ -2305,7 +2333,7 @@ Item {
                 thinkingElapsedSec = 0;
             }
             if (m.tap_send && wasPhase === "listening")
-                tapFlashAnim.restart();
+                triggerTapFlash(0.30, 550);
             lastTurnStateChanged = true;
             phase = "thinking";
             stuckTimer.interval = 10 * 60 * 1000;
@@ -2313,7 +2341,12 @@ Item {
             break;
         case "done":
         case "error": {
-            const holdMs = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 1300);
+            const isFastDone = m.state === "done" && Boolean(m.fast);
+            const explicitHold = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 0);
+            const resolvedKind = m.kind || (m.state === "error" ? "error" : "action");
+            const defaultHoldMs = (isFastDone && resolvedKind !== "answer" && String(m.text || "").length <= 48)
+                                  ? 950 : 1300;
+            const holdMs = explicitHold > 0 ? explicitHold : defaultHoldMs;
             const isLock = m.state === "done" && isDictate
                            && (m.kind === "lock" || (!m.quiet && !(m.text && m.text.length > 0)));
             const isClipboard = m.state === "done" && m.kind === "clipboard";
@@ -2330,7 +2363,7 @@ Item {
                 kind = "heard";
             } else {
                 caption = m.text || "";
-                kind = m.kind || (m.state === "error" ? "error" : "action");
+                kind = resolvedKind;
             }
             if (isDictateQuiet)
                 quietNotice = true;
@@ -2342,8 +2375,9 @@ Item {
                 if (isLock) {
                     flashAnim.stop();
                 } else if (isClipboard) {
-                    flashAnim.stop();
-                    tapFlashAnim.restart();
+                    triggerTapFlash(0.30, 550);
+                } else if (isFastDone) {
+                    triggerTapFlash(0.32, 220);
                 } else {
                     flashAnim.restart();
                 }
@@ -2363,26 +2397,37 @@ Item {
             break;
         }
         default:
+            lastTurnStateChanged = (m.state === "idle" && m.state_changed !== undefined)
+                ? Boolean(m.state_changed)
+                : true;
             if (m.reason === "cancel") {
                 fadingOut = false;
                 fadeOut = 0;
                 snapOut = false;
                 snapT = 0;
+                fastSnap = false;
+                flashAnim.stop();
+                tapFlashAnim.stop();
+                spark.flash = 0;
                 matrixRain.mix = 0;
-            } else if (!wasIdle && wasFollowup && spark.countdownFade >= 0.995
-                       && !bubble.hasSpeech && !matrixRain.visible) {
-                fadingOut = false;
-                fadeOut = 0;
-            } else if (!wasIdle && (m.reason === "timeout" || wasFollowup || wasPhase === "done" || wasPhase === "speaking")) {
-                fadeOut = 0;
-                fadingOut = true;
-            } else if (!fadingOut) {
-                fadeOut = 0;
+                if (m.state_changed !== false || !restoreFocusedTask())
+                    phase = "idle";
+            } else if (Boolean(m.fast) && !wasIdle) {
+                if (!restoreFocusedTask())
+                    beginFastSnap();
+            } else {
+                if (!wasIdle && wasFollowup && spark.countdownFade >= 0.995
+                           && !bubble.hasSpeech && !matrixRain.visible) {
+                    fadingOut = false;
+                    fadeOut = 0;
+                } else if (!wasIdle && (m.reason === "timeout" || wasFollowup || wasPhase === "done" || wasPhase === "speaking")) {
+                    fadeOut = 0;
+                    fadingOut = true;
+                } else if (!fadingOut) {
+                    fadeOut = 0;
+                }
+                phase = "idle";
             }
-            lastTurnStateChanged = (m.state === "idle" && m.state_changed !== undefined)
-                ? Boolean(m.state_changed)
-                : true;
-            phase = "idle";
         }
         if (phase !== "thinking") {
             thinkingStartedAt = 0;
@@ -2393,6 +2438,7 @@ Item {
             fadeOut = 0;
             snapOut = false;
             snapT = 0;
+            fastSnap = false;
             if (wasHidden) {
                 syncCradleState(0, true);
                 lobesSettle();
@@ -2802,6 +2848,7 @@ Item {
             root.fadeOut = 0;
             root.snapOut = false;
             root.snapT = 0;
+            root.fastSnap = false;
             root.voiceFlow = 0;
             root.voiceFlowHang = 0;
             root.mode = "fogg";
@@ -2934,13 +2981,13 @@ Item {
                         rainAccum = 0;
                     }
                 }
-                // Instant Snap dictation exit: 140 ms zero-spin contraction & extinguish (80 ms linear under reduceMotion).
+                // Instant Snap exit: 140 ms dictation / 120 ms fast-path zero-spin contraction (80 ms linear under reduceMotion).
                 if (root.snapOut) {
-                    root.snapT = Math.min(root.snapDur, root.snapT + dt);
+                    root.snapT = Math.min(root.activeSnapDur, root.snapT + dt);
                     if (spark.gather > 0)
                         spark.gather = Math.max(0, spark.gather - Math.max(spark.gather * 16, 2.5) * dt);
-                    if (root.snapT >= root.snapDur) {
-                        root.snapT = root.snapDur;
+                    if (root.snapT >= root.activeSnapDur) {
+                        root.snapT = root.activeSnapDur;
                         root.snapOut = false;
                         spark.gather = 0;
                     }

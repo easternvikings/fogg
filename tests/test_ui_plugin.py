@@ -1005,7 +1005,17 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
         text_blocks = list(re.finditer(r"\bText\s*\{", bar_qml))
         self.assertGreater(len(text_blocks), 14)
         for m in text_blocks:
-            snippet = bar_qml[m.start():m.start() + 320]
+            depth, end = 0, m.start()
+            for idx in range(m.end() - 1, len(bar_qml)):
+                ch = bar_qml[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx + 1
+                        break
+            snippet = bar_qml[m.start():end]
             self.assertIn("textFormat: Text.PlainText", snippet, f"Text block missing PlainText:\n{snippet}")
 
         # Service exposes speed, model, activation key, recent replies, test voice, and copy helpers, defaulting to Bella.
@@ -1037,6 +1047,13 @@ class TestOmarchyPluginReadiness(unittest.TestCase):
 
         # Service skips redundant status/history subprocess polls on dictation done/idle.
         self.assertIn('if (sparkOverlay.isDictate && phase !== "error")', svc_qml)
+
+        # Phase 2 history route telemetry: Service preserves route_via/semantic_ms/alias_name;
+        # BarWidget renders Instant pill, formatLatencyMs(), and hover PanelToolTip breakdown.
+        for token in ("route_via", "semantic_ms", "semantic_score", "alias_name", "fast_path", "model_ms"):
+            self.assertIn(token, svc_qml, f"Missing history telemetry token in Service.qml: {token}")
+        for token in ("formatLatencyMs", '"Instant"', "route_via", "semantic_ms", "alias_name", "PanelToolTip"):
+            self.assertIn(token, bar_qml, f"Missing history metadata UI token in BarWidget.qml: {token}")
 
         # BarWidget distinguishes Dictating/Finalizing status and separates Dictate vs Agent hero buttons.
         for token in (

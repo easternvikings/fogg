@@ -117,6 +117,7 @@ stream = true               # stream STT via warm local speech server (Transduce
 stream_replies = true       # stream replies live above the spark
 stream_clauses = true       # flush long opening clauses to TTS early
 fast_path = true            # handle unambiguous local commands (<20ms, 0 LLM tokens)
+semantic_fast_path = true   # Tier 1.5 local stdlib semantic matcher for natural command phrasing
 talkback = false            # keep the mic active for 6s after Fogg replies so you can respond hands-free
 reply_window_s = 6          # seconds the mic stays active during talkback
 idle_unload_s = 300         # unload local voice models (STT & Kokoro) after inactivity in seconds (0 = never)
@@ -342,6 +343,12 @@ enabled = true              # click-through Wayland HUD overlay (`fogg hud`) for
 [updates]
 check = true                # check once a day for newer Fogg plugin releases via `git ls-remote --tags` (`fogg updates off` to disable)
 
+# Declarative voice macros (also merged from ~/.config/fogg/routes.d/*.toml).
+# Each alias maps a spoken phrase to one or more fast-path commands (max 5 steps).
+# [aliases]
+# "focus mode" = ["do not disturb on", "mute audio", "workspace 2"]
+# "chill" = "switch theme to catppuccin"
+
 
 # ---------------------------------------------------------------- routes --
 # Drop extra route files into ~/.config/fogg/routes.d/*.toml to extend or override.
@@ -410,17 +417,23 @@ silent = true
 
 [[route]]
 name = "volume"
-description = "Change speaker volume (bare 'Fogg, mute' = speaker volume)."
-run = ["omarchy-audio-output-volume", "{change}"]
+description = "Speaker volume: up/down/set %, mute/unmute/toggle, status (bare 'Fogg, mute' = volume)."
+action = "volume"
 label = "Volume · {change}"
+silent = true
 [route.args.change]
-map = { up = "raise", down = "lower", mute = "mute-toggle" }
+map = { up = "up", down = "down", mute = "mute", unmute = "unmute", toggle = "toggle", set = "set", status = "status" }
+optional = true
+[route.args.value]
+description = "percent or delta"
+optional = true
 
 [[route]]
 name = "media"
 description = "Control currently playing music/video."
 run = ["omarchy-shell", "media", "{action}"]
 label = "Media · {action}"
+silent = true
 [route.args.action]
 map = { play_pause = "playPause", next = "next", previous = "previous" }
 
@@ -497,9 +510,13 @@ description = "message"
 
 [[route]]
 name = "nightlight"
-description = "Toggle warm screen night light."
-run = ["omarchy-toggle-nightlight"]
+description = "Screen night light (on/off/toggle/status)."
+action = "nightlight"
 label = "Night light"
+silent = true
+[route.args.state]
+map = { on = "on", off = "off", toggle = "toggle", status = "status" }
+optional = true
 
 [[route]]
 name = "lock"
@@ -571,7 +588,7 @@ map = { on = "on", off = "off" }
 
 [[route]]
 name = "voice"
-description = "Configure Fogg's voice: mute/unmute ('speak aloud'/'mute Fogg'; bare 'Fogg, mute' = `volume`), speed, pauses, speaker, backend, status."
+description = "Fogg's spoken voice ('speak aloud'/'mute Fogg'; bare 'Fogg, mute' = `volume`)."
 action = "voice"
 [route.args.state]
 map = { on = "on", off = "off", mute = "off", unmute = "on", toggle = "toggle", status = "status", list = "list" }
@@ -610,7 +627,7 @@ optional = true
 
 [[route]]
 name = "activation_key"
-description = "Configure Fogg's activation key (active_press, double_tap, tap_ms, double_ms)."
+description = "Configure Fogg's activation key."
 action = "activation_key"
 [route.args.op]
 map = { status = "status", active_press = "active_press", double_tap = "double_tap", double_ms = "double_ms", tap_ms = "tap_ms" }
@@ -748,7 +765,7 @@ optional = true
 
 [[route]]
 name = "desktop"
-description = "Omarchy desktop: theme, wallpaper, font, bar, animations, stay-awake/idle, screensaver, touchpad."
+description = "Omarchy desktop controls (stay-awake = idle)."
 action = "desktop"
 [route.args.target]
 map = { theme = "theme", wallpaper = "wallpaper", font = "font", bar = "bar", animations = "animations", idle = "idle", screensaver = "screensaver", touchpad = "touchpad" }
@@ -878,3 +895,4 @@ optional = true
 name = "ignore"
 description = "Do nothing: noise, cough, or 'never mind'/'cancel' with no running task."
 action = "none"
+silent = true

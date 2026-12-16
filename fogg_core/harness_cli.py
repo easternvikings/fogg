@@ -4469,6 +4469,13 @@ HELP_SECTIONS = (
                 ("log",),
             ),
             (
+                "audit",
+                "Audit fast-path hit rate and LLM turn latency from log",
+                ("fogg audit [--json] [--log PATH]",),
+                "",
+                ("audit",),
+            ),
+            (
                 "bug",
                 "Inspect, copy, or file bug reports",
                 (
@@ -5450,6 +5457,7 @@ def main(argv):
         "say": cmd_say,
         "do": cmd_do,
         "routes": lambda c, _: cmd_routes(c),
+        "audit": cmd_audit,
         "check": lambda c, _: cmd_check(c),
         "status": cmd_status,
         "updates": cmd_updates,
@@ -5463,7 +5471,7 @@ def main(argv):
     if handler is None:
         _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "hud", "note", "status", "updates"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "hud", "note", "status", "updates", "audit"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)

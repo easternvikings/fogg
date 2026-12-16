@@ -1,8 +1,12 @@
+import io
+import json
 import importlib.machinery
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -158,8 +162,10 @@ class TestFastPathPositiveMatrix(unittest.TestCase):
             self._assert_fp(phrase, "device", expected)
 
     def test_nightlight_and_screenshot(self):
-        for phrase in ("night light", "toggle night light", "night light on", "night light off"):
-            self._assert_fp(phrase, "nightlight", {})
+        self._assert_fp("night light", "nightlight", {"state": "toggle"})
+        self._assert_fp("toggle night light", "nightlight", {"state": "toggle"})
+        self._assert_fp("night light on", "nightlight", {"state": "on"})
+        self._assert_fp("night light off", "nightlight", {"state": "off"})
         self._assert_fp("screenshot", "screenshot", {"what": "smart"})
         self._assert_fp("take a screenshot", "screenshot", {"what": "smart"})
         self._assert_fp("fullscreen screenshot", "screenshot", {"what": "fullscreen"})
@@ -315,30 +321,43 @@ class TestFastPathNegativesSafetyAndDecide(unittest.TestCase):
 
     def test_adversarial_negative_matrix_never_false_positives(self):
         negatives = (
-            # Questions & question heads
+            # Open questions & non-allowlisted question heads
             "fullscreen?",
-            "is bluetooth on",
-            "can you open firefox",
-            "what is the brightness",
+            "what is a closure?",
+            "how do I fix this CSS gap?",
+            "can you explain why the build failed?",
+            "what's the volume of a sphere?",
             "do I have any timers",
             "should I close this window",
             "how do I change the theme",
             "where is my note",
-            # Conjunctions / multi-clause
-            "open firefox and mute",
+            # Unsafe / non-chainable conjunctions & multi-clause
+            "lock screen and open firefox",
+            "close window and mute",
+            "mute and write a haiku",
             "fullscreen then close window",
             "brightness up or down",
             "mute mic if talking",
             "note buy milk and eggs",
-            "move top bar to bottom and mute",
+            "mute and volume up and pause",
             # open_app exclusions & ambiguous prefixes
             "open tutorial",
             "open a new tab",
             "open this file",
             "open google",
             "open nonexistentapp",
-            "open https://example.com",
             "launch settings",
+            # Weather future/forecast/advice exclusions
+            "forecast for tomorrow",
+            "will it rain next week",
+            "do I need an umbrella",
+            "weather this weekend",
+            "hourly weather in Oslo",
+            # Local search exclusions (must NOT hijack web_search)
+            "search in repo for foo",
+            "search in files for bar",
+            "search for config in this repo",
+            "search my notes for milk",
             # windows non-matching / ambiguous (must NOT hijack arbitrary words in window titles!)
             "switch to dark mode",
             "switch to sonnet",
@@ -632,6 +651,12 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
                 [("open_app", {"name": "Obsidian"})],
             )
 
+            # Explicit URLs hit open_url (not open_folder).
+            self.assertEqual(
+                fogg.match_local_fast_path(self.cfg, self.routes, "open https://example.com"),
+                [("open_url", {"url": "https://example.com"})],
+            )
+
             # Ambiguous depth-2 (`pola` in both Work and models), bare depth-2 (`open fogg`),
             # bare `open home`, unknown folders, and excluded phrases must NOT fast-path.
             for neg in (
@@ -641,7 +666,6 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
                 "open the nonexistent folder",
                 "open tutorial",
                 "open this file",
-                "open https://example.com",
             ):
                 self.assertIsNone(
                     fogg.match_local_fast_path(self.cfg, self.routes, neg),
@@ -791,6 +815,1196 @@ class TestDynamicUserFoldersAndOpenFolder(unittest.TestCase):
         # Harness prompt explicitly guards against the `nautilus` + `setsid -f cmd1 || cmd2` trap.
         self.assertIn("folio", fogg.HARNESS_BASE_PROMPT)
         self.assertIn("setsid -f", fogg.HARNESS_BASE_PROMPT)
+
+
+class TestStage1ClosedDeterministicQueries(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.routes = fogg.routes_of(self.cfg)
+
+    def _match(self, phrase):
+        with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
+            return fogg.match_local_fast_path(self.cfg, self.routes, phrase)
+
+    def test_time_date_and_world_clock_routing_and_execution(self):
+        for phrase in ("what time is it?", "what's the time", "current time", "Hey Fogg, what time is it now?"):
+            self.assertEqual(self._match(phrase), [("local_query", {"kind": "time"})], phrase)
+        for phrase in ("what's the date?", "what day is it today?", "today's date"):
+            self.assertEqual(self._match(phrase), [("local_query", {"kind": "date"})], phrase)
+        self.assertEqual(self._match("time in tokyo"), [("local_query", {"kind": "tz", "target": "tokyo"})])
+        self.assertEqual(self._match("What time is it in New York?"), [("local_query", {"kind": "tz", "target": "New York"})])
+        # Coding/nonsense and unknown-city "time in X" must NOT misfire as world clock.
+        for neg in (
+            "time in seconds", "time in python", "time in ms", "time in unix",
+            "what time is it in Milan?", "what time is it in minecraft?",
+            "what is the time in bed?", "time in traffic",
+        ):
+            self.assertIsNone(self._match(neg), f"false positive for {neg!r}")
+        self.assertEqual(self._match("time in Europe/Vilnius"), [("local_query", {"kind": "tz", "target": "Europe/Vilnius"})])
+
+        t_res = fogg.local_query_run(self.cfg, kind="time")
+        self.assertRegex(t_res["answer"], r"^\d{2}:\d{2}\.$")
+        d_res = fogg.local_query_run(self.cfg, kind="date")
+        self.assertIn(",", d_res["answer"])
+        tz_res = fogg.local_query_run(self.cfg, kind="tz", target="tokyo")
+        self.assertIn("Tokyo", tz_res["answer"])
+        self.assertRegex(tz_res["answer"], r"\d{2}:\d{2}")
+        utc_res = fogg.local_query_run(self.cfg, kind="tz", target="utc")
+        self.assertIn("UTC", utc_res["answer"])
+        with self.assertRaises(fogg.Problem):
+            fogg.local_query_run(self.cfg, kind="tz", target="Atlantis")
+
+    def test_battery_routing_mocked_sysfs_and_ac_fallback(self):
+        for phrase in ("battery", "battery level", "how much battery is left?", "is it charging?"):
+            self.assertEqual(self._match(phrase), [("local_query", {"kind": "battery"})], phrase)
+
+        with tempfile.TemporaryDirectory() as td:
+            bat0 = os.path.join(td, "BAT0")
+            os.makedirs(bat0)
+            with open(os.path.join(bat0, "capacity"), "w", encoding="utf-8") as fh:
+                fh.write("83\n")
+            with open(os.path.join(bat0, "status"), "w", encoding="utf-8") as fh:
+                fh.write("Discharging\n")
+
+            orig_listdir = os.listdir
+            orig_isfile = os.path.isfile
+            orig_open = open
+            def _map(p):
+                if isinstance(p, str) and p.startswith("/sys/class/power_supply"):
+                    return td + p[len("/sys/class/power_supply"):]
+                return p
+            with mock.patch("os.listdir", side_effect=lambda p: orig_listdir(_map(p))), \
+                 mock.patch("os.path.isfile", side_effect=lambda p: orig_isfile(_map(p))), \
+                 mock.patch("builtins.open", side_effect=lambda p, *a, **kw: orig_open(_map(p), *a, **kw)):
+                res = fogg.local_query_run(self.cfg, kind="battery")
+            self.assertEqual(res["answer"], "Battery 83%, discharging.")
+
+            # AC-only desktop (no BAT* entries).
+            empty_td = os.path.join(td, "empty")
+            os.makedirs(empty_td)
+            with mock.patch("os.listdir", side_effect=lambda p: [] if p == "/sys/class/power_supply" else orig_listdir(p)):
+                ac_res = fogg.local_query_run(self.cfg, kind="battery")
+            self.assertEqual(ac_res["answer"], "On AC power, no battery.")
+
+    def test_safe_ast_math_routing_evaluation_and_injection_rejection(self):
+        self.assertEqual(self._match("15% of 240"), [("local_query", {"kind": "math", "expr": "15% of 240"})])
+        self.assertEqual(self._match("what's 24 * 17?"), [("local_query", {"kind": "math", "expr": "24 * 17"})])
+        self.assertEqual(self._match("120 divided by 4"), [("local_query", {"kind": "math", "expr": "120 / 4"})])
+        self.assertEqual(self._match("what is 2 to the power of 10?"), [("local_query", {"kind": "math", "expr": "2 ** 10"})])
+        # Dates, semver, leading-zero ints, and implicit paren multiplication must NOT match math.
+        for bad_q in ("2026-12-16", "2024/05/12", "1.2.9", "08 + 09", "(1+2)(3+4)"):
+            self.assertIsNone(self._match(bad_q), f"math false positive on {bad_q!r}")
+        self.assertEqual(self._match("0.5 * 4"), [("local_query", {"kind": "math", "expr": "0.5 * 4"})])
+        self.assertEqual(self._match("(12 + 8) * 3"), [("local_query", {"kind": "math", "expr": "(12 + 8) * 3"})])
+
+        self.assertEqual(fogg.local_query_run(self.cfg, kind="math", expr="15% of 240")["answer"], "36.")
+        self.assertEqual(fogg.local_query_run(self.cfg, kind="math", expr="24 * 17")["answer"], "408.")
+        self.assertEqual(fogg.local_query_run(self.cfg, kind="math", expr="120 / 4")["answer"], "30.")
+        self.assertEqual(fogg.local_query_run(self.cfg, kind="math", expr="2 ** 10")["answer"], "1024.")
+
+        # Division by zero, negative power of 0, overflow, exponent cap, and code-injection MUST raise Problem.
+        for bad in (
+            "10 / 0",
+            "10 // 0",
+            "10 % 0",
+            "0 ** -1",
+            "10000 ** 100",
+            "(-1) ** 0.5",
+            "2 ** 101",
+            "10000000000 ** 3",
+            "__import__('os').system('echo pwned')",
+            "open('/etc/passwd').read()",
+            "eval('1+1')",
+            "'a' + 'b'",
+            "True + 1",
+        ):
+            with self.assertRaises(fogg.Problem, msg=f"must reject {bad!r}"):
+                fogg._safe_eval_math(bad)
+
+    def test_unit_conversions_and_fx_cache_hit_plus_offline_fallback(self):
+        self.assertEqual(
+            self._match("72 fahrenheit to celsius"),
+            [("local_query", {"kind": "unit", "expr": "72 fahrenheit to celsius"})],
+        )
+        self.assertEqual(
+            self._match("how many km in 10 miles?"),
+            [("local_query", {"kind": "unit", "expr": "10 miles to km"})],
+        )
+        self.assertEqual(
+            self._match("convert 5 kg to lb"),
+            [("local_query", {"kind": "unit", "expr": "5 kg to lb"})],
+        )
+        self.assertEqual(
+            self._match("2 gb in mb"),
+            [("local_query", {"kind": "unit", "expr": "2 gb to mb"})],
+        )
+        self.assertEqual(
+            self._match("$100 to eur"),
+            [("local_query", {"kind": "unit", "expr": "100 usd to eur"})],
+        )
+
+        # Physical & data conversions (offline), including singular "degree celsius" and ambiguous-currency exclusion.
+        self.assertIn("22.2°C", fogg.local_query_run(self.cfg, kind="unit", expr="72 fahrenheit to celsius")["answer"])
+        self.assertEqual(
+            fogg.local_query_run(self.cfg, kind="unit", expr="1 degree celsius to fahrenheit")["answer"],
+            "1°C is 33.8°F.",
+        )
+        self.assertIsNone(self._match("100 krone to eur"))
+        self.assertIn("212°F", fogg.local_query_run(self.cfg, kind="unit", expr="100 celsius to fahrenheit")["answer"])
+        self.assertIn("16.09 km", fogg.local_query_run(self.cfg, kind="unit", expr="10 miles to km")["answer"])
+        self.assertIn("11.02 lb", fogg.local_query_run(self.cfg, kind="unit", expr="5 kg to lb")["answer"])
+        self.assertIn("2048 MB", fogg.local_query_run(self.cfg, kind="unit", expr="2 gb to mb")["answer"])
+
+        # FX cache hit (0 network calls) and offline fallback when cache is absent & network fails.
+        with tempfile.TemporaryDirectory() as td:
+            fx_path = os.path.join(td, "fx_cache.json")
+            with open(fx_path, "w", encoding="utf-8") as fh:
+                json.dump({"ts": time.time(), "base": "EUR", "rates": {"EUR": 1.0, "USD": 1.10}}, fh)
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("FX cache hit must not hit network")):
+                fx_hit = fogg.local_query_run(self.cfg, kind="unit", expr="110 usd to eur")
+            self.assertEqual(fx_hit["answer"], "110 USD is 100.00 EUR.")
+
+            os.unlink(fx_path)
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                fx_off = fogg.local_query_run(self.cfg, kind="unit", expr="100 usd to eur")
+            self.assertEqual(fx_off["answer"], "Currency rates are unavailable offline.")
+
+    def test_system_status_fogg_status_desktop_status_and_now_playing(self):
+        status_cases = (
+            ("what is the volume?", "volume"),
+            ("what is the brightness?", "brightness"),
+            ("is my mic muted?", "mic"),
+            ("is do not disturb on?", "dnd"),
+            ("is bluetooth on?", "bluetooth"),
+            ("is night light on?", "nightlight"),
+            ("what's the power profile?", "power_profile"),
+            ("how much ram is free?", "ram"),
+            ("how much disk space is left?", "disk"),
+            ("what's my local ip?", "ip"),
+        )
+        for phrase, tgt in status_cases:
+            self.assertEqual(self._match(phrase), [("local_query", {"kind": "system_status", "target": tgt})], phrase)
+
+        self.assertEqual(self._match("what's playing?"), [("local_query", {"kind": "now_playing"})])
+        self.assertEqual(self._match("which model are you using?"), [("model", {"op": "status"})])
+        self.assertEqual(self._match("are you muted?"), [("voice", {"state": "status"})])
+        self.assertEqual(self._match("what's the current theme?"), [("desktop", {"target": "theme", "op": "status"})])
+        self.assertEqual(self._match("what font is this?"), [("desktop", {"target": "font", "op": "status"})])
+
+        # Verify local_query_run delegates cleanly across targets without hitting external tools.
+        with mock.patch.object(fogg, "_default_sink_state", return_value=(0.65, False, "wpctl")):
+            self.assertEqual(fogg.local_query_run(self.cfg, kind="system_status", target="volume")["answer"], "Volume 65%.")
+        with mock.patch.object(fogg, "_nightlight_status", return_value=(True, 4000)):
+            self.assertEqual(fogg.local_query_run(self.cfg, kind="system_status", target="nightlight")["answer"], "Night light is on.")
+        with mock.patch.object(fogg, "device_run", return_value={"kind": "answer", "answer": "Power profile: performance."}) as m_dev:
+            res_p = fogg.local_query_run(self.cfg, kind="system_status", target="power_profile")
+            self.assertEqual(res_p["answer"], "Power profile: performance.")
+            m_dev.assert_called_once_with(self.cfg, control="power", action="status", dry=False)
+
+        # RAM and disk read live kernel stats directly (<1ms).
+        ram_res = fogg.local_query_run(self.cfg, kind="system_status", target="ram")
+        self.assertIn("RAM:", ram_res["answer"])
+        disk_res = fogg.local_query_run(self.cfg, kind="system_status", target="disk")
+        self.assertIn("Disk:", disk_res["answer"])
+
+        # IP reads local interface address via mocked UDP socket.
+        fake_sock = mock.MagicMock()
+        fake_sock.getsockname.return_value = ("192.168.1.42", 0)
+        with mock.patch("socket.socket", return_value=fake_sock):
+            ip_res = fogg.local_query_run(self.cfg, kind="system_status", target="ip")
+        self.assertEqual(ip_res["answer"], "Local IP is 192.168.1.42.")
+
+        # now_playing via mocked playerctl.
+        fake_proc = mock.MagicMock(returncode=0, stdout="Playing\tTime\tPink Floyd\n")
+        with mock.patch("shutil.which", return_value="/usr/bin/playerctl"), \
+             mock.patch("subprocess.run", return_value=fake_proc):
+            np_res = fogg.local_query_run(self.cfg, kind="now_playing")
+        self.assertEqual(np_res["answer"], "Playing Time by Pink Floyd.")
+
+    def test_weather_positives_and_strict_future_forecast_exclusions(self):
+        hit_local = self._match("what's the weather?")
+        self.assertEqual(hit_local[0][0], "web_answer")
+        self.assertEqual(hit_local[0][1]["kind"], "weather")
+        self.assertNotIn("location", hit_local[0][1])
+
+        hit_oslo = self._match("tell me the weather in Oslo")
+        self.assertEqual(hit_oslo[0][0], "web_answer")
+        self.assertEqual(hit_oslo[0][1]["kind"], "weather")
+        self.assertEqual(hit_oslo[0][1]["location"], "Oslo")
+
+        hit_rain = self._match("is it raining?")
+        self.assertEqual(hit_rain[0][0], "web_answer")
+        self.assertEqual(hit_rain[0][1]["kind"], "weather")
+
+        # Forecast / future / advice queries MUST return None so LLM handles them.
+        for neg in (
+            "forecast for tomorrow",
+            "will it rain next week",
+            "do I need an umbrella",
+            "what's the weather tomorrow in Oslo?",
+            "hourly weather",
+            "weather this weekend",
+        ):
+            self.assertIsNone(self._match(neg), f"weather false positive on {neg!r}")
+
+
+class TestStage2ImperativeUpgradesAndChaining(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.routes = fogg.routes_of(self.cfg)
+
+    def _match(self, phrase, *, has_running_tasks=False):
+        with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
+            return fogg.match_local_fast_path(self.cfg, self.routes, phrase, has_running_tasks=has_running_tasks)
+
+    def test_leading_and_trailing_wake_word_stripping_and_polite_wrappers(self):
+        self.assertEqual(self._match("Never mind, fogg."), [("ignore", {})])
+        self.assertEqual(self._match("Volume up, fog!"), [("volume", {"change": "up"})])
+        self.assertEqual(self._match("Hey Fogg, mute please"), [("volume", {"change": "mute"})])
+        # Object uses of wake word are preserved.
+        self.assertEqual(self._match("mute fogg"), [("voice", {"state": "off"})])
+        self.assertEqual(self._match("fog ribbon"), [("overlay_style", {"op": "set", "style": "fog"})])
+        self.assertIsNone(self._match("open fogg"))
+
+        # Polite wrappers (including polite `?`).
+        self.assertEqual(self._match("can you mute"), [("volume", {"change": "mute"})])
+        self.assertEqual(self._match("can you mute?"), [("volume", {"change": "mute"})])
+        self.assertEqual(self._match("please open firefox"), [("open_app", {"name": "Firefox"})])
+        self.assertEqual(self._match("could you open firefox?"), [("open_app", {"name": "Firefox"})])
+        self.assertEqual(self._match("open firefox please"), [("open_app", {"name": "Firefox"})])
+
+        # Read-only `check <control>` routes to local_query status (NEVER mutates!), while
+        # query-only wrappers (`check`, `tell me`, `show me`) MUST NOT trigger Stage 2 mutating imperatives!
+        self.assertEqual(
+            self._match("check night light"),
+            [("local_query", {"kind": "system_status", "target": "nightlight"})],
+        )
+        for neg in (
+            "check mute",
+            "tell me mute",
+            "check screenshot",
+            "show me screenshot",
+            "check battery saver",
+            "check performance mode",
+            "check lock screen",
+            "check close window",
+        ):
+            self.assertIsNone(self._match(neg), f"query wrapper leaked into mutating imperative: {neg!r}")
+
+    def test_volume_exact_percent_clamp_deltas_and_idempotent_mute_unmute(self):
+        self.assertEqual(self._match("volume 40%"), [("volume", {"change": "set", "value": "40%"})])
+        self.assertEqual(self._match("set volume to 120%"), [("volume", {"change": "set", "value": "100%"})])
+        self.assertEqual(self._match("volume half"), [("volume", {"change": "set", "value": "50%"})])
+        self.assertEqual(self._match("max volume"), [("volume", {"change": "set", "value": "100%"})])
+        self.assertEqual(self._match("volume up 15%"), [("volume", {"change": "up", "value": "15%"})])
+        self.assertEqual(self._match("louder by 10"), [("volume", {"change": "up", "value": "10%"})])
+        self.assertEqual(self._match("volume down 20%"), [("volume", {"change": "down", "value": "20%"})])
+        self.assertEqual(self._match("mute"), [("volume", {"change": "mute"})])
+        self.assertEqual(self._match("unmute"), [("volume", {"change": "unmute"})])
+
+        # Verify volume_run executes idempotent wpctl commands and clamps >100% to 100%.
+        seen_cmds = []
+        with mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/wpctl" if c == "wpctl" else None), \
+             mock.patch.object(fogg, "_run_checked", side_effect=lambda argv, *a, **kw: seen_cmds.append(argv)), \
+             mock.patch.object(fogg, "_default_sink_state", return_value=(0.5, False, "wpctl")), \
+             mock.patch.object(fogg, "_notify_system_ui_async"):
+            r_set = fogg.volume_run(self.cfg, change="set", value="135%")
+            r_up = fogg.volume_run(self.cfg, change="up", value="15%")
+            r_mute = fogg.volume_run(self.cfg, change="mute")
+            r_unmute = fogg.volume_run(self.cfg, change="unmute")
+        self.assertTrue(r_set["silent"])
+        self.assertEqual(r_set["label"], "Volume · 100%")
+        self.assertEqual(seen_cmds[0], ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "100%"])
+        self.assertEqual(seen_cmds[1], ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "15%+"])
+        self.assertEqual(seen_cmds[2], ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
+        self.assertEqual(seen_cmds[3], ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        self.assertTrue(r_up["silent"] and r_mute["silent"] and r_unmute["silent"])
+
+    def test_brightness_deltas_idempotent_nightlight_and_power_profiles(self):
+        self.assertEqual(
+            self._match("brightness up 10%"),
+            [("device", {"control": "brightness", "action": "up", "target": "10%"})],
+        )
+        self.assertEqual(
+            self._match("dimmer by 15%"),
+            [("device", {"control": "brightness", "action": "down", "target": "15%"})],
+        )
+        self.assertEqual(
+            self._match("performance mode"),
+            [("device", {"control": "power", "action": "set", "target": "performance"})],
+        )
+        self.assertEqual(
+            self._match("balanced mode"),
+            [("device", {"control": "power", "action": "set", "target": "balanced"})],
+        )
+        self.assertEqual(
+            self._match("power saver mode"),
+            [("device", {"control": "power", "action": "set", "target": "power-saver"})],
+        )
+
+        # Idempotent nightlight_run: no-op when already in desired state, toggles when differing.
+        with mock.patch.object(fogg, "_nightlight_status", return_value=(True, 4000)), \
+             mock.patch.object(fogg, "run_command") as m_run:
+            r_same = fogg.nightlight_run(self.cfg, state="on")
+            self.assertTrue(r_same["silent"])
+            m_run.assert_not_called()
+
+            r_off = fogg.nightlight_run(self.cfg, state="off")
+            self.assertTrue(r_off["silent"])
+            m_run.assert_called_once_with(["omarchy-toggle-nightlight"])
+
+        with mock.patch.object(fogg, "_nightlight_status", return_value=(False, None)), \
+             mock.patch.object(fogg, "run_command") as m_run:
+            r_toggle = fogg.nightlight_run(self.cfg, state="toggle")
+            self.assertTrue(r_toggle["silent"])
+            m_run.assert_called_once_with(["omarchy-toggle-nightlight"])
+
+    def test_lock_fast_path_still_requires_confirmation(self):
+        self.assertEqual(self._match("lock screen"), [("lock", {})])
+        self.assertEqual(self._match("lock computer"), [("lock", {})])
+        risk = fogg.classify_risky_action(self.cfg, self.routes["lock"], {}, "lock screen")
+        self.assertIsNotNone(risk)
+        self.assertEqual(risk["reason"], "route:lock")
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+            with mock.patch.multiple(
+                fogg,
+                RUN=run_dir,
+                STATE_DIR=state_dir,
+                LOG=os.path.join(state_dir, "log.jsonl"),
+                overlay=mock.MagicMock(),
+                model_client=mock.MagicMock(side_effect=AssertionError("LLM must not be called")),
+                run_command=mock.MagicMock(side_effect=AssertionError("lock must NOT execute unconfirmed")),
+            ):
+                res = fogg.handle(self.cfg, "lock screen", dry=False, window={"class": "foot", "title": "~"})
+        self.assertTrue(res["fast_path"])
+        self.assertTrue(res["did"][0].get("needs_confirmation"))
+
+    def test_reminder_web_search_and_open_url_precedence(self):
+        self.assertEqual(
+            self._match("remind me in 10 minutes to check the oven and turn off the stove"),
+            [("reminder", {"minutes": "10", "message": "check the oven and turn off the stove"})],
+        )
+        self.assertEqual(
+            self._match("remind me in half an hour to stretch"),
+            [("reminder", {"minutes": "30", "message": "stretch"})],
+        )
+        self.assertEqual(
+            self._match("google python asyncio and aiohttp"),
+            [("web_search", {"query": "python asyncio and aiohttp"})],
+        )
+        self.assertEqual(
+            self._match("search the web for hyprland window rules"),
+            [("web_search", {"query": "hyprland window rules"})],
+        )
+        # Local repo/files/code/notes searches MUST NOT fast-path to web_search.
+        for neg in ("search in repo for foo", "search in files for bar", "search for token in this repo", "search my notes for milk"):
+            self.assertIsNone(self._match(neg), f"local search leaked to web_search: {neg!r}")
+
+        # Explicit URL/domain + known sites + app precedence.
+        self.assertEqual(self._match("open https://example.com"), [("open_url", {"url": "https://example.com"})])
+        self.assertEqual(self._match("open github.com/easternvikings/fogg"), [("open_url", {"url": "https://github.com/easternvikings/fogg"})])
+        self.assertEqual(self._match("open youtube"), [("open_url", {"url": "https://youtube.com"})])
+        self.assertEqual(self._match("open hacker news"), [("open_url", {"url": "https://news.ycombinator.com"})])
+        # App precedence: if a desktop app named "YouTube" is installed, `open youtube` launches the app!
+        apps_with_yt = _FAKE_APPS + [{"id": "youtube.desktop", "name": "YouTube", "generic": "Web App", "extra": ""}]
+        with mock.patch.object(fogg, "desktop_apps", return_value=apps_with_yt), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS):
+            self.assertEqual(
+                fogg.match_local_fast_path(self.cfg, self.routes, "open youtube"),
+                [("open_app", {"name": "YouTube"})],
+            )
+
+    def test_safe_two_clause_chaining_and_unsafe_rejections(self):
+        self.assertEqual(
+            self._match("mute audio and open firefox"),
+            [("volume", {"change": "mute"}), ("open_app", {"name": "Firefox"})],
+        )
+        self.assertEqual(
+            self._match("brightness down and night light on"),
+            [("device", {"control": "brightness", "action": "down"}), ("nightlight", {"state": "on"})],
+        )
+        self.assertEqual(
+            self._match("volume down then pause"),
+            [("volume", {"change": "down"}), ("media", {"action": "play_pause"})],
+        )
+        # Unsafe / destructive / non-imperative chains MUST return None.
+        for neg in (
+            "lock screen and open firefox",
+            "close window and mute",
+            "mute and write a haiku",
+            "stay awake and mute",
+            "mute and what time is it",
+            "mute and volume up and pause",
+        ):
+            self.assertIsNone(self._match(neg), f"unsafe chain accepted: {neg!r}")
+
+
+class TestStreamingPartialFastPathGuard(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.routes = fogg.routes_of(self.cfg)
+
+    def test_blocks_dangling_prefix_and_extendable_partials_allows_complete_imperatives(self):
+        with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
+            for blocked in (
+                "",
+                "mute and",
+                "volume up to",
+                "open",
+                "set",
+                "google cats",
+                "mute,",
+                "volume up...",
+                "what time is it",
+                "what's the weather",
+                "note buy milk",
+                "5 minute timer",
+                "remind me in 5 minutes to call",
+            ):
+                self.assertFalse(
+                    fogg.is_safe_partial_fast_path(self.cfg, self.routes, blocked),
+                    f"partial should be blocked: {blocked!r}",
+                )
+            for allowed in (
+                "mute",
+                "pause",
+                "volume up",
+                "open firefox",
+                "brightness down",
+                "mute audio and open firefox",
+            ):
+                self.assertTrue(
+                    fogg.is_safe_partial_fast_path(self.cfg, self.routes, allowed),
+                    f"complete imperative should be allowed: {allowed!r}",
+                )
+
+
+class TestZeroStutterCacheWeatherHistoryAndAudit(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.cfg.setdefault("voice", {})["enabled"] = False
+        self.cfg.setdefault("sounds", {})["enabled"] = False
+
+    def test_fast_path_handle_emits_zero_thinking_overlay_events(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+
+            # 1) Silent fast-path (`volume up`) -> zero "thinking", dismisses to "idle".
+            ev_vol = []
+            with mock.patch.multiple(
+                fogg,
+                RUN=run_dir,
+                STATE_DIR=state_dir,
+                LOG=os.path.join(state_dir, "log.jsonl"),
+                overlay=mock.MagicMock(side_effect=lambda st, **kw: ev_vol.append((st, kw)) or True),
+                model_client=mock.MagicMock(side_effect=AssertionError("LLM must not be called")),
+                volume_run=mock.MagicMock(return_value={"kind": "action", "label": "Volume · +5%", "silent": True}),
+            ):
+                res_vol = fogg.handle(self.cfg, "volume up", dry=False, window={"class": "foot", "title": "~"})
+            self.assertTrue(res_vol["fast_path"])
+            self.assertFalse(any(st == "thinking" for st, _ in ev_vol), f"unexpected thinking: {ev_vol}")
+            self.assertEqual(ev_vol[-1][0], "idle")
+
+            # 2) Answer fast-path (`15% of 240`) -> zero "thinking", emits "done" with "36.".
+            ev_math = []
+            with mock.patch.multiple(
+                fogg,
+                RUN=run_dir,
+                STATE_DIR=state_dir,
+                LOG=os.path.join(state_dir, "log.jsonl"),
+                overlay=mock.MagicMock(side_effect=lambda st, **kw: ev_math.append((st, kw)) or True),
+                model_client=mock.MagicMock(side_effect=AssertionError("LLM must not be called")),
+            ):
+                res_math = fogg.handle(self.cfg, "what's 15% of 240?", dry=False, window={"class": "foot", "title": "~"})
+            self.assertTrue(res_math["fast_path"])
+            self.assertEqual(res_math["did"][0]["answer"], "36.")
+            self.assertFalse(any(st == "thinking" for st, _ in ev_math), f"unexpected thinking: {ev_math}")
+            self.assertTrue(any(st == "done" and "36." in str(kw.get("text") or "") for st, kw in ev_math))
+
+    def test_apply_vocabulary_cache_speedup_and_mutation_safety(self):
+        fogg._VOCAB_REGEX_CACHE.clear()
+        cfg = {
+            "vocabulary": {
+                "enabled": True,
+                "include_repo": False,
+                "words": ["Hyprland", "Quickshell", "Omarchy", "PipeWire", "Wayland"],
+                "replacements": {
+                    "hyper land": "Hyprland",
+                    "quick shell": "Quickshell",
+                    "o marky": "Omarchy",
+                    "pipe wire": "PipeWire",
+                },
+            }
+        }
+        text = "open hyper land and quick shell on o marky with pipe wire"
+        expected = "open Hyprland and Quickshell on Omarchy with PipeWire"
+        self.assertEqual(fogg.apply_vocabulary(cfg, text), expected)
+
+        # Warm cached calls stay sub-millisecond.
+        t0 = time.perf_counter()
+        for _ in range(100):
+            self.assertEqual(fogg.apply_vocabulary(cfg, text), expected)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms / 100.0, 1.0, f"apply_vocabulary too slow: {elapsed_ms / 100.0:.3f}ms/call")
+
+        # Mutation safety: editing cfg replacements takes effect immediately without stale cache bleed.
+        cfg_mut = {
+            "vocabulary": {
+                **cfg["vocabulary"],
+                "replacements": {**cfg["vocabulary"]["replacements"], "hyper land": "HyprlandV2"},
+            }
+        }
+        self.assertIn("HyprlandV2", fogg.apply_vocabulary(cfg_mut, text))
+        self.assertEqual(fogg.apply_vocabulary(cfg, text), expected)
+
+    def test_weather_swr_cache_fresh_hit_and_stale_background_refresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache_path = os.path.join(td, "weather_cache.json")
+            # 1) Fresh cache hit: <5ms, 0 HTTP calls.
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "geo": {},
+                    "wx": {"oslo": {"text": "In Oslo, it's 14 degrees and sunny.", "ts": time.time()}},
+                }, fh)
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("fresh weather hit must not call network")):
+                t0 = time.perf_counter()
+                ans = fogg._weather_lookup("Oslo")
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(ans, "In Oslo, it's 14 degrees and sunny.")
+            self.assertLess(dt_ms, 5.0, f"fresh weather hit too slow: {dt_ms:.2f}ms")
+
+            # 2) Stale-while-revalidate: returns stale value instantly AND triggers background refresh.
+            stale_ts = time.time() - (fogg._WEATHER_FRESH_TTL_S + 120.0)
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "geo": {},
+                    "wx": {"oslo": {"text": "In Oslo, it's 14 degrees and sunny.", "ts": stale_ts}},
+                }, fh)
+            refreshed = threading.Event()
+            def _fake_fetch_live(loc, timeout=4.0, state_dir=None):
+                fogg._weather_cache_update(
+                    wx_key=fogg._weather_norm_key(loc),
+                    wx_text="In Oslo, it's 16 degrees and clear.",
+                    state_dir=state_dir,
+                )
+                refreshed.set()
+                return "In Oslo, it's 16 degrees and clear."
+
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch.object(fogg, "_weather_fetch_live", side_effect=_fake_fetch_live):
+                t0 = time.perf_counter()
+                stale_ans = fogg._weather_lookup("Oslo")
+                swr_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertTrue(refreshed.wait(timeout=2.0), "background SWR refresh did not run")
+                fresh_txt, is_fresh = fogg._weather_cache_peek("Oslo", state_dir=td)
+            self.assertEqual(stale_ans, "In Oslo, it's 14 degrees and sunny.")
+            self.assertLess(swr_ms, 20.0)
+            self.assertTrue(is_fresh)
+            self.assertEqual(fresh_txt, "In Oslo, it's 16 degrees and clear.")
+
+    def test_conversation_history_and_audit_fast_path_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "log.jsonl")
+            entries = [
+                # Fast-path turn
+                {"time": "2026-12-16 10:00:00", "heard": "volume up", "fast_path": True, "model_ms": 0,
+                 "did": [{"route": "volume", "args": {"change": "up"}}]},
+                # Historical LLM turn that current fast-path now covers ("what time is it?")
+                {"time": "2026-12-16 10:01:00", "heard": "what time is it?", "fast_path": False, "model_ms": 1200,
+                 "did": [{"route": "answer", "args": {"text": "It is 10:01."}}]},
+                # Historical LLM turn that still genuinely needs LLM
+                {"time": "2026-12-16 10:02:00", "heard": "what is a closure?", "model_ms": 2400,
+                 "did": [{"route": "answer", "args": {"text": "A closure captures outer scope."}}]},
+                # Legacy entry with `fast: true` and no `model_ms`
+                {"time": "2026-12-16 10:03:00", "heard": "mute", "fast": True,
+                 "did": [{"route": "volume", "args": {"change": "mute"}}]},
+                # Dictation turn (excluded from command_turns in audit)
+                {"time": "2026-12-16 10:04:00", "mode": "dictate", "heard": "hello world", "did": []},
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for ev in entries:
+                    fh.write(json.dumps(ev) + "\n")
+
+            # conversation_history() emits fast_path and model_ms on every turn.
+            with mock.patch.object(fogg, "LOG", log_path):
+                hist = fogg.conversation_history(limit=10)
+            by_heard = {t["heard"]: t for t in hist}
+            self.assertIs(by_heard["volume up"]["fast_path"], True)
+            self.assertEqual(by_heard["volume up"]["model_ms"], 0)
+            self.assertIs(by_heard["what time is it?"]["fast_path"], False)
+            self.assertEqual(by_heard["what time is it?"]["model_ms"], 1200)
+            self.assertIs(by_heard["what is a closure?"]["fast_path"], False)
+            self.assertEqual(by_heard["what is a closure?"]["model_ms"], 2400)
+            self.assertIs(by_heard["mute"]["fast_path"], True)
+            self.assertEqual(by_heard["mute"]["model_ms"], 0)
+
+            # audit_fast_path() computes hit rate, latency stats, and replay leaked turns.
+            rep = fogg.audit_fast_path(log_path=log_path, cfg=self.cfg)
+            self.assertEqual(rep["total_entries"], 5)
+            self.assertEqual(rep["dictation_turns"], 1)
+            self.assertEqual(rep["command_turns"], 4)
+            self.assertEqual(rep["fast_path_hits"], 2)
+            self.assertEqual(rep["fast_path_rate"], 0.5)
+            self.assertEqual(rep["llm_latency_ms"]["count"], 2)
+            self.assertEqual(rep["llm_latency_ms"]["max"], 2400)
+            self.assertEqual(rep["replay_newly_covered"], 1)
+            self.assertEqual(rep["replay_saved_s"], 1.2)
+            self.assertEqual([m["heard"] for m in rep["missed_examples"]], ["what is a closure?"])
+
+            # CLI wiring: `fogg audit --json --log ...` via main() and help index.
+            self.assertIn("audit", fogg._HELP_INDEX)
+            buf = io.StringIO()
+            with mock.patch.object(fogg, "load_config", return_value=self.cfg), \
+                 mock.patch.object(fogg, "audio_recover", side_effect=AssertionError("audit must not run audio_recover")), \
+                 mock.patch("sys.stdout", buf):
+                rc = fogg.main(["audit", "--json", "--log", log_path])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["fast_path_hits"], 2)
+            self.assertEqual(parsed["replay_newly_covered"], 1)
+
+
+class TestPhase2QuickWins(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.cfg.setdefault("voice", {})["enabled"] = False
+        self.cfg.setdefault("sounds", {})["enabled"] = False
+        self.routes = fogg.routes_of(self.cfg)
+
+    def _match(self, phrase):
+        with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
+            return fogg.match_local_fast_path(self.cfg, self.routes, phrase)
+
+    def test_uptime_volume_turn_put_and_check_control_status(self):
+        for phrase in ("uptime", "system uptime", "check uptime"):
+            self.assertEqual(
+                self._match(phrase),
+                [("local_query", {"kind": "system_status", "target": "uptime"})],
+                phrase,
+            )
+        self.assertEqual(self._match("turn the volume to 50%"), [("volume", {"change": "set", "value": "50%"})])
+        self.assertEqual(self._match("put sound at 30%"), [("volume", {"change": "set", "value": "30%"})])
+        for phrase, target in (
+            ("check night light", "nightlight"),
+            ("check volume", "volume"),
+            ("check brightness", "brightness"),
+            ("check mic", "mic"),
+            ("check bluetooth", "bluetooth"),
+            ("check power profile", "power_profile"),
+        ):
+            self.assertEqual(
+                self._match(phrase),
+                [("local_query", {"kind": "system_status", "target": target})],
+                phrase,
+            )
+        for neg in ("check mute", "check screenshot", "check lock screen", "check close window"):
+            self.assertIsNone(self._match(neg), f"mutating check should not fast-path: {neg!r}")
+
+    def test_spoken_self_correction_bailout(self):
+        for phrase in (
+            "google flights to Paris, wait no, Rome",
+            "google python asyncio, i mean trio",
+            "remind me in 5 minutes to email Bob, actually Alice",
+            "note call Dave, scratch that, call Eve",
+            "define ephemeral, wait no, ethereal",
+        ):
+            self.assertIsNone(self._match(phrase), f"self-correction should fall through to LLM: {phrase!r}")
+
+    def test_gratitude_and_stt_noise_silent_ignore_cancel_dissolve(self):
+        for phrase in ("thank you", "thanks", "I", "uh", "um", "a", "la la la"):
+            self.assertEqual(self._match(phrase), [("ignore", {})], phrase)
+            # Blocked from early partial commit so "I ..." or "thanks for ..." isn't cut off mid-sentence.
+            self.assertFalse(fogg.is_safe_partial_fast_path(self.cfg, self.routes, phrase), phrase)
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+            for phrase in ("thank you", "I"):
+                events = []
+                with mock.patch.multiple(
+                    fogg,
+                    RUN=run_dir,
+                    STATE_DIR=state_dir,
+                    LOG=os.path.join(state_dir, "log.jsonl"),
+                    overlay=mock.MagicMock(side_effect=lambda st, **kw: events.append((st, kw)) or True),
+                    model_client=mock.MagicMock(side_effect=AssertionError("LLM must not be called")),
+                ):
+                    res = fogg.handle(self.cfg, phrase, dry=False, window={"class": "foot", "title": "~"})
+                self.assertTrue(res["fast_path"])
+                self.assertEqual(res["did"][0]["route"], "ignore")
+                self.assertFalse(any(st == "thinking" for st, _ in events), events)
+                self.assertEqual(events[-1][0], "idle")
+                self.assertEqual(events[-1][1].get("reason"), "cancel")
+                self.assertIs(events[-1][1].get("state_changed"), False)
+
+
+class TestPhase2Tier15SemanticRouter(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.routes = fogg.routes_of(self.cfg)
+
+    def _match_ex(self, phrase, *, cfg=None, has_running_tasks=False):
+        eff_cfg = self.cfg if cfg is None else cfg
+        with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS), \
+             mock.patch.object(fogg, "_hypr_clients", return_value=_FAKE_CLIENTS), \
+             mock.patch.object(fogg, "omarchy_themes", return_value=_FAKE_THEMES), \
+             mock.patch.object(fogg, "omarchy_fonts", return_value=_FAKE_FONTS):
+            return fogg.match_local_fast_path_ex(eff_cfg, self.routes, phrase, has_running_tasks=has_running_tasks)
+
+    def test_semantic_positive_paraphrases_metadata_and_opt_out(self):
+        cases = (
+            ("are you muted or something", [("voice", {"state": "status"})]),
+            ("open a browser tab on github", [("open_url", {"url": "https://github.com"})]),
+            ("start the video recording software", [("open_app", {"name": "OBS Studio"})]),
+            ("it's way too loud right now", [("volume", {"change": "down"})]),
+            ("how's it looking outside right now", [("web_answer", {"kind": "weather", "query": "how's it looking outside right now"})]),
+        )
+        for phrase, expected in cases:
+            calls, meta = self._match_ex(phrase)
+            self.assertEqual(calls, expected, f"semantic mismatch for {phrase!r}")
+            self.assertEqual(meta["route_via"], "semantic", f"expected semantic route_via for {phrase!r}: {meta}")
+            self.assertGreaterEqual(meta["semantic_score"], 0.62)
+            self.assertGreaterEqual(meta["semantic_margin"], 0.10)
+            self.assertLess(meta["semantic_ms"], 15.0)
+            # Partial guard MUST NEVER trigger Tier 1.5 semantic routing prematurely.
+            with mock.patch.object(fogg, "desktop_apps", return_value=_FAKE_APPS):
+                self.assertFalse(fogg.is_safe_partial_fast_path(self.cfg, self.routes, phrase), phrase)
+
+        # Weather paraphrase ("what's the temperature outside" hits Stage 1 or semantic weather).
+        wx_calls, _wx_meta = self._match_ex("what's the temperature outside")
+        self.assertEqual(wx_calls[0][0], "web_answer")
+        self.assertEqual(wx_calls[0][1]["kind"], "weather")
+
+        # `semantic_fast_path = false` cleanly disables Tier 1.5.
+        off_cfg = {**self.cfg, "speech": {**self.cfg.get("speech", {}), "semantic_fast_path": False}}
+        calls_off, meta_off = self._match_ex("start the video recording software", cfg=off_cfg)
+        self.assertIsNone(calls_off)
+        self.assertIsNone(meta_off)
+
+    def test_semantic_adversarial_negatives_zero_false_positives(self):
+        negatives = (
+            "what is a closure in javascript?",
+            "how do I fix this CSS grid gap?",
+            "can you explain why the build failed?",
+            "refactor the volume_run function in python",
+            "write a bash script to delete old logs",
+            "make the border radius 12px on the modal",
+            "why is my docker container crashing on startup?",
+            "delete all files in the temp folder",
+            "close every window and shut down the system",
+            "check my git diff for any merge conflicts",
+            "compare react hooks with solid signals",
+            "help me debug this segfault in C++",
+            "set font size to 14 in tailwind config",
+            "my headphones sound crackling when compiling rust",
+        )
+        for phrase in negatives:
+            calls, meta = self._match_ex(phrase)
+            self.assertIsNone(calls, f"SEMANTIC FALSE POSITIVE on {phrase!r}: {calls!r} ({meta!r})")
+
+
+class TestPhase2FastHardwareProbes(unittest.TestCase):
+    def setUp(self):
+        fogg._SPEC_CACHE.clear()
+
+    def test_read_power_profile_fast_sysfs_busctl_and_fallback(self):
+        # 1) Laptop sysfs (<0.2ms, 0 subprocesses).
+        with mock.patch("builtins.open", mock.mock_open(read_data="balanced\n")), \
+             mock.patch("subprocess.run", side_effect=AssertionError("sysfs hit must not spawn subprocess")):
+            self.assertEqual(fogg._read_power_profile_fast(use_cache=False), "balanced")
+
+        # 2) busctl D-Bus property when sysfs is missing (desktop).
+        fake_bus = mock.Mock(returncode=0, stdout='s "performance"\n', stderr="")
+        with mock.patch("builtins.open", side_effect=FileNotFoundError), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/busctl" if c == "busctl" else None), \
+             mock.patch("subprocess.run", return_value=fake_bus) as m_run:
+            self.assertEqual(fogg._read_power_profile_fast(use_cache=False), "performance")
+        self.assertEqual(m_run.call_args[0][0][0], "busctl")
+
+        # 3) powerprofilesctl fallback when both sysfs and busctl are unavailable.
+        fake_pp = mock.Mock(returncode=0, stdout="power-saver\n", stderr="")
+        with mock.patch("builtins.open", side_effect=FileNotFoundError), \
+             mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/powerprofilesctl" if c == "powerprofilesctl" else None), \
+             mock.patch("subprocess.run", return_value=fake_pp) as m_run:
+            self.assertEqual(fogg._read_power_profile_fast(use_cache=False), "power-saver")
+        self.assertEqual(m_run.call_args[0][0], ["powerprofilesctl", "get"])
+
+    def test_read_brightness_fast_internal_edp_sysfs_vs_desktop_ddc_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            bl = os.path.join(td, "intel_backlight")
+            os.makedirs(bl)
+            with open(os.path.join(bl, "max_brightness"), "w", encoding="utf-8") as fh:
+                fh.write("1000\n")
+            with open(os.path.join(bl, "actual_brightness"), "w", encoding="utf-8") as fh:
+                fh.write("750\n")
+
+            orig_listdir = os.listdir
+            orig_open = open
+            def _map(p):
+                if isinstance(p, str) and p.startswith("/sys/class/backlight"):
+                    return td + p[len("/sys/class/backlight"):]
+                return p
+
+            # Internal eDP monitor -> direct sysfs 75%, 0 subprocesses.
+            edp_json = json.dumps([{"name": "eDP-1", "focused": True}])
+            with mock.patch.object(fogg, "_hypr_ipc", return_value=edp_json), \
+                 mock.patch("os.listdir", side_effect=lambda p: orig_listdir(_map(p))), \
+                 mock.patch("builtins.open", side_effect=lambda p, *a, **kw: orig_open(_map(p), *a, **kw)), \
+                 mock.patch("subprocess.run", side_effect=AssertionError("eDP sysfs must not spawn subprocess")):
+                self.assertEqual(fogg._read_brightness_fast(use_cache=False), "75%")
+
+            # External desktop DP monitor -> skips internal sysfs and falls back to omarchy-brightness-display.
+            dp_json = json.dumps([{"name": "DP-1", "focused": True}])
+            fake_ddc = mock.Mock(returncode=0, stdout="60%\n", stderr="")
+            with mock.patch.object(fogg, "_hypr_ipc", return_value=dp_json), \
+                 mock.patch("os.listdir", side_effect=lambda p: orig_listdir(_map(p))), \
+                 mock.patch("builtins.open", side_effect=lambda p, *a, **kw: orig_open(_map(p), *a, **kw)), \
+                 mock.patch("shutil.which", side_effect=lambda c: "/usr/bin/omarchy-brightness-display" if c == "omarchy-brightness-display" else None), \
+                 mock.patch("subprocess.run", return_value=fake_ddc) as m_ddc:
+                self.assertEqual(fogg._read_brightness_fast(use_cache=False), "60%")
+            self.assertEqual(m_ddc.call_args[0][0], ["omarchy-brightness-display", "--no-osd"])
+
+
+class TestPhase2UndoStackAndAliases(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.cfg.setdefault("voice", {})["enabled"] = False
+        self.cfg.setdefault("sounds", {})["enabled"] = False
+        self.routes = fogg.routes_of(self.cfg)
+
+    def test_undo_routing_guards_single_compound_expiry_and_ddc_brightness(self):
+        # Trigger phrases & strict non-collisions.
+        for phrase in ("undo that", "undo last command", "revert that", "take that back"):
+            self.assertEqual(fogg.match_local_fast_path(self.cfg, self.routes, phrase), [("undo", {"scope": "last"})], phrase)
+        # Bare `undo` MUST NOT hijack editor undo; `undo theme` stays desktop theme undo.
+        self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "undo"))
+        self.assertEqual(
+            fogg.match_local_fast_path(self.cfg, self.routes, "undo theme"),
+            [("desktop", {"target": "theme", "op": "undo"})],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+            with mock.patch.multiple(
+                fogg,
+                RUN=run_dir,
+                STATE_DIR=state_dir,
+                LOG=os.path.join(state_dir, "log.jsonl"),
+                overlay=mock.MagicMock(),
+            ):
+                # 1) Empty stack -> "Nothing recent to undo."
+                self.assertEqual(fogg.undo_run(self.cfg)["answer"], "Nothing recent to undo.")
+
+                # 2) Single undo (volume) + compound 2-clause chain (`volume` + `nightlight`) in reverse order!
+                order = []
+                with mock.patch.object(fogg, "_default_sink_state", return_value=(0.45, False, "wpctl")), \
+                     mock.patch.object(fogg, "_nightlight_status", return_value=(False, None)), \
+                     mock.patch.object(fogg, "volume_run", side_effect=lambda c, **kw: (order.append(("vol", kw)), {"kind": "action", "label": "Volume", "silent": True})[1]), \
+                     mock.patch.object(fogg, "nightlight_run", side_effect=lambda c, **kw: (order.append(("nl", kw)), {"kind": "action", "label": "Night light", "silent": True})[1]):
+                    ev_chain = fogg.handle(self.cfg, "mute and night light on", dry=False, window={"class": "foot", "title": "~"})
+                    self.assertTrue(ev_chain["fast_path"])
+                    order.clear()
+                    ev_undo = fogg.handle(self.cfg, "undo that", dry=False, window={"class": "foot", "title": "~"})
+                self.assertTrue(ev_undo["fast_path"])
+                # Reverse order: nightlight restored to off FIRST, then volume restored to 45% + unmuted.
+                self.assertEqual(order[0][0], "nl")
+                self.assertEqual(order[0][1].get("state"), "off")
+                self.assertEqual(order[1][0], "vol")
+                self.assertEqual(order[1][1].get("change"), "set")
+                self.assertEqual(order[1][1].get("value"), "45%")
+
+                # 3) 30s TTL expiry -> "Nothing recent to undo."
+                fogg._undo_save_frames([{"ts": time.time() - 45.0, "label": "stale", "steps": [{"kind": "nightlight", "state": "off"}]}])
+                self.assertEqual(fogg.undo_run(self.cfg)["answer"], "Nothing recent to undo.")
+
+                # 4) DDC brightness 0ms inverse-delta undo (when internal sysfs is absent).
+                fogg._undo_save_frames([{
+                    "ts": time.time(),
+                    "label": "brightness up",
+                    "steps": [{"kind": "brightness_delta", "op": "down", "amount": "10%"}],
+                }])
+                with mock.patch.object(fogg, "device_run", return_value={"kind": "action", "label": "Brightness", "silent": True}) as m_dev:
+                    r_ddc = fogg.undo_run(self.cfg)
+                m_dev.assert_called_once_with(self.cfg, control="brightness", action="down", target="10%")
+                self.assertIn("Undid", r_ddc["label"])
+
+    def test_aliases_single_multistep_routes_d_merge_recursion_error_and_upfront_confirmation(self):
+        cfg_al = {
+            **self.cfg,
+            "aliases": {
+                "focus mode": ["mute", "do not disturb on"],
+                "quick mute": "mute",
+                "recursive alias": "quick mute",
+                "broken alias": ["mute", "xyzzy nonexistent step"],
+                "bedtime": ["mute", "lock screen"],
+                "night sleep": ["mute", "sleep computer"],
+            },
+        }
+        routes = fogg.routes_of(cfg_al)
+
+        # Single & multi-step expansion with `route_via="alias"` and `alias_name`.
+        c1, m1 = fogg.match_local_fast_path_ex(cfg_al, routes, "quick mute")
+        self.assertEqual(c1, [("volume", {"change": "mute"})])
+        self.assertEqual(m1, {"route_via": "alias", "alias_name": "quick mute"})
+
+        c2, m2 = fogg.match_local_fast_path_ex(cfg_al, routes, "focus mode")
+        self.assertEqual(c2, [("volume", {"change": "mute"}), ("device", {"control": "dnd", "action": "on"})])
+        self.assertEqual(m2, {"route_via": "alias", "alias_name": "focus mode"})
+
+        # Depth=1 no-recursion & invalid step -> `alias_error` -> raises Problem.
+        c_rec, _ = fogg.match_local_fast_path_ex(cfg_al, routes, "recursive alias")
+        self.assertEqual(c_rec[0][0], "local_query")
+        self.assertEqual(c_rec[0][1]["kind"], "alias_error")
+        with self.assertRaises(fogg.Problem):
+            fogg.local_query_run(cfg_al, **c_rec[0][1])
+
+        c_bad, _ = fogg.match_local_fast_path_ex(cfg_al, routes, "broken alias")
+        self.assertEqual(c_bad[0][1]["kind"], "alias_error")
+        with self.assertRaises(fogg.Problem):
+            fogg.local_query_run(cfg_al, **c_bad[0][1])
+
+        # `routes.d/*.toml` merges `[aliases]` into `load_config()`.
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.toml")
+            rd_dir = os.path.join(td, "routes.d")
+            os.makedirs(rd_dir)
+            with open(os.path.join(HERE, "config.toml"), encoding="utf-8") as sf:
+                base_toml = sf.read()
+            with open(cfg_path, "w", encoding="utf-8") as df:
+                df.write(base_toml + '\n[aliases]\n"base alias" = "mute"\n')
+            with open(os.path.join(rd_dir, "10-custom.toml"), "w", encoding="utf-8") as af:
+                af.write('[aliases]\n"dropin alias" = ["mute", "night light on"]\n')
+            with mock.patch.dict(os.environ, {"FOGG_CONFIG": cfg_path}):
+                loaded = fogg.load_config()
+            self.assertIn("base alias", loaded.get("aliases", {}))
+            self.assertIn("dropin alias", loaded.get("aliases", {}))
+
+        # Upfront confirmation scan: alias with safe step 0 + risky step 1 (`lock` / `sleep`)
+        # MUST prompt ONCE before step 0 and NEVER half-execute step 0!
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = os.path.join(td, "run")
+            state_dir = os.path.join(td, "state")
+            os.makedirs(run_dir)
+            os.makedirs(state_dir)
+            for phrase in ("bedtime", "night sleep"):
+                ran_steps = []
+                with mock.patch.multiple(
+                    fogg,
+                    RUN=run_dir,
+                    STATE_DIR=state_dir,
+                    LOG=os.path.join(state_dir, "log.jsonl"),
+                    overlay=mock.MagicMock(),
+                    volume_run=mock.MagicMock(side_effect=lambda *a, **kw: (ran_steps.append("vol"), {"kind": "action", "label": "Volume", "silent": True})[1]),
+                    run_command=mock.MagicMock(side_effect=lambda argv: ran_steps.append(argv)),
+                ):
+                    ev1 = fogg.handle(cfg_al, phrase, dry=False, window={"class": "foot", "title": "~"})
+                    self.assertTrue(ev1.get("confirmation_pending"), phrase)
+                    self.assertEqual(ran_steps, [], f"alias {phrase!r} half-executed before confirmation!")
+                    self.assertIn(phrase, ev1["did"][0].get("confirm_prompt", "").lower())
+                    # Saying "yes" runs ALL steps cleanly.
+                    ev2 = fogg.handle(cfg_al, "yes", dry=False, window={"class": "foot", "title": "~"})
+                    self.assertTrue(ev2.get("confirmed_action"), phrase)
+                    self.assertEqual(len(ran_steps), 2, f"alias {phrase!r} should run both steps on yes: {ran_steps}")
+
+
+class TestPhase2OmarchySystemActionsDefineWikiAndPrefetch(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _shipped_cfg()
+        self.cfg.setdefault("voice", {})["enabled"] = False
+        self.cfg.setdefault("sounds", {})["enabled"] = False
+        self.routes = fogg.routes_of(self.cfg)
+
+    def test_system_action_routing_execution_and_confirmation_gates(self):
+        # Sleep -> `systemctl suspend` (NEVER `omarchy-system-sleep-lock`) + confirmation gate even on legacy configs!
+        self.assertEqual(fogg.match_local_fast_path(self.cfg, self.routes, "sleep computer"), [("system_action", {"kind": "sleep"})])
+        self.assertEqual(fogg.match_local_fast_path(self.cfg, self.routes, "suspend system"), [("system_action", {"kind": "sleep"})])
+        # `"go to sleep"` MUST NOT trigger `system_action:sleep` (reserved for wake_word via LLM)!
+        self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, "go to sleep"))
+
+        legacy_cfg = {"harness": {"confirm_destructive": True}}
+        sa_spec = fogg._system_action_route_spec()
+        sleep_risk = fogg.classify_risky_action(legacy_cfg, sa_spec, {"kind": "sleep"}, "sleep computer")
+        self.assertIsNotNone(sleep_risk)
+        self.assertEqual(sleep_risk["reason"], "action:system_action:sleep")
+        shell_risk = fogg.classify_risky_action(legacy_cfg, sa_spec, {"kind": "restart", "target": "shell"}, "restart shell")
+        self.assertIsNotNone(shell_risk)
+        self.assertEqual(shell_risk["reason"], "action:system_action:restart_shell")
+        # Non-destructive restarts do NOT require confirmation.
+        self.assertIsNone(fogg.classify_risky_action(legacy_cfg, sa_spec, {"kind": "restart", "target": "audio"}, "restart audio"))
+
+        # Defense-in-depth inside system_action_run + exact command verification.
+        with self.assertRaises(fogg.Problem):
+            fogg.system_action_run(self.cfg, kind="sleep", dry=False, confirmed=False)
+        ran = []
+        with mock.patch.object(fogg, "run_command", side_effect=lambda argv: ran.append(argv)), \
+             mock.patch("shutil.which", side_effect=lambda c: f"/usr/bin/{c}"):
+            fogg.system_action_run(self.cfg, kind="sleep", dry=False, confirmed=True)
+            fogg.system_action_run(self.cfg, kind="restart", target="audio")
+            fogg.system_action_run(self.cfg, kind="restart", target="bluetooth")
+            fogg.system_action_run(self.cfg, kind="restart", target="wifi")
+            fogg.system_action_run(self.cfg, kind="capture", target="ocr")
+            fogg.system_action_run(self.cfg, kind="capture", target="qr")
+            fogg.system_action_run(self.cfg, kind="capture", target="record")
+            fogg.system_action_run(self.cfg, kind="capture", target="record_stop")
+            fogg.system_action_run(self.cfg, kind="menu", target="clipboard")
+            fogg.system_action_run(self.cfg, kind="menu", target="emoji")
+            fogg.system_action_run(self.cfg, kind="dock", op="position", value="left")
+            fogg.system_action_run(self.cfg, kind="text_size", op="set", value="14")
+        self.assertEqual(ran[0], ["systemctl", "suspend"])
+        self.assertFalse(any("omarchy-system-sleep-lock" in cmd for cmd in ran))
+        self.assertIn(["omarchy-restart-audio"], ran)
+        self.assertIn(["omarchy-restart-bluetooth"], ran)
+        self.assertIn(["omarchy-restart-wifi"], ran)
+        self.assertIn(["omarchy-capture-text"], ran)
+        self.assertIn(["omarchy-capture-qr"], ran)
+        self.assertIn(["omarchy-capture-screenrecording"], ran)
+        self.assertIn(["omarchy-capture-screenrecording", "--stop-recording"], ran)
+        self.assertIn(["omarchy-menu-clipboard"], ran)
+        self.assertIn(["omarchy-menu-emoji"], ran)
+        self.assertIn(["omarchy-dock", "position", "left"], ran)
+        self.assertIn(["omarchy-display-text-size", "14"], ran)
+
+        # Anchored display text_size vs bare `"font size"` / `"bigger text"` negatives.
+        self.assertEqual(
+            fogg.match_local_fast_path(self.cfg, self.routes, "set display text size to 14"),
+            [("system_action", {"kind": "text_size", "op": "set", "value": "14"})],
+        )
+        for neg in ("font size 14", "bigger font size", "set font size to 16", "restart"):
+            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, neg), neg)
+
+    def test_define_wiki_cache_fallback_and_coding_rejections(self):
+        self.assertEqual(
+            fogg.match_local_fast_path(self.cfg, self.routes, "define ephemeral"),
+            [("local_query", {"kind": "define", "target": "ephemeral"})],
+        )
+        self.assertEqual(
+            fogg.match_local_fast_path(self.cfg, self.routes, "wiki PipeWire"),
+            [("local_query", {"kind": "wiki", "target": "PipeWire"})],
+        )
+        # Coding syntax & programming questions MUST NOT hijack define/wiki.
+        for neg in (
+            "define foo_bar",
+            "define std::vector",
+            "what does async mean in python?",
+            "what does flex mean in css?",
+            "what is a closure?",
+            "who is Linus Torvalds?",
+        ):
+            self.assertIsNone(fogg.match_local_fast_path(self.cfg, self.routes, neg), neg)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Cache hit (0 network).
+            fogg._lookup_cache_put("define", "ephemeral", "ephemeral (adjective): Lasting for a very short time.", state_dir=td)
+            fogg._lookup_cache_put("wiki", "pipewire", "PipeWire is a server for handling audio and video streams on Linux.", state_dir=td)
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("cache hit must not hit network")):
+                r_def = fogg.local_query_run(self.cfg, kind="define", target="ephemeral")
+                r_wiki = fogg.local_query_run(self.cfg, kind="wiki", target="PipeWire")
+            self.assertIn("Lasting for a very short time", r_def["answer"])
+            self.assertIn("PipeWire is a server", r_wiki["answer"])
+
+            # 2) Timeout / disambiguation falls back seamlessly to `web_lookup`.
+            disambig = io.BytesIO(json.dumps({"type": "disambiguation", "extract": "Mercury may refer to:"}).encode())
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("urllib.request.urlopen", side_effect=TimeoutError("1.2s timeout")), \
+                 mock.patch.object(fogg, "web_lookup", return_value=("Fallback definition.", {"source": "web"})) as m_web:
+                r_fb = fogg.local_query_run(self.cfg, kind="define", target="serendipity")
+            self.assertEqual(r_fb["answer"], "Fallback definition.")
+            m_web.assert_called_once()
+
+            class _Resp:
+                def __enter__(self): return disambig
+                def __exit__(self, *a): return False
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch("urllib.request.urlopen", return_value=_Resp()), \
+                 mock.patch.object(fogg, "web_lookup", return_value=("Mercury is the closest planet.", {"source": "web"})) as m_web2:
+                r_dis = fogg.local_query_run(self.cfg, kind="wiki", target="Mercury")
+            self.assertEqual(r_dis["answer"], "Mercury is the closest planet.")
+            m_web2.assert_called_once()
+
+    def test_speculative_prefetch_readonly_dedupe_and_dangling_guard(self):
+        fogg._SPEC_SEEN.clear()
+        fogg._SPEC_CACHE.clear()
+        with tempfile.TemporaryDirectory() as td:
+            ran_evt = threading.Event()
+            calls = []
+            def _fake_def(word, timeout=1.2, state_dir=None):
+                calls.append(word)
+                ran_evt.set()
+                return "cached"
+            with mock.patch.object(fogg, "STATE_DIR", td), \
+                 mock.patch.object(fogg, "_define_lookup", side_effect=_fake_def):
+                # Dangling prepositions & mutating commands MUST NOT prefetch.
+                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "weather in", session_id="s1"))
+                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "mute", session_id="s1"))
+                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "lock screen", session_id="s1"))
+                # Read-only define triggers ONCE per session (second identical call deduped).
+                self.assertTrue(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "define ephemeral", session_id="s1"))
+                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "define ephemeral", session_id="s1"))
+                self.assertTrue(ran_evt.wait(timeout=2.0))
+            self.assertEqual(calls, ["ephemeral"])
+
+    def test_history_and_audit_route_via_telemetry(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "log.jsonl")
+            entries = [
+                {"time": "2026-12-16 12:00:00", "heard": "volume up", "fast_path": True, "route_via": "fast_path",
+                 "model_ms": 0, "did": [{"route": "volume", "args": {"change": "up"}}]},
+                {"time": "2026-12-16 12:01:00", "heard": "it's way too loud right now", "fast_path": True,
+                 "route_via": "semantic", "semantic_ms": 2.4, "semantic_score": 0.81, "model_ms": 0,
+                 "did": [{"route": "volume", "args": {"change": "down"}}]},
+                {"time": "2026-12-16 12:02:00", "heard": "focus mode", "fast_path": True,
+                 "route_via": "alias", "alias_name": "focus mode", "model_ms": 0,
+                 "did": [{"route": "volume", "args": {"change": "mute"}}]},
+                {"time": "2026-12-16 12:03:00", "heard": "what is a closure?", "fast_path": False,
+                 "route_via": "llm", "model_ms": 1800,
+                 "did": [{"route": "answer", "args": {"text": "A closure captures outer scope."}}]},
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for ev in entries:
+                    fh.write(json.dumps(ev) + "\n")
+            with mock.patch.object(fogg, "LOG", log_path):
+                hist = fogg.conversation_history(limit=10)
+            by_h = {t["heard"]: t for t in hist}
+            self.assertEqual(by_h["it's way too loud right now"]["route_via"], "semantic")
+            self.assertEqual(by_h["it's way too loud right now"]["semantic_ms"], 2)
+            self.assertEqual(by_h["it's way too loud right now"]["semantic_score"], 0.81)
+            self.assertEqual(by_h["focus mode"]["route_via"], "alias")
+            self.assertEqual(by_h["focus mode"]["alias_name"], "focus mode")
+
+            rep = fogg.audit_fast_path(log_path=log_path, cfg=self.cfg)
+            self.assertEqual(rep["route_via_counts"].get("fast_path"), 1)
+            self.assertEqual(rep["route_via_counts"].get("semantic"), 1)
+            self.assertEqual(rep["route_via_counts"].get("alias"), 1)
+            self.assertEqual(rep["route_via_counts"].get("llm"), 1)
 
 
 if __name__ == "__main__":

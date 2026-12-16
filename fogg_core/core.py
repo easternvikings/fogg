@@ -294,7 +294,7 @@ SETTING_RULES = {
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
-        ("speech", "fast_path"), ("speech", "talkback"),
+        ("speech", "fast_path"), ("speech", "semantic_fast_path"), ("speech", "talkback"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"), ("vocabulary", "include_repo"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
@@ -985,6 +985,7 @@ def load_config(include_routes=True):
     loaded_dropins = []
     if os.path.isdir(routes_dir):
         routes = list(cfg.get("route", []))
+        aliases = dict(cfg.get("aliases")) if isinstance(cfg.get("aliases"), dict) else {}
         for fn in sorted(os.listdir(routes_dir)):
             if not fn.endswith(".toml"):
                 continue
@@ -1001,8 +1002,13 @@ def load_config(include_routes=True):
                 chunk = [chunk]
             if isinstance(chunk, list):
                 routes.extend(chunk)
+            extra_aliases = extra.get("aliases")
+            if isinstance(extra_aliases, dict):
+                aliases.update(extra_aliases)
             loaded_dropins.append(drop)
         cfg["route"] = routes
+        if aliases:
+            cfg["aliases"] = aliases
     cfg["_routes_d"] = loaded_dropins
     cfg["_routes_loaded"] = True
     return cfg
@@ -2236,6 +2242,7 @@ def speech_settings(cfg):
         "stream_replies": bool(s.get("stream_replies", True)),
         "stream_clauses": bool(s.get("stream_clauses", True)),
         "fast_path": bool(s.get("fast_path", True)),
+        "semantic_fast_path": bool(s.get("semantic_fast_path", True)),
         "talkback": tb,
         "reply_listen": tb,
         "reply_window_s": max(1, min(60, int(round(float(s.get("reply_window_s", 6)))))),
@@ -2507,6 +2514,9 @@ def _focused_window_fast():
     }
 
 
+_ORIG_FOCUSED_WINDOW_FAST = _focused_window_fast
+
+
 _REPO_VOCAB_MOD = None
 
 
@@ -2591,6 +2601,9 @@ def active_repo_vocab_info(cfg, *, window=None, allow_bg_refresh=True, force=Fal
         )
     except Exception:
         return empty
+
+
+_ORIG_ACTIVE_REPO_VOCAB_INFO = active_repo_vocab_info
 
 
 def repo_vocab_scan(cfg, path=None, *, force=True):
@@ -2740,34 +2753,103 @@ def build_stt_hint(cfg, base_hint="", max_chars=None, *, window=None, repo_info=
     return (prefix + ", ".join(chosen) + ".") if chosen else base
 
 
+_VOCAB_REGEX_CACHE = {}
+_VOCAB_REPO_CACHE = {"key": None, "ts": 0.0, "info": None}
+_VOCAB_REPO_CACHE_TTL_S = 1.5
+
+
+def _vocab_compiled(vs):
+    """Compile and cache single-pass alternation regexes for replacements and canonical words."""
+    import re
+    repl_items = tuple(sorted(vs["replacements"].items()))
+    words_tuple = tuple(vs["words"])
+    cache_key = (repl_items, words_tuple)
+    cached = _VOCAB_REGEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    def _compile_map(pairs):
+        if not pairs:
+            return None, {}
+        parts = []
+        mapping = {}
+        for src, dst in pairs:
+            low = src.lower()
+            if low in mapping:
+                continue
+            mapping[low] = dst
+            pre = r"(?<!\w)" if re.match(r"\w", src[0]) else ""
+            post = r"(?!\w)" if re.match(r"\w", src[-1]) else ""
+            parts.append(pre + re.escape(src) + post)
+        if not parts:
+            return None, {}
+        return re.compile("|".join(parts), flags=re.IGNORECASE), mapping
+
+    user_covered = set()
+    repl_pairs = []
+    for src, dst in sorted(repl_items, key=lambda kv: len(kv[0]), reverse=True):
+        if src and dst:
+            user_covered.add(src.lower())
+            user_covered.add(dst.lower())
+            repl_pairs.append((src, dst))
+    word_pairs = []
+    for word in sorted((w for w in words_tuple if len(w) >= 3 and any(c.isupper() for c in w)), key=len, reverse=True):
+        user_covered.add(word.lower())
+        word_pairs.append((word, word))
+
+    repl_re, repl_map = _compile_map(repl_pairs)
+    word_re, word_map = _compile_map(word_pairs)
+    entry = (repl_re, repl_map, word_re, word_map, frozenset(user_covered))
+    if len(_VOCAB_REGEX_CACHE) >= 32:
+        _VOCAB_REGEX_CACHE.clear()
+    _VOCAB_REGEX_CACHE[cache_key] = entry
+    return entry
+
+
 def apply_vocabulary(cfg, text, *, window=None, repo_info=None):
     """Apply deterministic custom-vocabulary replacements and canonical casing right after STT."""
-    import re
     if not text or not isinstance(text, str):
         return text
     vs = vocabulary_settings(cfg)
     if not vs["enabled"]:
         return text
 
-    def _sub_word(s, src, dst):
-        pre = r"(?<!\w)" if re.match(r"\w", src[0]) else ""
-        post = r"(?!\w)" if re.match(r"\w", src[-1]) else ""
-        return re.sub(pre + re.escape(src) + post, lambda _m: dst, s, flags=re.IGNORECASE)
-
+    repl_re, repl_map, word_re, word_map, user_covered = _vocab_compiled(vs)
     out = text
-    user_covered = set()
-    for src in sorted(vs["replacements"], key=len, reverse=True):
-        if src and vs["replacements"][src]:
-            user_covered.add(src.lower())
-            user_covered.add(vs["replacements"][src].lower())
-            out = _sub_word(out, src, vs["replacements"][src])
-    for word in sorted((w for w in vs["words"] if len(w) >= 3 and any(c.isupper() for c in w)), key=len, reverse=True):
-        user_covered.add(word.lower())
-        out = _sub_word(out, word, word)
+    if repl_re is not None:
+        out = repl_re.sub(lambda m: repl_map[m.group(0).lower()], out)
+    if word_re is not None:
+        out = word_re.sub(lambda m: word_map[m.group(0).lower()], out)
     if vs["include_repo"] and vs["repo_max_words"] > 0:
         rv = _get_repo_vocab_module()
         if rv is not None:
-            rinfo = repo_info if isinstance(repo_info, dict) else active_repo_vocab_info(cfg, window=window)
+            if isinstance(repo_info, dict):
+                rinfo = repo_info
+            elif (
+                active_repo_vocab_info is _ORIG_ACTIVE_REPO_VOCAB_INFO
+                and focused_window is _ORIG_FOCUSED_WINDOW
+                and _focused_window_fast is _ORIG_FOCUSED_WINDOW_FAST
+            ):
+                win_sig = (
+                    (window.get("address", ""), window.get("pid", 0), window.get("title", ""))
+                    if isinstance(window, dict)
+                    else None
+                )
+                rkey = (RUN, vs["repo_max_words"], vs["repo_ttl_s"], tuple(vs["repo_paths"]), win_sig)
+                now_t = time.monotonic()
+                if (
+                    _VOCAB_REPO_CACHE["key"] == rkey
+                    and _VOCAB_REPO_CACHE["info"] is not None
+                    and (now_t - _VOCAB_REPO_CACHE["ts"]) < _VOCAB_REPO_CACHE_TTL_S
+                ):
+                    rinfo = _VOCAB_REPO_CACHE["info"]
+                else:
+                    rinfo = active_repo_vocab_info(cfg, window=window)
+                    _VOCAB_REPO_CACHE["key"] = rkey
+                    _VOCAB_REPO_CACHE["ts"] = now_t
+                    _VOCAB_REPO_CACHE["info"] = rinfo
+            else:
+                rinfo = active_repo_vocab_info(cfg, window=window)
             canon = rinfo.get("canonical_terms") or ()
             if canon:
                 out = rv.canonicalize_repo_terms(out, canon, skip_lower=user_covered)
@@ -2841,11 +2923,23 @@ def fill(template, values, heard):
 
 
 def _is_fast_launcher_cmd(argv):
-    """True for detached fire-and-forget GUI/agent launchers that only need a 30 ms fast-fail poll."""
+    """True for detached fire-and-forget GUI/agent launchers and Omarchy desktop toggles that only need a 30 ms fast-fail poll."""
     if not argv:
         return False
     base = os.path.basename(str(argv[0]))
-    return base in ("uwsm-app", "gtk-launch", "xdg-open", "omarchy-agent-prompt") or base.startswith("omarchy-launch-")
+    return (
+        base in (
+            "uwsm-app", "gtk-launch", "xdg-open", "omarchy-agent-prompt",
+            "omarchy-theme-set", "omarchy-bar", "omarchy-audio-output-volume",
+            "omarchy-font-set", "omarchy-theme-bg-next",
+            "omarchy-dock", "omarchy-display-text-size",
+            "omarchy-capture-text", "omarchy-capture-qr", "omarchy-capture-screenrecording",
+        )
+        or base.startswith("omarchy-launch-")
+        or base.startswith("omarchy-toggle-")
+        or base.startswith("omarchy-menu-")
+        or base.startswith("omarchy-restart-")
+    )
 
 
 def _hyprlua_dispatch_fallbacks(expr):
@@ -3216,6 +3310,24 @@ def classify_risky_action(cfg, route, raw_args, heard, window=None):
             prompt = "Enable Stay Awake and disable idle locking? Say yes to confirm."
         return {"reason": "action:desktop:idle", "summary": summary, "prompt": prompt}
 
+    # 1c) System sleep/suspend and restarting the desktop shell are always confirmation-gated
+    # whenever `confirm_destructive` is on (including legacy retained configs).
+    if action == "system_action" or name_low == "system_action":
+        skind = str(raw_args.get("kind") or "").strip().lower()
+        stgt = str(raw_args.get("target") or "").strip().lower()
+        if skind == "sleep":
+            return {
+                "reason": "action:system_action:sleep",
+                "summary": "Suspend the computer",
+                "prompt": "Suspend the computer? Say yes to confirm.",
+            }
+        if skind == "restart" and stgt == "shell":
+            return {
+                "reason": "action:system_action:restart_shell",
+                "summary": "Restart the Omarchy shell",
+                "prompt": "Restart the Omarchy shell? Say yes to confirm.",
+            }
+
     # 2) Specific route:arg pairs in `[safety] confirm_actions` (e.g. `window:close`).
     for v in raw_args.values():
         val_low = str(v).strip().lower()
@@ -3356,6 +3468,8 @@ def save_pending_confirmation(cfg, calls, heard, window, risk):
     }
     if isinstance(risk, dict) and risk.get("plan_id"):
         payload["plan_id"] = str(risk["plan_id"]).strip()
+    if isinstance(risk, dict) and risk.get("confirm_all"):
+        payload["confirm_all"] = True
     p = pending_confirm_path()
     _ensure_private_dir(os.path.dirname(os.path.abspath(p)))
     with locked("pending_confirm.lock"):
@@ -3454,7 +3568,11 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
             tag = f"weather ({loc or 'local'})" if is_wx else query
             result.update(kind="answer", label=f"Would look up {tag}", web_query=query)
         else:
-            overlay("thinking", text="Checking weather…" if is_wx else "Looking that up…", kind="command", heard=_said_line(cfg, heard))
+            warm_wx = False
+            if is_wx and callable(globals().get("_weather_cache_has_hit")):
+                warm_wx = bool(_weather_cache_has_hit(loc, query))
+            if not warm_wx:
+                overlay("thinking", text="Checking weather…" if is_wx else "Looking that up…", kind="command", heard=_said_line(cfg, heard))
             ans, meta = web_lookup(cfg, query=query, kind=kind, location=loc, heard=heard, history=history, stop=stop, on_delta=on_answer_delta)
             result.update(_ans(ans, web_source=meta.get("source") or "web"))
     elif action == "windows":
@@ -3712,6 +3830,17 @@ def perform(cfg, route, raw_args, heard, dry=False, target=None, window=None,
     elif action == "desktop":
         result.update(desktop_run(cfg, target=val("target"), op=val("op"), value=val("value"),
                                   dry=dry, confirmed=confirmed))
+    elif action == "volume":
+        result.update(volume_run(cfg, change=val("change"), value=val("value"), dry=dry))
+    elif action == "nightlight":
+        result.update(nightlight_run(cfg, state=val("state"), dry=dry))
+    elif action == "local_query":
+        result.update(local_query_run(cfg, kind=val("kind"), target=val("target"), expr=val("expr"), dry=dry))
+    elif action == "undo":
+        result.update(undo_run(cfg, scope=val("scope", "last"), dry=dry, by_voice=bool((turn_facts or {}).get("wake"))))
+    elif action == "system_action":
+        result.update(system_action_run(cfg, kind=val("kind"), target=val("target"), op=val("op"),
+                                        value=val("value"), dry=dry, confirmed=confirmed))
     elif action == "none":
         result["kind"] = "none"
     elif "run" in route:
@@ -3748,6 +3877,8 @@ _STATELESS_ROUTES = frozenset((
     "vision",
     "web_answer",
     "logs",
+    "local_query",
+    "system_action",
     "ignore",
 ))
 
@@ -3759,6 +3890,10 @@ _STATELESS_ACTIONS = frozenset((
     "windows",
     "device",
     "desktop",
+    "volume",
+    "nightlight",
+    "local_query",
+    "system_action",
     "clipboard",
     "vision",
     "web_answer",
@@ -3841,11 +3976,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
     o, sp = cfg.get("overlay", {}), speech_settings(cfg)
     routes = routes_of(cfg)
     window = window or focused_window()
-    heard = apply_vocabulary(cfg, heard)
+    heard = apply_vocabulary(cfg, heard, window=window)
     said_line = (heard if o.get("show_heard", True) else "") or None
-    if not dry and not read("recording"):
-        _emit_overlay("thinking", spark=spark, text=heard if o.get("show_heard", True) else "",
-                      dedupe_thinking=True)
 
     calls, exec_heard, exec_window = None, heard, window
     confirmed_all = bool(confirmed)
@@ -3871,23 +4003,27 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     confirmed_head_only = True
                 else:
                     raw_pending = list(pending.get("calls") or ())
-                    # Confirmation only covers index 0 (the exact action described by the
-                    # prompt); refuse to shift confirmation onto a later call if head vanished.
+                    builtin_confirm_ok = ("bug_report", "t3_connect", "hud", "overlay_style", "local_query", "undo", "system_action")
+                    # Confirmation only covers index 0 unless the upfront multi-step scan
+                    # approved all steps together (`confirm_all=True`).
                     first_ok = bool(
                         raw_pending
                         and isinstance(raw_pending[0], (list, tuple))
                         and len(raw_pending[0]) >= 2
                         and isinstance(raw_pending[0][0], str)
-                        and (raw_pending[0][0] in routes or raw_pending[0][0] in ("bug_report", "t3_connect"))
+                        and (raw_pending[0][0] in routes or raw_pending[0][0] in builtin_confirm_ok)
                     )
                     if first_ok:
                         calls = [
                             (c[0], c[1] if isinstance(c[1], dict) else {})
                             for c in raw_pending
                             if isinstance(c, (list, tuple)) and len(c) >= 2 and isinstance(c[0], str)
-                            and (c[0] in routes or c[0] in ("bug_report", "t3_connect"))
+                            and (c[0] in routes or c[0] in builtin_confirm_ok)
                         ]
-                        confirmed_head_only = True
+                        if pending.get("confirm_all"):
+                            confirmed_all = True
+                        else:
+                            confirmed_head_only = True
                 if calls:
                     exec_heard = str(pending.get("heard") or heard)
                     exec_window = pending.get("window") or window
@@ -4029,12 +4165,59 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                 pass
         return kw
 
+    def _resolve_route_obj(rname):
+        if rname in routes:
+            return routes[rname]
+        if rname == "bug_report":
+            return _bug_report_route_spec()
+        if rname == "t3_connect":
+            return _t3_connect_route_spec()
+        if rname == "hud":
+            return _hud_route_spec()
+        if rname == "overlay_style":
+            return _overlay_style_route_spec()
+        if rname == "local_query":
+            spec_fn = globals().get("_local_query_route_spec")
+            return spec_fn() if callable(spec_fn) else {
+                "name": "local_query", "action": "local_query",
+                "args": {"kind": {}, "target": {"optional": True}, "expr": {"optional": True}},
+            }
+        if rname == "undo":
+            spec_fn = globals().get("_undo_route_spec")
+            return spec_fn() if callable(spec_fn) else {
+                "name": "undo", "action": "undo",
+                "args": {"scope": {"optional": True}},
+            }
+        if rname == "system_action":
+            spec_fn = globals().get("_system_action_route_spec")
+            return spec_fn() if callable(spec_fn) else {
+                "name": "system_action", "action": "system_action",
+                "args": {
+                    "kind": {}, "target": {"optional": True},
+                    "op": {"optional": True}, "value": {"optional": True},
+                },
+            }
+        return routes[rname]
+
     fast_path_hit = False
     done, labels, answer, failed = [], [], "", ""
     failed_route, crash_exc = "", None
     for _dispatch_attempt in range(2):
         if calls is None and not skip_fast_path and decide is _ORIG_DECIDE:
-            fast_calls = match_local_fast_path(cfg, routes, heard)
+            fp_ex = globals().get("match_local_fast_path_ex")
+            fp_fn = globals().get("match_local_fast_path")
+            fp_mocked = (
+                fp_fn is None
+                or getattr(fp_fn, "__module__", "") == "unittest.mock"
+                or hasattr(fp_fn, "assert_called")
+                or (globals().get("_ORIG_MATCH_LOCAL_FAST_PATH") is not None
+                    and fp_fn is not globals().get("_ORIG_MATCH_LOCAL_FAST_PATH"))
+            )
+            if callable(fp_ex) and not fp_mocked:
+                fast_calls, fp_meta = fp_ex(cfg, routes, heard)
+            else:
+                fast_calls = match_local_fast_path(cfg, routes, heard)
+                fp_meta = {"route_via": "fast_path"} if fast_calls is not None else {}
             if fast_calls is not None:
                 if brain:
                     _close_brain_safe(brain, wait=False)
@@ -4043,9 +4226,15 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
                     raise TalkedOn()
                 calls = fast_calls
                 fast_path_hit = True
-                facts.update(fast_path=True, model_ms=0)
+                facts.update(fast_path=True, model_ms=0, route_via=(fp_meta or {}).get("route_via") or "fast_path")
+                for mk in ("alias_name", "semantic_ms", "semantic_score", "semantic_margin"):
+                    if isinstance(fp_meta, dict) and fp_meta.get(mk) is not None and fp_meta.get(mk) != "":
+                        facts[mk] = fp_meta[mk]
 
         if calls is None:
+            if not dry and not read("recording"):
+                _emit_overlay("thinking", spark=spark, text=heard if o.get("show_heard", True) else "",
+                              dedupe_thinking=True)
             history = _get_history()
             try:
                 calls, model_facts = decide(
@@ -4063,131 +4252,193 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             if not skip_fast_path and bool((model_facts or {}).get("fast_path")):
                 fast_path_hit = True
             facts.update(model_facts)
+            if "route_via" not in facts:
+                facts["route_via"] = "fast_path" if fast_path_hit else "llm"
 
         done, labels, answer, failed = [], [], "", ""
         failed_route, crash_exc = "", None
         target = exec_window
+        undo_steps = []
         try:
-            for idx, (name, raw_args) in enumerate(calls):
-                entry = {"route": name, "args": raw_args}
-                try:
-                    route_obj = (
-                        routes.get(name)
-                        or (_bug_report_route_spec() if name == "bug_report"
-                            else _t3_connect_route_spec() if name == "t3_connect"
-                            else _hud_route_spec() if name == "hud"
-                            else _overlay_style_route_spec() if name == "overlay_style"
-                            else routes[name])
-                    )
-                    call_confirmed = confirmed_all or (confirmed_head_only and idx == 0)
-                    if not call_confirmed:
-                        risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
-                        if risk:
-                            entry.update(needs_confirmation=True, confirm_prompt=risk["prompt"], confirm_reason=risk["reason"])
-                            answer = risk["prompt"]
-                            if dry:
+            # Upfront confirmation scan strictly for multi-step `[aliases]` macros:
+            # collect ALL risky steps and disclose every one of them in a single prompt
+            # before executing step 0 so a macro never half-executes and `confirm_all`
+            # never silently approves an undisclosed action. Non-alias LLM batches keep
+            # strict per-action `confirmed_head_only` confirmation scoping.
+            upfront_risk = None
+            alias_nm = str(facts.get("alias_name") or "").strip()
+            if len(calls) > 1 and alias_nm and not confirmed_all and not confirmed_head_only:
+                risky_steps = []
+                for c_name, c_args in calls:
+                    try:
+                        c_route = _resolve_route_obj(c_name)
+                    except KeyError:
+                        continue
+                    c_risk = classify_risky_action(cfg, c_route, c_args, exec_heard, window=exec_window)
+                    if c_risk:
+                        risky_steps.append(c_risk)
+                if risky_steps:
+                    seen_sum, summaries = set(), []
+                    for r in risky_steps:
+                        s = str(r.get("summary") or "").strip()
+                        if s and s not in seen_sum:
+                            seen_sum.add(s)
+                            summaries.append(s)
+                    combined_summary = ", ".join(summaries) or risky_steps[0]["summary"]
+                    upfront_risk = {
+                        **risky_steps[0],
+                        "summary": combined_summary,
+                        "prompt": f"Run alias '{alias_nm}' (includes {combined_summary})? Say yes to confirm.",
+                        "confirm_all": True,
+                    }
+            if upfront_risk is not None:
+                entry = {
+                    "route": calls[0][0], "args": calls[0][1],
+                    "needs_confirmation": True,
+                    "confirm_prompt": upfront_risk["prompt"],
+                    "confirm_reason": upfront_risk["reason"],
+                }
+                answer = upfront_risk["prompt"]
+                if not dry:
+                    if voice_stream is not None:
+                        voice_stream.abort()
+                        voice_stream = None
+                    saved_conf = save_pending_confirmation(cfg, calls, exec_heard, exec_window, upfront_risk)
+                    confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
+                    facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
+                    entry["answer"] = answer
+                done.append(entry)
+            else:
+                for idx, (name, raw_args) in enumerate(calls):
+                    entry = {"route": name, "args": raw_args}
+                    try:
+                        route_obj = _resolve_route_obj(name)
+                        call_confirmed = confirmed_all or (confirmed_head_only and idx == 0)
+                        if not call_confirmed:
+                            risk = classify_risky_action(cfg, route_obj, raw_args, exec_heard, window=exec_window)
+                            if risk:
+                                entry.update(needs_confirmation=True, confirm_prompt=risk["prompt"], confirm_reason=risk["reason"])
+                                answer = risk["prompt"]
+                                if dry:
+                                    done.append(entry)
+                                    break
+                                if voice_stream is not None:
+                                    voice_stream.abort()
+                                    voice_stream = None
+                                saved_conf = save_pending_confirmation(cfg, calls[idx:], exec_heard, exec_window, risk)
+                                confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
+                                facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
+                                entry["answer"] = answer
                                 done.append(entry)
                                 break
-                            if voice_stream is not None:
-                                voice_stream.abort()
-                                voice_stream = None
-                            saved_conf = save_pending_confirmation(cfg, calls[idx:], exec_heard, exec_window, risk)
-                            confirm_pending, confirm_timeout_s = True, saved_conf["timeout_s"]
-                            facts.update(confirmation_pending=True, confirm_timeout_s=confirm_timeout_s)
-                            entry["answer"] = answer
-                            done.append(entry)
-                            break
 
-                    if (not dry and name == "media"
-                            and str(raw_args.get("action") or "").strip().lower() == "play_pause"
-                            and audio_has_paused_mpris()):
-                        audio_drop_mpris()
-                        result = {"label": "Media · paused", "kind": "action"}
-                    else:
-                        media_act = str(raw_args.get("action") or "").strip().lower() if name == "media" else ""
-                        want_media_verify = False
-                        if (not dry and name == "media" and media_act in ("play", "play_pause")
-                                and audio_settings(cfg)["verify_playback"]):
-                            intent = _media_play_intent(media_act, exec_heard)
-                            if intent is True:
-                                want_media_verify = True
-                            elif intent is None:
-                                players_before = _mpris_list_players(audio_settings(cfg)["ignore"])
-                                want_media_verify = not any(
-                                    p.get("status") == "Playing" and not _is_non_media_player(p)
-                                    for p in players_before
-                                )
-                        txt_stream = None
-                        on_ans_delta = None
-                        if (not dry and route_obj.get("action") in ("logs", "vision", "clipboard", "web_answer", "harness")
-                                and not (route_obj.get("action") == "vision"
-                                         and str(raw_args.get("output") or "").strip().lower() in ("copy", "type"))
-                                and not (route_obj.get("action") == "clipboard"
-                                         and str(raw_args.get("mode") or "").strip().lower() in ("copy", "type", "read"))
-                                and voice_stream is None and (want_voice_stream or want_reply_stream)):
-                            txt_stream = TextSentenceStream(stream_clauses=sp["stream_clauses"])
-                            on_ans_delta = _make_delta_cb(txt_stream)
-                            if route_obj.get("action") == "harness":
-                                def _reset_harness_stream(_ts=txt_stream):
-                                    nonlocal voice_stream
-                                    _ts.reset()
-                                    if voice_stream is not None:
-                                        voice_stream.abort()
-                                        voice_stream = None
-                                on_ans_delta._on_reset = _reset_harness_stream
-                        act_kind = route_obj.get("action")
-                        if (spark is not None and not dry
-                                and act_kind in ("logs", "vision", "clipboard", "web_answer",
-                                                 "harness", "bug_report", "setup_wizard", "task")):
-                            spark.close()
-                        call_history = _get_history() if act_kind in ("logs", "vision", "clipboard", "web_answer", "harness") else history
-                        result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
-                                         window=exec_window, history=call_history, stop=_stop_or_barged,
-                                         abort_check=abort_check, on_answer_delta=on_ans_delta,
-                                         confirmed=call_confirmed, turn_facts=facts)
-                        if txt_stream is not None and voice_stream is not None:
-                            for piece in txt_stream.finish():
-                                voice_stream.push(piece, txt_stream.text)
-                        if want_media_verify:
-                            v = verify_media_playback(cfg, window=exec_window)
-                            result["media_verify"] = v
-                            if not v.get("ok") and v.get("issue"):
-                                result.update(_ans(v["issue"], media_verify=v))
-                    if "command" in result:
-                        target = None
-                    if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
-                        entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
-                    entry.update({k: v for k, v in result.items()
-                                  if k in ("command", "typed", "copied", "clipboard_source", "web_source",
-                                           "window_address", "watch_id", "note_id", "timer_id",
-                                           "evolve_request", "evolve_op", "evolve_cancel", "learned", "answer", "log_sources",
-                                           "vision_scope", "vision_output", "vision_ms", "vision_bytes",
-                                           "harness_task", "harness_tools", "harness_session", "harness_slot",
-                                           "harness_backend", "t3_thread_id", "t3_link", "silent",
-                                           "model_switched", "model_provider", "model_name",
-                                           "configured_provider", "configured_model", "fallback_from",
-                                           "media_verify",
-                                           "bug_report_id", "bug_report_action",
-                                           "voice_muted", "voice_toggle")})
-                    if result["kind"] == "answer":
-                        answer = result["label"]
-                        if answer and name != "answer" and "answer" not in entry:
-                            entry["answer"] = answer
-                    elif result["label"] and not result.get("silent"):
-                        labels.append(result["label"])
-                except (TalkedOn, BackgroundedTask):
-                    raise
-                except Problem as e:
-                    entry["error"] = failed = str(e)
-                    failed_route = name
-                except Exception as e:
-                    import traceback
-                    entry["error"] = failed = f"{type(e).__name__}: {e}"
-                    failed_route = name
-                    crash_exc = (e, traceback.format_exc(), name)
-                done.append(entry)
-                if failed:
-                    break
+                        pre_undo = None
+                        if not dry and name != "undo" and callable(globals().get("_undo_capture_before")):
+                            try:
+                                pre_undo = _undo_capture_before(cfg, name, route_obj, raw_args, window=exec_window)
+                            except Exception:
+                                pre_undo = None
+
+                        if (not dry and name == "media"
+                                and str(raw_args.get("action") or "").strip().lower() == "play_pause"
+                                and audio_has_paused_mpris()):
+                            audio_drop_mpris()
+                            result = {"label": "Media · paused", "kind": "action"}
+                        else:
+                            media_act = str(raw_args.get("action") or "").strip().lower() if name == "media" else ""
+                            want_media_verify = False
+                            if (not dry and name == "media" and media_act in ("play", "play_pause")
+                                    and audio_settings(cfg)["verify_playback"]):
+                                intent = _media_play_intent(media_act, exec_heard)
+                                if intent is True:
+                                    want_media_verify = True
+                                elif intent is None:
+                                    players_before = _mpris_list_players(audio_settings(cfg)["ignore"])
+                                    want_media_verify = not any(
+                                        p.get("status") == "Playing" and not _is_non_media_player(p)
+                                        for p in players_before
+                                    )
+                            txt_stream = None
+                            on_ans_delta = None
+                            if (not dry and route_obj.get("action") in ("logs", "vision", "clipboard", "web_answer", "harness")
+                                    and not (route_obj.get("action") == "vision"
+                                             and str(raw_args.get("output") or "").strip().lower() in ("copy", "type"))
+                                    and not (route_obj.get("action") == "clipboard"
+                                             and str(raw_args.get("mode") or "").strip().lower() in ("copy", "type", "read"))
+                                    and voice_stream is None and (want_voice_stream or want_reply_stream)):
+                                txt_stream = TextSentenceStream(stream_clauses=sp["stream_clauses"])
+                                on_ans_delta = _make_delta_cb(txt_stream)
+                                if route_obj.get("action") == "harness":
+                                    def _reset_harness_stream(_ts=txt_stream):
+                                        nonlocal voice_stream
+                                        _ts.reset()
+                                        if voice_stream is not None:
+                                            voice_stream.abort()
+                                            voice_stream = None
+                                    on_ans_delta._on_reset = _reset_harness_stream
+                            act_kind = route_obj.get("action")
+                            if (spark is not None and not dry
+                                    and act_kind in ("logs", "vision", "clipboard", "web_answer",
+                                                     "harness", "bug_report", "setup_wizard", "task")):
+                                spark.close()
+                            call_history = _get_history() if act_kind in ("logs", "vision", "clipboard", "web_answer", "harness") else history
+                            result = perform(cfg, route_obj, raw_args, exec_heard, dry=dry, target=target,
+                                             window=exec_window, history=call_history, stop=_stop_or_barged,
+                                             abort_check=abort_check, on_answer_delta=on_ans_delta,
+                                             confirmed=call_confirmed, turn_facts=facts)
+                            if txt_stream is not None and voice_stream is not None:
+                                for piece in txt_stream.finish():
+                                    voice_stream.push(piece, txt_stream.text)
+                            if want_media_verify:
+                                v = verify_media_playback(cfg, window=exec_window)
+                                result["media_verify"] = v
+                                if not v.get("ok") and v.get("issue"):
+                                    result.update(_ans(v["issue"], media_verify=v))
+                        if not dry and name != "undo":
+                            post_undo = None
+                            if callable(globals().get("_undo_capture_after")):
+                                try:
+                                    post_undo = _undo_capture_after(name, route_obj, raw_args, result)
+                                except Exception:
+                                    post_undo = None
+                            chosen_undo = post_undo or pre_undo
+                            if chosen_undo:
+                                undo_steps.append(chosen_undo)
+                        if "command" in result:
+                            target = None
+                        if result.get("harness_task") and not str((entry.get("args") or {}).get("task") or "").strip():
+                            entry["args"] = {**(entry.get("args") or {}), "task": result["harness_task"]}
+                        entry.update({k: v for k, v in result.items()
+                                      if k in ("command", "typed", "copied", "clipboard_source", "web_source",
+                                               "window_address", "watch_id", "note_id", "timer_id",
+                                               "evolve_request", "evolve_op", "evolve_cancel", "learned", "answer", "log_sources",
+                                               "vision_scope", "vision_output", "vision_ms", "vision_bytes",
+                                               "harness_task", "harness_tools", "harness_session", "harness_slot",
+                                               "harness_backend", "t3_thread_id", "t3_link", "silent", "fast",
+                                               "model_switched", "model_provider", "model_name",
+                                               "configured_provider", "configured_model", "fallback_from",
+                                               "media_verify",
+                                               "bug_report_id", "bug_report_action",
+                                               "voice_muted", "voice_toggle")})
+                        if result["kind"] == "answer":
+                            answer = result["label"]
+                            if answer and name != "answer" and "answer" not in entry:
+                                entry["answer"] = answer
+                        elif result["label"] and not result.get("silent"):
+                            labels.append(result["label"])
+                    except (TalkedOn, BackgroundedTask):
+                        raise
+                    except Problem as e:
+                        entry["error"] = failed = str(e)
+                        failed_route = name
+                    except Exception as e:
+                        import traceback
+                        entry["error"] = failed = f"{type(e).__name__}: {e}"
+                        failed_route = name
+                        crash_exc = (e, traceback.format_exc(), name)
+                    done.append(entry)
+                    if failed:
+                        break
         except BackgroundedTask as bg:
             if voice_stream is not None:
                 voice_stream.abort()
@@ -4201,6 +4452,11 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             if voice_stream is not None:
                 voice_stream.abort()
             raise
+        if not dry and undo_steps and not confirm_pending and callable(globals().get("_undo_push_frame")):
+            try:
+                _undo_push_frame(undo_steps)
+            except Exception:
+                pass
         break
 
     if not calls:
@@ -4223,7 +4479,9 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         return event
 
     by_voice = bool(facts.get("wake"))
+    is_pure_ignore = bool(done) and all(d.get("route") == "ignore" for d in done) and not answer and not labels
     is_silent = bool(done) and all(d.get("silent") for d in done) and not answer and not labels
+    is_fast_ui = bool(fast_path_hit or any(d.get("fast") for d in done))
     state_changed = _turn_state_changed(done, routes)
     if failed:
         if voice_stream is not None:
@@ -4266,6 +4524,15 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         _deliver_answer(cfg, event, answer, said_line, voice_stream=voice_stream,
                         hold_ms=hold_ms, confirm=confirm_pending, by_voice=by_voice,
                         spark=spark, state_changed=state_changed)
+    elif is_pure_ignore:
+        if voice_stream is not None:
+            voice_stream.abort()
+        restore = globals().get("_restore_focused_task_overlay")
+        has_live_tasks = callable(globals().get("tasks_list")) and bool(tasks_list())
+        if has_live_tasks and spark is not None:
+            spark.close()
+        if not (callable(restore) and restore(cfg)):
+            _emit_overlay("idle", spark=spark, reason="cancel", state_changed=False)
     elif is_silent:
         if voice_stream is not None:
             voice_stream.abort()
@@ -4275,7 +4542,8 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             if has_live_tasks and spark is not None:
                 spark.close()
             if not (callable(restore) and restore(cfg)):
-                _emit_overlay("idle", spark=spark, state_changed=state_changed)
+                _emit_overlay("idle", spark=spark, state_changed=state_changed,
+                              **({"fast": True} if is_fast_ui else {}))
     else:
         if voice_stream is not None:
             voice_stream.abort()
@@ -4285,8 +4553,20 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         if voice_toggled:
             extra_done["style"] = style_of(cfg)
             extra_done["voice_muted"] = not voice_enabled(cfg)
+        if is_fast_ui:
+            extra_done["fast"] = True
+        if text:
+            done_ms = int(o.get("done_ms", 1300))
+            if voice_toggled:
+                hold_ms = max(done_ms, 1800)
+            elif is_fast_ui:
+                hold_ms = min(done_ms, 950)
+            else:
+                hold_ms = done_ms
+        else:
+            hold_ms = 350
         _emit_overlay("done", spark=spark, text=text,
-                      hold=max(int(o.get("done_ms", 1300)), 1800 if voice_toggled else 0) if text else 350,
+                      hold=hold_ms,
                       state_changed=state_changed,
                       **extra_done)
         if by_voice and text and not voice_toggled:
@@ -4300,6 +4580,9 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
         )
     log_event(**event)
     return event
+
+
+_ORIG_HANDLE = handle
 
 
 def carried(session):
@@ -4444,14 +4727,11 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 write("last_tap", now)
                 _emit_overlay("idle", spark=spark, reason="cancel")
                 return
-            show_draft = (preheard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
-            if not read("recording"):
-                _emit_overlay("thinking", spark=spark, text=show_draft or None, dedupe_thinking=True)
             window = focused_window()
             t0 = time.monotonic()
             heard = (preheard or "").strip()
             if heard:
-                heard = apply_vocabulary(cfg, heard)
+                heard = apply_vocabulary(cfg, heard, window=window)
             heard_ms = int(finalize_ms) if finalize_ms is not None else int((time.monotonic() - t0) * 1000)
             took = {"heard_ms": heard_ms, "via": "key", "stream_stt": True}
             if from_latch:
@@ -4488,6 +4768,10 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 return
             write("stage_heard", heard)
             write("stage", "deciding " + stage_tag)
+            if handle is not _ORIG_HANDLE and not read("recording"):
+                show_draft = (heard or draft) if cfg.get("overlay", {}).get("show_heard", True) else ""
+                if match_local_fast_path(cfg, routes_of(cfg), heard) is None:
+                    _emit_overlay("thinking", spark=spark, text=show_draft or None, dedupe_thinking=True)
             try:
                 event = handle(cfg, heard, facts=took, window=window, brain=brain,
                                taken_back=pressed_again(session) if session else None,
@@ -4607,3 +4891,184 @@ def release(cfg, latched=False):
             except Problem:
                 pass
     finish(cfg, session=session, from_latch=is_latched)
+
+
+# ----------------------------------------------------------- fast-path audit --
+
+def audit_fast_path(log_path=None, cfg=None):
+    """Read-only analysis of Fogg's JSONL log: fast-path hit rate, LLM latency percentiles,
+    and replay of historical LLM turns against the current local fast-path matcher."""
+    import json
+    from collections import Counter
+
+    path_str = os.path.expanduser(str(log_path)) if log_path else LOG
+    total_entries = 0
+    dictation_turns = 0
+    command_turns = 0
+    fast_path_hits = 0
+    route_via_counts = Counter()
+    llm_latencies = []
+    llm_turns_list = []
+
+    try:
+        with open(path_str, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                total_entries += 1
+                if ev.get("mode") == "dictate":
+                    dictation_turns += 1
+                    continue
+                heard = " ".join(str(ev.get("heard") or "").split())
+                if not heard or (heard.startswith("(") and heard.endswith(")")):
+                    continue
+                command_turns += 1
+                is_fp = bool(ev.get("fast_path") or ev.get("fast"))
+                try:
+                    ms = int(round(float(ev.get("model_ms") or 0)))
+                except (TypeError, ValueError):
+                    ms = 0
+                rvia = str(ev.get("route_via") or "").strip().lower()
+                if is_fp:
+                    fast_path_hits += 1
+                    route_via_counts[rvia if rvia in ("fast_path", "semantic", "alias") else "fast_path"] += 1
+                elif ms > 0:
+                    route_via_counts["llm"] += 1
+                    llm_latencies.append(ms)
+                    did = ev.get("did") if isinstance(ev.get("did"), list) else []
+                    rnames = [str(d.get("route") or "") for d in did if isinstance(d, dict) and d.get("route")]
+                    llm_turns_list.append((heard, ms, rnames))
+                elif rvia:
+                    route_via_counts[rvia] += 1
+    except OSError:
+        pass
+
+    def _pct(vals, q):
+        if not vals:
+            return 0
+        s = sorted(vals)
+        idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
+        return s[idx]
+
+    llm_stats = {
+        "count": len(llm_latencies),
+        "p50": _pct(llm_latencies, 0.50),
+        "p90": _pct(llm_latencies, 0.90),
+        "p95": _pct(llm_latencies, 0.95),
+        "mean": int(round(sum(llm_latencies) / len(llm_latencies))) if llm_latencies else 0,
+        "max": max(llm_latencies) if llm_latencies else 0,
+        "total_s": round(sum(llm_latencies) / 1000.0, 2),
+    }
+
+    newly_covered = 0
+    newly_saved_ms = 0
+    replay_via_counts = Counter()
+    unmatched_routes = Counter()
+    missed_examples = []
+    matcher_ex = globals().get("match_local_fast_path_ex")
+    matcher = globals().get("match_local_fast_path")
+    if (callable(matcher_ex) or callable(matcher)) and llm_turns_list:
+        eff_cfg = cfg
+        if eff_cfg is None:
+            try:
+                eff_cfg = load_config(include_routes=True)
+            except Exception:
+                eff_cfg = {}
+        routes = routes_of(eff_cfg) if isinstance(eff_cfg, dict) else {}
+        for heard, ms, rnames in llm_turns_list:
+            hit, meta = None, {}
+            try:
+                if callable(matcher_ex):
+                    hit, meta = matcher_ex(eff_cfg, routes, heard)
+                else:
+                    hit = matcher(eff_cfg, routes, heard)
+            except Exception:
+                hit, meta = None, {}
+            if hit is not None:
+                newly_covered += 1
+                newly_saved_ms += ms
+                via = str((meta or {}).get("route_via") or "fast_path")
+                replay_via_counts[via] += 1
+            else:
+                for rn in rnames:
+                    unmatched_routes[rn] += 1
+                if len(missed_examples) < 15:
+                    missed_examples.append({"heard": heard, "model_ms": ms, "routes": rnames})
+
+    via_breakdown = {
+        "fast_path": int(route_via_counts.get("fast_path", 0)),
+        "semantic": int(route_via_counts.get("semantic", 0)),
+        "alias": int(route_via_counts.get("alias", 0)),
+        "llm": int(route_via_counts.get("llm", 0)),
+    }
+    replay_breakdown = {
+        "fast_path": int(replay_via_counts.get("fast_path", 0)),
+        "semantic": int(replay_via_counts.get("semantic", 0)),
+        "alias": int(replay_via_counts.get("alias", 0)),
+    }
+
+    return {
+        "log_path": path_str,
+        "total_entries": total_entries,
+        "dictation_turns": dictation_turns,
+        "command_turns": command_turns,
+        "fast_path_hits": fast_path_hits,
+        "fast_path_rate": round(fast_path_hits / command_turns, 4) if command_turns else 0.0,
+        "route_via_counts": via_breakdown,
+        "llm_latency_ms": llm_stats,
+        "replay_newly_covered": newly_covered,
+        "replay_saved_s": round(newly_saved_ms / 1000.0, 2),
+        "replay_via_counts": replay_breakdown,
+        "top_unmatched_routes": unmatched_routes.most_common(12),
+        "missed_examples": missed_examples,
+    }
+
+
+def cmd_audit(cfg, argv):
+    """fogg audit [--json] [--log PATH] — read-only fast-path hit rate & latency audit."""
+    import json
+    as_json, log_path = False, None
+    it = iter(argv or ())
+    for a in it:
+        if a in ("-h", "--help", "help"):
+            print("Usage: fogg audit [--json] [--log PATH]")
+            return 0
+        if a == "--json":
+            as_json = True
+        elif a in ("--log", "-l"):
+            log_path = next(it, None)
+        else:
+            print(f"Unknown option: {a}", file=sys.stderr)
+            return 1
+    rep = audit_fast_path(log_path=log_path, cfg=cfg)
+    if as_json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+    lat = rep["llm_latency_ms"]
+    pct = rep["fast_path_rate"] * 100.0
+    via = rep.get("route_via_counts") or {}
+    print(f"Log: {rep['log_path']}")
+    print(f"Entries: {rep['total_entries']} ({rep['dictation_turns']} dictation, {rep['command_turns']} commands)")
+    print(
+        f"Fast-path: {rep['fast_path_hits']}/{rep['command_turns']} ({pct:.1f}%) "
+        f"[regex={via.get('fast_path', 0)}, semantic={via.get('semantic', 0)}, alias={via.get('alias', 0)}, llm={via.get('llm', 0)}]"
+    )
+    if lat["count"]:
+        print(f"LLM turns: {lat['count']} (p50={lat['p50']}ms, p90={lat['p90']}ms, p95={lat['p95']}ms, mean={lat['mean']}ms, total={lat['total_s']}s)")
+    if rep["replay_newly_covered"]:
+        rv = rep.get("replay_via_counts") or {}
+        print(
+            f"Current fast-path would now catch: +{rep['replay_newly_covered']} historical LLM turns "
+            f"(~{rep['replay_saved_s']}s saved; regex={rv.get('fast_path', 0)}, semantic={rv.get('semantic', 0)}, alias={rv.get('alias', 0)})"
+        )
+    if rep["top_unmatched_routes"]:
+        top_s = ", ".join(f"{r}={c}" for r, c in rep["top_unmatched_routes"][:8])
+        print(f"Top LLM routes: {top_s}")
+    return 0

@@ -297,18 +297,18 @@ _FAST_PATH_EXTENDED_POSITIVES = (
 )
 
 _FAST_PATH_ADVERSARIAL_NEGATIVES = (
-    "what is the volume?",
-    "can you open firefox?",
+    "what is the volume of a sphere?",
+    "can you explain why the build failed?",
     "how do I take a screenshot?",
-    "is night light on?",
+    "will it rain tomorrow?",
     "why is firefox slow?",
-    "what time is it",
+    "what is a closure?",
     "how to mute the mic",
     "where is my terminal",
     "who wrote this file",
     "when does the timer end",
-    "open firefox and mute",
-    "turn volume down then pause",
+    "lock screen and open firefox",
+    "close window and mute",
     "mute mic because it is noisy",
     "screenshot or screen recording",
     "make the border rounded",
@@ -668,7 +668,7 @@ def run_e2e_mock(fogg=None, sandbox=None):
                 sess = f"bench-ptt-{i}"
                 fogg.write("recording", sess)
                 t0 = time.perf_counter()
-                fogg.finish(cfg, session=sess, preheard="volume down")
+                fogg.finish(cfg, session=sess, preheard="pause")
                 ptt_samples.append((time.perf_counter() - t0) * 1000.0)
         ptt_ok = len(run_calls) == 10
 

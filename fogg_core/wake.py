@@ -482,9 +482,31 @@ def _wake_early_fast_path_ready(cfg, routes, candidate_raw, pattern, *, audio_s,
     if unfinished(rest):
         return False
     try:
-        return match_local_fast_path(cfg, routes, rest) is not None
+        return bool(is_safe_partial_fast_path(cfg, routes, rest))
     except Exception:
         return False
+
+
+def _maybe_wake_speculative_prefetch(cfg, routes, partial_text, pattern, *, session_id="", confirm=False):
+    """Kick off read-only speculative prefetch during wake/reply streaming partials."""
+    if confirm:
+        return
+    prefetch_fn = globals().get("maybe_speculative_prefetch")
+    if not callable(prefetch_fn):
+        return
+    raw = str(partial_text or "").strip()
+    if not raw:
+        return
+    _, rest = split_wake(raw, pattern, allow_mid=True)
+    if not rest or is_whisper_hallucination(rest) or unfinished(rest):
+        return
+    dangling_fn = globals().get("_partial_has_dangling_tail")
+    if callable(dangling_fn) and dangling_fn(rest):
+        return
+    try:
+        prefetch_fn(cfg, routes, rest, session_id=session_id)
+    except Exception:
+        pass
 
 
 class WakeStreamSession:
@@ -2105,8 +2127,13 @@ def _run_reply_capture(cfg, sid, cur, start_cancel_at, spark, endpoint, w, patte
                             partial_wakeup.set()
                 if to_send:
                     spark.send(to_send)
-                    write("stage_heard", to_send.get("full_text") or to_send["text"])
+                    heard_partial = to_send.get("full_text") or to_send["text"]
+                    write("stage_heard", heard_partial)
                     had_partial = True
+                    _maybe_wake_speculative_prefetch(
+                        cfg, reply_routes, heard_partial, pattern,
+                        session_id=f"reply-{partial_state['gen']}", confirm=is_confirm,
+                    )
 
             # Guard against steady non-speech noise (e.g. loud fan) trapping awake mode.
             if not had_partial and seconds >= 2.0 and (len(seg) - noise_check_len) >= int(1.2 * RATE * 2):
@@ -4430,8 +4457,13 @@ def cmd_listen(cfg, argv):
                             partial_wakeup.set()
                 if to_send:
                     spark.send(to_send)
-                    write("stage_heard", to_send.get("full_text") or to_send["text"])
+                    heard_partial = to_send.get("full_text") or to_send["text"]
+                    write("stage_heard", heard_partial)
                     had_partial = True
+                    _maybe_wake_speculative_prefetch(
+                        state["cfg"], wake_routes, heard_partial, pattern,
+                        session_id=f"wake-{partial_state['gen']}", confirm=follow_confirm,
+                    )
             if loud:
                 hold_s, looked = w["pause_s"], None   # still speaking: nothing is settled
                 if wake_stream is None and not wake_stream_failed and can_wake_stream():

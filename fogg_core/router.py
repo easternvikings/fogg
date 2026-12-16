@@ -1140,7 +1140,15 @@ _FAST_PATH_VOLUME = {
     "turn the volume up": "up",
     "turn up the volume": "up",
     "raise volume": "up",
+    "raise the volume": "up",
     "increase volume": "up",
+    "increase the volume": "up",
+    "sound up": "up",
+    "turn sound up": "up",
+    "turn the sound up": "up",
+    "turn up the sound": "up",
+    "raise sound": "up",
+    "increase sound": "up",
     "volume down": "down",
     "quieter": "down",
     "softer": "down",
@@ -1150,31 +1158,60 @@ _FAST_PATH_VOLUME = {
     "turn the volume down": "down",
     "turn down the volume": "down",
     "lower volume": "down",
+    "lower the volume": "down",
     "decrease volume": "down",
+    "decrease the volume": "down",
+    "sound down": "down",
+    "turn sound down": "down",
+    "turn the sound down": "down",
+    "turn down the sound": "down",
+    "lower sound": "down",
+    "decrease sound": "down",
     "mute": "mute",
-    "unmute": "mute",
     "mute audio": "mute",
-    "unmute audio": "mute",
     "mute sound": "mute",
     "mute the sound": "mute",
-    "unmute sound": "mute",
-    "unmute the sound": "mute",
     "mute volume": "mute",
+    "mute the volume": "mute",
     "mute speakers": "mute",
+    "mute the speakers": "mute",
+    "unmute": "unmute",
+    "unmute audio": "unmute",
+    "unmute sound": "unmute",
+    "unmute the sound": "unmute",
+    "unmute volume": "unmute",
+    "unmute the volume": "unmute",
+    "unmute speakers": "unmute",
+    "unmute the speakers": "unmute",
+    "toggle mute": "toggle",
+    "toggle audio mute": "toggle",
+    "toggle sound mute": "toggle",
+    "toggle volume mute": "toggle",
 }
 _FAST_PATH_VOICE = {
-    "mute fogg": "off",
-    "mute fog": "off",
-    "mute yourself": "off",
-    "stop talking": "off",
-    "be quiet": "off",
-    "turn off your voice": "off",
-    "silence fogg": "off",
-    "unmute fogg": "on",
-    "unmute fog": "on",
-    "unmute yourself": "on",
-    "speak aloud": "on",
-    "turn on your voice": "on",
+    "mute fogg": {"state": "off"},
+    "mute fog": {"state": "off"},
+    "mute yourself": {"state": "off"},
+    "stop talking": {"state": "off"},
+    "be quiet": {"state": "off"},
+    "turn off your voice": {"state": "off"},
+    "silence fogg": {"state": "off"},
+    "unmute fogg": {"state": "on"},
+    "unmute fog": {"state": "on"},
+    "unmute yourself": {"state": "on"},
+    "speak aloud": {"state": "on"},
+    "turn on your voice": {"state": "on"},
+    "voice status": {"state": "status"},
+    "tts status": {"state": "status"},
+    "list voices": {"state": "list"},
+    "speak faster": {"speed": "faster"},
+    "talk faster": {"speed": "faster"},
+    "voice faster": {"speed": "faster"},
+    "speak slower": {"speed": "slower"},
+    "talk slower": {"speed": "slower"},
+    "voice slower": {"speed": "slower"},
+    "normal voice speed": {"speed": "normal"},
+    "reset voice speed": {"speed": "normal"},
 }
 _FAST_PATH_CANCEL = frozenset((
     "cancel", "never mind", "nevermind", "cancel that", "forget it",
@@ -1191,11 +1228,87 @@ _FAST_PATH_WINDOW = {
     "close this window": "close",
 }
 
-_FAST_PATH_NIGHTLIGHT = frozenset((
-    "night light", "nightlight", "toggle night light", "toggle nightlight",
-    "night light on", "night light off", "nightlight on", "nightlight off",
-    "turn on night light", "turn off night light", "turn night light on", "turn night light off",
+_FAST_PATH_NIGHTLIGHT = {
+    "night light": "toggle",
+    "nightlight": "toggle",
+    "toggle night light": "toggle",
+    "toggle the night light": "toggle",
+    "toggle nightlight": "toggle",
+    "night light on": "on",
+    "nightlight on": "on",
+    "turn on night light": "on",
+    "turn on the night light": "on",
+    "turn night light on": "on",
+    "turn the night light on": "on",
+    "turn on nightlight": "on",
+    "turn nightlight on": "on",
+    "enable night light": "on",
+    "enable nightlight": "on",
+    "night light off": "off",
+    "nightlight off": "off",
+    "turn off night light": "off",
+    "turn off the night light": "off",
+    "turn night light off": "off",
+    "turn the night light off": "off",
+    "turn off nightlight": "off",
+    "turn nightlight off": "off",
+    "disable night light": "off",
+    "disable nightlight": "off",
+}
+
+_FAST_PATH_LOCK = frozenset((
+    "lock screen", "lock the screen", "lock my screen",
+    "lock computer", "lock the computer", "lock my computer",
+    "lock workstation", "lock desktop", "lock system",
 ))
+
+_FAST_PATH_BARGE_IN = {
+    "barge in on": "on",
+    "turn on barge in": "on",
+    "turn barge in on": "on",
+    "enable barge in": "on",
+    "barge in off": "off",
+    "turn off barge in": "off",
+    "turn barge in off": "off",
+    "disable barge in": "off",
+    "barge in auto": "auto",
+    "set barge in to auto": "auto",
+    "barge in toggle": "toggle",
+    "toggle barge in": "toggle",
+    "barge in status": "status",
+    "check barge in": "status",
+}
+
+_FAST_PATH_FAST_PATH = {
+    "fast path on": "on",
+    "turn on fast path": "on",
+    "enable fast path": "on",
+    "fast path off": "off",
+    "turn off fast path": "off",
+    "disable fast path": "off",
+    "fast path toggle": "toggle",
+    "toggle fast path": "toggle",
+    "fast path status": "status",
+    "check fast path": "status",
+}
+
+_FAST_PATH_MEMORY_STATUS = frozenset((
+    "memory status", "fogg memory status", "active memory", "list memory",
+))
+
+_FAST_PATH_WATCH_LIST = frozenset((
+    "list watches", "show watches", "active watches", "watch status", "watches status",
+))
+
+_FAST_PATH_KNOWN_URLS = {
+    "youtube": "https://youtube.com",
+    "reddit": "https://reddit.com",
+    "gmail": "https://mail.google.com",
+    "hacker news": "https://news.ycombinator.com",
+    "hackernews": "https://news.ycombinator.com",
+    "wikipedia": "https://wikipedia.org",
+    "github": "https://github.com",
+}
 
 _FAST_PATH_SCREENSHOT = {
     "screenshot": "smart",
@@ -1283,6 +1396,15 @@ _FAST_PATH_MODEL = {
     "use codex": {"op": "switch", "provider": "codex"},
     "use local": {"op": "switch", "provider": "local"},
     "use local model": {"op": "switch", "provider": "local"},
+    "use gemini": {"op": "switch", "provider": "gemini"},
+    "use antigravity": {"op": "switch", "provider": "antigravity"},
+    "use claude": {"op": "switch", "provider": "claude"},
+    "use openai": {"op": "switch", "provider": "openai"},
+    "use openrouter": {"op": "switch", "provider": "openrouter"},
+    "use opencode": {"op": "switch", "provider": "opencode"},
+    "use anthropic": {"op": "switch", "provider": "anthropic"},
+    "model status": {"op": "status"},
+    "list models": {"op": "list"},
 }
 
 _FAST_PATH_DEVICE = {
@@ -1384,6 +1506,33 @@ _FAST_PATH_DEVICE = {
     "power panel": {"control": "power", "action": "panel"},
     "open power menu": {"control": "power", "action": "panel"},
     "open power": {"control": "power", "action": "panel"},
+    "performance mode": {"control": "power", "action": "set", "target": "performance"},
+    "performance profile": {"control": "power", "action": "set", "target": "performance"},
+    "power profile performance": {"control": "power", "action": "set", "target": "performance"},
+    "set power profile to performance": {"control": "power", "action": "set", "target": "performance"},
+    "switch power profile to performance": {"control": "power", "action": "set", "target": "performance"},
+    "set power mode to performance": {"control": "power", "action": "set", "target": "performance"},
+    "use performance mode": {"control": "power", "action": "set", "target": "performance"},
+    "balanced mode": {"control": "power", "action": "set", "target": "balanced"},
+    "balanced profile": {"control": "power", "action": "set", "target": "balanced"},
+    "power profile balanced": {"control": "power", "action": "set", "target": "balanced"},
+    "set power profile to balanced": {"control": "power", "action": "set", "target": "balanced"},
+    "switch power profile to balanced": {"control": "power", "action": "set", "target": "balanced"},
+    "set power mode to balanced": {"control": "power", "action": "set", "target": "balanced"},
+    "use balanced mode": {"control": "power", "action": "set", "target": "balanced"},
+    "power saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "power saver mode": {"control": "power", "action": "set", "target": "power-saver"},
+    "power saving mode": {"control": "power", "action": "set", "target": "power-saver"},
+    "battery saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "battery saver mode": {"control": "power", "action": "set", "target": "power-saver"},
+    "power profile power saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "set power profile to power saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "switch power profile to power saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "set power mode to power saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "use power saver": {"control": "power", "action": "set", "target": "power-saver"},
+    "use power saver mode": {"control": "power", "action": "set", "target": "power-saver"},
+    "list power profiles": {"control": "power", "action": "list"},
+    "power profiles": {"control": "power", "action": "list"},
 }
 
 _FAST_PATH_TASK_LIST = frozenset((
@@ -1550,6 +1699,70 @@ def _open_folder_route_spec():
         "action": "open_folder",
         "label": "Opening {name}",
         "silent": True,
+    }
+
+
+def _local_query_route_spec():
+    return {
+        "name": "local_query",
+        "description": "Offline time/date/tz, battery, math/units, system status, now playing, define, or wiki.",
+        "action": "local_query",
+        "args": {
+            "kind": {
+                "map": {
+                    "time": "time",
+                    "date": "date",
+                    "tz": "tz",
+                    "battery": "battery",
+                    "math": "math",
+                    "unit": "unit",
+                    "system_status": "system_status",
+                    "now_playing": "now_playing",
+                    "define": "define",
+                    "wiki": "wiki",
+                    "alias_error": "alias_error",
+                }
+            },
+            "target": {"optional": True},
+            "expr": {"optional": True},
+        },
+    }
+
+
+def _undo_route_spec():
+    return {
+        "name": "undo",
+        "description": "Undo the most recent reversible fast-path command within 30 seconds.",
+        "action": "undo",
+        "args": {
+            "scope": {
+                "map": {"last": "last"},
+                "optional": True,
+            },
+        },
+    }
+
+
+def _system_action_route_spec():
+    return {
+        "name": "system_action",
+        "description": "Omarchy system actions (sleep, service restart, OCR/QR/recording, clipboard/emoji menus, dock, display text size).",
+        "action": "system_action",
+        "args": {
+            "kind": {
+                "map": {
+                    "sleep": "sleep",
+                    "restart": "restart",
+                    "capture": "capture",
+                    "menu": "menu",
+                    "dock": "dock",
+                    "text_size": "text_size",
+                }
+            },
+            "target": {"optional": True},
+            "op": {"optional": True},
+            "value": {"optional": True},
+        },
     }
 
 
@@ -2086,6 +2299,9 @@ def open_folder_command(folder_path):
 def _fp_match_folder_explicit(raw_trim):
     """Match explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`)."""
     import re
+    low = raw_trim.lower()
+    if not (low.startswith("open ") or low.startswith("show ") or low.startswith("go to ")):
+        return None
     if not callable(globals().get("user_folders")) or not callable(globals().get("find_folder")):
         return None
     m_path = re.fullmatch(r"open\s+((?:~(?:/[^\s]*)?|/[^\s]+))", raw_trim, flags=re.I)
@@ -2131,6 +2347,8 @@ def _fp_match_folder_explicit(raw_trim):
 def _fp_match_folder_bare(raw_trim):
     """Match bare `open [the|my] <top-level/XDG/bookmarked folder>` after desktop apps fail to match."""
     import re
+    if not raw_trim.lower().startswith("open "):
+        return None
     if not callable(globals().get("user_folders")) or not callable(globals().get("find_folder")):
         return None
     m_bare = re.fullmatch(r"open\s+(?:(the|my)\s+)?(.+)", raw_trim, flags=re.I)
@@ -2159,6 +2377,16 @@ def _fp_match_folder_bare(raw_trim):
     return None
 
 
+_FAST_PATH_DESKTOP_TRIGGERS = frozenset((
+    "theme", "themes", "wallpaper", "waybar", "bar", "font",
+    "animations", "awake", "idle", "sleep", "screensaver", "touchpad",
+))
+_FAST_PATH_OVERLAY_TRIGGERS = frozenset((
+    "dictation", "dictate", "dictating", "overlay", "orb", "spark",
+    "style", "styles", "design", "designs", "cradle", "ribbon",
+))
+
+
 def _fp_match_desktop(raw_trim, phrase):
     """Match unambiguous native Omarchy desktop commands (themes, wallpapers, fonts, bar, toggles).
 
@@ -2166,6 +2394,8 @@ def _fp_match_desktop(raw_trim, phrase):
     `change theme to dark in vscode`) never false-positive.
     """
     import re
+    if not (set(phrase.split()) & _FAST_PATH_DESKTOP_TRIGGERS):
+        return None
 
     # 1. Themes (dynamically validated against installed Omarchy themes).
     m_theme = re.fullmatch(
@@ -2288,6 +2518,8 @@ _FAST_PATH_OVERLAY_STYLE_EXACT = {
 def _fp_match_overlay_style(phrase):
     """Match unambiguous zero-LLM voice commands for Fogg overlay design switching."""
     import re
+    if not (set(phrase.split()) & _FAST_PATH_OVERLAY_TRIGGERS):
+        return None
 
     # Dictation-only design (`dictation style silk`, `set dictation design to silk ribbon`,
     # `use silk for dictation`, `dictation style same as overlay`).
@@ -2341,62 +2573,1145 @@ def _fp_match_overlay_style(phrase):
     return None
 
 
-def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
-    """Deterministic <20ms, 0-token local router for unambiguous short commands.
+_FAST_PATH_SPOKEN_PCT = {
+    "zero": 0, "five": 5, "ten": 10, "fifteen": 15, "twenty": 20,
+    "twenty five": 25, "thirty": 30, "thirty five": 35, "forty": 40,
+    "forty five": 45, "fifty": 50, "sixty": 60, "seventy": 70,
+    "seventy five": 75, "eighty": 80, "ninety": 90, "hundred": 100,
+    "one hundred": 100, "half": 50, "max": 100, "full": 100,
+}
 
-    Returns `[(route_name, args)]` or `None` to fall through to the LLM router.
-    Strictly guarded against questions, multi-clause sentences, and >6-word utterances
-    (up to 14 words only for explicit prefixed payload commands: `note ...`,
-    `take a note ...`, `set [a] timer ...`).
+_FAST_PATH_TRAILING_WAKE_PROTECT = frozenset((
+    "mute", "unmute", "silence", "open", "launch", "start", "use", "style",
+    "design", "to", "for", "about", "the", "my", "a", "an", "in", "on", "of",
+    "at", "with", "from", "restart", "update", "kill", "stop", "configure",
+    "fix", "check", "describe", "explain", "called", "named",
+))
+
+_FAST_PATH_TIME_EXACT = frozenset((
+    "what time is it", "whats the time", "what is the time", "current time",
+    "local time", "time now", "the time", "what time it is",
+    "do you know what time it is", "got the time", "time right now",
+    "what time is it now", "what time is it right now",
+))
+_FAST_PATH_DATE_EXACT = frozenset((
+    "what date is it", "whats the date", "what is the date",
+    "whats todays date", "what is todays date", "todays date",
+    "current date", "the date", "what day is it", "what day is today",
+    "what day is it today", "whats today", "what is today",
+    "what day of the week is it", "what day of the week is today",
+    "date today", "today date", "what is the date today", "whats the date today",
+))
+_FAST_PATH_TZ_BAD_WORDS = frozenset((
+    "seconds", "second", "ms", "milliseconds", "millisecond", "minutes",
+    "minute", "hours", "hour", "days", "day", "unix", "epoch", "iso",
+    "python", "js", "javascript", "rust", "bash", "linux", "code", "file",
+    "function", "loop", "total", "memory", "this", "that", "here", "the",
+    "my", "our", "a", "an", "progress",
+))
+_FAST_PATH_BATTERY_EXACT = frozenset((
+    "battery", "battery level", "battery status", "battery percentage",
+    "battery percent", "battery life", "battery left", "battery remaining",
+    "my battery", "the battery", "how much battery",
+    "how much battery do i have", "how much battery is left",
+    "how much battery left", "whats the battery", "what is the battery",
+    "whats my battery", "what is my battery", "whats the battery level",
+    "what is the battery level", "whats the battery percentage",
+    "what is the battery percentage", "whats my battery level",
+    "what is my battery level", "is it charging", "is my laptop charging",
+    "is the laptop charging", "is battery charging", "is the battery charging",
+    "am i charging", "are we charging", "charging status", "power status",
+))
+_FAST_PATH_NOW_PLAYING_EXACT = frozenset((
+    "whats playing", "what is playing", "whats currently playing",
+    "what is currently playing", "now playing", "current song",
+    "current track", "whats this song", "what is this song",
+    "what song is this", "what track is this", "what song is playing",
+    "what track is playing", "what music is playing",
+))
+_FAST_PATH_SYSTEM_STATUS = {
+    "volume status": "volume",
+    "whats the volume": "volume",
+    "what is the volume": "volume",
+    "whats my volume": "volume",
+    "what is my volume": "volume",
+    "current volume": "volume",
+    "volume level": "volume",
+    "is audio muted": "volume",
+    "is sound muted": "volume",
+    "is volume muted": "volume",
+    "are speakers muted": "volume",
+    "brightness status": "brightness",
+    "whats the brightness": "brightness",
+    "what is the brightness": "brightness",
+    "current brightness": "brightness",
+    "brightness level": "brightness",
+    "screen brightness": "brightness",
+    "mic status": "mic",
+    "microphone status": "mic",
+    "is mic muted": "mic",
+    "is the mic muted": "mic",
+    "is my mic muted": "mic",
+    "is microphone muted": "mic",
+    "is the microphone muted": "mic",
+    "is my microphone muted": "mic",
+    "is mic on": "mic",
+    "is the mic on": "mic",
+    "is my mic on": "mic",
+    "is microphone on": "mic",
+    "is the microphone on": "mic",
+    "dnd status": "dnd",
+    "do not disturb status": "dnd",
+    "is dnd on": "dnd",
+    "is do not disturb on": "dnd",
+    "is dnd enabled": "dnd",
+    "is do not disturb enabled": "dnd",
+    "bluetooth status": "bluetooth",
+    "is bluetooth on": "bluetooth",
+    "is bluetooth enabled": "bluetooth",
+    "is bluetooth off": "bluetooth",
+    "is bluetooth connected": "bluetooth",
+    "nightlight status": "nightlight",
+    "night light status": "nightlight",
+    "is night light on": "nightlight",
+    "is nightlight on": "nightlight",
+    "is the night light on": "nightlight",
+    "power profile": "power_profile",
+    "power profile status": "power_profile",
+    "current power profile": "power_profile",
+    "whats the power profile": "power_profile",
+    "what is the power profile": "power_profile",
+    "whats my power profile": "power_profile",
+    "what is my power profile": "power_profile",
+    "which power profile": "power_profile",
+    "power mode": "power_profile",
+    "current power mode": "power_profile",
+    "wifi status": "wifi",
+    "wi fi status": "wifi",
+    "network status": "wifi",
+    "am i connected to wifi": "wifi",
+    "am i connected to wi fi": "wifi",
+    "is wifi on": "wifi",
+    "is wifi connected": "wifi",
+    "which wifi": "wifi",
+    "what wifi am i on": "wifi",
+    "what network am i on": "wifi",
+    "whats my wifi": "wifi",
+    "what is my wifi": "wifi",
+    "my ip": "ip",
+    "my ip address": "ip",
+    "local ip": "ip",
+    "local ip address": "ip",
+    "ip address": "ip",
+    "whats my ip": "ip",
+    "what is my ip": "ip",
+    "whats my ip address": "ip",
+    "what is my ip address": "ip",
+    "whats my local ip": "ip",
+    "what is my local ip": "ip",
+    "ram usage": "ram",
+    "memory usage": "ram",
+    "how much ram": "ram",
+    "how much ram is free": "ram",
+    "how much ram is used": "ram",
+    "how much memory is free": "ram",
+    "how much memory is used": "ram",
+    "whats my ram usage": "ram",
+    "what is my ram usage": "ram",
+    "ram status": "ram",
+    "free ram": "ram",
+    "free memory": "ram",
+    "disk usage": "disk",
+    "disk space": "disk",
+    "storage usage": "disk",
+    "storage space": "disk",
+    "how much disk space": "disk",
+    "how much disk space is left": "disk",
+    "how much disk space left": "disk",
+    "how much storage is left": "disk",
+    "how much storage left": "disk",
+    "free disk space": "disk",
+    "disk status": "disk",
+    "uptime": "uptime",
+    "system uptime": "uptime",
+    "whats the uptime": "uptime",
+    "what is the uptime": "uptime",
+    "how long has the computer been on": "uptime",
+    "how long has the system been running": "uptime",
+    "how long has my computer been running": "uptime",
+}
+_FAST_PATH_CHECK_CONTROL_STATUS = {
+    "night light": "nightlight",
+    "the night light": "nightlight",
+    "nightlight": "nightlight",
+    "volume": "volume",
+    "the volume": "volume",
+    "sound": "volume",
+    "brightness": "brightness",
+    "the brightness": "brightness",
+    "mic": "mic",
+    "the mic": "mic",
+    "microphone": "mic",
+    "the microphone": "mic",
+    "dnd": "dnd",
+    "do not disturb": "dnd",
+    "bluetooth": "bluetooth",
+    "wifi": "wifi",
+    "wi fi": "wifi",
+    "power profile": "power_profile",
+    "the power profile": "power_profile",
+    "uptime": "uptime",
+    "system uptime": "uptime",
+    "the uptime": "uptime",
+}
+_FAST_PATH_GRATITUDE_NOISE = frozenset((
+    "thank you", "thanks", "thanks a lot", "thank you so much", "thanks so much",
+    "appreciate it", "i appreciate it",
+    "i", "a", "o", "uh", "um", "uhh", "umm", "er", "eh", "hm", "hmm", "hmmm",
+    "oh", "ohh", "ah", "ahh", "mm", "mmm", "la la la", "la la la la",
+))
+_FAST_PATH_UNDO = frozenset((
+    "undo that", "undo last", "undo last command", "undo last action",
+    "revert that", "take that back", "change it back", "put it back",
+))
+_FAST_PATH_SYSTEM_ACTION_EXACT = {
+    # Sleep / suspend (confirmation-gated in classify_risky_action; never bare "sleep" or "go to sleep")
+    "sleep computer": {"kind": "sleep"},
+    "suspend computer": {"kind": "sleep"},
+    "put computer to sleep": {"kind": "sleep"},
+    "put the computer to sleep": {"kind": "sleep"},
+    "put my computer to sleep": {"kind": "sleep"},
+    "suspend system": {"kind": "sleep"},
+    "suspend the system": {"kind": "sleep"},
+    "sleep system": {"kind": "sleep"},
+    "suspend my computer": {"kind": "sleep"},
+    "sleep my computer": {"kind": "sleep"},
+    # Service recovery (never bare "restart"; shell is confirmation-gated)
+    "restart audio": {"kind": "restart", "target": "audio"},
+    "restart sound": {"kind": "restart", "target": "audio"},
+    "restart pipewire": {"kind": "restart", "target": "audio"},
+    "restart bluetooth": {"kind": "restart", "target": "bluetooth"},
+    "restart wifi": {"kind": "restart", "target": "wifi"},
+    "restart wi fi": {"kind": "restart", "target": "wifi"},
+    "restart shell": {"kind": "restart", "target": "shell"},
+    "restart omarchy shell": {"kind": "restart", "target": "shell"},
+    "restart the shell": {"kind": "restart", "target": "shell"},
+    # Capture (OCR, QR, screen recording)
+    "capture text": {"kind": "capture", "target": "ocr"},
+    "ocr": {"kind": "capture", "target": "ocr"},
+    "ocr screen": {"kind": "capture", "target": "ocr"},
+    "copy text from screen": {"kind": "capture", "target": "ocr"},
+    "scan qr": {"kind": "capture", "target": "qr"},
+    "scan qr code": {"kind": "capture", "target": "qr"},
+    "capture qr": {"kind": "capture", "target": "qr"},
+    "capture qr code": {"kind": "capture", "target": "qr"},
+    "record screen": {"kind": "capture", "target": "record"},
+    "record the screen": {"kind": "capture", "target": "record"},
+    "start screen recording": {"kind": "capture", "target": "record"},
+    "start recording": {"kind": "capture", "target": "record"},
+    "stop screen recording": {"kind": "capture", "target": "record_stop"},
+    "stop recording": {"kind": "capture", "target": "record_stop"},
+    "recording status": {"kind": "capture", "target": "record_status"},
+    # Menus
+    "clipboard history": {"kind": "menu", "target": "clipboard"},
+    "open clipboard history": {"kind": "menu", "target": "clipboard"},
+    "show clipboard history": {"kind": "menu", "target": "clipboard"},
+    "open clipboard": {"kind": "menu", "target": "clipboard"},
+    "emoji picker": {"kind": "menu", "target": "emoji"},
+    "open emoji picker": {"kind": "menu", "target": "emoji"},
+    "show emoji picker": {"kind": "menu", "target": "emoji"},
+    "open emojis": {"kind": "menu", "target": "emoji"},
+    "open emoji menu": {"kind": "menu", "target": "emoji"},
+    # Dock
+    "hide dock": {"kind": "dock", "op": "hide"},
+    "hide the dock": {"kind": "dock", "op": "hide"},
+    "show dock": {"kind": "dock", "op": "show"},
+    "show the dock": {"kind": "dock", "op": "show"},
+    "toggle dock": {"kind": "dock", "op": "toggle"},
+    "toggle the dock": {"kind": "dock", "op": "toggle"},
+    "dock status": {"kind": "dock", "op": "status"},
+}
+_FAST_PATH_SYSTEM_ACTION_STAGE1 = {
+    "recording status": {"kind": "capture", "target": "record_status"},
+    "is screen recording": {"kind": "capture", "target": "record_status"},
+    "am i recording": {"kind": "capture", "target": "record_status"},
+    "dock status": {"kind": "dock", "op": "status"},
+    "display text size status": {"kind": "text_size", "op": "status"},
+    "screen text size status": {"kind": "text_size", "op": "status"},
+    "system text size status": {"kind": "text_size", "op": "status"},
+    "whats the display text size": {"kind": "text_size", "op": "status"},
+    "what is the display text size": {"kind": "text_size", "op": "status"},
+    "whats the screen text size": {"kind": "text_size", "op": "status"},
+    "what is the screen text size": {"kind": "text_size", "op": "status"},
+    "whats the system text size": {"kind": "text_size", "op": "status"},
+    "what is the system text size": {"kind": "text_size", "op": "status"},
+}
+_FAST_PATH_DEFINE_BAD_WORDS = frozenset((
+    "a", "an", "the", "my", "this", "that", "it", "there", "here", "our", "your",
+    "var", "let", "const", "def", "fn", "pub", "async", "await", "struct", "impl",
+    "null", "none", "nil", "true", "false", "self", "cls", "args", "kwargs",
+    "div", "span", "flex", "grid", "css", "html", "json", "toml", "yaml",
+    "http", "ssh", "git", "sudo", "function", "variable", "class", "route", "schema",
+))
+_FAST_PATH_MODEL_STATUS_EXACT = frozenset((
+    "which model", "what model", "which model are you", "what model are you",
+    "what model are you using", "which model are you using", "which llm",
+    "what llm", "current model", "model status", "active model",
+    "which provider", "what provider", "current provider",
+))
+_FAST_PATH_VOICE_STATUS_EXACT = frozenset((
+    "are you muted", "is your voice muted", "is fogg muted", "is fog muted",
+    "is voice on", "is voice muted", "voice status", "tts status",
+))
+_FAST_PATH_THEME_STATUS_EXACT = frozenset((
+    "current theme", "whats the theme", "what is the theme",
+    "whats the current theme", "what is the current theme",
+    "which theme", "which theme is this", "what theme is this",
+    "theme status", "current omarchy theme",
+))
+_FAST_PATH_FONT_STATUS_EXACT = frozenset((
+    "current font", "whats the font", "what is the font",
+    "whats the current font", "what is the current font",
+    "which font", "what font is this", "font status",
+    "current system font", "current desktop font",
+))
+_FAST_PATH_WEATHER_LOCAL_EXACT = frozenset((
+    "weather", "the weather", "current weather", "whats the weather",
+    "what is the weather", "whats the weather like", "what is the weather like",
+    "hows the weather", "how is the weather", "whats the weather outside",
+    "what is the weather outside", "whats the weather today",
+    "what is the weather today", "weather today", "weather now",
+    "weather outside", "whats the temperature", "what is the temperature",
+    "whats the temperature outside", "what is the temperature outside",
+    "current temperature", "temperature outside", "how warm is it",
+    "how cold is it", "how hot is it", "is it raining",
+    "is it raining outside", "is it snowing", "is it snowing outside",
+    "is it sunny", "is it cold outside", "is it hot outside",
+    "is it warm outside",
+))
+_FAST_PATH_WEATHER_EXCLUDE = frozenset((
+    "forecast", "tomorrow", "tonight", "yesterday", "week", "weekend",
+    "hourly", "umbrella", "coat", "jacket", "wear", "dress",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "next", "later", "future", "climate", "history", "why", "explain",
+    "api", "app", "widget", "plugin", "script", "code", "raincoat",
+))
+
+_FAST_PATH_UNIT_CATS = {}
+for _u in (
+    "c", "f", "k", "celsius", "centigrade", "fahrenheit", "kelvin",
+    "deg c", "deg f", "degrees c", "degrees f", "degrees celsius",
+    "degrees fahrenheit", "degree c", "degree f", "degree celsius",
+    "degree fahrenheit", "°c", "°f",
+):
+    _FAST_PATH_UNIT_CATS.setdefault(_u, set()).add("temp")
+for _u in (
+    "km", "kilometer", "kilometers", "kilometre", "kilometres",
+    "mi", "mile", "miles", "m", "meter", "meters", "metre", "metres",
+    "cm", "centimeter", "centimeters", "centimetre", "centimetres",
+    "mm", "millimeter", "millimeters", "millimetre", "millimetres",
+    "ft", "foot", "feet", "in", "inch", "inches", "yd", "yard", "yards",
+):
+    _FAST_PATH_UNIT_CATS.setdefault(_u, set()).add("length")
+for _u in (
+    "kg", "kilogram", "kilograms", "kilo", "kilos", "lb", "lbs",
+    "pound", "pounds", "g", "gram", "grams", "oz", "ounce", "ounces",
+):
+    _FAST_PATH_UNIT_CATS.setdefault(_u, set()).add("mass")
+for _u in (
+    "b", "byte", "bytes", "kb", "kilobyte", "kilobytes",
+    "mb", "megabyte", "megabytes", "gb", "gigabyte", "gigabytes",
+    "tb", "terabyte", "terabytes",
+):
+    _FAST_PATH_UNIT_CATS.setdefault(_u, set()).add("data")
+for _u in (
+    "usd", "eur", "gbp", "jpy", "cad", "aud", "chf", "cny", "inr", "sek",
+    "nok", "dkk", "pln", "czk", "brl", "mxn", "krw", "sgd", "hkd", "nzd",
+    "zar", "try", "dollar", "dollars", "us dollar", "us dollars",
+    "euro", "euros", "pound", "pounds", "british pound", "british pounds",
+    "yen", "yuan", "franc", "francs", "krona", "kronor",
+    "zloty", "rupee", "rupees", "won",
+):
+    _FAST_PATH_UNIT_CATS.setdefault(_u, set()).add("currency")
+_FAST_PATH_CURRENCY_SYMBOLS = {"$": "usd", "€": "eur", "£": "gbp", "¥": "jpy"}
+
+_FAST_PATH_NON_CHAIN_CONJUNCTIONS = frozenset((
+    "but", "or", "because", "before", "after", "while", "if", "also",
+))
+_FAST_PATH_CHAIN_FORBIDDEN_ROUTES = frozenset((
+    "lock", "notes", "reminder", "web_search", "timer", "local_query",
+    "web_answer", "ignore", "task", "hud", "answer", "type", "agent",
+    "terminal", "harness", "undo",
+))
+_PARTIAL_DANGLING_TAIL = frozenset((
+    "and", "then", "to", "in", "for", "by", "at", "of", "with", "from", "into",
+))
+_PARTIAL_PREFIX_ONLY = frozenset((
+    "set", "open", "google", "search", "remind", "note", "launch", "start",
+    "check", "show", "tell",
+))
+_PARTIAL_EXTENDABLE_ROUTES = frozenset((
+    "web_search", "reminder", "web_answer", "local_query",
+))
+_WEB_SEARCH_LOCAL_TARGETS = (
+    r"(?:repo|repository|files?|code|codebase|notes?|logs?|history|"
+    r"clipboard|project|workspace|git|folder|directory)"
+)
+_WEB_TLDS = (
+    "com|org|net|io|dev|ai|app|co|edu|gov|gg|me|tv|uk|de|fr|jp|lt|no|se|fi|eu|news|wiki"
+)
+
+
+_FAST_PATH_WEATHER_TRIGGERS = frozenset((
+    "weather", "temperature", "raining", "snowing", "sunny", "warm", "cold", "hot",
+))
+_FAST_PATH_VOLUME_TRIGGERS = frozenset((
+    "volume", "sound", "audio", "louder", "quieter", "softer", "turn",
+))
+_FP_RE_CACHE = {}
+_FP_WAKE_RE_CACHE = {}
+
+
+def _fp_re(pattern, flags=0):
+    key = (pattern, flags)
+    compiled = _FP_RE_CACHE.get(key)
+    if compiled is None:
+        import re
+        compiled = re.compile(pattern, flags)
+        _FP_RE_CACHE[key] = compiled
+    return compiled
+
+
+def _internal_route_enabled(cfg, routes, name):
+    if not routes:
+        return False
+    if name in routes:
+        return True
+    if "answer" not in routes:
+        return False
+    for r in (cfg.get("route") or ()) if isinstance(cfg, dict) else ():
+        if isinstance(r, dict) and r.get("name") == name and r.get("enabled") is False:
+            return False
+    return True
+
+
+def _local_query_enabled(cfg, routes):
+    return _internal_route_enabled(cfg, routes, "local_query")
+
+
+def _fp_has_self_correction(text):
+    """True when spoken payload contains a mid-sentence self-correction ('i mean', 'wait no', ...)."""
+    import re
+    s = str(text or "")
+    if not s:
+        return False
+    low = s.lower()
+    if not any(k in low for k in ("mean", "wait", "actually", "scratch", "sorry", "never")):
+        return False
+    return bool(_fp_re(
+        r"\b(?:i\s+mean|wait\s+no|no\s+wait|actually|scratch\s+that|sorry\s+no|never\s?mind)\b",
+        re.I,
+    ).search(s))
+
+
+def _fp_normalize(text):
+    import re
+    norm = _fp_re(r"[\"'`’“”]+").sub("", str(text or "").lower())
+    norm = _fp_re(r"[.,!?;:]+$").sub("", norm).strip()
+    norm = _fp_re(r"[-/]+").sub(" ", norm)
+    norm = _fp_re(r"[^\w\s]").sub("", norm)
+    words = norm.split()
+    return words, " ".join(words)
+
+
+def _fp_strip_wake(raw, cfg):
+    """Strip optional leading AND trailing wake-word address from `raw`.
+
+    Preserves trailing `?` presence separately and avoids stripping object uses
+    like `mute fogg`, `open fogg`, `fog ribbon`, or `dictation style fog`.
     """
     import re
-    if not speech_settings(cfg).get("fast_path", True):
+    s = str(raw or "").strip()
+    if not s:
+        return "", False
+    had_qmark = "?" in s
+    wake_words = [
+        str(w).strip().lower()
+        for w in ((cfg.get("wake", {}) if isinstance(cfg, dict) else {}).get("words") or ("fogg", "fog"))
+        if str(w).strip()
+    ]
+    if not wake_words:
+        return s, had_qmark
+    s_low = s.lower()
+    if not any(w in s_low for w in wake_words):
+        return s, had_qmark
+    w_key = tuple(sorted(set(wake_words), key=lambda x: (-len(x), x)))
+    w_res = _FP_WAKE_RE_CACHE.get(w_key)
+    if w_res is None:
+        w_pat = "|".join(re.escape(w) for w in w_key)
+        w_res = (
+            re.compile(r"^(?:fog|fogg)\s+ribbon\b", re.I),
+            re.compile(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", re.I),
+            re.compile(rf"^(.+?)\s*[,;—–-]+\s*(?:hey\s+)?(?:{w_pat})([.!?;:\s]*)$", re.I),
+            re.compile(rf"^(.+?)\s+(?:{w_pat})([.!?;:\s]*)$", re.I),
+        )
+        _FP_WAKE_RE_CACHE[w_key] = w_res
+    re_ribbon, re_lead, re_trail_p, re_trail_s = w_res
+    # Leading wake word ("Hey Fogg, ...", "Fogg, ...").
+    if not re_ribbon.match(s):
+        m_lead = re_lead.match(s)
+        if m_lead:
+            s = m_lead.group(1).strip()
+    # Trailing wake word with explicit punctuation separator ("Never mind, fogg.", "Volume up, fog").
+    m_trail_p = re_trail_p.match(s)
+    if m_trail_p:
+        head = m_trail_p.group(1).strip()
+        if head:
+            s = head + ("?" if "?" in m_trail_p.group(2) else "")
+    else:
+        # Space-separated trailing wake word ("never mind fog", "volume up fogg") only when
+        # the preceding word is not an object-taking verb/preposition.
+        m_trail_s = re_trail_s.match(s)
+        if m_trail_s:
+            head = m_trail_s.group(1).strip()
+            head_words = _fp_re(r"[a-zA-Z0-9]+").findall(head.lower())
+            if head_words and head_words[-1] not in _FAST_PATH_TRAILING_WAKE_PROTECT:
+                s = head + ("?" if "?" in m_trail_s.group(2) else "")
+    return s.strip(), had_qmark
+
+
+def _fp_strip_polite(raw_trim):
+    """Strip at most 1 optional imperative-safe leading polite wrapper and optional trailing `please`.
+
+    Query-only wrappers (`check`, `tell me`, `show me`) are intentionally NOT stripped here
+    so they can never trigger Stage 2 mutating imperatives.
+    Returns `(core_raw, stripped_any, stripped_polite_q)` without mutating `raw_trim`.
+    """
+    import re
+    s = str(raw_trim or "").strip()
+    if not s:
+        return "", False, False
+    s_low = s.lower()
+    stripped_any = False
+    stripped_polite_q = False
+    if s_low.startswith(("can ", "could ", "would ", "will ", "please", "just ", "go ahead")):
+        m_lead = _fp_re(
+            r"^(?:(can\s+you|could\s+you|would\s+you|will\s+you)(?:\s+please)?|"
+            r"(please|just|go\s+ahead\s+and))[\s,]+(.+)$",
+            re.I,
+        ).match(s)
+        if m_lead:
+            cand = m_lead.group(3).strip()
+            if cand:
+                s = cand
+                s_low = s.lower()
+                stripped_any = True
+                if m_lead.group(1) or (m_lead.group(2) and m_lead.group(2).lower() == "please"):
+                    stripped_polite_q = True
+    if s_low.endswith("please"):
+        m_trail = _fp_re(r"^(.+?)[\s,]+please$", re.I).match(s)
+        if m_trail:
+            cand = m_trail.group(1).strip()
+            if cand:
+                s = cand
+                stripped_any = True
+                stripped_polite_q = True
+    return s, stripped_any, stripped_polite_q
+
+
+def _fp_strip_query_wrapper(raw_trim):
+    """Strip at most 1 optional query-only leading wrapper (`check`, `tell me`, `show me`).
+
+    Used strictly in Stage 1 deterministic queries — NEVER in Stage 2 imperatives or chains.
+    """
+    import re
+    s = str(raw_trim or "").strip()
+    if not s:
+        return ""
+    s_low = s.lower()
+    if not s_low.startswith(("tell me", "check ", "show me")):
+        return ""
+    m = _fp_re(r"^(?:tell\s+me|check|show\s+me)[\s,]+(.+)$", re.I).match(s)
+    return m.group(1).strip() if m and m.group(1).strip() else ""
+
+
+def _fp_is_known_tz(place):
+    """True when `place` resolves cleanly in `_TZ_CITY_MAP` or as an explicit IANA timezone."""
+    raw = str(place or "").strip()
+    if not raw:
+        return False
+    norm = _fp_re(r"[^\w\s/+-]").sub("", raw.lower())
+    norm = " ".join(norm.split())
+    if not norm:
+        return False
+    tz_map = globals().get("_TZ_CITY_MAP")
+    if isinstance(tz_map, dict) and norm in tz_map:
+        return True
+    if "/" in raw:
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(raw)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _fp_parse_pct(tok):
+    s = " ".join(str(tok or "").strip().lower().replace("-", " ").split())
+    if not s:
         return None
-    raw = str(heard or "").strip()
-    if not raw or "?" in raw:
+    if s in _FAST_PATH_SPOKEN_PCT:
+        return _FAST_PATH_SPOKEN_PCT[s]
+    if s.isdigit():
+        return int(s)
+    return None
+
+
+def _fp_match_unit_or_math(raw_cand):
+    """Strictly anchored offline unit/FX conversion and arithmetic matcher."""
+    import re
+    s = str(raw_cand or "").strip()
+    if not s or len(s) > 80 or not any(c.isdigit() for c in s):
         return None
-    # Strip optional leading wake-word address ("Hey Fogg, ...", "Fogg, ...") from raw
-    # BEFORE punctuation/casing stripping so payloads preserve IPs, %, and contractions.
-    wake_words = [str(w).strip().lower() for w in (cfg.get("wake", {}).get("words") or ("fogg", "fog")) if str(w).strip()]
-    raw_cmd = raw
-    if wake_words and not re.match(r"^(?:fog|fogg)\s+ribbon\b", raw_cmd, flags=re.I):
-        w_pat = "|".join(re.escape(w) for w in sorted(set(wake_words), key=len, reverse=True))
-        m_wake = re.match(rf"^(?:(?:hey|ok|okay|hi)\s+)?(?:{w_pat})[\s,.:;-]+(.+)$", raw_cmd, flags=re.I)
-        if m_wake:
-            raw_cmd = m_wake.group(1).strip()
-    raw_trim = re.sub(r"[.!;:]+$", "", raw_cmd).strip()
-    if not raw_trim:
+    m_lead = _fp_re(
+        r"^(?:what(?:'s|’s|\s+is)|whats|calculate|compute|convert|how\s+much\s+is|how\s+many\s+is)\s+(.+)$",
+        re.I,
+    ).match(s)
+    body = m_lead.group(1).strip() if m_lead else s
+    if not body:
         return None
-    norm = re.sub(r"[\"'`’“”]+", "", raw_cmd.lower())
-    norm = re.sub(r"[.,!;:]+$", "", norm).strip()
-    norm = re.sub(r"[-/]+", " ", norm)
-    norm = re.sub(r"[^\w\s]", "", norm)
-    words = norm.split()
+
+    # 1. Unit & currency conversion ("72 fahrenheit to celsius", "10 miles in km", "$100 to eur",
+    #    "how many km in 10 miles"). Generic capture + O(1) `_FAST_PATH_UNIT_CATS` dict lookup.
+    body_low = body.lower()
+    if any(c.isalpha() or c in "$€£¥" for c in body):
+        if body_low.startswith("how many "):
+            m_hm = _fp_re(
+                r"how\s+many\s+([a-z°]+(?:\s+[a-z]+)?)\s+(?:are\s+)?(?:in|is)\s+"
+                r"([$€£¥])?\s*(-?\d[\d,]*(?:\.\d+)?)\s*([a-z°]+(?:\s+[a-z]+)?)?",
+                re.I,
+            ).fullmatch(body)
+            if m_hm:
+                u2_raw = " ".join(m_hm.group(1).lower().split())
+                sym = m_hm.group(2) or ""
+                num = m_hm.group(3).replace(",", "")
+                u1_raw = _FAST_PATH_CURRENCY_SYMBOLS.get(sym, "") if sym else " ".join((m_hm.group(4) or "").lower().split())
+                if u1_raw and u2_raw and (_FAST_PATH_UNIT_CATS.get(u1_raw, set()) & _FAST_PATH_UNIT_CATS.get(u2_raw, set())):
+                    return ("local_query", {"kind": "unit", "expr": f"{num} {u1_raw} to {u2_raw}"})
+
+        if any(sep in body_low for sep in (" to ", " in ", " into ", " as ")):
+            m_conv = _fp_re(
+                r"(?:([$€£¥])\s*(-?\d[\d,]*(?:\.\d+)?)|(-?\d[\d,]*(?:\.\d+)?)\s*([a-z°]+(?:\s+[a-z]+)?))"
+                r"\s+(?:to|in|into|as)\s+([a-z°]+(?:\s+[a-z]+)?)",
+                re.I,
+            ).fullmatch(body)
+            if m_conv:
+                if m_conv.group(1):
+                    u1_raw = _FAST_PATH_CURRENCY_SYMBOLS[m_conv.group(1)]
+                    num = m_conv.group(2).replace(",", "")
+                else:
+                    num = m_conv.group(3).replace(",", "")
+                    u1_raw = " ".join(m_conv.group(4).lower().split())
+                u2_raw = " ".join(m_conv.group(5).lower().split())
+                if _FAST_PATH_UNIT_CATS.get(u1_raw, set()) & _FAST_PATH_UNIT_CATS.get(u2_raw, set()):
+                    return ("local_query", {"kind": "unit", "expr": f"{num} {u1_raw} to {u2_raw}"})
+
+    # 2. Percentage ("15% of 240", "15 percent of 240").
+    if " of " in body_low and ("%" in body_low or "percent" in body_low):
+        m_pct = _fp_re(
+            r"(\d[\d,]*(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d[\d,]*(?:\.\d+)?)",
+            re.I,
+        ).fullmatch(body)
+        if m_pct:
+            p = m_pct.group(1).replace(",", "")
+            y = m_pct.group(2).replace(",", "")
+            return ("local_query", {"kind": "math", "expr": f"{p}% of {y}"})
+
+    # 3. Strict anchored arithmetic ("24 * 17", "120 divided by 4", "(12 + 8) * 3").
+    if (
+        _fp_re(r"\d{4}-\d{2}-\d{2}").fullmatch(body)
+        or _fp_re(r"\d{1,4}/\d{1,2}/\d{1,4}").fullmatch(body)
+        or _fp_re(r"\d+\.\d+\.\d+").search(body)
+    ):
+        return None
+    expr = body
+    if "," in expr:
+        expr = _fp_re(r"(?<=\d),(?=\d{3}\b)").sub("", expr)
+    expr = expr.replace("×", "*").replace("÷", "/").replace("−", "-")
+    if any(c.isalpha() or c == "^" for c in expr):
+        expr = _fp_re(r"\bto\s+the\s+power\s+of\b", re.I).sub(" ** ", expr)
+        expr = _fp_re(r"\bdivided\s+by\b", re.I).sub(" / ", expr)
+        expr = _fp_re(r"\bmultiplied\s+by\b", re.I).sub(" * ", expr)
+        expr = _fp_re(r"\btimes\b", re.I).sub(" * ", expr)
+        expr = _fp_re(r"\bplus\b", re.I).sub(" + ", expr)
+        expr = _fp_re(r"\bminus\b", re.I).sub(" - ", expr)
+        expr = _fp_re(r"\bmod(?:ulo)?\b", re.I).sub(" % ", expr)
+        expr = _fp_re(r"(?<=\d)\s+over\s+(?=\d)", re.I).sub(" / ", expr)
+        expr = _fp_re(r"(?<=\d)\s*x\s*(?=\d)", re.I).sub(" * ", expr)
+        expr = _fp_re(r"(?<=\d)\s*\^\s*(?=\d)", re.I).sub(" ** ", expr)
+    expr = " ".join(expr.split())
+    if (
+        len(expr) <= 48
+        and _fp_re(r"[\d.\s+\-*/%()]+").fullmatch(expr)
+        and _fp_re(r"\d\s*(?:\*\*|[+\-*/%])\s*[-(]*\s*\d").search(expr)
+        and expr.count("(") == expr.count(")")
+        and not _fp_re(r"(?<![.\d])0\d").search(expr)
+        and not _fp_re(r"\)\s*\(|\d\s*\(|\)\s*\d|\(\s*\)").search(expr)
+    ):
+        return ("local_query", {"kind": "math", "expr": expr})
+    return None
+
+
+def _fp_match_weather(raw_trim, phrase, core_raw, core_phrase):
+    """Strictly anchored current-weather matcher; excludes forecast/future/advice queries."""
+    import re
+    all_words = set(phrase.split())
+    if not (all_words & _FAST_PATH_WEATHER_TRIGGERS):
+        return None
+    if all_words & _FAST_PATH_WEATHER_EXCLUDE:
+        return None
+    for p in (phrase, core_phrase):
+        if p and p in _FAST_PATH_WEATHER_LOCAL_EXACT:
+            return ("web_answer", {"kind": "weather", "query": raw_trim})
+    re_loc1 = _fp_re(
+        r"(?:(?:what(?:'s|’s|\s+is)|whats|how(?:'s|’s|\s+is))\s+)?"
+        r"(?:the\s+)?(?:current\s+)?(?:weather|temperature)(?:\s+like)?\s+"
+        r"(?:in|for|at)\s+(.+?)(?:\s+(?:today|now|right\s+now))?",
+        re.I,
+    )
+    re_loc2 = _fp_re(
+        r"is\s+it\s+(?:raining|snowing|sunny|cold|hot|warm)\s+in\s+(.+?)(?:\s+(?:today|now|right\s+now))?",
+        re.I,
+    )
+    re_place = _fp_re(r"[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ\s'.,-]{1,36}")
+    for cand_raw in (raw_trim, core_raw):
+        if not cand_raw:
+            continue
+        m_loc = re_loc1.fullmatch(cand_raw) or re_loc2.fullmatch(cand_raw)
+        if m_loc:
+            loc = m_loc.group(1).strip().rstrip(".,!?;:")
+            loc_words = loc.lower().split()
+            if not loc or len(loc_words) > 3:
+                continue
+            if loc.lower() in ("here", "outside", "my area", "my location", "this city"):
+                return ("web_answer", {"kind": "weather", "query": raw_trim})
+            if (
+                re_place.fullmatch(loc)
+                and not (set(loc_words) & _FAST_PATH_WEATHER_EXCLUDE)
+                and loc_words[0] not in ("the", "my", "this", "that", "a", "an")
+            ):
+                return ("web_answer", {"kind": "weather", "query": raw_trim, "location": loc})
+    return None
+
+
+def _fp_match_define_or_wiki(raw_cand, phrase_cand):
+    """Strictly anchored `define <1-2 alpha words>` and `wiki <1-5 words>` quick-lookup matcher."""
+    import re
+    s = str(raw_cand or "").strip()
+    if not s or len(s) > 90:
+        return None
+    low = phrase_cand
+    if not (
+        low.startswith(("define ", "definition of ", "meaning of ", "what does ", "wiki ", "wikipedia "))
+    ):
+        return None
+    if _fp_has_self_correction(s):
+        return None
+
+    # 1. `define <1-2 alpha words>`, `definition of <1-2 alpha words>`, `what does <1 alpha word> mean`
+    if low.startswith(("define ", "definition of ", "meaning of ", "what does ")):
+        if any(ch in s for ch in ("_", ".", "(", ")", ":", "/", "\\", "{", "}")) or any(ch.isdigit() for ch in s):
+            return None
+        if _fp_re(
+            r"\bin\s+(?:python|rust|css|js|javascript|ts|typescript|go|golang|c|cpp|sql|git|bash|linux|react|html|hyprland|qml|fogg)\b",
+            re.I,
+        ).search(s):
+            return None
+        m_def = _fp_re(
+            r"(?:define|definition\s+of|meaning\s+of)\s+([A-Za-z][A-Za-z'-]{1,28}(?:\s+[A-Za-z][A-Za-z'-]{1,28})?)",
+            re.I,
+        ).fullmatch(s)
+        if m_def:
+            target = " ".join(m_def.group(1).strip().split())
+            twords = target.lower().split()
+            if twords and twords[0] not in _FAST_PATH_DEFINE_BAD_WORDS and all(w not in _FAST_PATH_DEFINE_BAD_WORDS for w in twords):
+                return ("local_query", {"kind": "define", "target": target})
+        m_mean = _fp_re(r"what\s+does\s+([A-Za-z][A-Za-z'-]{1,28})\s+mean", re.I).fullmatch(s)
+        if m_mean:
+            target = m_mean.group(1).strip()
+            if target.lower() not in _FAST_PATH_DEFINE_BAD_WORDS:
+                return ("local_query", {"kind": "define", "target": target})
+        return None
+
+    # 2. `wiki <1-5 words>` / `wikipedia <1-5 words>`
+    m_wiki = _fp_re(r"(?:wiki|wikipedia)\s+(.+)", re.I).fullmatch(s)
+    if m_wiki:
+        topic = m_wiki.group(1).strip().rstrip(".,!?;:")
+        twords = topic.split()
+        if (
+            1 <= len(twords) <= 5
+            and not any(ch in topic for ch in ("(", ")", "{", "}", "::", "/", "\\"))
+            and twords[0].lower() not in ("in", "on", "for", "at")
+        ):
+            return ("local_query", {"kind": "wiki", "target": topic})
+    return None
+
+
+def _fp_match_system_action(raw_trim, phrase):
+    """Match expanded Omarchy system actions (sleep, restart, capture, menu, dock, text_size)."""
+    import re
+    if phrase in _FAST_PATH_SYSTEM_ACTION_EXACT:
+        return dict(_FAST_PATH_SYSTEM_ACTION_EXACT[phrase])
+    if "dock" in phrase:
+        m_dp = _fp_re(r"(?:move|put)\s+(?:the\s+)?dock\s+(?:to\s+)?(?:the\s+)?(top|bottom|left|right)").fullmatch(phrase)
+        if m_dp:
+            return {"kind": "dock", "op": "position", "value": m_dp.group(1)}
+        m_db = _fp_re(r"(?:set|make)\s+(?:the\s+)?dock\s+(?:background\s+)?(auto|glassy|transparent|none)").fullmatch(phrase)
+        if m_db:
+            val = "glassy" if m_db.group(1) == "transparent" else m_db.group(1)
+            return {"kind": "dock", "op": "background", "value": val}
+    if "text" in phrase and any(k in phrase for k in ("display", "screen", "system")):
+        if _fp_re(r"(?:bigger|increase|larger)\s+(?:the\s+)?(?:display|screen|system)\s+text(?:\s+size)?").fullmatch(phrase):
+            return {"kind": "text_size", "op": "up"}
+        if _fp_re(r"(?:smaller|decrease)\s+(?:the\s+)?(?:display|screen|system)\s+text(?:\s+size)?").fullmatch(phrase):
+            return {"kind": "text_size", "op": "down"}
+        if _fp_re(r"reset\s+(?:the\s+)?(?:display|screen|system)\s+text(?:\s+size)?").fullmatch(phrase):
+            return {"kind": "text_size", "op": "reset"}
+        m_ts = _fp_re(
+            r"(?:set|change)\s+(?:the\s+)?(?:display|screen|system)\s+text(?:\s+size)?\s+to\s+(\d{1,2})(?:\s*px)?",
+            re.I,
+        ).fullmatch(raw_trim)
+        if m_ts:
+            sz = int(m_ts.group(1))
+            if 9 <= sz <= 20:
+                return {"kind": "text_size", "op": "set", "value": str(sz)}
+    return None
+
+
+def _fp_match_stage1_query(cfg, routes, raw_trim, phrase, core_raw, core_phrase):
+    """Stage 1: Closed deterministic query allowlist (runs BEFORE `?` and question-head blocks)."""
+    import re
+    words = phrase.split()
+    if not words or len(words) > 12:
+        return None
+
+    cands = [(raw_trim, phrase)]
+    seen_ph = {phrase}
+    if core_phrase and core_phrase not in seen_ph:
+        cands.append((core_raw, core_phrase))
+        seen_ph.add(core_phrase)
+    # Query-only leading wrappers (`check`, `tell me`, `show me`) are stripped ONLY here in Stage 1.
+    q_stripped_phs = []
+    for base_raw in (raw_trim, core_raw):
+        if not base_raw:
+            continue
+        q_raw = _fp_strip_query_wrapper(base_raw)
+        if q_raw:
+            _, q_ph = _fp_normalize(q_raw)
+            if q_ph:
+                q_stripped_phs.append(q_ph)
+                if q_ph not in seen_ph:
+                    cands.append((q_raw, q_ph))
+                    seen_ph.add(q_ph)
+
+    lq_ok = _local_query_enabled(cfg, routes)
+
+    # 1. Time / Date / World Clock.
+    if lq_ok:
+        for c_raw, c_ph in cands:
+            if "time" in c_ph and " in " in c_ph:
+                m_tz = _fp_re(
+                    r"(?:(?:what(?:'s|’s|\s+is)?|whats)\s+)?(?:the\s+)?(?:current\s+)?time\s+"
+                    r"(?:is\s+it\s+)?in\s+([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ\s'._/-]{1,34})",
+                    re.I,
+                ).fullmatch(c_raw)
+                if m_tz:
+                    place = m_tz.group(1).strip().rstrip(".,!?;:")
+                    pwords = place.lower().split()
+                    if (
+                        pwords
+                        and len(pwords) <= 3
+                        and not (set(pwords) & _FAST_PATH_TZ_BAD_WORDS)
+                        and _fp_is_known_tz(place)
+                    ):
+                        return [("local_query", {"kind": "tz", "target": place})]
+            if c_ph in _FAST_PATH_TIME_EXACT:
+                return [("local_query", {"kind": "time"})]
+            if c_ph in _FAST_PATH_DATE_EXACT:
+                return [("local_query", {"kind": "date"})]
+
+        # 2. Battery.
+        for _, c_ph in cands:
+            if c_ph in _FAST_PATH_BATTERY_EXACT:
+                return [("local_query", {"kind": "battery"})]
+
+        # 3. Now playing & system/device status (including read-only `check <control>`).
+        for _, c_ph in cands:
+            if c_ph in _FAST_PATH_NOW_PLAYING_EXACT:
+                return [("local_query", {"kind": "now_playing"})]
+            if c_ph in _FAST_PATH_SYSTEM_STATUS:
+                return [("local_query", {"kind": "system_status", "target": _FAST_PATH_SYSTEM_STATUS[c_ph]})]
+        for q_ph in q_stripped_phs:
+            if q_ph in _FAST_PATH_CHECK_CONTROL_STATUS:
+                return [("local_query", {"kind": "system_status", "target": _FAST_PATH_CHECK_CONTROL_STATUS[q_ph]})]
+
+    # 3b. Read-only Omarchy system_action status queries (`dock status`, `recording status`, `display text size`).
+    if _internal_route_enabled(cfg, routes, "system_action"):
+        for _, c_ph in cands:
+            if c_ph in _FAST_PATH_SYSTEM_ACTION_STAGE1:
+                return [("system_action", dict(_FAST_PATH_SYSTEM_ACTION_STAGE1[c_ph]))]
+
+    # 4. Fogg & Desktop status routes (`model`, `voice`, `desktop:theme`, `desktop:font`).
+    for _, c_ph in cands:
+        if "model" in routes and c_ph in _FAST_PATH_MODEL_STATUS_EXACT:
+            return [("model", {"op": "status"})]
+        if "voice" in routes and c_ph in _FAST_PATH_VOICE_STATUS_EXACT:
+            return [("voice", {"state": "status"})]
+        if "desktop" in routes and c_ph in _FAST_PATH_THEME_STATUS_EXACT:
+            return [("desktop", {"target": "theme", "op": "status"})]
+        if "desktop" in routes and c_ph in _FAST_PATH_FONT_STATUS_EXACT:
+            return [("desktop", {"target": "font", "op": "status"})]
+
+    # 5. Safe Math & Unit/Currency conversion + `define`/`wiki` quick lookups.
+    if lq_ok:
+        for c_raw, c_ph in cands:
+            hit = _fp_match_unit_or_math(c_raw)
+            if hit is not None:
+                return [hit]
+            dw = _fp_match_define_or_wiki(c_raw, c_ph)
+            if dw is not None:
+                return [dw]
+
+    # 6. Current Weather (`web_answer`, excluding forecast/future/advice).
+    if "web_answer" in routes:
+        for c_raw, c_ph in cands:
+            wx = _fp_match_weather(raw_trim, c_ph, c_raw, c_ph)
+            if wx is not None:
+                return [wx]
+
+    return None
+
+
+_FP_VOL_NUM_PAT = r"(\d{1,3}|zero|five|ten|fifteen|twenty\s+five|twenty|thirty\s+five|thirty|forty\s+five|forty|fifty|sixty|seventy\s+five|seventy|eighty|ninety|one\s+hundred|hundred|half|max|full)"
+
+
+def _fp_match_volume_slots(raw_trim, phrase):
+    """Match volume/sound absolute %, presets, and relative delta slots."""
+    import re
+    if phrase in _FAST_PATH_VOLUME:
+        return {"change": _FAST_PATH_VOLUME[phrase]}
+    if phrase in ("volume half", "sound half", "set volume to half", "set sound to half", "half volume"):
+        return {"change": "set", "value": "50%"}
+    if phrase in (
+        "volume max", "max volume", "full volume", "volume full",
+        "sound max", "max sound", "set volume to max", "set volume to full",
+        "set sound to max", "set sound to full",
+    ):
+        return {"change": "set", "value": "100%"}
+    if not (set(phrase.split()) & _FAST_PATH_VOLUME_TRIGGERS):
+        return None
+
+    # Relative delta up/down ("volume up 15%", "louder by 10", "turn sound down 20%").
+    m_up = _fp_re(
+        rf"(?:(?:turn|raise|increase)\s+(?:the\s+)?)?(?:volume|sound|audio)\s+up\s+(?:by\s+)?{_FP_VOL_NUM_PAT}\s*(?:%|percent)?",
+        re.I,
+    ).fullmatch(raw_trim) or _fp_re(
+        rf"(?:louder|turn\s+it\s+up|turn\s+up\s+(?:the\s+)?(?:volume|sound|audio)|(?:raise|increase)\s+(?:the\s+)?(?:volume|sound|audio))\s+(?:by\s+)?{_FP_VOL_NUM_PAT}\s*(?:%|percent)?",
+        re.I,
+    ).fullmatch(raw_trim)
+    if m_up:
+        val = _fp_parse_pct(m_up.group(1))
+        if val is not None and 1 <= val <= 100:
+            return {"change": "up", "value": f"{val}%"}
+
+    m_dn = _fp_re(
+        rf"(?:(?:turn|lower|decrease)\s+(?:the\s+)?)?(?:volume|sound|audio)\s+down\s+(?:by\s+)?{_FP_VOL_NUM_PAT}\s*(?:%|percent)?",
+        re.I,
+    ).fullmatch(raw_trim) or _fp_re(
+        rf"(?:quieter|softer|turn\s+it\s+down|turn\s+down\s+(?:the\s+)?(?:volume|sound|audio)|(?:lower|decrease)\s+(?:the\s+)?(?:volume|sound|audio))\s+(?:by\s+)?{_FP_VOL_NUM_PAT}\s*(?:%|percent)?",
+        re.I,
+    ).fullmatch(raw_trim)
+    if m_dn:
+        val = _fp_parse_pct(m_dn.group(1))
+        if val is not None and 1 <= val <= 100:
+            return {"change": "down", "value": f"{val}%"}
+
+    # Absolute set ("volume 40%", "set volume to 50", "turn the volume to 50%", "put sound at 35%").
+    m_set = _fp_re(
+        rf"(?:(?:set|change|turn|put)\s+(?:the\s+)?)?(?:volume|sound|audio)(?:\s+(?:to|at))?\s+{_FP_VOL_NUM_PAT}\s*(?:%|percent)?",
+        re.I,
+    ).fullmatch(raw_trim)
+    if m_set:
+        val = _fp_parse_pct(m_set.group(1))
+        if val is not None and 0 <= val <= 150:
+            return {"change": "set", "value": f"{min(100, val)}%"}
+    return None
+
+
+def _fp_match_reminder(raw_trim):
+    """Match `remind me in <N> minutes/hours to <msg>` (payload up to 18 words, allows `and`)."""
+    import re
+    if len(raw_trim.split()) > 18 or _fp_has_self_correction(raw_trim):
+        return None
+    m_half = _fp_re(
+        r"(?:remind\s+me|set\s+(?:a\s+)?reminder)\s+(?:in|for)\s+half\s+(?:an\s+)?hour\s+(?:to\s+|about\s+|for\s+|that\s+)?(.+)",
+        re.I,
+    ).fullmatch(raw_trim)
+    if m_half:
+        msg = m_half.group(1).strip()
+        if msg:
+            return {"minutes": "30", "message": msg}
+    m_rem = _fp_re(
+        r"(?:remind\s+me|set\s+(?:a\s+)?reminder)\s+(?:in|for)\s+"
+        r"(an?|one|\d+(?:\.\d+)?|forty\s+five|thirty|twenty|fifteen|twelve|ten|nine|eight|seven|six|five|four|three|two|sixty)\s+"
+        r"(hours?|hrs?|h|minutes?|mins?|m)\s+(?:to\s+|about\s+|for\s+|that\s+)?(.+)",
+        re.I,
+    ).fullmatch(raw_trim)
+    if not m_rem:
+        return None
+    num_raw = " ".join(m_rem.group(1).lower().split())
+    unit = m_rem.group(2).lower()
+    msg = m_rem.group(3).strip()
+    if not msg:
+        return None
+    if num_raw in ("a", "an", "one"):
+        num_val = 1.0
+    else:
+        mapped = dict(_FAST_PATH_SPOKEN_DUR_NUMS).get(num_raw, num_raw)
+        try:
+            num_val = float(mapped)
+        except ValueError:
+            return None
+    mins = int(round(num_val * 60.0)) if unit.startswith("h") else int(round(num_val))
+    if not (1 <= mins <= 1440):
+        return None
+    return {"minutes": str(mins), "message": msg}
+
+
+def _fp_match_web_search(raw_trim):
+    """Match `google <q>`, `search for <q>`, `search the web for <q>` (<=14 words, allows `and`)."""
+    import re
+    if len(raw_trim.split()) > 14 or _fp_has_self_correction(raw_trim):
+        return None
+    if _fp_re(rf"^search\s+(?:in\s+)?(?:the\s+|my\s+|this\s+)?{_WEB_SEARCH_LOCAL_TARGETS}\b", re.I).match(raw_trim):
+        return None
+    m = (
+        _fp_re(r"google\s+(.+)", re.I).fullmatch(raw_trim)
+        or _fp_re(r"search\s+(?:the\s+web|online|google|duckduckgo)\s+for\s+(.+)", re.I).fullmatch(raw_trim)
+        or _fp_re(r"search\s+for\s+(.+)", re.I).fullmatch(raw_trim)
+    )
+    if not m:
+        return None
+    q = m.group(1).strip()
+    if not q or len(q.split()) > 12:
+        return None
+    if _fp_re(rf"\bin\s+(?:the\s+|my\s+|this\s+)?{_WEB_SEARCH_LOCAL_TARGETS}\b", re.I).search(q):
+        return None
+    if q.lower().startswith(("in ", "through ")):
+        return None
+    return {"query": q}
+
+
+def _fp_match_open_url_explicit(raw_trim):
+    """Match explicit `open https://...` or `open domain.tld[/path]` (web TLDs only)."""
+    import re
+    if ("//" not in raw_trim and "." not in raw_trim) or _fp_has_self_correction(raw_trim):
+        return None
+    low = raw_trim.lower()
+    if not (low.startswith("open ") or low.startswith("go to ")):
+        return None
+    m_http = _fp_re(r"(?:open|go\s+to)\s+(https?://[^\s]+)", re.I).fullmatch(raw_trim)
+    if m_http:
+        return {"url": m_http.group(1).strip()}
+    m_dom = _fp_re(
+        rf"(?:open|go\s+to)\s+((?:www\.)?[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?)*\.(?:{_WEB_TLDS})(?:/[^\s]*)?)",
+        re.I,
+    ).fullmatch(raw_trim)
+    if m_dom:
+        dom = m_dom.group(1).strip()
+        return {"url": dom if dom.lower().startswith(("http://", "https://")) else f"https://{dom}"}
+    return None
+
+
+def _fp_match_open_url_known(phrase):
+    """Match bare known website names (`open youtube`, `open reddit`, `open hacker news`) after apps/folders."""
+    if phrase.startswith("open "):
+        site = phrase[5:].strip()
+    elif phrase.startswith("go to "):
+        site = phrase[6:].strip()
+    else:
+        return None
+    if site in _FAST_PATH_KNOWN_URLS:
+        return {"url": _FAST_PATH_KNOWN_URLS[site]}
+    return None
+
+
+def _fp_is_safe_chain_call(route_name, args):
+    if route_name in _FAST_PATH_CHAIN_FORBIDDEN_ROUTES:
+        return False
+    if route_name == "window" and (args or {}).get("action") == "close":
+        return False
+    if route_name == "windows" and (args or {}).get("op") == "close":
+        return False
+    if route_name == "desktop" and (args or {}).get("target") == "idle":
+        return False
+    if route_name == "system_action" and (args or {}).get("kind") in ("sleep", "restart", "capture"):
+        return False
+    return True
+
+
+def _fp_match_imperative(cfg, routes, raw_trim, phrase, *, has_running_tasks=None, allow_payload=True):
+    """Stage 2: Imperative command & slot grammar with strict false-positive guardrails."""
+    import re
+    words = phrase.split()
     if not words:
         return None
-    is_prefixed_payload = bool(re.match(
-        r"^(?:take\s+a\s+note|note|set\s+(?:a\s+)?timer)\b",
-        raw_trim,
-        flags=re.I,
-    ))
-    max_words = 14 if is_prefixed_payload else 6
-    if len(words) > max_words or len(raw_trim.split()) > max_words:
-        return None
-    phrase = " ".join(words)
     if words[0] in _FAST_PATH_QUESTION_HEADS and not phrase.startswith("do not disturb"):
+        return None
+
+    # Payload routes that explicitly allow `and` inside their body (`reminder`, `web_search`).
+    if allow_payload:
+        first_w = words[0]
+        if "reminder" in routes and first_w in ("remind", "set") and "remind" in phrase:
+            rem_hit = _fp_match_reminder(raw_trim)
+            if rem_hit is not None:
+                return [("reminder", rem_hit)]
+            if _fp_re(r"^(?:remind\s+me|set\s+(?:a\s+)?reminder)\b", re.I).match(raw_trim):
+                return None
+        if "web_search" in routes and first_w in ("google", "search"):
+            if _fp_re(r"^(?:google|search\s+(?:for|(?:the\s+web|online|google|duckduckgo)\s+for))\b", re.I).match(raw_trim):
+                ws_hit = _fp_match_web_search(raw_trim)
+                if ws_hit is not None:
+                    return [("web_search", ws_hit)]
+                return None
+
+    is_prefixed_payload = bool(
+        allow_payload
+        and words[0] in ("take", "note", "set")
+        and _fp_re(r"^(?:take\s+a\s+note|note|set\s+(?:a\s+)?timer)\b", re.I).match(raw_trim)
+    )
+    max_words = 14 if is_prefixed_payload else 7
+    if len(words) > max_words or len(raw_trim.split()) > max_words:
         return None
     if any(w in _FAST_PATH_CONJUNCTIONS for w in words):
         return None
 
-    # 1. Core exact lookup tables (voice, media, volume, workspace, cancel).
+    # 1. Core exact lookup tables & slot matchers (voice, media, volume, workspace, cancel, gratitude/noise, undo).
+    if phrase in _FAST_PATH_GRATITUDE_NOISE and "ignore" in routes:
+        return [("ignore", {})]
+    if phrase in _FAST_PATH_UNDO and _internal_route_enabled(cfg, routes, "undo"):
+        return [("undo", {"scope": "last"})]
     if phrase in _FAST_PATH_VOICE and "voice" in routes:
-        return [("voice", {"state": _FAST_PATH_VOICE[phrase]})]
+        return [("voice", dict(_FAST_PATH_VOICE[phrase]))]
     if phrase in _FAST_PATH_MEDIA and "media" in routes:
         return [("media", {"action": _FAST_PATH_MEDIA[phrase]})]
-    if phrase in _FAST_PATH_VOLUME and "volume" in routes:
-        return [("volume", {"change": _FAST_PATH_VOLUME[phrase]})]
-    if "workspace" in routes:
-        m_ws = re.fullmatch(r"(?:(?:go to|switch to|move to)\s+)?(?:workspace|desktop)\s+([a-z0-9]+)", phrase)
+    if "volume" in routes:
+        vol_hit = _fp_match_volume_slots(raw_trim, phrase)
+        if vol_hit is not None:
+            return [("volume", vol_hit)]
+    if "workspace" in routes and ("workspace" in phrase or "desktop" in phrase):
+        m_ws = _fp_re(r"(?:(?:go to|switch to|move to)\s+)?(?:workspace|desktop)\s+([a-z0-9]+)").fullmatch(phrase)
         if m_ws and m_ws.group(1) in _FAST_PATH_NUMBERS:
             return [("workspace", {"number": _FAST_PATH_NUMBERS[m_ws.group(1)]})]
     if phrase in _FAST_PATH_CANCEL:
@@ -2412,11 +3727,17 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
         if not running and "ignore" in routes:
             return [("ignore", {})]
 
-    # 2. Window, nightlight, screenshot, stay, talkback, wake_word, clipboard, model.
+    # 2. Window, nightlight, lock, system_action, screenshot, stay, talkback, wake_word, barge_in, fast_path, memory, watch, clipboard, model.
     if phrase in _FAST_PATH_WINDOW and "window" in routes:
         return [("window", {"action": _FAST_PATH_WINDOW[phrase]})]
     if phrase in _FAST_PATH_NIGHTLIGHT and "nightlight" in routes:
-        return [("nightlight", {})]
+        return [("nightlight", {"state": _FAST_PATH_NIGHTLIGHT[phrase]})]
+    if phrase in _FAST_PATH_LOCK and "lock" in routes:
+        return [("lock", {})]
+    if _internal_route_enabled(cfg, routes, "system_action"):
+        sa_hit = _fp_match_system_action(raw_trim, phrase)
+        if sa_hit is not None:
+            return [("system_action", sa_hit)]
     if phrase in _FAST_PATH_SCREENSHOT and "screenshot" in routes:
         return [("screenshot", {"what": _FAST_PATH_SCREENSHOT[phrase]})]
     if "stay" in routes:
@@ -2427,23 +3748,29 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             return [("stay", {"state": _FAST_PATH_STAY[phrase]})]
     if phrase in _FAST_PATH_TALKBACK and "talkback" in routes:
         return [("talkback", {"state": _FAST_PATH_TALKBACK[phrase]})]
-    if "dictation" in routes:
+    if "dictation" in routes and "dictation" in phrase:
         if phrase in _FAST_PATH_DICTATION:
             return [("dictation", dict(_FAST_PATH_DICTATION[phrase]))]
-        m_dp = re.fullmatch(
+        m_dp = _fp_re(
             r"(?:set\s+)?clean\s+dictation\s+profile\s+(?:to\s+)?(auto|code|chat|email|prose)",
-            phrase,
-        )
+        ).fullmatch(phrase)
         if m_dp:
             return [("dictation", {"op": "profile", "value": m_dp.group(1)})]
-        m_dm = re.fullmatch(
+        m_dm = _fp_re(
             r"(?:set\s+)?clean\s+dictation\s+mode\s+(?:to\s+)?(auto|llm|rules|local\s+rules)",
-            phrase,
-        )
+        ).fullmatch(phrase)
         if m_dm:
             return [("dictation", {"op": "mode", "value": m_dm.group(1).replace(" ", "_")})]
     if phrase in _FAST_PATH_WAKE_WORD and "wake_word" in routes:
         return [("wake_word", {"state": _FAST_PATH_WAKE_WORD[phrase]})]
+    if phrase in _FAST_PATH_BARGE_IN and "barge_in" in routes:
+        return [("barge_in", {"state": _FAST_PATH_BARGE_IN[phrase]})]
+    if phrase in _FAST_PATH_FAST_PATH and "fast_path" in routes:
+        return [("fast_path", {"state": _FAST_PATH_FAST_PATH[phrase]})]
+    if phrase in _FAST_PATH_MEMORY_STATUS and "memory" in routes:
+        return [("memory", {"op": "status"})]
+    if phrase in _FAST_PATH_WATCH_LIST and "watch" in routes:
+        return [("watch", {"op": "list"})]
     if phrase in _FAST_PATH_CLIPBOARD and "clipboard" in routes:
         return [("clipboard", dict(_FAST_PATH_CLIPBOARD[phrase]))]
     if phrase in _FAST_PATH_MODEL and "model" in routes:
@@ -2453,19 +3780,42 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     if "device" in routes:
         if phrase in _FAST_PATH_DEVICE:
             return [("device", dict(_FAST_PATH_DEVICE[phrase]))]
-        m_br = re.fullmatch(r"(?:set\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent)?", raw_trim, flags=re.I)
-        if m_br:
-            pct = int(m_br.group(1))
-            if 1 <= pct <= 100:
-                return [("device", {"control": "brightness", "action": "set", "target": f"{pct}%"})]
+        if "brightness" in phrase or "brighter" in phrase or "dimmer" in phrase:
+            m_br_up = _fp_re(
+                r"(?:(?:turn|raise|increase)\s+(?:the\s+)?)?brightness\s+up\s+(?:by\s+)?(\d{1,3})\s*(?:%|percent)?",
+                re.I,
+            ).fullmatch(raw_trim) or _fp_re(
+                r"(?:brighter|(?:turn\s+up|increase)\s+(?:the\s+)?brightness)\s+(?:by\s+)?(\d{1,3})\s*(?:%|percent)?",
+                re.I,
+            ).fullmatch(raw_trim)
+            if m_br_up:
+                pct = int(m_br_up.group(1))
+                if 1 <= pct <= 100:
+                    return [("device", {"control": "brightness", "action": "up", "target": f"{pct}%"})]
+            m_br_dn = _fp_re(
+                r"(?:(?:turn|lower|decrease)\s+(?:the\s+)?)?brightness\s+down\s+(?:by\s+)?(\d{1,3})\s*(?:%|percent)?",
+                re.I,
+            ).fullmatch(raw_trim) or _fp_re(
+                r"(?:dimmer|(?:turn\s+down|lower|decrease)\s+(?:the\s+)?brightness)\s+(?:by\s+)?(\d{1,3})\s*(?:%|percent)?",
+                re.I,
+            ).fullmatch(raw_trim)
+            if m_br_dn:
+                pct = int(m_br_dn.group(1))
+                if 1 <= pct <= 100:
+                    return [("device", {"control": "brightness", "action": "down", "target": f"{pct}%"})]
+            m_br = _fp_re(r"(?:set\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*(?:%|percent)?", re.I).fullmatch(raw_trim)
+            if m_br:
+                pct = int(m_br.group(1))
+                if 1 <= pct <= 100:
+                    return [("device", {"control": "brightness", "action": "set", "target": f"{pct}%"})]
 
     # 4. Background task controls (before open_app & windows).
-    if "task" in routes:
+    if "task" in routes and "task" in phrase:
         if phrase in _FAST_PATH_TASK_LIST:
             return [("task", {"op": "list"})]
         if phrase in _FAST_PATH_TASK_CANCEL_ALL:
             return [("task", {"op": "cancel", "target": "all"})]
-        m_tc = re.fullmatch(r"(?:cancel|stop|abort)\s+task\s+([a-z0-9]+)", phrase)
+        m_tc = _fp_re(r"(?:cancel|stop|abort)\s+task\s+([a-z0-9]+)").fullmatch(phrase)
         if m_tc:
             tok = m_tc.group(1)
             if tok == "all":
@@ -2473,53 +3823,55 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             tnum = _fp_task_num(tok)
             if tnum:
                 return [("task", {"op": "cancel", "target": tnum})]
-        m_tf = re.fullmatch(r"(?:switch to|focus|back to)\s+task\s+([a-z0-9]+)", phrase)
+        m_tf = _fp_re(r"(?:switch to|focus|back to)\s+task\s+([a-z0-9]+)").fullmatch(phrase)
         if m_tf:
             tnum = _fp_task_num(m_tf.group(1))
             if tnum:
                 return [("task", {"op": "focus", "target": tnum})]
-        m_to = re.fullmatch(r"open\s+task\s+([a-z0-9]+)(?:\s+in\s+t3(?:\s+code)?)?", phrase)
+        m_to = _fp_re(r"open\s+task\s+([a-z0-9]+)(?:\s+in\s+t3(?:\s+code)?)?").fullmatch(phrase)
         if m_to:
             tnum = _fp_task_num(m_to.group(1))
             if tnum:
                 return [("task", {"op": "open", "target": tnum})]
 
     # 5. Timers (duration validated via parse_duration_s, extracted from pre-stripped raw).
-    if "timer" in routes:
+    if "timer" in routes and "timer" in phrase:
         if phrase in _FAST_PATH_TIMER_STATUS:
             return [("timer", {"op": "status"})]
         if phrase in _FAST_PATH_TIMER_CANCEL:
             return [("timer", {"op": "cancel"})]
         if phrase in _FAST_PATH_TIMER_CANCEL_ALL:
             return [("timer", {"op": "cancel", "label": "all"})]
-        m_tl = re.fullmatch(r"set\s+(?:a\s+)?timer\s+(?:for\s+)?(.+?)\s+for\s+(.+)", raw_trim, flags=re.I)
-        if m_tl:
-            dur = _fp_validate_timer_duration(m_tl.group(1))
-            lbl = m_tl.group(2).strip()
-            if dur and lbl:
-                return [("timer", {"op": "start", "duration": dur, "label": lbl})]
-        m_ts = re.fullmatch(r"set\s+(?:a\s+)?timer\s+(?:for\s+)?(.+)", raw_trim, flags=re.I)
-        if m_ts:
-            dur = _fp_validate_timer_duration(m_ts.group(1))
-            if dur:
-                return [("timer", {"op": "start", "duration": dur})]
-        m_td = re.fullmatch(r"(.+?)\s+timer", raw_trim, flags=re.I)
-        if m_td:
-            dur = _fp_validate_timer_duration(m_td.group(1))
-            if dur:
-                return [("timer", {"op": "start", "duration": dur})]
+        if allow_payload:
+            m_tl = _fp_re(r"set\s+(?:a\s+)?timer\s+(?:for\s+)?(.+?)\s+for\s+(.+)", re.I).fullmatch(raw_trim)
+            if m_tl:
+                dur = _fp_validate_timer_duration(m_tl.group(1))
+                lbl = m_tl.group(2).strip()
+                if dur and lbl:
+                    return [("timer", {"op": "start", "duration": dur, "label": lbl})]
+            m_ts = _fp_re(r"set\s+(?:a\s+)?timer\s+(?:for\s+)?(.+)", re.I).fullmatch(raw_trim)
+            if m_ts:
+                dur = _fp_validate_timer_duration(m_ts.group(1))
+                if dur:
+                    return [("timer", {"op": "start", "duration": dur})]
+            m_td = _fp_re(r"(.+?)\s+timer", re.I).fullmatch(raw_trim)
+            if m_td:
+                dur = _fp_validate_timer_duration(m_td.group(1))
+                if dur:
+                    return [("timer", {"op": "start", "duration": dur})]
 
     # 6. Notes (payload extracted from pre-stripped raw to preserve IPs, %, contractions).
-    if "notes" in routes:
+    if "notes" in routes and "note" in phrase:
         if phrase in _FAST_PATH_NOTES_LIST:
             return [("notes", {"op": "list"})]
         if phrase in _FAST_PATH_NOTES_DELETE_LAST:
             return [("notes", {"op": "delete", "query": "last"})]
-        m_note = re.match(r"^(?:take\s+a\s+note|note)\s*[:,;-]?\s+(.+)$", raw_trim, flags=re.I)
-        if m_note:
-            body = m_note.group(1).strip()
-            if body:
-                return [("notes", {"op": "add", "text": body})]
+        if allow_payload and not _fp_has_self_correction(raw_trim):
+            m_note = _fp_re(r"^(?:take\s+a\s+note|note)\s*[:,;-]?\s+(.+)$", re.I).match(raw_trim)
+            if m_note:
+                body = m_note.group(1).strip()
+                if body:
+                    return [("notes", {"op": "add", "text": body})]
 
     # 7. Native Omarchy desktop controls (themes, wallpapers, fonts, bar, toggles; never bare CSS terms).
     if "desktop" in routes:
@@ -2528,13 +3880,13 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
             return [("desktop", dk_hit)]
 
     # 8. Windows (list, move to workspace, focus live window or exact installed app).
-    if "windows" in routes:
+    if "windows" in routes and ("window" in phrase or phrase.startswith(("switch to ", "focus "))):
         if phrase in _FAST_PATH_WINDOWS_LIST:
             return [("windows", {"op": "list"})]
-        m_wm = re.fullmatch(r"move\s+(?:this\s+)?window\s+to\s+(?:workspace|desktop)\s+([a-z0-9]+)", phrase)
+        m_wm = _fp_re(r"move\s+(?:this\s+)?window\s+to\s+(?:workspace|desktop)\s+([a-z0-9]+)").fullmatch(phrase)
         if m_wm and m_wm.group(1) in _FAST_PATH_NUMBERS:
             return [("windows", {"op": "move", "workspace": _FAST_PATH_NUMBERS[m_wm.group(1)]})]
-        m_wf = re.fullmatch(r"(?:switch\s+to|focus)\s+(.+)", raw_trim, flags=re.I)
+        m_wf = _fp_re(r"(?:switch\s+to|focus)\s+(.+)", re.I).fullmatch(raw_trim)
         if m_wf:
             cand = m_wf.group(1).strip()
             cand_low = cand.lower()
@@ -2562,13 +3914,19 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
     if style_hit is not None:
         return [("overlay_style", style_hit)]
 
-    # 9. Explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`).
+    # 9. Explicit URLs / domains (`open https://...`, `open github.com`).
+    if "open_url" in routes:
+        url_hit = _fp_match_open_url_explicit(raw_trim)
+        if url_hit is not None:
+            return [("open_url", url_hit)]
+
+    # 10. Explicit folder commands (`open the videos folder`, `open ~/Videos`, `open current folder`).
     if "open_folder" in routes:
         folder_hit = _fp_match_folder_explicit(raw_trim)
         if folder_hit is not None:
             return [("open_folder", {"path": folder_hit})]
 
-    # 10. Installed desktop apps (exact or unambiguous prefix match only; strict exclusions).
+    # 11. Installed desktop apps (exact or unambiguous prefix match only; strict exclusions).
     if "open_app" in routes:
         m_app = re.fullmatch(r"(?:open|launch|start)\s+(.+)", raw_trim, flags=re.I)
         if m_app:
@@ -2586,13 +3944,632 @@ def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
                 if app is not None:
                     return [("open_app", {"name": app["name"]})]
 
-    # 11. Bare user folders (`open downloads`, `open my videos`, `open work/fogg`) when no app matched.
+    # 12. Bare user folders (`open downloads`, `open my videos`, `open work/fogg`) when no app matched.
     if "open_folder" in routes:
         bare_folder = _fp_match_folder_bare(raw_trim)
         if bare_folder is not None:
             return [("open_folder", {"path": bare_folder})]
 
+    # 13. Bare known websites (`open youtube`, `open reddit`, `open hacker news`) when no app/folder matched.
+    if "open_url" in routes:
+        known_url = _fp_match_open_url_known(phrase)
+        if known_url is not None:
+            return [("open_url", known_url)]
+
     return None
+
+
+def _fp_match_chain(cfg, routes, raw_trim, phrase, *, has_running_tasks=None):
+    """Safe 2-clause chaining on a single `and`/`then` (<=10 words total, non-destructive/non-payload/non-query)."""
+    import re
+    if " and " not in phrase and " then " not in phrase:
+        return None
+    words = phrase.split()
+    if len(words) < 3 or len(words) > 10:
+        return None
+    if any(w in _FAST_PATH_NON_CHAIN_CONJUNCTIONS for w in words):
+        return None
+    parts = _fp_re(r"\s+(?:and|then)\s+", re.I).split(raw_trim)
+    if len(parts) != 2:
+        return None
+    left_raw, right_raw = parts[0].strip().rstrip(",;"), parts[1].strip().lstrip(",;")
+    if not left_raw or not right_raw:
+        return None
+    _, left_ph = _fp_normalize(left_raw)
+    _, right_ph = _fp_normalize(right_raw)
+    if not left_ph or not right_ph:
+        return None
+    c1 = _fp_match_imperative(cfg, routes, left_raw, left_ph, has_running_tasks=has_running_tasks, allow_payload=False)
+    if not c1 or len(c1) != 1 or not _fp_is_safe_chain_call(c1[0][0], c1[0][1]):
+        return None
+    c2 = _fp_match_imperative(cfg, routes, right_raw, right_ph, has_running_tasks=has_running_tasks, allow_payload=False)
+    if not c2 or len(c2) != 1 or not _fp_is_safe_chain_call(c2[0][0], c2[0][1]):
+        return None
+    return [c1[0], c2[0]]
+
+
+# -------------------------------------------------- declarative [aliases] --
+
+def _fp_match_alias(cfg, routes, phrase, *, has_running_tasks=None):
+    """Expand declarative `[aliases]` macros (depth=1, max 5 steps, no recursion).
+
+    Returns `(calls, fp_meta)` or `None`. On invalid step, returns `local_query(kind="alias_error")`.
+    """
+    aliases = cfg.get("aliases") if isinstance(cfg, dict) else None
+    if not isinstance(aliases, dict) or not aliases or not phrase:
+        return None
+    matched_name = None
+    matched_val = None
+    for k, v in aliases.items():
+        _, kn = _fp_normalize(str(k))
+        if kn == phrase:
+            matched_name = str(k).strip()
+            matched_val = v
+            break
+    if matched_name is None:
+        return None
+    if isinstance(matched_val, str):
+        steps = [matched_val.strip()] if matched_val.strip() else []
+    elif isinstance(matched_val, (list, tuple)):
+        steps = [str(s).strip() for s in matched_val if str(s).strip()]
+    else:
+        steps = []
+    meta = {"route_via": "alias", "alias_name": matched_name}
+    if not steps or len(steps) > 5:
+        err = "empty alias" if not steps else "too many steps (max 5)"
+        return [("local_query", {"kind": "alias_error", "target": matched_name, "expr": err})], meta
+    expanded = []
+    for step in steps:
+        sub_calls, _ = match_local_fast_path_ex(
+            cfg, routes, step, has_running_tasks=has_running_tasks,
+            _allow_alias=False, _allow_semantic=False,
+        )
+        if not sub_calls:
+            return [("local_query", {"kind": "alias_error", "target": matched_name, "expr": step})], meta
+        expanded.extend(sub_calls)
+    return expanded, meta
+
+
+# ------------------------------------ Tier 1.5 local stdlib semantic router --
+
+_SEMANTIC_CODE_CSS_BLOCKLIST = frozenset((
+    "css", "html", "react", "python", "rust", "javascript", "typescript", "golang",
+    "sql", "git", "commit", "branch", "merge", "rebase", "pr", "diff", "repo",
+    "repository", "code", "codebase", "function", "method", "variable", "class",
+    "struct", "closure", "decorator", "decorators", "refactor", "compile", "build",
+    "failed", "error", "exception", "traceback", "bug", "test", "tests", "pytest",
+    "unittest", "vscode", "neovim", "nvim", "vim", "terminal", "shell", "bash",
+    "border", "radius", "gap", "opacity", "blur", "padding", "margin", "flexbox",
+    "grid", "navbar", "sidebar", "modal", "card", "div", "span", "monospace",
+    "sphere", "algorithm", "regex", "json", "toml", "yaml", "docker", "kube",
+    "file", "files", "wrote", "explain", "crash", "crashed", "freeze", "froze",
+    "log", "logs", "journal", "lock", "sleep", "suspend", "shutdown", "reboot",
+    "delete", "remove", "close", "kill", "abort", "cancel", "restart",
+))
+
+_SEMANTIC_READONLY_INTENTS = frozenset((
+    "model:status", "voice:status", "task:list",
+    "lq:time", "lq:date", "lq:battery", "lq:now_playing",
+    "lq:status:volume", "lq:status:brightness", "lq:status:wifi",
+    "lq:status:ram", "lq:status:disk", "lq:status:ip",
+    "lq:status:bluetooth", "lq:status:dnd", "lq:status:nightlight",
+    "lq:status:power_profile", "weather",
+))
+
+_SEMANTIC_ABS_THRESHOLD = 0.62
+_SEMANTIC_MIN_MARGIN = 0.10
+_SEMANTIC_INDEX = None
+
+_SEMANTIC_EXEMPLARS = (
+    # Read-only status & queries
+    ("model:status", "what ai model is running"),
+    ("model:status", "which ai are you using right now"),
+    ("model:status", "tell me what model you are running on"),
+    ("model:status", "what backend llm is active"),
+    ("voice:status", "are you muted or something"),
+    ("voice:status", "are you muted or something why cant i hear you"),
+    ("voice:status", "why cant i hear you speaking"),
+    ("voice:status", "why arent you speaking aloud"),
+    ("voice:status", "is your voice turned off right now"),
+    ("voice:status", "are you silent right now"),
+    ("task:list", "how long do you think its going to take"),
+    ("task:list", "how long will this task take"),
+    ("task:list", "are you fixing this right now"),
+    ("task:list", "are you still working on that task"),
+    ("task:list", "is my background task still going"),
+    ("task:list", "any background tasks still running"),
+    ("task:list", "whats the progress on my task"),
+    ("lq:time", "got the current time for me"),
+    ("lq:time", "what hour is it right now"),
+    ("lq:time", "whats the clock say"),
+    ("lq:date", "what day of the month is it"),
+    ("lq:date", "tell me todays calendar date"),
+    ("lq:battery", "how much juice is left"),
+    ("lq:battery", "is my battery almost dead"),
+    ("lq:battery", "how much charge do i have left"),
+    ("lq:battery", "is the power adapter plugged in"),
+    ("lq:now_playing", "who sings this song"),
+    ("lq:now_playing", "what artist is playing right now"),
+    ("lq:now_playing", "name of the current song playing"),
+    ("lq:now_playing", "whats playing on spotify right now"),
+    ("lq:status:volume", "how loud is my speaker right now"),
+    ("lq:status:volume", "tell me the speaker audio level"),
+    ("lq:status:brightness", "how bright is my display right now"),
+    ("lq:status:wifi", "am i online on wifi right now"),
+    ("lq:status:wifi", "what wireless network am i connected to"),
+    ("lq:status:ram", "how much system memory is left"),
+    ("lq:status:disk", "how much free storage space do i have"),
+    ("lq:status:ip", "what is my machine ip address"),
+    ("lq:status:bluetooth", "is bluetooth currently enabled"),
+    ("lq:status:dnd", "are notifications silenced right now"),
+    ("lq:status:nightlight", "is the blue light filter enabled"),
+    ("lq:status:power_profile", "what performance profile am i on"),
+    ("weather", "hows it looking outside right now"),
+    ("weather", "whats it like outside right now"),
+    ("weather", "is it chilly outside right now"),
+    # Safe reversible controls
+    ("volume:up", "its way too quiet in here"),
+    ("volume:up", "i can barely hear this audio"),
+    ("volume:up", "crank the audio up a bit"),
+    ("volume:up", "boost the speaker volume"),
+    ("volume:up", "make the audio louder"),
+    ("volume:down", "its way too loud right now"),
+    ("volume:down", "my ears are hurting turn it down"),
+    ("volume:down", "bring the audio level down"),
+    ("volume:down", "make the sound a bit quieter"),
+    ("volume:down", "lower the speaker audio"),
+    ("volume:mute", "kill the sound right now"),
+    ("volume:mute", "silence the speaker audio"),
+    ("volume:mute", "shut off the audio output"),
+    ("media:play_pause", "stop the music playback"),
+    ("media:play_pause", "pause the music playback"),
+    ("media:play_pause", "resume music playback"),
+    ("media:play_pause", "unpause the music playback"),
+    ("media:next", "play the next song"),
+    ("media:next", "jump to the next track"),
+    ("media:next", "skip to the next song"),
+    ("media:previous", "go back to the previous song"),
+    ("media:previous", "play the previous track again"),
+    ("media:previous", "replay the last song"),
+    ("device:brightness:up", "my screen is too dark"),
+    ("device:brightness:up", "make the screen brighter"),
+    ("device:brightness:up", "turn up display brightness"),
+    ("device:brightness:down", "my screen is blinding me"),
+    ("device:brightness:down", "the screen is too bright"),
+    ("device:brightness:down", "make the display dimmer"),
+    ("device:brightness:down", "tone down the screen brightness"),
+    ("device:mic:off", "cut my microphone"),
+    ("device:mic:off", "silence my microphone"),
+    ("device:mic:on", "turn my microphone back on"),
+    ("device:mic:on", "unmute my microphone now"),
+    ("device:dnd:on", "silence all notifications"),
+    ("device:dnd:on", "stop incoming notifications"),
+    ("device:dnd:on", "block desktop notifications"),
+    ("device:dnd:off", "resume desktop notifications"),
+    ("device:dnd:off", "allow incoming notifications"),
+    ("device:settings:panel", "open fogg preferences"),
+    ("device:settings:panel", "show fogg configuration settings"),
+    ("device:history:panel", "show my conversation history"),
+    ("device:history:panel", "show past fogg chats"),
+    ("device:history:panel", "open previous replies history"),
+    ("nightlight:toggle", "warm up the screen colors"),
+    ("nightlight:toggle", "toggle blue light filter"),
+    ("nightlight:toggle", "make the screen warmer"),
+    ("desktop:wallpaper:next", "give me a new desktop background"),
+    ("desktop:wallpaper:next", "switch to another desktop wallpaper"),
+    ("desktop:wallpaper:next", "fresh desktop background image"),
+    ("desktop:theme:next", "try another desktop theme"),
+    ("desktop:theme:next", "cycle to the next desktop theme"),
+    ("stay:on", "keep the microphone open"),
+    ("stay:on", "dont stop listening to me"),
+    ("stay:off", "you can stop listening now"),
+    ("stay:off", "im done talking for now"),
+    ("talkback:on", "turn on talkback listening"),
+    ("talkback:off", "turn off talkback listening"),
+    ("wake_word:on", "enable hands free wake word"),
+    ("wake_word:off", "disable hands free wake word"),
+    # Live-grounded category-to-app & wrapped known-site
+    ("cat_app:recorder", "start the video recording software"),
+    ("cat_app:recorder", "open the screen recorder app"),
+    ("cat_app:recorder", "launch video recording software"),
+    ("cat_app:recorder", "open screen recording software"),
+    ("cat_app:notes", "open my markdown notes app"),
+    ("cat_app:notes", "launch my notes application"),
+    ("wrapped_site", "just to open a browser tab on github"),
+    ("wrapped_site", "open a browser tab on youtube"),
+    ("wrapped_site", "open a new tab on reddit"),
+    ("wrapped_site", "pull up github in the browser"),
+    ("wrapped_site", "bring up hacker news in the browser"),
+    ("wrapped_site", "take me to wikipedia in the browser"),
+    # Explicit __oos__ negative anchor class (chat / open-ended / non-fast-path)
+    ("__oos__", "tell me a joke please"),
+    ("__oos__", "what do you think about this idea"),
+    ("__oos__", "can you help me brainstorm names"),
+    ("__oos__", "write a short email to my boss"),
+    ("__oos__", "summarize what we talked about earlier"),
+    ("__oos__", "that sounds really interesting to me"),
+    ("__oos__", "i have the text highlighted right here"),
+    ("__oos__", "why is firefox running so slow today"),
+    ("__oos__", "how do i take a screenshot on linux"),
+    ("__oos__", "will it rain tomorrow afternoon"),
+    ("__oos__", "where did my terminal window go"),
+    ("__oos__", "when does my meeting start today"),
+    ("__oos__", "who invented the steam engine"),
+    ("__oos__", "what is the capital of australia"),
+    ("__oos__", "can you translate this sentence to french"),
+    ("__oos__", "how many planets are in the solar system"),
+    ("__oos__", "compare these two options for me"),
+    ("__oos__", "give me a quick recipe for pasta"),
+    ("__oos__", "yes go ahead and do that"),
+    ("__oos__", "no wait never mind about that"),
+    ("__oos__", "open a new chrome window for work"),
+    ("__oos__", "can you refresh the window for me"),
+    ("__oos__", "why did the application freeze just now"),
+    ("__oos__", "screenshot or screen recording which is better"),
+    ("__oos__", "open fogg right now"),
+    ("__oos__", "open google in browser"),
+    ("__oos__", "open this file please"),
+)
+
+
+def _sem_features(phrase):
+    """Extract weighted word unigram + bigram + char(3,4)-ngram TF dict."""
+    words = phrase.split()
+    feats = {}
+    for w in words:
+        k = "w:" + w
+        feats[k] = feats.get(k, 0.0) + 1.5
+    for i in range(len(words) - 1):
+        k = "b:" + words[i] + "_" + words[i + 1]
+        feats[k] = feats.get(k, 0.0) + 1.3
+    for w in words:
+        if len(w) >= 3:
+            padded = f"^{w}$"
+            for n in (3, 4):
+                if len(padded) >= n:
+                    for j in range(len(padded) - n + 1):
+                        k = "c:" + padded[j:j + n]
+                        feats[k] = feats.get(k, 0.0) + 0.5
+    return feats
+
+
+def _get_semantic_index():
+    """Lazily build and cache the pure-Python stdlib inverted-index TF-IDF table."""
+    global _SEMANTIC_INDEX
+    if _SEMANTIC_INDEX is not None:
+        return _SEMANTIC_INDEX
+    import math
+    n_docs = len(_SEMANTIC_EXEMPLARS)
+    raw_docs = []
+    df = {}
+    for intent, text in _SEMANTIC_EXEMPLARS:
+        f = _sem_features(text)
+        raw_docs.append((intent, f))
+        for k in f:
+            df[k] = df.get(k, 0) + 1
+    idf = {k: math.log((n_docs + 1.0) / (c + 1.0)) + 1.0 for k, c in df.items()}
+    inv = {}
+    intents = []
+    for idx, (intent, f) in enumerate(raw_docs):
+        intents.append(intent)
+        norm_sq = 0.0
+        weighted = {}
+        for k, tf in f.items():
+            w = tf * idf[k]
+            weighted[k] = w
+            norm_sq += w * w
+        inv_norm = 1.0 / math.sqrt(norm_sq) if norm_sq > 0.0 else 0.0
+        for k, w in weighted.items():
+            inv.setdefault(k, []).append((idx, w * inv_norm))
+    _SEMANTIC_INDEX = (idf, inv, tuple(intents))
+    return _SEMANTIC_INDEX
+
+
+def _sem_resolve_intent(cfg, routes, intent, raw_trim, phrase, *, has_running_tasks=None):
+    """Map an allowlisted Tier 1.5 semantic intent to concrete `[(route, args)]` or None."""
+    if intent == "model:status":
+        return [("model", {"op": "status"})] if "model" in routes else None
+    if intent == "voice:status":
+        return [("voice", {"state": "status"})] if "voice" in routes else None
+    if intent == "task:list":
+        if "task" not in routes:
+            return None
+        # Implicit progress questions ("how long will it take?", "are you fixing this?")
+        # only route to `task:list` when a background task is actually running or "task" is named.
+        if "task" not in phrase:
+            if has_running_tasks is None:
+                try:
+                    running = bool(tasks_snapshot()) if os.path.isdir(RUN) else False
+                except OSError:
+                    running = False
+            else:
+                running = bool(has_running_tasks)
+            if not running:
+                return None
+        return [("task", {"op": "list"})]
+    if intent == "weather":
+        if "web_answer" not in routes:
+            return None
+        if set(phrase.split()) & _FAST_PATH_WEATHER_EXCLUDE:
+            return None
+        return [("web_answer", {"kind": "weather", "query": raw_trim})]
+    if intent.startswith("lq:"):
+        if not _local_query_enabled(cfg, routes):
+            return None
+        sub = intent[3:]
+        if sub.startswith("status:"):
+            return [("local_query", {"kind": "system_status", "target": sub[7:]})]
+        return [("local_query", {"kind": sub})]
+    if intent.startswith("volume:"):
+        return [("volume", {"change": intent.split(":", 1)[1]})] if "volume" in routes else None
+    if intent.startswith("media:"):
+        return [("media", {"action": intent.split(":", 1)[1]})] if "media" in routes else None
+    if intent.startswith("device:"):
+        if "device" not in routes:
+            return None
+        _, ctrl, act = intent.split(":", 2)
+        return [("device", {"control": ctrl, "action": act})]
+    if intent == "nightlight:toggle":
+        return [("nightlight", {"state": "toggle"})] if "nightlight" in routes else None
+    if intent == "desktop:wallpaper:next":
+        return [("desktop", {"target": "wallpaper", "op": "next"})] if "desktop" in routes else None
+    if intent == "desktop:theme:next":
+        return [("desktop", {"target": "theme", "op": "next"})] if "desktop" in routes else None
+    if intent.startswith("stay:"):
+        return [("stay", {"state": intent.split(":", 1)[1]})] if "stay" in routes else None
+    if intent.startswith("talkback:"):
+        return [("talkback", {"state": intent.split(":", 1)[1]})] if "talkback" in routes else None
+    if intent.startswith("wake_word:"):
+        return [("wake_word", {"state": intent.split(":", 1)[1]})] if "wake_word" in routes else None
+    if intent == "cat_app:recorder":
+        if "open_app" not in routes:
+            return None
+        apps = desktop_apps() or ()
+        for a in apps:
+            hay = " ".join((
+                str(a.get("name") or ""),
+                str(a.get("generic") or ""),
+                str(a.get("extra") or ""),
+                str(a.get("id") or ""),
+            )).lower()
+            if _fp_re(r"\b(?:obs|obsproject|recorder|screen\s+recorder|simplescreenrecorder)\b").search(hay):
+                return [("open_app", {"name": a["name"]})]
+        return None
+    if intent == "cat_app:notes":
+        if "open_app" not in routes:
+            return None
+        apps = desktop_apps() or ()
+        for a in apps:
+            hay = " ".join((
+                str(a.get("name") or ""),
+                str(a.get("generic") or ""),
+                str(a.get("extra") or ""),
+            )).lower()
+            if "obsidian" in hay or "markdown" in hay:
+                return [("open_app", {"name": a["name"]})]
+        return None
+    if intent == "wrapped_site":
+        if "open_url" not in routes:
+            return None
+        for site, url in sorted(_FAST_PATH_KNOWN_URLS.items(), key=lambda kv: -len(kv[0])):
+            if f" {site}" in f" {phrase}" and (f"{site} " in f"{phrase} "):
+                return [("open_url", {"url": url})]
+        return None
+    return None
+
+
+def _fp_match_semantic(cfg, routes, raw_trim, phrase, *, had_qmark=False, stripped_polite_q=False,
+                       has_running_tasks=None):
+    """Tier 1.5 local stdlib TF-IDF cosine router with dual-gate + `__oos__` negative anchors."""
+    import math
+    if not speech_settings(cfg).get("semantic_fast_path", True):
+        return None
+    words = phrase.split()
+    if len(words) < 3 or len(words) > 12:
+        return None
+    if set(words) & _SEMANTIC_CODE_CSS_BLOCKLIST:
+        return None
+    if any(tok in raw_trim for tok in ("_", "()", "{}", "[]", "::", "->", "=>", "==", "!=", "/", "\\")):
+        return None
+
+    t0 = time.perf_counter()
+    idf, inv, intents = _get_semantic_index()
+    q_feats = _sem_features(phrase)
+    q_norm_sq = 0.0
+    q_w = {}
+    for k, tf in q_feats.items():
+        w_idf = idf.get(k)
+        if w_idf is None:
+            continue
+        w = tf * w_idf
+        q_w[k] = w
+        q_norm_sq += w * w
+    if q_norm_sq <= 0.0:
+        return None
+    q_inv = 1.0 / math.sqrt(q_norm_sq)
+
+    doc_scores = {}
+    for k, w in q_w.items():
+        postings = inv.get(k)
+        if not postings:
+            continue
+        qw = w * q_inv
+        for doc_idx, dw in postings:
+            doc_scores[doc_idx] = doc_scores.get(doc_idx, 0.0) + qw * dw
+
+    if not doc_scores:
+        return None
+    intent_best = {}
+    for doc_idx, sc in doc_scores.items():
+        it = intents[doc_idx]
+        if sc > intent_best.get(it, -1.0):
+            intent_best[it] = sc
+    ranked = sorted(intent_best.items(), key=lambda kv: kv[1], reverse=True)
+    best_intent, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    margin = best_score - second_score
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    if best_intent == "__oos__":
+        return None
+    if best_score < _SEMANTIC_ABS_THRESHOLD or margin < _SEMANTIC_MIN_MARGIN:
+        return None
+    if had_qmark and not stripped_polite_q and best_intent not in _SEMANTIC_READONLY_INTENTS:
+        return None
+    calls = _sem_resolve_intent(cfg, routes, best_intent, raw_trim, phrase, has_running_tasks=has_running_tasks)
+    if not calls:
+        return None
+    return calls, {
+        "route_via": "semantic",
+        "semantic_ms": round(elapsed_ms, 2),
+        "semantic_score": round(best_score, 3),
+        "semantic_margin": round(margin, 3),
+    }
+
+
+def match_local_fast_path_ex(cfg, routes, heard, *, has_running_tasks=None,
+                             _allow_alias=True, _allow_semantic=True):
+    """Extended local fast-path router returning `(calls, fp_meta)` or `(None, None)`.
+
+    `fp_meta` carries `route_via` (`"fast_path"` | `"alias"` | `"semantic"`) plus optional
+    `alias_name`, `semantic_ms`, `semantic_score`, `semantic_margin`.
+    """
+    import re
+    if not speech_settings(cfg).get("fast_path", True):
+        return None, None
+    raw = str(heard or "").strip()
+    if not raw:
+        return None, None
+    raw_cmd, had_qmark = _fp_strip_wake(raw, cfg)
+    raw_trim = _fp_re(r"[.!?;:]+$").sub("", raw_cmd).strip()
+    if not raw_trim:
+        return None, None
+    words, phrase = _fp_normalize(raw_trim)
+    if not words:
+        return None, None
+    core_raw, stripped_wrapper, stripped_polite_q = _fp_strip_polite(raw_trim)
+    _, core_phrase = _fp_normalize(core_raw) if stripped_wrapper else ([], "")
+
+    # Stage 1: Closed deterministic query allowlist (allowed even with `?` or question head).
+    q_hit = _fp_match_stage1_query(cfg, routes, raw_trim, phrase, core_raw, core_phrase)
+    if q_hit is not None:
+        return q_hit, {"route_via": "fast_path"}
+
+    # Declarative `[aliases]` macros (after Stage 1 queries, BEFORE Stage 2 built-ins; never on `?`).
+    if _allow_alias and not had_qmark:
+        for cand_ph in (phrase, core_phrase) if (stripped_wrapper and core_phrase) else (phrase,):
+            al_hit = _fp_match_alias(cfg, routes, cand_ph, has_running_tasks=has_running_tasks)
+            if al_hit is not None:
+                return al_hit
+
+    # Stage 2: Imperative command grammar (strict `?` guardrail unless a polite request wrapper was stripped).
+    if not had_qmark or stripped_polite_q:
+        if not had_qmark:
+            imp_hit = _fp_match_imperative(cfg, routes, raw_trim, phrase, has_running_tasks=has_running_tasks)
+            if imp_hit is not None:
+                return imp_hit, {"route_via": "fast_path"}
+        if stripped_wrapper and core_phrase:
+            imp_core = _fp_match_imperative(cfg, routes, core_raw, core_phrase, has_running_tasks=has_running_tasks)
+            if imp_core is not None:
+                return imp_core, {"route_via": "fast_path"}
+
+        # Safe 2-clause chaining (`and` / `then`).
+        chain_raw, chain_ph = (core_raw, core_phrase) if (stripped_wrapper and core_phrase) else (raw_trim, phrase)
+        chain_hit = _fp_match_chain(cfg, routes, chain_raw, chain_ph, has_running_tasks=has_running_tasks)
+        if chain_hit is not None:
+            return chain_hit, {"route_via": "fast_path"}
+
+    # Tier 1.5: Local stdlib semantic router (strict allowlist + dual-gate + __oos__).
+    if _allow_semantic:
+        sem_hit = _fp_match_semantic(
+            cfg, routes, raw_trim, phrase,
+            had_qmark=had_qmark, stripped_polite_q=stripped_polite_q,
+            has_running_tasks=has_running_tasks,
+        )
+        if sem_hit is not None:
+            return sem_hit
+
+    return None, None
+
+
+def match_local_fast_path(cfg, routes, heard, *, has_running_tasks=None):
+    """Deterministic <20ms, 0-token local router for unambiguous queries & commands.
+
+    Returns `[(route_name, args), ...]` or `None` to fall through to the LLM router.
+    """
+    calls, _ = match_local_fast_path_ex(cfg, routes, heard, has_running_tasks=has_running_tasks)
+    return calls
+
+
+_ORIG_MATCH_LOCAL_FAST_PATH = match_local_fast_path
+
+
+def _partial_has_dangling_tail(partial):
+    """True when a streaming partial ends in trailing punctuation or a dangling connector."""
+    s = str(partial or "").strip()
+    if not s:
+        return True
+    if s.endswith((",", "...", "…", "-", "–", "—")):
+        return True
+    raw_trim = _fp_re(r"[.!?;:]+$").sub("", s).strip()
+    words, _ = _fp_normalize(raw_trim)
+    if not words:
+        return True
+    if words[-1] in _PARTIAL_DANGLING_TAIL:
+        return True
+    if len(words) == 1 and words[0] in _PARTIAL_PREFIX_ONLY:
+        return True
+    return False
+
+
+def is_safe_partial_fast_path(cfg, routes, partial):
+    """True when a streaming STT partial is safe for early fast-path commit.
+
+    Blocks partials ending in dangling connectors (`and`, `then`, `to`, `in`, ...),
+    prefix-only triggers (`set`, `open`, `google`, `search`, ...), gratitude/1-letter
+    fillers, extendable payload/query routes, and NEVER invokes Tier 1.5 semantic matching.
+    """
+    s = str(partial or "").strip()
+    if not s:
+        return False
+    if s.endswith((",", "...", "…", "-", "–", "—")):
+        return False
+    raw_cmd, _ = _fp_strip_wake(s, cfg)
+    raw_trim = _fp_re(r"[.!?;:]+$").sub("", raw_cmd).strip()
+    if not raw_trim:
+        return False
+    words, phrase = _fp_normalize(raw_trim)
+    if not words:
+        return False
+    if words[-1] in _PARTIAL_DANGLING_TAIL:
+        return False
+    if len(words) == 1 and words[0] in _PARTIAL_PREFIX_ONLY:
+        return False
+    if phrase in _FAST_PATH_GRATITUDE_NOISE:
+        return False
+    core_raw, stripped, _ = _fp_strip_polite(raw_trim)
+    if stripped:
+        cwords, _ = _fp_normalize(core_raw)
+        if not cwords or cwords[-1] in _PARTIAL_DANGLING_TAIL:
+            return False
+        if len(cwords) == 1 and cwords[0] in _PARTIAL_PREFIX_ONLY:
+            return False
+    if match_local_fast_path is _ORIG_MATCH_LOCAL_FAST_PATH:
+        calls, _ = match_local_fast_path_ex(cfg, routes, s, _allow_semantic=False)
+    else:
+        calls = match_local_fast_path(cfg, routes, s)
+    if not calls:
+        return False
+    for rname, rargs in calls:
+        if rname in _PARTIAL_EXTENDABLE_ROUTES or rname == "undo":
+            return False
+        if rname == "notes" and (rargs or {}).get("op") == "add":
+            return False
+        if rname == "timer" and (rargs or {}).get("op") == "start":
+            return False
+        if rname == "system_action" and (rargs or {}).get("kind") in ("sleep", "restart"):
+            return False
+    return True
 
 
 def fast_path_run(cfg, state="", dry=False):
@@ -2627,13 +4604,20 @@ def decide(cfg, routes, heard, window, brain=None, history="", stop=None, on_del
     When `skip_fast_path=True`, bypass `match_local_fast_path()` and go directly to
     the LLM router."""
     if not skip_fast_path:
-        fast_calls = match_local_fast_path(cfg, routes, heard)
+        if match_local_fast_path is _ORIG_MATCH_LOCAL_FAST_PATH:
+            fast_calls, fp_meta = match_local_fast_path_ex(cfg, routes, heard)
+        else:
+            fast_calls = match_local_fast_path(cfg, routes, heard)
+            fp_meta = {"route_via": "fast_path"} if fast_calls is not None else None
         if fast_calls is not None:
             if isinstance(brain, _DeferredBrain):
                 brain.close(wait=False)
             elif brain:
                 brain.close()
-            return fast_calls, {"fast_path": True, "model_ms": 0}
+            out_facts = {"fast_path": True, "model_ms": 0}
+            if isinstance(fp_meta, dict):
+                out_facts.update(fp_meta)
+            return fast_calls, out_facts
     if isinstance(brain, _DeferredBrain):
         deferred = brain
         brain = deferred.take(wait_s=1.0, stop=stop)

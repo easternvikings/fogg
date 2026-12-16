@@ -284,6 +284,14 @@ BarWidget {
     return s + "×"
   }
 
+  function formatLatencyMs(ms) {
+    var n = Math.round(Number(ms))
+    if (!isFinite(n) || n <= 0) return ""
+    if (n < 1000) return n + "ms"
+    if (n < 9950) return (n / 1000).toFixed(1) + "s"
+    return Math.round(n / 1000) + "s"
+  }
+
   function speedMatches(preset) {
     return Math.abs(root.voiceSpeed - preset) < 0.04
   }
@@ -2453,6 +2461,41 @@ BarWidget {
             id: turn
             required property var modelData
             required property int index
+            readonly property string routeVia: turn.modelData && turn.modelData.route_via ? String(turn.modelData.route_via) : ""
+            readonly property string aliasName: turn.modelData && turn.modelData.alias_name ? String(turn.modelData.alias_name) : ""
+            readonly property int semanticMs: {
+              var n = turn.modelData ? Number(turn.modelData.semantic_ms) : 0
+              return isFinite(n) && n >= 0 ? Math.round(n) : 0
+            }
+            readonly property real semanticScore: {
+              var n = turn.modelData ? Number(turn.modelData.semantic_score) : 0
+              return isFinite(n) && n > 0 ? n : 0
+            }
+            readonly property bool isFastPath: Boolean(turn.modelData && (turn.modelData.fast_path || turn.modelData.fast
+              || turn.routeVia === "fast_path" || turn.routeVia === "semantic" || turn.routeVia === "alias"))
+            readonly property int modelMs: {
+              var n = turn.modelData ? Number(turn.modelData.model_ms) : 0
+              return isFinite(n) && n > 0 ? Math.round(n) : 0
+            }
+            readonly property string metaTooltipText: {
+              if (turn.routeVia === "alias") {
+                return turn.aliasName !== ""
+                  ? ("Alias · " + turn.aliasName + " (0ms)")
+                  : "Alias (0ms)"
+              }
+              if (turn.routeVia === "semantic") {
+                return turn.semanticScore > 0
+                  ? ("Semantic fast-path · " + Math.round(turn.semanticScore * 100) + "% (" + turn.semanticMs + "ms)")
+                  : ("Semantic fast-path (" + turn.semanticMs + "ms)")
+              }
+              if (turn.isFastPath) {
+                return "Deterministic fast-path (0ms, 0 tokens)"
+              }
+              if (turn.modelMs > 0) {
+                return "LLM router · " + root.formatLatencyMs(turn.modelMs)
+              }
+              return ""
+            }
             width: historyList.width - Style.space(10)
             spacing: Style.space(4)
 
@@ -2491,14 +2534,95 @@ BarWidget {
                 anchors.margins: Style.space(7)
                 spacing: Style.space(3)
 
-                Text {
+                Item {
                   width: parent.width
-                  textFormat: Text.PlainText
-                  text: root.copiedHistoryIndex === turn.index ? "Fogg · Copied" : "Fogg"
-                  color: Commons.Color.accent
-                  font.family: root.widgetFontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
+                  implicitHeight: Math.max(foggLabel.implicitHeight, turnMeta.visible ? turnMeta.implicitHeight : 0)
+
+                  Text {
+                    id: foggLabel
+                    anchors.left: parent.left
+                    anchors.right: turnMeta.visible ? turnMeta.left : parent.right
+                    anchors.rightMargin: turnMeta.visible ? Style.space(6) : 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: root.copiedHistoryIndex === turn.index ? "Fogg · Copied" : "Fogg"
+                    color: Commons.Color.accent
+                    font.family: root.widgetFontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+
+                  Item {
+                    id: turnMeta
+                    visible: turn.isFastPath || turn.modelMs > 0
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    implicitWidth: turn.isFastPath ? instantPill.implicitWidth : latencyLabel.implicitWidth
+                    implicitHeight: turn.isFastPath ? instantPill.implicitHeight : latencyLabel.implicitHeight
+                    width: implicitWidth
+                    height: implicitHeight
+
+                    Rectangle {
+                      id: instantPill
+                      visible: turn.isFastPath
+                      anchors.centerIn: parent
+                      implicitWidth: instantRow.implicitWidth + Style.space(10)
+                      implicitHeight: Math.max(Style.space(16), instantRow.implicitHeight + Style.space(4))
+                      width: implicitWidth
+                      height: implicitHeight
+                      radius: Style.cornerRadius > 0 ? Math.min(height / 2, Style.cornerRadius) : 0
+                      color: root.alpha(Commons.Color.accent, 0.12)
+                      border.width: 1
+                      border.color: root.alpha(Commons.Color.accent, 0.28)
+
+                      Row {
+                        id: instantRow
+                        anchors.centerIn: parent
+                        spacing: Style.space(3)
+
+                        Text {
+                          textFormat: Text.PlainText
+                          text: "󱐋"
+                          color: Commons.Color.accent
+                          font.family: root.widgetFontFamily
+                          font.pixelSize: Math.max(9, Style.font.caption - 1)
+                          anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Text {
+                          textFormat: Text.PlainText
+                          text: "Instant"
+                          color: Commons.Color.accent
+                          font.family: root.widgetFontFamily
+                          font.pixelSize: Math.max(9, Style.font.caption - 1)
+                          font.bold: true
+                          anchors.verticalCenter: parent.verticalCenter
+                        }
+                      }
+                    }
+
+                    Text {
+                      id: latencyLabel
+                      visible: !turn.isFastPath && turn.modelMs > 0
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: root.formatLatencyMs(turn.modelMs)
+                      color: root.dimForeground
+                      font.family: root.widgetFontFamily
+                      font.pixelSize: Math.max(9, Style.font.caption - 1)
+                    }
+
+                    HoverHandler {
+                      id: turnMetaHover
+                    }
+
+                    PanelToolTip {
+                      visible: turnMetaHover.hovered && turn.metaTooltipText !== ""
+                      text: turn.metaTooltipText
+                      fontFamily: root.widgetFontFamily
+                    }
+                  }
                 }
 
                 Text {

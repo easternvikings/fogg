@@ -1949,8 +1949,15 @@ class TestAnswerReplyWindow(unittest.TestCase):
         self.assertNotIn("lockFlashAnim", qml)
         self.assertIn("if (isLock && caption.length === 0)", qml)
 
-        # Accepts both hold & ms, both typed forms, lock & clipboard kinds, and warming shimmer.
-        self.assertIn("m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 1300)", qml)
+        # Accepts both hold & ms (with 950ms fast-path action default & 1300ms standard default),
+        # both typed forms, lock & clipboard kinds, warming shimmer, and fast-path instant snap / cancel dissolve.
+        self.assertIn("const explicitHold = m.hold > 0 ? m.hold : (m.ms > 0 ? m.ms : 0);", qml)
+        self.assertIn("? 950 : 1300;", qml)
+        self.assertIn("function beginFastSnap()", qml)
+        self.assertIn("function triggerTapFlash(peak, ms)", qml)
+        self.assertIn("readonly property real fastSnapDur: reduceMotion ? 0.08 : 0.12", qml)
+        self.assertIn('m.state === "done" && Boolean(m.fast)', qml)
+        self.assertIn('m.reason === "cancel"', qml)
         self.assertIn('m.state === "typed"', qml)
         self.assertIn("m.typed === true", qml)
         self.assertIn('m.kind === "lock"', qml)

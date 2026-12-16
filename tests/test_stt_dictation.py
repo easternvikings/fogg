@@ -1143,14 +1143,24 @@ with tempfile.TemporaryDirectory() as td:
         self.assertEqual(fogg.match_local_fast_path(cfg, routes, "never mind", has_running_tasks=False), [("ignore", {})])
         self.assertEqual(fogg.match_local_fast_path(cfg, routes, "cancel", has_running_tasks=True), [("task", {"op": "cancel"})])
 
-        # Strict guardrails: questions, conjunctions, long utterances, or disabled flag MUST return None.
+        # Stage 1 status query & safe 2-clause chaining now intentionally fast-path.
+        self.assertEqual(
+            fogg.match_local_fast_path(cfg, routes, "what is the volume"),
+            [("local_query", {"kind": "system_status", "target": "volume"})],
+        )
+        self.assertEqual(
+            fogg.match_local_fast_path(cfg, routes, "volume up then skip"),
+            [("volume", {"change": "up"}), ("media", {"action": "next"})],
+        )
+
+        # Strict guardrails: open questions, unsafe chains, long utterances, or disabled flag MUST return None.
         for phrase in (
             "pause?",
-            "what is the volume",
+            "what is the volume of a sphere",
             "why did it pause",
             "how do I mute",
-            "pause and open firefox",
-            "volume up then skip",
+            "lock screen and mute",
+            "mute and write a haiku",
             "please go to workspace number one right now please",
             "workspace 11",
         ):

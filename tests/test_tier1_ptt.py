@@ -479,25 +479,31 @@ class TestTier1PttOptimizations(unittest.TestCase):
              mock.patch.object(fogg, "audio_release"):
             self.assertEqual(fogg.cmd_worker(cfg, sess), 0)
 
-        # Entire turn (level + thinking + done + close) used ONE persistent Spark connection!
+        # Entire turn (level + idle + close) used ONE persistent Spark connection with ZERO release-time
+        # `thinking` flash on fast-path! `volume` is silent (OSD-backed) -> idle with state_changed=False.
         self.assertEqual(self.server.connections - conns_before, 1)
         thinking_msgs = [m for m in self.server.messages if m.get("state") == "thinking"]
-        self.assertEqual(len(thinking_msgs), 1, f"expected deduplicated thinking, got {thinking_msgs}")
+        self.assertEqual(thinking_msgs, [], f"fast-path must emit zero thinking flash, got {thinking_msgs}")
         done_msgs = [m for m in self.server.messages if m.get("state") == "done"]
-        self.assertEqual(len(done_msgs), 1)
-        self.assertIs(done_msgs[0].get("state_changed"), False)
+        self.assertEqual(done_msgs, [])
+        idle_msgs = [m for m in self.server.messages if m.get("state") == "idle"]
+        self.assertEqual(len(idle_msgs), 1)
+        self.assertIs(idle_msgs[0].get("state_changed"), False)
+        self.assertIs(idle_msgs[0].get("fast"), True)
 
-        # Mocked `fogg.overlay` intercepts calls even when a Spark is passed (_ORIG_OVERLAY guard).
+        # Mocked `fogg.overlay` intercepts calls even when a Spark is passed (_ORIG_OVERLAY guard),
+        # and fast-path `handle()` emits ZERO "thinking" flash events.
         mock_events = []
         sp = fogg.Spark()
         try:
             with mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: mock_events.append((st, kw)) or True), \
                  mock.patch.object(fogg, "focused_window", return_value={}), \
-                 mock.patch.object(fogg, "run_command"):
+                 mock.patch.object(fogg, "volume_run", return_value={"kind": "action", "label": "Volume · +5%", "silent": True}):
                 fogg.handle(cfg, "volume up", spark=sp)
         finally:
             sp.close()
-        self.assertTrue(any(st == "done" and kw.get("state_changed") is False for st, kw in mock_events))
+        self.assertFalse(any(st == "thinking" for st, _ in mock_events))
+        self.assertTrue(any(st == "idle" and kw.get("state_changed") is False for st, kw in mock_events))
 
         # Verify state_changed=False for stateless routes and True for state-mutating routes.
         stateless_cases = [
@@ -616,12 +622,15 @@ class TestTier1PttOptimizations(unittest.TestCase):
         m_popen.assert_called_once()
         fake_p.wait.assert_called_once_with(timeout=0.8)
 
-        # Fire-and-forget launchers use 0.03s fast-fail poll; sync/other commands keep 0.8s.
+        # Fire-and-forget launchers & Omarchy toggles use 0.03s fast-fail poll; sync/other commands keep 0.8s.
         for fast_cmd in (
             ["uwsm-app", "--", "firefox.desktop"],
             ["/usr/bin/omarchy-launch-browser", "https://example.com"],
             ["omarchy-launch-terminal", "bash"],
             ["omarchy-agent-prompt", "fix bug"],
+            ["omarchy-audio-output-volume", "raise"],
+            ["omarchy-toggle-nightlight"],
+            ["omarchy-theme-set", "tokyo-night"],
         ):
             fp = mock.MagicMock()
             fp.wait.side_effect = subprocess.TimeoutExpired(fast_cmd, 0.03)
@@ -636,7 +645,6 @@ class TestTier1PttOptimizations(unittest.TestCase):
             ["omarchy-reminder", "5", "tea"],
             ["omarchy-capture-screenshot", "smart"],
             ["omarchy-system-lock"],
-            ["omarchy-audio-output-volume", "raise"],
         ):
             np = mock.MagicMock()
             np.wait.return_value = 0

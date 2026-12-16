@@ -118,7 +118,8 @@ Item {
   property int activeTaskElapsedSec: 0
   property string harnessPermissionMode: "manual"
   property bool harnessPermissionless: false
-  // Chat history shown in the widget's History view: [{time, heard, reply}], oldest first.
+  // Chat history shown in the widget's History view:
+  // [{time, heard, reply, fast_path, model_ms, route_via, semantic_ms, semantic_score, alias_name}], oldest first.
   property var historyTurns: []
   property bool historyLoaded: false
   // A view the next widget open() should land on (set by `fogg history`).
@@ -753,10 +754,21 @@ Item {
         const out = []
         for (var i = Math.max(0, raw.length - 100); i < raw.length; i++) {
           const t = raw[i] || {}
+          const parsedModelMs = Number(t.model_ms)
+          const parsedSemanticMs = Number(t.semantic_ms)
+          const parsedSemanticScore = Number(t.semantic_score)
+          const routeVia = String(t.route_via || "").trim().slice(0, 24)
+          const aliasName = String(t.alias_name || "").trim().slice(0, 64)
           out.push({
             time: String(t.time || "").slice(0, 19),
             heard: String(t.heard || "").slice(0, 2000),
-            reply: String(t.reply || "").slice(0, 4000)
+            reply: String(t.reply || "").slice(0, 4000),
+            fast_path: Boolean(t.fast_path || t.fast || routeVia === "fast_path" || routeVia === "semantic" || routeVia === "alias"),
+            model_ms: isFinite(parsedModelMs) && parsedModelMs > 0 ? Math.round(parsedModelMs) : 0,
+            route_via: routeVia,
+            semantic_ms: isFinite(parsedSemanticMs) && parsedSemanticMs >= 0 ? Math.round(parsedSemanticMs) : 0,
+            semantic_score: isFinite(parsedSemanticScore) && parsedSemanticScore > 0 ? parsedSemanticScore : 0,
+            alias_name: aliasName
           })
         }
         root.historyTurns = out

@@ -1484,6 +1484,8 @@ def cmd_worker(cfg, session):
         gather_s = ks["latch_gather_s"]
         last_partial_seen = ""
         partial_fp_hit = False
+        partial_stable_since = None
+        partial_prefetch_sent = ""
         fp_seen_text = ""
         fp_seen_at = None
         fp_wait_s = 0.0
@@ -1493,7 +1495,23 @@ def cmd_worker(cfg, session):
             partial_now = raw_last.strip() if isinstance(raw_last, str) else ""
             if partial_now != last_partial_seen:
                 last_partial_seen = partial_now
-                partial_fp_hit = bool(partial_now and match_local_fast_path(cfg, routes, partial_now) is not None)
+                partial_stable_since = time.monotonic() if partial_now else None
+                partial_fp_hit = bool(partial_now and is_safe_partial_fast_path(cfg, routes, partial_now))
+            elif (
+                partial_now
+                and partial_stable_since is not None
+                and partial_now != partial_prefetch_sent
+                and (time.monotonic() - partial_stable_since) >= 0.20
+            ):
+                dangling_fn = globals().get("_partial_has_dangling_tail")
+                if not (callable(dangling_fn) and dangling_fn(partial_now)):
+                    partial_prefetch_sent = partial_now
+                    prefetch_fn = globals().get("maybe_speculative_prefetch")
+                    if callable(prefetch_fn):
+                        try:
+                            prefetch_fn(cfg, routes, partial_now, session_id=session)
+                        except Exception:
+                            pass
             if not deferred_brain.started:
                 if (partial_now and not partial_fp_hit) or (
                     not partial_now and (time.monotonic() - started) >= 0.25
@@ -1586,7 +1604,7 @@ def cmd_worker(cfg, session):
                 finalize_ms = None
                 if live is not None:
                     draft_preview = (live.last_text or "").strip() if cfg.get("overlay", {}).get("show_heard", True) else ""
-                    if draft_preview or not (from_latch and ks["active_press"] == "deactivate"):
+                    if not partial_fp_hit and (draft_preview or not (from_latch and ks["active_press"] == "deactivate")):
                         think_kw = {"text": draft_preview or None}
                         if tap_send:
                             think_kw["tap_send"] = True

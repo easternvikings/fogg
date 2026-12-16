@@ -2377,11 +2377,11 @@ class TestDesktopSkills(unittest.TestCase):
             cfg = tomllib.load(fh)
         cfg["voice"] = {"enabled": False}
 
-        # Visible routes in config.toml are marked silent, while non-visible ones are not.
+        # Visible/OSD-backed routes in config.toml are marked silent, while non-visible ones are not.
         routes = fogg.routes_of(cfg)
-        for rname in ("open_app", "open_url", "web_search", "terminal", "workspace", "window", "type"):
+        for rname in ("open_app", "open_url", "web_search", "terminal", "workspace", "window", "type", "volume", "nightlight", "media"):
             self.assertTrue(routes[rname].get("silent"), f"expected {rname} to be silent")
-        for rname in ("screenshot", "volume", "reminder", "notes", "timer", "answer"):
+        for rname in ("screenshot", "reminder", "notes", "timer", "answer"):
             self.assertFalse(routes[rname].get("silent"), f"expected {rname} NOT to be silent")
 
         # handle() on open_app dismisses immediately to idle with no done caption or cue.
