@@ -4789,12 +4789,18 @@ def start_userspace_stt(cfg, *, wait_s=90.0):
             "--cache-dir", cache_dir,
         ]
         try:
+            proc_env = dict(os.environ)
+            proc_env.setdefault("MALLOC_ARENA_MAX", "2")
+            proc_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+            proc_env.setdefault("OMP_NUM_THREADS", "1")
+            proc_env.setdefault("MKL_NUM_THREADS", "1")
             log_fh = open(log_path, "ab")
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=log_fh,
+                env=proc_env,
                 start_new_session=True,
                 close_fds=True,
             )
@@ -5496,12 +5502,18 @@ def start_transducer_stt(cfg, *, wait_s=45.0):
                 raise Problem(f"No 2-pass Transducer final model at {ss['transducer_final_model']}")
             argv.extend(["--final-model-dir", ss["transducer_final_model"]])
         try:
+            proc_env = dict(os.environ)
+            proc_env.setdefault("MALLOC_ARENA_MAX", "2")
+            proc_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+            proc_env.setdefault("OMP_NUM_THREADS", "1")
+            proc_env.setdefault("MKL_NUM_THREADS", "1")
             log_fh = open(log_path, "ab")
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=log_fh,
+                env=proc_env,
                 start_new_session=True,
                 close_fds=True,
             )

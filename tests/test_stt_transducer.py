@@ -2008,6 +2008,47 @@ class TestM1HardeningAndTransducerAlignment(unittest.TestCase):
                 self.assertTrue(rd_ok["transducer_want_final"])
                 self.assertTrue(rd_ok["transducer_final_model_exists"])
 
+    def test_transducer_idle_and_manual_unload_trim_native_heap(self):
+        """Idle 2-pass finalizer unload and manual unload must call _trim_native_heap()."""
+        stt_srv = _load_stt_server_module()
+
+        class _FakeRec:
+            pass
+
+        class _FakeFinal:
+            pass
+
+        with mock.patch.object(stt_srv, "_trim_native_heap", wraps=stt_srv._trim_native_heap) as m_trim:
+            state = stt_srv._TransducerState(
+                "/tmp/fake-kroko",
+                final_model_dir="/tmp/fake-parakeet",
+                provider="cpu",
+                idle_unload_s=0.06,
+                poll_interval_s=0.02,
+                keep_primary_resident=True,
+                recognizer_factory=lambda _s: (_FakeRec(), {"name": "fake-kroko", "supports_hotwords": False}),
+                final_recognizer_factory=lambda _s: _FakeFinal(),
+            )
+            state.start(eager=True)
+            try:
+                # Wait for initial primary + 2-pass finalizer load, then idle finalizer unload.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if m_trim.call_count >= 1 and state._final_recognizer is None and state._recognizer is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertGreaterEqual(m_trim.call_count, 1)
+                self.assertIsNone(state._final_recognizer)
+                self.assertIsNotNone(state._recognizer)
+
+                # Manual full unload also trims native heap.
+                before = m_trim.call_count
+                res = state.unload_now(reason="test")
+                self.assertTrue(res["unloaded"])
+                self.assertGreater(m_trim.call_count, before)
+            finally:
+                state.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

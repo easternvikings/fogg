@@ -15,6 +15,7 @@ Two modes:
 
 import argparse
 from collections import deque
+import ctypes
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import gc
@@ -39,6 +40,12 @@ import urllib.parse
 import uuid
 import wave
 
+# Cap BLAS / OpenMP thread pools before importing NumPy / ONNX extensions so
+# OpenBLAS does not spawn an extra per-core idle thread pool alongside sherpa-onnx.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 try:
     import numpy as np
 except ImportError:  # pragma: no cover
@@ -56,6 +63,52 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger("fogg.stt")
 DEFAULT_IDLE_UNLOAD_S = 300.0
+
+_LIBC_LOCK = threading.Lock()
+_LIBC = None
+
+
+def _load_libc():
+    global _LIBC
+    if sys.platform != "linux":
+        return None
+    if _LIBC is None:
+        with _LIBC_LOCK:
+            if _LIBC is None:
+                try:
+                    lib = ctypes.CDLL("libc.so.6")
+                    lib.malloc_trim.argtypes = [ctypes.c_size_t]
+                    lib.malloc_trim.restype = ctypes.c_int
+                    lib.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+                    lib.mallopt.restype = ctypes.c_int
+                    _LIBC = lib
+                except Exception:
+                    _LIBC = False
+    return _LIBC or None
+
+
+def _configure_native_allocator() -> bool:
+    """Cap glibc per-thread malloc arenas so repeated ONNX model reloads don't bloat RSS."""
+    lib = _load_libc()
+    if lib is None:
+        return False
+    try:
+        # M_ARENA_MAX = -8 on glibc Linux.
+        return bool(lib.mallopt(-8, 2))
+    except Exception:
+        return False
+
+
+def _trim_native_heap() -> bool:
+    """Collect Python references and return freed glibc arena pages back to the OS."""
+    gc.collect()
+    lib = _load_libc()
+    if lib is None:
+        return False
+    try:
+        return bool(lib.malloc_trim(0))
+    except Exception:
+        return False
 
 
 def _parse_multipart(content_type: str, body: bytes):
@@ -542,6 +595,7 @@ class WhisperServerSupervisor:
             _append_model_log(self._log_file, f"Stopped whisper-server on shutdown (pid={pid})")
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
             self._reaper_thread.join(timeout=2.0)
+        _trim_native_heap()
 
     def set_idle_unload_s(self, seconds: float, *, source: str = "api") -> float:
         val = max(0.0, float(seconds))
@@ -1396,16 +1450,22 @@ class _TransducerState:
                 final_rec = self._build_default_final_recognizer(fspec)
                 final_name = fspec["name"]
             elapsed = time.monotonic() - t0
+            discard = False
             with self._cond:
                 if self._stop_requested or self._final_generation != gen:
                     self._final_loading = False
                     self._cond.notify_all()
-                    return
-                self._final_recognizer = final_rec
-                if final_name:
-                    self._final_model_name = final_name
-                self._final_loading = False
-                self._cond.notify_all()
+                    discard = True
+                else:
+                    self._final_recognizer = final_rec
+                    if final_name:
+                        self._final_model_name = final_name
+                    self._final_loading = False
+                    self._cond.notify_all()
+            if discard:
+                final_rec = None
+                _trim_native_heap()
+                return
             if final_rec is not None:
                 _append_model_log(
                     self._log_file,
@@ -1480,25 +1540,32 @@ class _TransducerState:
                     punct = self._build_default_punct(pspec)
 
             elapsed = time.monotonic() - t0
+            discard = False
             with self._cond:
                 if self._stop_requested:
                     self._state = "stopped"
                     self._cond.notify_all()
-                    return
-                self._recognizer = rec
-                self._punct = punct
-                self._model_name = spec["name"]
-                self._supports_hotwords = bool(spec["supports_hotwords"] and self.decoding_method != "greedy_search")
-                self._token_set = token_set
-                self._tokens_has_lower = has_lower
-                self._hotwords_cache.clear()
-                self._state = "ready"
-                self._ever_ready = True
-                self._error = ""
-                self._last_activity = time.monotonic()
-                if self._two_pass_configured and self._final_recognizer is None:
-                    self._start_final_loader_locked(reason)
-                self._cond.notify_all()
+                    discard = True
+                else:
+                    self._recognizer = rec
+                    self._punct = punct
+                    self._model_name = spec["name"]
+                    self._supports_hotwords = bool(spec["supports_hotwords"] and self.decoding_method != "greedy_search")
+                    self._token_set = token_set
+                    self._tokens_has_lower = has_lower
+                    self._hotwords_cache.clear()
+                    self._state = "ready"
+                    self._ever_ready = True
+                    self._error = ""
+                    self._last_activity = time.monotonic()
+                    if self._two_pass_configured and self._final_recognizer is None:
+                        self._start_final_loader_locked(reason)
+                    self._cond.notify_all()
+            if discard:
+                rec = None
+                punct = None
+                _trim_native_heap()
+                return
             _append_model_log(
                 self._log_file,
                 f"Streaming transducer ready in {elapsed:.2f}s (model={self._model_name}, provider={self.provider}, "
@@ -1538,6 +1605,7 @@ class _TransducerState:
             self._cond.notify_all()
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
             self._reaper_thread.join(timeout=2.0)
+        _trim_native_heap()
 
     def trigger_warmup(self, reason: str = "warmup") -> dict:
         need_load = False
@@ -1585,7 +1653,7 @@ class _TransducerState:
             self._final_generation += 1
             self._hotwords_cache.clear()
             self._cond.notify_all()
-        gc.collect()
+        _trim_native_heap()
         _append_model_log(self._log_file, f"Unloaded streaming transducer ({self._model_name}, reason={reason})")
         with self._cond:
             if not self._stop_requested:
@@ -1608,7 +1676,11 @@ class _TransducerState:
                 ]
                 for sid in stale:
                     self._streams.pop(sid, None)
-                wait_s = self._poll_interval_s
+                wait_s = (
+                    max(self._poll_interval_s, 2.0)
+                    if (self._poll_interval_s >= 0.5 and not self._streams and self._final_recognizer is None)
+                    else self._poll_interval_s
+                )
                 if (
                     self._state == "ready"
                     and self._idle_unload_s > 0
@@ -1645,7 +1717,7 @@ class _TransducerState:
                 if not do_unload:
                     self._cond.wait(timeout=wait_s)
                     continue
-            gc.collect()
+            _trim_native_heap()
             if do_unload == "final_only":
                 _append_model_log(
                     self._log_file,
@@ -2101,6 +2173,7 @@ def _make_transducer_handler(state: _TransducerState):
 
 def _run_transducer_server(args) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    _configure_native_allocator()
     if sherpa_onnx is None:
         raise RuntimeError("sherpa-onnx is required for --backend transducer")
     cfg_path = args.config or os.path.expanduser("~/.config/fogg/config.toml")
@@ -2149,7 +2222,7 @@ def _run_transducer_server(args) -> int:
     log.info("Fogg streaming Transducer STT listening on %s (idle_unload=%s)", where, desc)
     state.start(eager=not args.lazy)
     try:
-        httpd.serve_forever(poll_interval=0.1)
+        httpd.serve_forever(poll_interval=1.0)
     finally:
         state.stop()
         httpd.server_close()
@@ -2198,7 +2271,7 @@ def _run_proxy_whisper(args, whisper_argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
     try:
-        httpd.serve_forever(poll_interval=0.1)
+        httpd.serve_forever(poll_interval=1.0)
     finally:
         supervisor.stop()
         httpd.server_close()
@@ -2259,6 +2332,8 @@ def main(argv=None):
     if WhisperModel is None or np is None:
         raise RuntimeError("faster-whisper and numpy are required for user-space STT mode")
 
+    _configure_native_allocator()
+
     auth_token = _read_auth_token(args.token_file)
     state = _STTState(args.model, args.device, args.compute_type, args.cache_dir, max(1, args.threads), auth_token=auth_token)
 
@@ -2290,7 +2365,7 @@ def main(argv=None):
     loader.start()
 
     try:
-        httpd.serve_forever(poll_interval=0.1)
+        httpd.serve_forever(poll_interval=1.0)
     finally:
         httpd.server_close()
         if args.socket:
