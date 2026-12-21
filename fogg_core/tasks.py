@@ -342,6 +342,10 @@ def _restore_focused_task_overlay(cfg=None, *, auto=False):
         vibe=vibe,
         confirm=(st_name == "waiting_user") or None,
     )
+    if cfg is not None:
+        ensure_orb = globals().get("ensure_orb_listener")
+        if callable(ensure_orb):
+            ensure_orb(cfg)
     return True
 
 
@@ -996,6 +1000,9 @@ def harness_start_and_wait(cfg, task, heard="", window=None, history="", new_ses
     proc = spawn([sys.executable, os.path.realpath(__file__), "_task", tid], log_name="tasks.log", env=task_env)
     _task_update(tid, pid=proc.pid)
     _task_notify_ui(count, route_fx=spawn_rfx)
+    ensure_orb = globals().get("ensure_orb_listener")
+    if callable(ensure_orb):
+        ensure_orb(cfg)
 
     def _emit_prog(text, vibe="", state="running"):
         if on_progress is None:

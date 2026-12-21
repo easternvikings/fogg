@@ -294,7 +294,7 @@ SETTING_RULES = {
         ("audio", "pause_other"), ("audio", "resume"), ("audio", "verify_playback"),
         ("audio", "followup_pause"),
         ("speech", "stream"), ("speech", "stream_replies"), ("speech", "stream_clauses"),
-        ("speech", "fast_path"), ("speech", "semantic_fast_path"), ("speech", "talkback"),
+        ("speech", "fast_path"), ("speech", "semantic_fast_path"), ("speech", "talkback"), ("speech", "orb_always_listen"),
         ("vocabulary", "enabled"), ("vocabulary", "include_apps"), ("vocabulary", "include_repo"),
         ("safety", "confirm_destructive"),
         ("overlay", "show_heard"), ("overlay", "keep_caption"), ("overlay", "software"),
@@ -1148,6 +1148,15 @@ def listener_alive():
     try:
         with open(f"/proc/{int(read('listening'))}/cmdline", "rb") as f:
             return b"listen" in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def orb_listener_alive():
+    """Is the orb-visible active listener (`fogg _orb_listen`) running?"""
+    try:
+        with open(f"/proc/{int(read('orb_listen'))}/cmdline", "rb") as f:
+            return b"_orb_listen" in f.read()
     except (OSError, ValueError):
         return False
 
@@ -2245,6 +2254,7 @@ def speech_settings(cfg):
         "semantic_fast_path": bool(s.get("semantic_fast_path", True)),
         "talkback": tb,
         "reply_listen": tb,
+        "orb_always_listen": bool(s.get("orb_always_listen", True)),
         "reply_window_s": max(1, min(60, int(round(float(s.get("reply_window_s", 6)))))),
         "idle_unload_s": idle_s,
     }
@@ -4725,7 +4735,9 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 now = now_ms()
                 write("cancel_at", now)
                 write("last_tap", now)
-                _emit_overlay("idle", spark=spark, reason="cancel")
+                restore = globals().get("_restore_focused_task_overlay")
+                if not (callable(restore) and restore(cfg)):
+                    _emit_overlay("idle", spark=spark, reason="cancel")
                 return
             window = focused_window()
             t0 = time.monotonic()
@@ -4747,7 +4759,9 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                     now = now_ms()
                     write("cancel_at", now)
                     write("last_tap", now)
-                    _emit_overlay("idle", spark=spark, reason="cancel")
+                    restore = globals().get("_restore_focused_task_overlay")
+                    if not (callable(restore) and restore(cfg)):
+                        _emit_overlay("idle", spark=spark, reason="cancel")
                     return
                 # Say so, rather than vanish, when there was time to say
                 # something: a muted or missing microphone looks the same as a slip.
@@ -4759,7 +4773,9 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                     else:
                         _emit_overlay("done", spark=spark, text="Heard nothing", quiet=True, hold=900, state_changed=False)
                 else:
-                    _emit_overlay("idle", spark=spark, state_changed=False)
+                    restore = globals().get("_restore_focused_task_overlay")
+                    if not (callable(restore) and restore(cfg)):
+                        _emit_overlay("idle", spark=spark, state_changed=False)
                 return
             if before:
                 heard, took["joined"] = f"{before} {heard}", True
@@ -4819,6 +4835,10 @@ def finish(cfg, brain=None, session="", draft="", preheard="", from_latch=False,
                 audio_release(cfg, followup_holder)
         else:
             clear_pending_playback_barge_in()
+        if callable(globals().get("tasks_list")) and tasks_list():
+            ensure_orb = globals().get("ensure_orb_listener")
+            if callable(ensure_orb):
+                ensure_orb(cfg)
 
 
 def worker_alive(session):

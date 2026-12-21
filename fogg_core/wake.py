@@ -2827,7 +2827,8 @@ def run_playback_barge_in(cfg):
                 if brain is not None:
                     brain.close(wait=False)
                 if read("reply_listen") == sid:
-                    spark.send({"state": "idle", "reason": "timeout"})
+                    remove("reply_listen")
+                    _restore_or_idle(cfg, spark, reason="timeout")
                 break
             if read_ms("cancel_at") > start_cancel_at or read("reply_listen") != sid or read("recording"):
                 if brain is not None:
@@ -3034,8 +3035,9 @@ def cmd_reply(cfg, session=""):
                 if cur.get("confirm"):
                     clear_pending_confirmation()
                 if read("reply_listen") == sid:
+                    remove("reply_listen")
                     remove("followup")
-                    spark.send({"state": "idle", "reason": "timeout"})
+                    _restore_or_idle(cfg, spark, reason="timeout")
                 break
 
             # status == "heard": run the user's answer through handle().
@@ -3141,8 +3143,9 @@ def cmd_reply(cfg, session=""):
                         }
                         continue
                     if read("reply_listen") == sid:
+                        remove("reply_listen")
                         remove("followup")
-                        spark.send({"state": "idle"})
+                        _restore_or_idle(cfg, spark, reason="")
                     break
 
                 consecutive_ignores = 0
@@ -3212,6 +3215,769 @@ def cmd_reply(cfg, session=""):
                 remove("followup")
         audio_release(cfg, "fogg-reply")
         audio_release(cfg, "fogg-barge")
+        if callable(globals().get("tasks_list")) and tasks_list():
+            ensure_orb_listener(cfg)
+    return 0
+
+
+def _restore_or_idle(cfg, spark, *, reason="timeout"):
+    """Restore the focused running task orb if any tasks are alive, else fade to idle."""
+    restore = globals().get("_restore_focused_task_overlay")
+    if callable(globals().get("tasks_list")) and tasks_list():
+        if callable(restore) and restore(cfg):
+            return
+    if reason == "timeout":
+        spark.send({"state": "idle", "reason": "timeout"})
+    elif reason:
+        spark.send({"state": "idle", "reason": reason})
+    else:
+        spark.send({"state": "idle"})
+
+
+def can_orb_listen(cfg):
+    """True when Fogg can run the orb-visible active listener (`fogg _orb_listen`)
+    while the always-on wake daemon is off."""
+    import shutil
+    if os.environ.get("FOGG_DISABLE_ORB_LISTEN"):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if not speech_settings(cfg)["orb_always_listen"]:
+        return False
+    if listener_alive():
+        return False
+    w_cfg = cfg.get("wake", {}) if isinstance(cfg, dict) else {}
+    if "source" not in w_cfg and not shutil.which("parec"):
+        return False
+    return subtitles_endpoint(cfg) is not None
+
+
+def ensure_orb_listener(cfg):
+    """Idempotently spawn `fogg _orb_listen` while live tasks keep the orb visible."""
+    if not can_orb_listen(cfg):
+        return False
+    if orb_listener_alive():
+        return True
+    with locked("orb_listen.lock", wait=False) as lk:
+        if not lk.held:
+            return True
+        if orb_listener_alive():
+            return True
+        orb_env = {
+            **os.environ,
+            "FOGG_RUNTIME_DIR": RUN,
+            "FOGG_STATE_DIR": STATE_DIR,
+            "FOGG_CONFIG_DIR": CONFIG_DIR,
+        }
+        try:
+            spawn([fogg_executable(), "_orb_listen"], "orb_listen.log", env=orb_env)
+            return True
+        except OSError:
+            return False
+
+
+def _orb_should_yield():
+    """True when another mic owner, TTS playback, or non-task stage has the floor."""
+    if read("recording") or speaking_now() or read("reply_listen") or read("followup"):
+        return True
+    st = read("stage")
+    if st.startswith("deciding "):
+        return True
+    if st.startswith("acting "):
+        has_fg = callable(globals().get("_has_foreground_task")) and _has_foreground_task()
+        if not has_fg:
+            return True
+    return False
+
+
+def _background_foreground_task_if_any():
+    """Move a foreground harness task to background mode so a new spoken request runs immediately."""
+    st = read("stage")
+    if not st.startswith("acting "):
+        return False
+    has_fg = callable(globals().get("_has_foreground_task")) and _has_foreground_task()
+    if not has_fg:
+        return False
+    _, _, whose = st.partition(" ")
+    if whose:
+        _request_interrupt(whose, cutoff_ms=now_ms())
+        return True
+    return False
+
+
+def _run_orb_capture_once(cfg, pid_str, cancel_ref, spark, endpoint, w, pattern, stop_ev):
+    """Actively listen while the orb is visible (running tasks) without requiring Alt or a wake word.
+
+    Returns (status, text, woke, brain) where status is 'heard', 'yield', or 'stop'.
+    """
+    import collections
+    import queue
+    import subprocess
+    import threading
+
+    raw_ss = cfg.get("subtitles", {}) if isinstance(cfg, dict) else {}
+    ss = {
+        "hint": str(raw_ss.get("hint") or "Fogg."),
+        "timeout_s": max(0.5, float(raw_ss.get("timeout_s", 4.0))),
+        "max_chars": max(60, int(raw_ss.get("max_chars", 280))),
+        "interval_ms": max(50, int(raw_ss.get("interval_ms", 75))),
+        "min_audio_ms": max(120, int(raw_ss.get("min_audio_ms", 160))),
+    }
+    sp = speech_settings(cfg)
+    o = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+    hint = build_stt_hint(cfg, ss["hint"])
+    infer_timeout = max(4.0, float(ss["timeout_s"]))
+    want_partials = subtitles_enabled(cfg) and bool(o.get("show_heard", True))
+    want_stream = bool(sp["stream"])
+    is_isolated = (w.get("device") == AEC_SOURCE) or output_is_headphones()
+    orb_routes = routes_of(cfg) if isinstance(cfg, dict) else {}
+
+    def must_stop():
+        return stop_ev.is_set() or listener_alive() or read("orb_listen") != pid_str
+
+    def cancelled():
+        c_ts = read_ms("cancel_at")
+        if c_ts > cancel_ref[0]:
+            cancel_ref[0] = c_ts
+            return True
+        return False
+
+    def has_live_tasks():
+        return callable(globals().get("tasks_list")) and bool(tasks_list())
+
+    def should_yield_watch():
+        if must_stop() or cancelled():
+            return True
+        if _orb_should_yield():
+            return True
+        return not has_live_tasks()
+
+    def should_abort_speech():
+        if must_stop() or cancelled():
+            return True
+        if read("recording") or speaking_now() or read("reply_listen") or read("followup"):
+            return True
+        return False
+
+    if should_yield_watch():
+        return ("stop" if must_stop() else "yield", "", False, None)
+
+    try:
+        source = subprocess.Popen(
+            w["source"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return ("yield", "", False, None)
+
+    frames = queue.Queue()
+
+    def read_mic():
+        size = FRAME * 2
+        stdout = source.stdout
+        if stdout is None:
+            frames.put(None)
+            return
+        while True:
+            try:
+                data = stdout.read(size)
+            except (OSError, ValueError):
+                data = b""
+            frames.put(data if len(data) == size else None)
+            if len(data) < size:
+                return
+
+    threading.Thread(target=read_mic, daemon=True).start()
+
+    whisper_lock = threading.Lock()
+    partial_lock = threading.Lock()
+    partial_wakeup = threading.Event()
+    partial_stop = threading.Event()
+    partial_state = {
+        "job": None, "gen": 0, "text": "", "raw": "", "audio_len": 0,
+        "sent": "", "busy": False, "last_len": 0, "last_at": 0.0,
+    }
+
+    def hear(pcm, timeout=None):
+        try:
+            with whisper_lock:
+                raw_txt = whisper_infer_url(
+                    endpoint, normalize_pcm(bytes(pcm)), hint=hint,
+                    timeout=infer_timeout if timeout is None else timeout, pad_s=0.25,
+                )
+            return apply_vocabulary(cfg, raw_txt)
+        except Exception:
+            return ""
+
+    def partial_worker():
+        while not partial_stop.is_set():
+            partial_wakeup.wait(timeout=0.4)
+            partial_wakeup.clear()
+            with partial_lock:
+                job = partial_state["job"]
+                partial_state["job"] = None
+                if job is None:
+                    continue
+                partial_state["busy"] = True
+            gen, snap, snap_len = job
+            txt = ""
+            if whisper_lock.acquire(blocking=False):
+                try:
+                    raw_txt = whisper_infer_url(
+                        endpoint, normalize_pcm(bytes(snap)), hint=hint, timeout=4.0, pad_s=0.25,
+                    )
+                    txt = apply_vocabulary(cfg, raw_txt)
+                except Exception:
+                    txt = ""
+                finally:
+                    whisper_lock.release()
+            _, rest_p = split_wake(txt, pattern, allow_mid=True)
+            if is_whisper_hallucination(rest_p):
+                rest_p = ""
+            if is_whisper_hallucination(txt):
+                txt = ""
+            with partial_lock:
+                partial_state["busy"] = False
+                if partial_state["gen"] == gen:
+                    if rest_p:
+                        partial_state["text"] = rest_p
+                    if txt:
+                        partial_state["raw"] = txt
+                    partial_state["audio_len"] = snap_len
+
+    def clear_partial():
+        with partial_lock:
+            partial_state["gen"] += 1
+            partial_state["job"] = None
+            partial_state["text"] = ""
+            partial_state["raw"] = ""
+            partial_state["audio_len"] = 0
+            partial_state["sent"] = ""
+            partial_state["last_len"] = 0
+            partial_state["last_at"] = 0.0
+
+    stream_cap = {"checked": False, "ok": False}
+    orb_stream = None
+    orb_stream_failed = False
+
+    def can_stream():
+        if not want_stream:
+            return False
+        if not stream_cap["checked"]:
+            stream_cap["checked"] = True
+            stream_cap["ok"] = _wake_endpoint_supports_streaming(endpoint, cfg, check_whisper_text=False)
+        return stream_cap["ok"]
+
+    def stop_stream(*, failed=False):
+        nonlocal orb_stream, orb_stream_failed
+        if failed:
+            orb_stream_failed = True
+        st, orb_stream = orb_stream, None
+        if st is not None:
+            st.cancel()
+
+    def start_stream(initial_pcm=b""):
+        nonlocal orb_stream, orb_stream_failed
+        stop_stream()
+        orb_stream_failed = False
+        if not can_stream():
+            return
+        st = WakeStreamSession(endpoint, cfg, device=w.get("device", ""), timeout=infer_timeout)
+        if st.start(initial_pcm):
+            orb_stream = st
+
+    if want_partials or want_stream:
+        threading.Thread(target=partial_worker, daemon=True).start()
+
+    phase = "watch"
+    cal_target = 4
+    cal_levels = []
+    floor = w["min_level"]
+    last = 0
+    peak = 0.0
+    seg = bytearray()
+    quiet = 0
+    hold_s = w["pause_s"]
+    looked = None
+    had_partial = False
+    tentative_checked = 0
+    brain = None
+    recent = collections.deque(maxlen=5)
+    lead = collections.deque(maxlen=15)
+    n = 0
+
+    def close_brain():
+        nonlocal brain
+        if brain is not None:
+            brain.close(wait=False)
+            brain = None
+
+    def valid_orb_speech(raw_txt):
+        if not raw_txt:
+            return False, ""
+        woke_v, rest_v = split_wake(raw_txt, pattern, allow_mid=True)
+        if woke_v:
+            if rest_v and is_whisper_hallucination(rest_v):
+                return False, ""
+            return bool(rest_v), rest_v
+        if is_whisper_hallucination(rest_v) or is_noise_transcript(rest_v, followup=True):
+            return False, ""
+        if not is_isolated and other_audio_playing(cfg):
+            return False, ""
+        return bool(rest_v), rest_v
+
+    def promote_to_awake(rest_p):
+        nonlocal phase, had_partial, brain
+        phase = "awake"
+        _background_foreground_task_if_any()
+        write("awake", pid_str)
+        spark.send({"state": "listening", "style": style_of(cfg)})
+        if want_partials and rest_p:
+            pmsg = partial_overlay_msg(rest_p, ss["max_chars"])
+            spark.send(pmsg)
+            had_partial = True
+            with partial_lock:
+                partial_state["sent"] = (pmsg["text"], pmsg.get("full_text", ""))
+                partial_state["last_len"] = len(seg)
+                partial_state["last_at"] = time.monotonic()
+            _maybe_wake_speculative_prefetch(
+                cfg, orb_routes, pmsg.get("full_text") or pmsg["text"], pattern,
+                session_id=f"orb-{partial_state['gen']}",
+            )
+        if brain is None and not is_safe_partial_fast_path(cfg, orb_routes, rest_p):
+            try:
+                brain = ready_brain(cfg, orb_routes)
+            except Exception:
+                brain = None
+
+    try:
+        while True:
+            try:
+                frame = frames.get(timeout=0.06)
+            except queue.Empty:
+                if phase == "watch" and should_yield_watch():
+                    return ("stop" if must_stop() else "yield", "", False, None)
+                if phase != "watch" and should_abort_speech():
+                    return ("stop" if must_stop() else "yield", "", False, None)
+                continue
+            if frame is None:
+                return ("yield", "", False, None)
+
+            n += 1
+            if n % 2 == 0:
+                if phase == "watch" and should_yield_watch():
+                    return ("stop" if must_stop() else "yield", "", False, None)
+                if phase != "watch" and should_abort_speech():
+                    return ("stop" if must_stop() else "yield", "", False, None)
+
+            plain, level, last = frame_levels(frame, last)
+            if len(cal_levels) < cal_target:
+                cal_levels.append(level)
+                lead.append(frame)
+                if len(cal_levels) == cal_target:
+                    cal_sorted = sorted(cal_levels)
+                    lo, med, hi = cal_sorted[0], cal_sorted[len(cal_sorted) // 2], cal_sorted[-1]
+                    if lo > 0 and (hi / max(lo, 1e-6)) < 2.0 and med < 0.025:
+                        floor = max(w["min_level"], med)
+                    else:
+                        floor = max(w["min_level"], min(lo, 0.008))
+                    bar_init = max(floor * w["loudness"], w["min_level"])
+                    for lv in cal_levels:
+                        recent.append(lv > bar_init)
+                continue
+
+            bar = max(floor * w["loudness"], w["min_level"])
+            loud = level > bar
+            recent.append(loud)
+
+            if phase == "watch":
+                lead.append(frame)
+                if not loud:
+                    floor += (level - floor) * (0.2 if level < floor else 0.02)
+                if sum(recent) >= 3:
+                    phase = "tentative"
+                    seg = bytearray(b"".join(lead))
+                    quiet, peak = 0, level
+                    hold_s, looked = w["pause_s"], None
+                    had_partial, tentative_checked = False, 0
+                    clear_partial()
+                    start_stream(bytes(seg))
+                continue
+
+            quiet = 0 if loud else quiet + 1
+            peak = max(peak, level)
+            seg += frame
+            seconds = len(seg) / (RATE * 2)
+            quiet_s = quiet * FRAME_S
+
+            if orb_stream is not None:
+                if orb_stream.failed:
+                    stop_stream(failed=True)
+                elif not orb_stream.finished:
+                    orb_stream.feed(frame)
+
+            if phase == "tentative":
+                cand_raw = ""
+                if orb_stream is not None and not orb_stream.failed and not orb_stream.finished:
+                    s_raw, s_len, s_failed = orb_stream.latest()
+                    if s_failed:
+                        stop_stream(failed=True)
+                    elif s_raw:
+                        cand_raw = s_raw
+                elif seconds >= 0.45 or (quiet_s >= 0.30 and seconds >= 0.25):
+                    step_b = int(0.35 * RATE * 2)
+                    if not tentative_checked or (len(seg) - tentative_checked) >= step_b:
+                        tentative_checked = len(seg)
+                        cand_raw = hear(seg, timeout=4.0)
+                        if should_abort_speech():
+                            return ("stop" if must_stop() else "yield", "", False, None)
+                ok_sp, rest_c = valid_orb_speech(cand_raw)
+                if ok_sp:
+                    promote_to_awake(rest_c)
+                    # If the user already finished a short command, let the awake branch finalize below.
+                else:
+                    if (quiet_s >= 0.45 and seconds >= 0.30) or seconds >= 2.0:
+                        if orb_stream is not None and not orb_stream.failed and not orb_stream.finished:
+                            f_txt, f_ok = orb_stream.finish(timeout=infer_timeout)
+                            orb_stream = None
+                            final_cand = f_txt if f_ok else hear(seg, timeout=4.0)
+                        else:
+                            final_cand = cand_raw or hear(seg, timeout=4.0)
+                        if should_abort_speech():
+                            return ("stop" if must_stop() else "yield", "", False, None)
+                        ok_f, rest_f = valid_orb_speech(final_cand)
+                        if ok_f:
+                            woke_f, _ = split_wake(final_cand, pattern, allow_mid=True)
+                            _background_foreground_task_if_any()
+                            out_brain, brain = brain, None
+                            return ("heard", rest_f, woke_f, out_brain)
+                        # False trigger (keyboard click, cough, ambient noise): adapt floor silently.
+                        stop_stream()
+                        close_brain()
+                        clear_partial()
+                        recent.clear()
+                        lead.clear()
+                        if peak > floor:
+                            floor += (min(peak, bar * 1.5) - floor) * 0.08
+                        phase = "watch"
+                    continue
+
+            # phase == "awake"
+            if n % 2 == 0:
+                spark.send({"state": "level", "rms": plain})
+            if want_partials or want_stream:
+                now_t = time.monotonic()
+                to_send = None
+                if orb_stream is not None and not orb_stream.failed and not orb_stream.finished:
+                    s_raw, s_len, s_failed = orb_stream.latest()
+                    if s_failed:
+                        stop_stream(failed=True)
+                    else:
+                        _, rest_p = split_wake(s_raw, pattern, allow_mid=True) if s_raw else (False, "")
+                        if is_whisper_hallucination(rest_p):
+                            rest_p = ""
+                        if is_whisper_hallucination(s_raw):
+                            s_raw = ""
+                        with partial_lock:
+                            if rest_p:
+                                partial_state["text"] = rest_p
+                            if s_raw:
+                                partial_state["raw"] = s_raw
+                            if s_len > 0:
+                                partial_state["audio_len"] = s_len
+                            if want_partials and partial_state["text"]:
+                                cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                                cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                                if cand_key != partial_state["sent"]:
+                                    partial_state["sent"] = cand_key
+                                    to_send = cand_msg
+                if orb_stream is None or orb_stream.failed:
+                    with partial_lock:
+                        if want_partials and partial_state["text"]:
+                            cand_msg = partial_overlay_msg(partial_state["text"], ss["max_chars"])
+                            cand_key = (cand_msg["text"], cand_msg.get("full_text", ""))
+                            if cand_key != partial_state["sent"]:
+                                partial_state["sent"] = cand_key
+                                to_send = cand_msg
+                        min_step = max(RATE // 2, int(RATE * 2 * (ss["interval_ms"] / 1000.0)))
+                        if (not partial_state["busy"] and len(seg) >= int(RATE * 2 * ss["min_audio_ms"] / 1000.0)
+                                and len(seg) - partial_state["last_len"] >= min_step
+                                and (now_t - partial_state["last_at"]) * 1000.0 >= ss["interval_ms"]):
+                            snap = bytes(seg[-26 * RATE * 2:]) if len(seg) > 28 * RATE * 2 else bytes(seg)
+                            partial_state["last_len"] = len(seg)
+                            partial_state["last_at"] = now_t
+                            partial_state["job"] = (partial_state["gen"], snap, len(seg))
+                            partial_wakeup.set()
+                if to_send:
+                    spark.send(to_send)
+                    heard_partial = to_send.get("full_text") or to_send["text"]
+                    write("stage_heard", heard_partial)
+                    had_partial = True
+                    _maybe_wake_speculative_prefetch(
+                        cfg, orb_routes, heard_partial, pattern,
+                        session_id=f"orb-{partial_state['gen']}",
+                    )
+
+            if loud:
+                hold_s, looked = w["pause_s"], None
+                if orb_stream is None and not orb_stream_failed and can_stream():
+                    start_stream(bytes(seg))
+            early_fp = False
+            if (quiet_s >= _WAKE_FAST_PATH_PAUSE_S and quiet_s < hold_s
+                    and hold_s <= w["pause_s"] and seconds >= _WAKE_FAST_PATH_MIN_AUDIO_S):
+                cand_raw = looked
+                if cand_raw is None and orb_stream is not None and not orb_stream.failed:
+                    cand_raw = orb_stream.latest()[0]
+                if not cand_raw:
+                    with partial_lock:
+                        cand_raw = partial_state["raw"]
+                early_fp = _wake_early_fast_path_ready(
+                    cfg, orb_routes, cand_raw, pattern,
+                    audio_s=seconds, quiet_s=quiet_s, pause_s=hold_s,
+                    followup=True, confirm=False,
+                )
+            if quiet_s >= hold_s or early_fp or seconds >= w["max_s"]:
+                if looked is not None:
+                    text = looked
+                elif orb_stream is not None and not orb_stream.failed and not orb_stream.finished:
+                    s_txt, s_ok = orb_stream.finish(timeout=infer_timeout)
+                    orb_stream = None
+                    text = s_txt if s_ok else hear(seg)
+                else:
+                    text = hear(seg)
+                looked = text
+                if should_abort_speech():
+                    return ("stop" if must_stop() else "yield", "", False, None)
+                woke, rest = split_wake(text, pattern, allow_mid=True)
+                if not woke and is_noise_transcript(rest, followup=True):
+                    rest = ""
+                elif woke and rest and is_whisper_hallucination(rest):
+                    rest = ""
+                if rest and hold_s < w["unfinished_s"] and seconds < w["max_s"] and unfinished(rest):
+                    hold_s = w["unfinished_s"]
+                    continue
+                hold_s, looked = w["pause_s"], None
+                stop_stream()
+                if rest:
+                    out_brain, brain = brain, None
+                    return ("heard", rest, woke, out_brain)
+
+                if read("awake") == pid_str:
+                    remove("awake")
+                close_brain()
+                clear_partial()
+                recent.clear()
+                lead.clear()
+                if peak > floor:
+                    floor += (min(peak, bar * 1.5) - floor) * 0.08
+                restore = globals().get("_restore_focused_task_overlay")
+                if callable(restore):
+                    restore(cfg)
+                had_partial = False
+                phase = "watch"
+    finally:
+        stop_stream()
+        partial_stop.set()
+        partial_wakeup.set()
+        close_brain()
+        if read("awake") == pid_str:
+            remove("awake")
+        _close_proc_quiet(source)
+
+
+def _dispatch_orb_turn(cfg, text, brain, done_ev):
+    """Execute one spoken turn captured by `cmd_orb_listen` without blocking the orb listener."""
+    turn_session = f"orb-{now_ms()}"
+    spark = Spark()
+    event = None
+    interrupted = False
+    followup_holder = ""
+    keep_for_followup = False
+    will_resume_mpris = False
+    try:
+        if read("recording"):
+            if brain is not None:
+                brain.close(wait=False)
+            return
+        with locked("busy", wait=5) as busy:
+            if not busy.held:
+                if brain is not None:
+                    brain.close(wait=True)
+                if not read("recording"):
+                    msg = "Still busy with the previous task — try again"
+                    overlay("error", text=msg, hold=2600)
+                    log_event(heard=text, did=[], via="orb_listen", error=msg)
+                return
+
+            write("stage_heard", text)
+            write("stage", "deciding " + turn_session)
+            audio_hold(cfg, "fogg-turn", pid=os.getpid())
+            o_cur = cfg.get("overlay", {}) if isinstance(cfg, dict) else {}
+            spark.send({"state": "thinking", "text": text if o_cur.get("show_heard", True) else ""})
+
+            def taken_back(final=False, _ts=turn_session):
+                if _is_interrupted(_ts):
+                    return True
+                if final:
+                    write("stage", "acting " + _ts)
+                return False
+
+            try:
+                event = handle(
+                    cfg, text, dry=False, facts={"via": "orb_listen"}, brain=brain,
+                    taken_back=taken_back,
+                    abort_check=lambda _ts=turn_session: _is_abort_interrupt(_ts),
+                )
+                brain = None
+            except TalkedOn:
+                interrupted = True
+                log_event(heard=text, did=[], via="orb_listen", interrupted=True)
+            except Exception as e:
+                event = _recover_from_crash(
+                    cfg, e, heard=text, window=focused_window(), by_voice=False, facts={"via": "orb_listen"},
+                )
+            finally:
+                if brain is not None:
+                    brain.close(wait=True)
+                if read("stage").endswith(" " + turn_session):
+                    remove("stage")
+                    remove("stage_heard")
+                _clear_interrupt(turn_session)
+                followup_holder = _prepare_followup_audio_hold(cfg, event)
+                keep_for_followup = bool(followup_holder)
+                will_resume_mpris = (not keep_for_followup) and audio_will_resume_mpris(cfg)
+                audio_release(cfg, "fogg-turn")
+
+        if not interrupted and event is not None and not event.get("backgrounded") and not read("recording"):
+            spark.close()
+            if run_playback_barge_in(cfg):
+                if followup_holder:
+                    audio_release(cfg, followup_holder)
+            elif not _handoff_followup_from_key(cfg, event, will_resume_mpris=will_resume_mpris, keep_audio=keep_for_followup) and followup_holder:
+                audio_release(cfg, followup_holder)
+        else:
+            clear_pending_playback_barge_in()
+            if followup_holder:
+                audio_release(cfg, followup_holder)
+    finally:
+        spark.close()
+        done_ev.set()
+
+
+def cmd_orb_listen(cfg):
+    """Orb-visible active listener (`fogg _orb_listen`): keeps listening whenever live tasks
+    keep the orb on screen so the user can speak new requests hands-free without Alt or a wake word."""
+    import signal
+    import threading
+
+    stop_ev = threading.Event()
+    pid_str = str(os.getpid())
+
+    def _on_stop(*_):
+        stop_ev.set()
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            signal.signal(signal.SIGTERM, _on_stop)
+            signal.signal(signal.SIGINT, _on_stop)
+        except (OSError, ValueError):
+            pass
+
+    with locked("orb_listen.lock"):
+        if orb_listener_alive() and read("orb_listen") != pid_str:
+            return 0
+        write("orb_listen", pid_str)
+
+    def _cfg_mtime():
+        try:
+            return os.stat(config_path()).st_mtime_ns
+        except OSError:
+            return 0
+
+    cfg_mtime = _cfg_mtime()
+    cancel_ref = [read_ms("cancel_at")]
+    spark = Spark()
+    active_turn_events = []
+    idle_since = None
+
+    try:
+        while not stop_ev.is_set():
+            if listener_alive() or read("orb_listen") != pid_str:
+                break
+            mt = _cfg_mtime()
+            if mt and mt != cfg_mtime:
+                cfg_mtime = mt
+                try:
+                    cfg = load_config()
+                except Problem:
+                    pass
+            if not speech_settings(cfg)["orb_always_listen"]:
+                break
+
+            active_turn_events = [ev for ev in active_turn_events if not ev.is_set()]
+            has_tasks = callable(globals().get("tasks_list")) and bool(tasks_list())
+            orb_busy_elsewhere = (
+                bool(active_turn_events)
+                or bool(read("stage"))
+                or speaking_now()
+                or bool(read("reply_listen"))
+                or bool(read("followup"))
+                or bool(read("recording"))
+            )
+            if not has_tasks:
+                if not orb_busy_elsewhere:
+                    now_m = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now_m
+                    elif (now_m - idle_since) >= 0.45:
+                        break
+                else:
+                    idle_since = None
+                time.sleep(0.06)
+                continue
+            idle_since = None
+
+            if _orb_should_yield():
+                time.sleep(0.06)
+                continue
+
+            ep = subtitles_endpoint(cfg)
+            if not ep:
+                time.sleep(0.25)
+                continue
+
+            w = _reply_listen_settings(cfg)
+            pattern = wake_pattern(w["words"])
+            status, text, _woke, brain = _run_orb_capture_once(
+                cfg, pid_str, cancel_ref, spark, ep, w, pattern, stop_ev,
+            )
+            if status == "stop":
+                if brain is not None:
+                    brain.close(wait=False)
+                break
+            if status == "yield":
+                if brain is not None:
+                    brain.close(wait=False)
+                time.sleep(0.05)
+                continue
+            if status == "heard" and text:
+                done_ev = threading.Event()
+                active_turn_events.append(done_ev)
+                threading.Thread(
+                    target=_dispatch_orb_turn,
+                    args=(cfg, text, brain, done_ev),
+                    name="fogg-orb-turn",
+                    daemon=True,
+                ).start()
+                # Give the dispatched turn a brief moment to claim `stage`/`busy` before resuming watch.
+                time.sleep(0.06)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        spark.close()
+        if read("awake") == pid_str:
+            remove("awake")
+        if read("orb_listen") == pid_str:
+            remove("orb_listen")
     return 0
 
 
@@ -4200,9 +4966,20 @@ def cmd_listen(cfg, argv):
                         if should_chk:
                             act_checked_at = len(act_seg)
                             text_act = hear(act_seg)
-                            woke_act, rest_act = split_wake(text_act, pattern)
-                            if woke_act:
-                                note(f"wake word while acting: {text_act[:70]!r} -> interrupting previous task")
+                            woke_act, rest_act = split_wake(text_act, pattern, allow_mid=True)
+                            orb_task_open = (
+                                speech_settings(state["cfg"])["orb_always_listen"]
+                                and callable(globals().get("tasks_list"))
+                                and bool(tasks_list())
+                                and bool(rest_act)
+                                and not is_noise_transcript(rest_act, followup=True)
+                                and not is_whisper_hallucination(rest_act)
+                            )
+                            if woke_act or orb_task_open:
+                                note(
+                                    f"{'wake word' if woke_act else 'orb speech'} while acting: "
+                                    f"{text_act[:70]!r} -> interrupting previous task"
+                                )
                                 with turn["lock"]:
                                     turn["interrupted"] = True
                                 _request_interrupt(turn.get("session", ""))
@@ -4274,7 +5051,7 @@ def cmd_listen(cfg, argv):
                         note("nothing followed; no longer listening")
                         remove("stay")
                         remove("followup")
-                        spark.send({"state": "idle", "reason": "timeout"})
+                        _restore_or_idle(state["cfg"], spark, reason="timeout")
                         let_go()
                         reset()
                         continue
@@ -4353,8 +5130,18 @@ def cmd_listen(cfg, argv):
                     text = hear(seg)
                     infer_ms = int((time.monotonic() - t0) * 1000)
                     woke, initial_rest = split_wake(text, pattern, allow_mid=True)
-                    heard_as(text, woke, whole=over_, ms=infer_ms)
-                    if woke:
+                    orb_task_open = (
+                        not woke
+                        and speech_settings(state["cfg"])["orb_always_listen"]
+                        and callable(globals().get("tasks_list"))
+                        and bool(tasks_list())
+                        and bool(initial_rest)
+                        and not is_noise_transcript(initial_rest, followup=True)
+                        and not is_whisper_hallucination(initial_rest)
+                        and (w.get("device") == AEC_SOURCE or bool(w.get("headphones")) or not poll_media_playing())
+                    )
+                    heard_as(text, woke or orb_task_open, whole=over_, ms=infer_ms)
+                    if woke or orb_task_open:
                         halluc_streak = 0
                         phase = "awake"
                         sync_poller_follow()

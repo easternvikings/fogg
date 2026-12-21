@@ -1393,7 +1393,8 @@ class ActivationKeyAndMuteTests(unittest.TestCase):
         import tomllib
         with open(os.path.join(fogg.HERE, "config.toml"), "rb") as f:
             shipped = tomllib.load(f)
-        self.assertEqual(shipped["keys"]["active_press"], "deactivate")
+        self.assertEqual(shipped["keys"]["active_press"], "interrupt")
+        self.assertTrue(shipped["speech"]["orb_always_listen"])
         self.assertEqual(shipped["keys"]["double_tap_action"], "mute_voice")
         route_names = {r["name"] for r in shipped.get("route", [])}
         self.assertIn("activation_key", route_names)
@@ -2173,6 +2174,164 @@ class TestMultiTaskFocusAndNonInterruptingDictation(unittest.TestCase):
         self.assertEqual(op_map["queue"], "queue")
         self.assertEqual(op_map["steer"], "steer")
         self.assertIn("message", task_route["args"])
+
+    def test_default_alt_press_opens_new_session_instead_of_closing(self):
+        cfg = fogg.load_config()
+        self.assertEqual(fogg.keys_settings(cfg)["active_press"], "interrupt")
+        self.assertTrue(fogg.speech_settings(cfg)["orb_always_listen"])
+
+        started = []
+
+        def fake_start(sess):
+            started.append(sess)
+            fogg.write("recording", sess)
+
+        # 1. While speaking: pressing Alt stops TTS and starts a new listening session (never closes).
+        fogg.write("speaking", f"{os.getpid()} answer\nHello world")
+        with mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(fogg.read("hush"), "stop")
+        self.assertEqual(fogg.read("mode"), "started")
+        fogg.remove("recording")
+        fogg.remove("mode")
+        fogg.remove("speaking")
+        fogg.remove("hush")
+
+        # 2. While awaiting follow-up/reply_listen: pressing Alt starts a new session directly.
+        fogg.write("followup", "6.00")
+        fogg.write("reply_listen", "reply-123")
+        fogg.remove("last_tap")
+        with mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        self.assertEqual(len(started), 2)
+        self.assertEqual(fogg.read("followup"), "")
+        self.assertEqual(fogg.read("reply_listen"), "")
+        self.assertEqual(fogg.read("mode"), "started")
+        fogg.remove("recording")
+        fogg.remove("mode")
+
+        # 3. While a foreground task is running: pressing Alt interrupts (backgrounds, not aborts) and listens.
+        self._seed_tasks([
+            {"id": "taskA", "label": "Save calibration", "progress": "Writing config…", "mode": "foreground"},
+        ], focused_id="taskA")
+        fogg.write("stage", "acting 5555")
+        fogg.remove("last_tap")
+        with fogg.locked("busy"), \
+             mock.patch.object(fogg, "start_recording", side_effect=fake_start), \
+             mock.patch.object(fogg, "after_start"):
+            self.assertEqual(fogg.cmd_down(cfg), 0)
+        self.assertEqual(len(started), 3)
+        self.assertEqual(fogg.read("interrupt"), "5555")
+        self.assertFalse(fogg._is_abort_interrupt("5555"))
+        fogg.remove("recording")
+        fogg.remove("mode")
+        fogg.remove("stage")
+        fogg.remove("interrupt")
+
+    def test_orb_always_listen_captures_without_alt_or_wake_and_backgrounds_task(self):
+        def tone_frames(n_frames, amp):
+            total = n_frames * fogg.FRAME
+            return array.array(
+                "h",
+                (int(amp * math.sin(2 * math.pi * 800 * i / fogg.RATE)) for i in range(total)),
+            ).tobytes()
+
+        cfg = fogg.load_config()
+        cfg.setdefault("speech", {})["stream"] = False
+        cfg["speech"]["orb_always_listen"] = True
+        cfg.setdefault("wake", {}).update({
+            "words": ["fogg", "fog"],
+            "device": fogg.AEC_SOURCE,
+            "loudness": 2.0,
+            "min_level": 0.0003,
+            "pause_s": 0.25,
+            "unfinished_s": 0.0,
+        })
+        self._seed_tasks([
+            {"id": "taskA", "label": "Save calibration", "progress": "Working…", "mode": "foreground"},
+        ], focused_id="taskA")
+        fogg.write("stage", "acting 7777")
+
+        # Noise burst (ignored silently without touching the running task),
+        # followed by real speech with no wake word -> backgrounds foreground task & returns heard.
+        audio_bytes = (
+            tone_frames(6, 2)       # calibration silence
+            + tone_frames(10, 260)  # brief noise click
+            + tone_frames(18, 2)    # pause -> tentative rejects noise
+            + tone_frames(18, 260)  # user speaks a new request (no wake word!)
+            + tone_frames(12, 2)    # pause -> finalizes
+        )
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = io.BytesIO(audio_bytes)
+        fake_proc.poll.return_value = None
+
+        transcripts = iter([
+            "",                         # noise burst check -> rejected
+            "start a new backup task",  # tentative confirms real speech!
+            "start a new backup task",  # awake finalize
+        ])
+
+        spark = mock.MagicMock()
+        stop_ev = threading.Event()
+        pid_str = str(os.getpid())
+        fogg.write("orb_listen", pid_str)
+
+        with mock.patch("subprocess.Popen", return_value=fake_proc), \
+             mock.patch.object(fogg, "whisper_infer_url", side_effect=lambda *_a, **_k: next(transcripts, "")), \
+             mock.patch.object(fogg, "ready_brain", return_value=None):
+            w = fogg._reply_listen_settings(cfg)
+            status, text, woke, brain = fogg._run_orb_capture_once(
+                cfg, pid_str, [0], spark, "http://127.0.0.1:8179/inference",
+                w, fogg.wake_pattern(w["words"]), stop_ev,
+            )
+
+        self.assertEqual(status, "heard")
+        self.assertEqual(text, "start a new backup task")
+        self.assertFalse(woke)
+        self.assertIsNone(brain)
+        # Foreground task was interrupted cleanly (backgrounded, NOT aborted).
+        self.assertEqual(fogg.read("interrupt"), "7777")
+        self.assertFalse(fogg._is_abort_interrupt("7777"))
+        # Orb transitioned to listening once real speech was confirmed.
+        sent_states = [c.args[0].get("state") for c in spark.send.call_args_list if c.args and isinstance(c.args[0], dict)]
+        self.assertIn("listening", sent_states)
+        fogg.remove("stage")
+        fogg.remove("interrupt")
+        fogg.remove("orb_listen")
+
+    def test_orb_listen_yields_when_recording_or_speaking_and_restore_on_timeout(self):
+        cfg = fogg.load_config()
+        self._seed_tasks([
+            {"id": "taskA", "label": "Build project", "progress": "Compiling…", "mode": "background"},
+        ], focused_id="taskA")
+        self.assertFalse(fogg._orb_should_yield())
+
+        fogg.write("recording", "9999")
+        self.assertTrue(fogg._orb_should_yield())
+        fogg.remove("recording")
+
+        fogg.write("reply_listen", "reply-9999")
+        self.assertTrue(fogg._orb_should_yield())
+        fogg.remove("reply_listen")
+
+        # When tasks are running, _restore_or_idle restores the focused task orb instead of sending idle.
+        spark = mock.MagicMock()
+        self.overlay_calls.clear()
+        with mock.patch.object(fogg, "ensure_orb_listener", return_value=True) as m_ens:
+            fogg._restore_or_idle(cfg, spark, reason="timeout")
+        spark.send.assert_not_called()
+        m_ens.assert_called_once_with(cfg)
+        self.assertEqual(self.overlay_calls[-1][0], "thinking")
+        self.assertEqual(self.overlay_calls[-1][1].get("task_id"), "taskA")
+
+        # With no live tasks, _restore_or_idle fades to idle with reason="timeout".
+        fogg._tasks_save([])
+        spark.reset_mock()
+        fogg._restore_or_idle(cfg, spark, reason="timeout")
+        spark.send.assert_called_once_with({"state": "idle", "reason": "timeout"})
 
 if __name__ == "__main__":
     unittest.main()

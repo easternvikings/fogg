@@ -1610,6 +1610,13 @@ def run_app(argv: list[str]) -> int:
                 shortcut="Alt+N",
             )
             g_wake.add(self._reply_listen_row)
+            self._orb_listen_row = self._switch_row(
+                "Always Listen While Orb Is Up",
+                "Keep actively listening whenever the orb is visible (including while tasks run) without pressing Alt or the wake word",
+                "speech", "orb_always_listen", True,
+                shortcut="Alt+O",
+            )
+            g_wake.add(self._orb_listen_row)
             g_wake.add(self._spin_row(
                 "Talkback Window (s)",
                 "Seconds the mic stays active after Fogg replies",
@@ -2747,8 +2754,8 @@ def run_app(argv: list[str]) -> int:
                 "While thinking or speaking; tapping a latched recording sends if spoken or cancels if silent",
                 "keys", "active_press",
                 [
+                    ("Open New Session / Interrupt & Listen", "interrupt"),
                     ("Deactivate (Tap to Dismiss · Hold to Reply)", "deactivate"),
-                    ("Finish / Interrupt & Listen", "interrupt"),
                 ],
                 ks["active_press"],
                 shortcut=["Alt+P"] + talk_keys[:2],

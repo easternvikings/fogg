@@ -107,7 +107,7 @@ tap_ms = 250                     # shorter tap latches hands-free; longer hold i
 double_ms = 400                  # two quick taps trigger double_tap_action
 latch_grace_s = 0.8              # quiet pause after speaking before a latched orb begins gathering to send
 latch_gather_s = 1.2             # seconds the orb gathers before auto-sending (0 = manual second tap only)
-active_press = "deactivate"      # "deactivate" (tap latched to send/cancel silent, tap active to dismiss, hold to reply) or "interrupt" (submit latched / interrupt & listen)
+active_press = "interrupt"       # "interrupt" (open a new listening/agent session while active; submit latched) or "deactivate" (tap active to dismiss, hold to reply)
 double_tap_action = "mute_voice" # "mute_voice" (mute/unmute spoken voice), "command" (run double_tap), or "off"
 double_tap = []
 
@@ -120,6 +120,7 @@ fast_path = true            # handle unambiguous local commands (<20ms, 0 LLM to
 semantic_fast_path = true   # Tier 1.5 local stdlib semantic matcher for natural command phrasing
 talkback = false            # keep the mic active for 6s after Fogg replies so you can respond hands-free
 reply_window_s = 6          # seconds the mic stays active during talkback
+orb_always_listen = true    # keep actively listening whenever the orb is visible (including while tasks run) without pressing Alt or wake word
 idle_unload_s = 300         # unload local voice models (STT & Kokoro) after inactivity in seconds (0 = never)
 
 [dictation]

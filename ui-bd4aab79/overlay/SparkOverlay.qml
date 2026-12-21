@@ -2415,6 +2415,8 @@ Item {
             } else if (Boolean(m.fast) && !wasIdle) {
                 if (!restoreFocusedTask())
                     beginFastSnap();
+            } else if (m.reason === "timeout" && restoreFocusedTask()) {
+                // Keep the focused running task visible instead of fading out on a reply timeout.
             } else {
                 if (!wasIdle && wasFollowup && spark.countdownFade >= 0.995
                            && !bubble.hasSpeech && !matrixRain.visible) {

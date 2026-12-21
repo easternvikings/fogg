@@ -4032,6 +4032,7 @@ def status_snapshot(cfg, *, light=False):
         "subtitles_active": stt_active,
         "talkback_enabled": bool(sp["talkback"]),
         "talkback_window_s": int(sp["reply_window_s"]),
+        "orb_always_listen": bool(sp["orb_always_listen"]),
         "idle_unload_s": int(sp["idle_unload_s"]),
         "barge_in_mode": bi["mode"],
         "barge_in_active": bool(bi["active"]),
@@ -5420,6 +5421,7 @@ def main(argv):
         "dictate": cmd_dictate,
         "_dictate_worker": lambda c, r: cmd_dictate_worker(c, r[0] if r else ""),
         "_reply": lambda c, r: cmd_reply(c, r[0] if r else ""),
+        "_orb_listen": lambda c, _r: cmd_orb_listen(c),
         "listen": cmd_listen,
         "wake": lambda c, r: cmd_wake(r, c),
         "voice": cmd_voice,
@@ -5471,7 +5473,7 @@ def main(argv):
     if handler is None:
         _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_task", "show", "hide", "hud", "note", "status", "updates", "audit"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_orb_listen", "_task", "show", "hide", "hud", "note", "status", "updates", "audit"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)

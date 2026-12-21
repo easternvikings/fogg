@@ -1,13 +1,13 @@
 # --------------------------------------------------------------- commands --
 
 def _parse_active_press(raw):
-    """Normalize keys.active_press to 'deactivate' or 'interrupt'."""
-    s = str(raw if raw is not None else "deactivate").strip().lower().replace("-", "_").replace(" ", "_")
+    """Normalize keys.active_press to 'interrupt' or 'deactivate'."""
+    s = str(raw if raw is not None else "interrupt").strip().lower().replace("-", "_").replace(" ", "_")
     if s in ("deactivate", "toggle_off", "toggle", "cancel", "off", "stop", "dismiss", "turn_off"):
         return "deactivate"
-    if s in ("interrupt", "finish", "legacy", "relisten", "listen", "submit", "send"):
+    if s in ("interrupt", "finish", "legacy", "relisten", "listen", "submit", "send", "new", "new_session", "new_agent"):
         return "interrupt"
-    raise Problem(f"Invalid active_press mode: {raw!r} (expected 'deactivate' or 'interrupt').")
+    raise Problem(f"Invalid active_press mode: {raw!r} (expected 'interrupt' or 'deactivate').")
 
 
 def _parse_double_tap_action(raw):
@@ -382,9 +382,9 @@ def keys_settings(cfg):
     """Normalized [keys] configuration."""
     k = cfg.get("keys", {}) if isinstance(cfg, dict) else {}
     try:
-        active_press = _parse_active_press(k.get("active_press", "deactivate"))
+        active_press = _parse_active_press(k.get("active_press", "interrupt"))
     except Problem:
-        active_press = "deactivate"
+        active_press = "interrupt"
     try:
         double_tap_action = _parse_double_tap_action(k.get("double_tap_action", "mute_voice"))
     except Problem:
@@ -1120,6 +1120,7 @@ def cmd_down(cfg):
             remove("reply_listen")
             remove("followup")
             remove("stay")
+            remove("awake")
             hold_audio_now = (not defer_audio) or audio_has_saved_state()
             try:
                 if hold_audio_now:
@@ -1162,6 +1163,7 @@ def cmd_down(cfg):
             remove("reply_listen")
             remove("followup")
             remove("stay")
+            remove("awake")
             stage, _, whose = read("stage").partition(" ")
             if not free and stage == "deciding" and whose:
                 # The model has not answered yet and the key is down again:
@@ -1315,6 +1317,7 @@ def cmd_toggle(cfg):
             remove("reply_listen")
             remove("followup")
             remove("stay")
+            remove("awake")
             stage, _, whose = read("stage").partition(" ")
             if not free and stage == "deciding" and whose:
                 write("again", f"{whose} {session}")
