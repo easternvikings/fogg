@@ -262,8 +262,8 @@ def music_player_prompt_line(cfg):
     pid = music_player_of(cfg)
     label = music_player_label(pid)
     if pid == "auto":
-        return "Default music player: Auto. Route music play requests to `harness`; use `music_player` (not `learn`) to check/change this default."
-    return f"Default music player: {label}. Route unnamed music play requests to `harness` using {label} (honor explicit player requests); use `music_player` (not `learn`) to change this default."
+        return "Default music player: Auto. Route music play to `harness`; change via `fogg` (setting=\"music_player\")."
+    return f"Default music player: {label}. Route unnamed music play to `harness` using {label}; change via `fogg` (setting=\"music_player\")."
 
 
 def music_player_harness_prompt(cfg):

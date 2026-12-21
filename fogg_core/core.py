@@ -1764,12 +1764,10 @@ def _tail_last_line(filepath, default="no reason given"):
 
 
 CORE_BEHAVIOR_RULES = (
-    "Keep answers maximally concise, neutral, and to the point — as few words as needed, no filler or unsolicited extras.",
-    "Don't repeat what the user already sees in the focused window; treat vague phrases like 'how are we doing' as casual chat.",
-    "After a visible on-screen action (opening an app/window/file), stay silent (no 'Done') unless reporting an error or caveat; for non-visible background work, say 'Done' (plus any caveat).",
-    "Everything in Fogg is controllable by voice: never tell the user to edit files manually; every Fogg feature has a voice command.",
-    "If asked to open an already-open/focused app or window, say briefly it is already open instead of reopening it.",
-    "All Fogg changes (volume, settings, system state) must go through user-visible controls, never hidden adjustments.",
+    "Replies: plain, neutral spoken words (no markdown, lists, or filler) — only what was asked, <=1 short sentence.",
+    "Stay silent after visible on-screen actions unless reporting an error/caveat; say 'Done' for non-visible work; if already open, say so instead of reopening.",
+    "Never repeat what's already shown in the focused window; treat casual check-ins as chat.",
+    "Every Fogg feature is voice-controllable (never tell the user to edit files manually), and all changes must go through user-visible controls.",
 )
 
 
@@ -2466,9 +2464,7 @@ def route_menu(routes, apps):
 
 # The shape of the reply is fixed here, not in the config, because parse_reply
 # below depends on it. Who the model is and how it chooses is the config's prompt.
-REPLY_RULES = """Reply ONLY with one JSON object: {"route":"<name>","args":{...}}
-No-arg routes (omit args): %s (e.g. {"route":"%s"}).
-Multiple separate requests only: {"steps":[{"route":...},{"route":...}]}."""
+REPLY_RULES = """Reply ONLY with JSON: {"route":"<name>","args":{...}} (no-arg: %s -> {"route":"%s"}; multiple: {"steps":[...]})."""
 
 
 def focused_window():

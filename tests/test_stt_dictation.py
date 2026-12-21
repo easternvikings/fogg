@@ -1210,9 +1210,9 @@ with tempfile.TemporaryDirectory() as td:
         cfg = fogg.load_config()
         routes = fogg.routes_of(cfg)
         prompt = fogg.instructions(cfg, routes)
-        # Baseline was 21,612 chars (~5,403 tokens); slimmed prompt stays >40% smaller (<13,000 chars).
-        self.assertLess(len(prompt), 13000, f"router prompt regressed in size: {len(prompt)} chars")
-        for rname in ("answer", "type", "media", "volume", "workspace", "voice", "fast_path", "harness", "vision", "web_answer"):
+        # KISS grouped router prompt stays compact (<4,500 chars) while covering every capability.
+        self.assertLess(len(prompt), 4500, f"router prompt regressed in size: {len(prompt)} chars")
+        for rname in ("answer", "type", "open", "media", "window", "desktop", "vision", "clipboard", "web_answer", "remind", "logs", "fogg", "task", "harness", "ignore"):
             self.assertIn(f"- {rname}", prompt)
         for rule in fogg.CORE_BEHAVIOR_RULES:
             self.assertIn(rule, prompt)

@@ -508,8 +508,12 @@ class TestPromptDietAndConfigDefaults(unittest.TestCase):
 
         # Static prefix strictly byte-identical across turns.
         self.assertEqual(prompt1, prompt2)
-        # Shipped prompt hits diet target (<= 9,600 chars).
-        self.assertLessEqual(len(prompt1), 9600, f"instructions() too large: {len(prompt1)} chars")
+        # Shipped KISS router prompt stays compact (<= 4,500 chars) and groups routes to 15.
+        self.assertLessEqual(len(prompt1), 4500, f"instructions() too large: {len(prompt1)} chars")
+        self.assertEqual(len(fogg._build_prompt_routes(routes)), 15)
+        # Shipped KISS harness prompt also stays compact (<= 2,800 chars).
+        harness_p = fogg._harness_system_prompt(cfg)
+        self.assertLessEqual(len(harness_p), 2800, f"_harness_system_prompt() too large: {len(harness_p)} chars")
         # Apps are NOT injected by instructions(), while direct route_menu(routes, apps) still renders them.
         self.assertNotIn("ZzzUniqueAppSentinel", prompt1)
         direct_menu = fogg.route_menu(routes, sentinel_apps)
@@ -517,6 +521,68 @@ class TestPromptDietAndConfigDefaults(unittest.TestCase):
         # All CORE_BEHAVIOR_RULES remain verbatim.
         for rule in fogg.CORE_BEHAVIOR_RULES:
             self.assertIn(rule, prompt1)
+
+    def test_kiss_grouped_route_expansion_and_custom_route_passthrough(self):
+        cfg = _shipped_cfg()
+        routes = fogg.routes_of(cfg)
+
+        cases = [
+            # open group
+            ('{"route":"open","args":{"kind":"app","target":"Firefox"}}', [("open_app", {"name": "Firefox"})]),
+            ('{"route":"open","args":{"kind":"folder","target":"Downloads"}}', [("open_folder", {"path": "Downloads"})]),
+            ('{"route":"open","args":{"kind":"url","target":"https://example.com"}}', [("open_url", {"url": "https://example.com"})]),
+            ('{"route":"open","args":{"kind":"search","target":"rust borrow checker"}}', [("web_search", {"query": "rust borrow checker"})]),
+            ('{"route":"open","args":{"kind":"terminal","target":"htop"}}', [("terminal", {"command": "htop"})]),
+            # media group (playback + volume + legacy flat pass-through)
+            ('{"route":"media","args":{"op":"next"}}', [("media", {"action": "next"})]),
+            ('{"route":"media","args":{"op":"prev"}}', [("media", {"action": "previous"})]),
+            ('{"route":"media","args":{"op":"vol_set","value":"40"}}', [("volume", {"change": "set", "value": "40"})]),
+            ('{"route":"media","args":{"op":"mute"}}', [("volume", {"change": "mute"})]),
+            ('{"route":"media","args":{"action":"play_pause"}}', [("media", {"action": "play_pause"})]),
+            # window group (workspace + focused window + Hyprland windows)
+            ('{"route":"window","args":{"op":"workspace","workspace":3}}', [("workspace", {"number": 3})]),
+            ('{"route":"window","args":{"op":"close"}}', [("window", {"action": "close"})]),
+            ('{"route":"window","args":{"op":"fullscreen"}}', [("window", {"action": "fullscreen"})]),
+            ('{"route":"window","args":{"op":"focus","target":"Spotify"}}', [("windows", {"op": "focus", "query": "Spotify"})]),
+            ('{"route":"window","args":{"op":"move","target":"Firefox","workspace":2}}', [("windows", {"op": "move", "query": "Firefox", "workspace": 2})]),
+            # desktop group (desktop + device + nightlight + lock + screenshot)
+            ('{"route":"desktop","args":{"target":"lock"}}', [("lock", {})]),
+            ('{"route":"desktop","args":{"target":"nightlight","op":"on"}}', [("nightlight", {"state": "on"})]),
+            ('{"route":"desktop","args":{"target":"screenshot","op":"region"}}', [("screenshot", {"what": "region"})]),
+            ('{"route":"desktop","args":{"target":"bluetooth","op":"panel"}}', [("device", {"control": "bluetooth", "action": "panel"})]),
+            ('{"route":"desktop","args":{"target":"theme","op":"set","value":"catppuccin"}}', [("desktop", {"target": "theme", "op": "set", "value": "catppuccin"})]),
+            # remind group (timer + reminder + watch + notes)
+            ('{"route":"remind","args":{"kind":"timer","op":"start","duration":"5m","text":"tea"}}', [("timer", {"op": "start", "duration": "5m", "label": "tea"})]),
+            ('{"route":"remind","args":{"kind":"reminder","duration":"10m","text":"stretch"}}', [("reminder", {"minutes": "10", "message": "stretch"})]),
+            ('{"route":"remind","args":{"kind":"watch","target":":3000"}}', [("watch", {"op": "start", "kind": "port", "target": "3000"})]),
+            ('{"route":"remind","args":{"kind":"note","op":"add","text":"buy milk","tag":"home"}}', [("notes", {"op": "add", "text": "buy milk", "tag": "home"})]),
+            # fogg settings group
+            ('{"route":"fogg","args":{"setting":"voice","op":"speed","value":"faster"}}', [("voice", {"speed": "faster"})]),
+            ('{"route":"fogg","args":{"setting":"wake_word","op":"on"}}', [("wake_word", {"state": "on"})]),
+            ('{"route":"fogg","args":{"setting":"model","op":"switch","value":"harness claude sonnet"}}', [("model", {"op": "switch", "target": "harness", "provider": "claude", "model": "sonnet"})]),
+            ('{"route":"fogg","args":{"setting":"music_player","op":"set","value":"spotify"}}', [("music_player", {"op": "set", "player": "spotify"})]),
+            ('{"route":"fogg","args":{"setting":"memory","op":"search","value":"pipewire"}}', [("memory", {"op": "search", "query": "pipewire"})]),
+            ('{"route":"fogg","args":{"setting":"setup_wizard","op":"open"}}', [("setup_wizard", {"command": "open"})]),
+            # legacy flat routes remain accepted
+            ('{"route":"volume","args":{"change":"up"}}', [("volume", {"change": "up"})]),
+            ('{"route":"lock"}', [("lock", {})]),
+        ]
+        for raw_json, expected in cases:
+            got = fogg.parse_reply(raw_json, routes)
+            self.assertEqual(got, expected, f"Failed for {raw_json}")
+
+        # Safety confirmation rules still match expanded grouped routes (lock, window:close, desktop:idle).
+        lock_call = fogg.parse_reply('{"route":"desktop","args":{"target":"lock"}}', routes)[0]
+        self.assertTrue(fogg.classify_risky_action(cfg, routes[lock_call[0]], lock_call[1], "lock screen"))
+        close_call = fogg.parse_reply('{"route":"window","args":{"op":"close"}}', routes)[0]
+        self.assertTrue(fogg.classify_risky_action(cfg, routes[close_call[0]], close_call[1], "close window"))
+        idle_call = fogg.parse_reply('{"route":"desktop","args":{"target":"idle","op":"on"}}', routes)[0]
+        self.assertTrue(fogg.classify_risky_action(cfg, routes[idle_call[0]], idle_call[1], "stay awake on"))
+
+        # Custom routes from routes.d/*.toml pass through into instructions() untouched.
+        custom_routes = {**routes, "deploy_blog": {"name": "deploy_blog", "description": "Deploy blog", "args": {"env": "prod"}}}
+        custom_prompt = fogg.instructions(cfg, custom_routes)
+        self.assertIn("- deploy_blog(", custom_prompt)
 
     def test_compact_formatting_shrinks_legacy_bloated_configs_without_mutating_routes(self):
         cfg = _shipped_cfg()

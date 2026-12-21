@@ -68,9 +68,189 @@ def _compact_routes_for_prompt(routes):
     return compact
 
 
+_PROMPT_GROUP_OPEN = ("open_app", "open_folder", "open_url", "web_search", "terminal")
+_PROMPT_GROUP_MEDIA = ("media", "volume")
+_PROMPT_GROUP_WINDOW = ("window", "windows", "workspace")
+_PROMPT_GROUP_DESKTOP = ("desktop", "device", "nightlight", "lock", "screenshot")
+_PROMPT_GROUP_REMIND = ("timer", "reminder", "watch", "notes")
+_PROMPT_GROUP_FOGG = (
+    "voice", "wake_word", "stay", "talkback", "followup_window",
+    "caption_bubble", "tray_icon", "barge_in", "gpu_idle_timeout",
+    "fast_path", "activation_key", "dictation", "model", "music_player",
+    "media_check", "audio_enhance", "memory", "bug_report", "setup_wizard",
+)
+_PROMPT_DEVICE_CONTROLS = (
+    "audio_output", "mic", "brightness", "dnd", "bluetooth",
+    "network", "power", "settings", "history",
+)
+_PROMPT_DESKTOP_TARGETS = (
+    "theme", "wallpaper", "font", "bar", "animations",
+    "idle", "screensaver", "touchpad",
+)
+
+
+def _build_prompt_routes(routes):
+    """Project `routes` into a compact grouped menu for the LLM router prompt.
+
+    Collapses overlapping routes (open/media/window/desktop/remind) and Fogg
+    self-settings into 6 grouped routes (15 routes total for the shipped config)
+    without mutating `routes`. Single-member subsets, dynamic routes (`evolve`,
+    `learn`), and user `routes.d/*.toml` custom routes pass through verbatim.
+    """
+    if not isinstance(routes, dict):
+        return routes
+
+    group_specs = []
+    absorbed = set()
+
+    def _register_group(gname, members, builder):
+        present = [m for m in members if m in routes]
+        if len(present) >= 2:
+            group_specs.append((gname, present, builder))
+            absorbed.update(present)
+
+    def _make_open(present):
+        kind_map = {}
+        for m, k in (
+            ("open_app", "app"),
+            ("open_folder", "folder"),
+            ("open_url", "url"),
+            ("web_search", "search"),
+            ("terminal", "terminal"),
+        ):
+            if m in present:
+                kind_map[k] = k
+        return {
+            "description": "Open an app, folder, URL, browser search, or terminal command.",
+            "args": {
+                "kind": {"map": kind_map},
+                "target": {},
+            },
+        }
+
+    def _make_media(present):
+        op_map = {}
+        if "media" in present:
+            for k in ("play_pause", "next", "prev"):
+                op_map[k] = k
+        if "volume" in present:
+            for k in ("vol_up", "vol_down", "mute", "unmute", "vol_toggle", "vol_set", "vol_status"):
+                op_map[k] = k
+        return {
+            "description": "Playback or speaker volume (bare 'Fogg, mute' = volume).",
+            "args": {
+                "op": {"map": op_map},
+                "value": {"optional": True},
+            },
+        }
+
+    def _make_window(present):
+        op_map = {}
+        if "windows" in present:
+            for k in ("focus", "list", "move", "close"):
+                op_map[k] = k
+        if "window" in present:
+            for k in ("close", "fullscreen", "float"):
+                op_map[k] = k
+        if "workspace" in present:
+            op_map["workspace"] = "workspace"
+        args = {"op": {"map": op_map}}
+        if "windows" in present:
+            args["target"] = {"optional": True}
+        if "workspace" in present or "windows" in present:
+            args["workspace"] = {"type": "integer", "description": "1-10", "optional": True}
+        return {
+            "description": "Hyprland windows & workspaces.",
+            "args": args,
+        }
+
+    def _make_desktop(present):
+        tmap = {}
+        if "desktop" in present:
+            for k in _PROMPT_DESKTOP_TARGETS:
+                tmap[k] = k
+        if "nightlight" in present:
+            tmap["nightlight"] = "nightlight"
+        if "lock" in present:
+            tmap["lock"] = "lock"
+        if "screenshot" in present:
+            tmap["screenshot"] = "screenshot"
+        if "device" in present:
+            for k in _PROMPT_DEVICE_CONTROLS:
+                tmap[k] = k
+        return {
+            "description": "Desktop, hardware, lock, screenshot & UI panels (stay-awake=idle).",
+            "args": {
+                "target": {"map": tmap},
+                "op": {"optional": True},
+                "value": {"optional": True},
+            },
+        }
+
+    def _make_remind(present):
+        kmap = {}
+        for m, k in (("timer", "timer"), ("reminder", "reminder"), ("watch", "watch"), ("notes", "note")):
+            if m in present:
+                kmap[k] = k
+        return {
+            "description": "Timers, reminders, watchers, personal notes.",
+            "args": {
+                "kind": {"map": kmap},
+                "op": {"map": {k: k for k in ("start", "add", "list", "search", "status", "cancel", "delete", "clear")}, "optional": True},
+                "text": {"optional": True},
+                "duration": {"optional": True},
+                "target": {"optional": True},
+                "tag": {"optional": True},
+            },
+        }
+
+    def _make_fogg(present):
+        smap = {k: k for k in present}
+        return {
+            "description": "Fogg settings, voice, model, music player, memory, bugs, tutorial.",
+            "args": {
+                "setting": {"map": smap},
+                "op": {"optional": True},
+                "value": {"optional": True},
+            },
+        }
+
+    _register_group("open", _PROMPT_GROUP_OPEN, _make_open)
+    _register_group("media", _PROMPT_GROUP_MEDIA, _make_media)
+    _register_group("window", _PROMPT_GROUP_WINDOW, _make_window)
+    _register_group("desktop", _PROMPT_GROUP_DESKTOP, _make_desktop)
+    _register_group("remind", _PROMPT_GROUP_REMIND, _make_remind)
+    _register_group("fogg", _PROMPT_GROUP_FOGG, _make_fogg)
+
+    # `agent` is redundant when `harness` is present; keep it callable if emitted directly.
+    if "harness" in routes and "agent" in routes:
+        absorbed.add("agent")
+
+    member_to_group = {}
+    for gname, present, builder in group_specs:
+        for m in present:
+            member_to_group[m] = (gname, present, builder)
+
+    compact = _compact_routes_for_prompt(routes)
+    prompt_routes = {}
+    emitted_groups = set()
+    for name in routes:
+        if name in member_to_group:
+            gname, present, builder = member_to_group[name]
+            if gname not in emitted_groups:
+                emitted_groups.add(gname)
+                prompt_routes[gname] = builder(present)
+            continue
+        if name in absorbed:
+            continue
+        prompt_routes[name] = compact[name]
+    return prompt_routes
+
+
 def instructions(cfg, routes):
     """Everything the model is told before it hears a word."""
-    bare = [name for name, route in routes.items() if not route.get("args")] or ["-"]
+    prompt_routes = _build_prompt_routes(routes)
+    bare = [name for name, route in prompt_routes.items() if not route.get("args")] or ["-"]
     parts = [cfg.get("model", {}).get("prompt", "").strip()]
     vocab_line = vocabulary_prompt_line(cfg)
     if vocab_line:
@@ -79,15 +259,10 @@ def instructions(cfg, routes):
     if music_line:
         parts.append(music_line)
     _append_core_behavior(parts)
-    if "task" in routes:
-        parts.append(
-            "Background tasks: handle unrelated requests normally; "
-            "'stop'/'cancel that'/'never mind' -> task(op='cancel'), status -> task(op='list')."
-        )
     if self_improve_enabled(cfg):
         parts.append(SELF_IMPROVE_PROMPT)
         _append_learned_rules(cfg, parts)
-    parts.append("Routes:\n" + route_menu(_compact_routes_for_prompt(routes), []))
+    parts.append("Routes:\n" + route_menu(prompt_routes, []))
     parts.append(REPLY_RULES % (", ".join(bare), bare[0]))
     return "\n\n".join(p for p in parts if p)
 
@@ -1057,6 +1232,271 @@ def _fill_action_arg_fallbacks(route, raw_args, heard):
     return out
 
 
+_FOGG_SETTING_ALIASES = {
+    "wake": "wake_word",
+    "wakeword": "wake_word",
+    "tray": "tray_icon",
+    "caption": "caption_bubble",
+    "captions": "caption_bubble",
+    "subtitle": "caption_bubble",
+    "subtitles": "caption_bubble",
+    "gpu_idle": "gpu_idle_timeout",
+    "gpu": "gpu_idle_timeout",
+    "keys": "activation_key",
+    "key": "activation_key",
+    "hotkey": "activation_key",
+    "tutorial": "setup_wizard",
+    "wizard": "setup_wizard",
+    "onboarding": "setup_wizard",
+    "bug": "bug_report",
+    "bugs": "bug_report",
+    "music": "music_player",
+    "aec": "audio_enhance",
+    "bargein": "barge_in",
+    "fastpath": "fast_path",
+    "followup": "followup_window",
+}
+_VOICE_SPEAKERS = frozenset(("bella", "michael", "emma", "heart", "sky", "george", "af_bella", "am_michael", "bf_emma", "af_heart", "af_sky", "bm_george"))
+_MODEL_PROVIDERS = frozenset(("claude", "codex", "opencode", "antigravity", "anthropic", "gemini", "openai", "openrouter", "local"))
+
+
+def _parse_reminder_minutes(raw):
+    """Parse a duration like '10m', '1h', '90s', or '15' into integer minutes (>=1)."""
+    import re
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?", s)
+    if not m:
+        return s
+    val = float(m.group(1))
+    unit = (m.group(2) or "m")[0]
+    if unit == "h":
+        mins = round(val * 60)
+    elif unit == "s":
+        mins = max(1, round(val / 60))
+    else:
+        mins = round(val)
+    return str(max(1, int(mins)))
+
+
+def _grouped_item_args(item):
+    raw = item.get("args")
+    args = dict(raw) if isinstance(raw, dict) else {}
+    for k, v in item.items():
+        if k not in ("route", "args") and k not in args and v is not None:
+            args[k] = v
+    return args
+
+
+def _expand_grouped_call(item, routes):
+    """Expand a KISS grouped router call (`open`, `media`, `window`, `desktop`,
+    `remind`, `fogg`) into its canonical `(route_name, args)` pair in `routes`.
+
+    Returns `None` if `item` is already a canonical flat route call or unknown.
+    """
+    rname = str(item.get("route") or "").strip()
+    if rname not in ("open", "media", "window", "desktop", "remind", "fogg"):
+        return None
+    a = _grouped_item_args(item)
+
+    def _pick(canon, mapped):
+        if canon not in routes:
+            return None
+        clean = {k: v for k, v in mapped.items() if v is not None and str(v).strip() != ""}
+        return canon, _extract_route_args({"route": canon, "args": clean}, routes[canon])
+
+    if rname == "open":
+        kind = str(a.get("kind") or a.get("type") or "").strip().lower()
+        target = str(a.get("target") or a.get("name") or a.get("path") or a.get("url") or a.get("query") or a.get("command") or "").strip()
+        if not kind:
+            if a.get("url") or target.startswith(("http://", "https://")):
+                kind = "url"
+            elif a.get("path") or target.startswith(("/", "~")):
+                kind = "folder"
+            elif a.get("query"):
+                kind = "search"
+            elif a.get("command"):
+                kind = "terminal"
+            else:
+                kind = "app"
+        if kind in ("app", "open_app", "launch"):
+            return _pick("open_app", {"name": target})
+        if kind in ("folder", "open_folder", "dir", "directory", "path"):
+            return _pick("open_folder", {"path": target})
+        if kind in ("url", "open_url", "website", "site", "link"):
+            return _pick("open_url", {"url": target})
+        if kind in ("search", "web_search", "google", "web"):
+            return _pick("web_search", {"query": target})
+        if kind in ("terminal", "shell", "cmd", "command"):
+            return _pick("terminal", {"command": target})
+        return _pick("open_app", {"name": target})
+
+    if rname == "media":
+        if "action" in a and "op" not in a:
+            return None
+        op = str(a.get("op") or a.get("change") or "").strip().lower()
+        val = a.get("value")
+        if op in ("play_pause", "play", "pause", "resume", "toggle_play"):
+            return _pick("media", {"action": "play_pause"})
+        if op in ("next", "skip"):
+            return _pick("media", {"action": "next"})
+        if op in ("prev", "previous", "back"):
+            return _pick("media", {"action": "previous"})
+        vol_map = {
+            "vol_up": "up", "up": "up", "louder": "up", "raise": "up", "increase": "up",
+            "vol_down": "down", "down": "down", "quieter": "down", "lower": "down", "decrease": "down",
+            "mute": "mute", "unmute": "unmute",
+            "vol_toggle": "toggle", "toggle": "toggle",
+            "vol_set": "set", "set": "set",
+            "vol_status": "status", "status": "status",
+        }
+        if op in vol_map:
+            return _pick("volume", {"change": vol_map[op], "value": val})
+        return None
+
+    if rname == "window":
+        if "action" in a and "op" not in a:
+            return None
+        op = str(a.get("op") or "").strip().lower()
+        target = str(a.get("target") or a.get("query") or "").strip()
+        ws = a.get("workspace") if a.get("workspace") is not None else a.get("number")
+        if op == "workspace":
+            return _pick("workspace", {"number": ws if ws is not None else target})
+        if op in ("fullscreen", "float"):
+            return _pick("window", {"action": op})
+        if op == "close" and not target and ws is None:
+            return _pick("window", {"action": "close"})
+        if op in ("focus", "list", "move", "close"):
+            return _pick("windows", {"op": op, "query": target, "workspace": ws, "silent": a.get("silent")})
+        return None
+
+    if rname == "desktop":
+        target = str(a.get("target") or "").strip().lower()
+        op = str(a.get("op") or a.get("action") or "").strip().lower()
+        val = str(a.get("value") or "").strip()
+        if target == "lock":
+            return _pick("lock", {})
+        if target == "nightlight":
+            return _pick("nightlight", {"state": op or val})
+        if target == "screenshot":
+            return _pick("screenshot", {"what": op or val or "smart"})
+        if target in _PROMPT_DEVICE_CONTROLS:
+            return _pick("device", {"control": target, "action": op, "target": val})
+        return None
+
+    if rname == "remind":
+        kind = str(a.get("kind") or "").strip().lower()
+        op = str(a.get("op") or "").strip().lower()
+        text = str(a.get("text") or a.get("message") or a.get("label") or "").strip()
+        dur = str(a.get("duration") or a.get("minutes") or "").strip()
+        target = str(a.get("target") or a.get("query") or "").strip()
+        tag = str(a.get("tag") or "").strip()
+        if kind == "timer":
+            return _pick("timer", {"op": op or "start", "duration": dur, "label": text or target})
+        if kind == "reminder":
+            return _pick("reminder", {"minutes": _parse_reminder_minutes(dur), "message": text or target})
+        if kind == "watch":
+            wkind = str(a.get("watch_kind") or "").strip().lower()
+            if not wkind and target:
+                if target.startswith(("/", "~", "./")):
+                    wkind = "file"
+                elif target.lstrip(":").isdigit() or target.lower().startswith("port "):
+                    wkind = "port"
+                    target = target.lower().replace("port ", "").lstrip(":").strip()
+                else:
+                    wkind = "process"
+            return _pick("watch", {"op": op or "start", "kind": wkind, "target": target, "when": a.get("when"), "label": text})
+        if kind in ("note", "notes"):
+            note_op = op or ("add" if text else ("search" if target else "list"))
+            return _pick("notes", {"op": note_op, "text": text, "query": target, "tag": tag})
+        return None
+
+    if rname == "fogg":
+        raw_setting = str(a.get("setting") or "").strip().lower().replace("-", "_").replace(" ", "_")
+        setting = _FOGG_SETTING_ALIASES.get(raw_setting, raw_setting)
+        op = str(a.get("op") or "").strip()
+        op_low = op.lower()
+        val = str(a.get("value") or "").strip()
+        val_low = val.lower()
+
+        if setting == "voice":
+            mapped = {}
+            if op_low in ("speed", "rate") or (not op_low and val_low in ("faster", "slower", "normal")):
+                mapped["speed"] = val or op
+            elif op_low in ("pause", "pauses"):
+                mapped["pause"] = val or op
+            elif op_low in ("speaker", "voice") or val_low in _VOICE_SPEAKERS or op_low in _VOICE_SPEAKERS:
+                mapped["speaker"] = val if val else op
+            elif op_low == "backend" or val_low in ("auto", "onnx", "pytorch"):
+                mapped["backend"] = val or op
+            elif op_low in ("on", "off", "mute", "unmute", "toggle", "status", "list"):
+                mapped["state"] = op_low
+            elif val_low in ("on", "off", "mute", "unmute", "toggle", "status", "list"):
+                mapped["state"] = val_low
+            else:
+                mapped["state"] = op or val or "status"
+            return _pick("voice", mapped)
+        if setting in ("wake_word", "stay", "barge_in", "fast_path", "media_check"):
+            return _pick(setting, {"state": op or val})
+        if setting == "talkback":
+            if val and any(ch.isdigit() for ch in val):
+                return _pick("talkback", {"state": op_low if op_low in ("on", "off", "toggle", "status") else "on", "seconds": val})
+            if op and any(ch.isdigit() for ch in op):
+                return _pick("talkback", {"state": "on", "seconds": op})
+            return _pick("talkback", {"state": op or val or "status"})
+        if setting == "followup_window":
+            if op and any(ch.isdigit() for ch in op) and not val:
+                return _pick("followup_window", {"op": "set", "seconds": op})
+            return _pick("followup_window", {"op": op or ("set" if val else "status"), "seconds": val})
+        if setting == "caption_bubble":
+            return _pick("caption_bubble", {"mode": op or val or "status"})
+        if setting == "tray_icon":
+            return _pick("tray_icon", {"style": op or val or "status"})
+        if setting == "gpu_idle_timeout":
+            if op and any(ch.isdigit() for ch in op) and not val:
+                return _pick("gpu_idle_timeout", {"op": "set", "duration": op})
+            return _pick("gpu_idle_timeout", {"op": op or ("set" if val else "status"), "duration": val})
+        if setting in ("activation_key", "dictation"):
+            return _pick(setting, {"op": op or "status", "value": val})
+        if setting == "model":
+            mapped = {"op": op_low or ("switch" if val else "status")}
+            if val:
+                toks = val.split()
+                if toks[0].lower() in ("router", "harness", "both"):
+                    mapped["target"] = toks[0].lower()
+                    toks = toks[1:]
+                elif toks and toks[-1].lower() in ("router", "harness", "both"):
+                    mapped["target"] = toks[-1].lower()
+                    toks = toks[:-1]
+                if toks:
+                    if toks[0].lower() in _MODEL_PROVIDERS:
+                        mapped["provider"] = toks[0].lower()
+                        if len(toks) > 1:
+                            mapped["model"] = " ".join(toks[1:])
+                    else:
+                        mapped["model"] = " ".join(toks)
+            return _pick("model", mapped)
+        if setting == "music_player":
+            return _pick("music_player", {"op": op_low or ("set" if val else "status"), "player": val})
+        if setting == "audio_enhance":
+            return _pick("audio_enhance", {"target": "aec" if (op_low in ("install", "repair", "on") or val_low == "aec") else "status", "op": op_low or val_low or "status"})
+        if setting == "memory":
+            mop = op_low or ("search" if val else "status")
+            if mop in ("search", "recall"):
+                return _pick("memory", {"op": mop, "query": val})
+            return _pick("memory", {"op": mop, "target": val})
+        if setting == "bug_report":
+            return _pick("bug_report", {"op": op_low or "open", "notes": val})
+        if setting == "setup_wizard":
+            return _pick("setup_wizard", {"command": op_low or val_low or "open"})
+        if setting in routes:
+            return _pick(setting, {k: v for k, v in a.items() if k != "setting"})
+        return None
+
+    return None
+
+
 def parse_reply(text, routes):
     """The model's reply as [(route name, args)]. Tolerates code fences, a
     thinking block or a stray sentence around the JSON; unknown routes are dropped."""
@@ -1076,7 +1516,12 @@ def parse_reply(text, routes):
             items = found if isinstance(found, list) else [found]
         calls = []
         for item in items:
-            if isinstance(item, dict) and item.get("route") in routes:
+            if not isinstance(item, dict):
+                continue
+            expanded = _expand_grouped_call(item, routes)
+            if expanded is not None:
+                calls.append(expanded)
+            elif item.get("route") in routes:
                 rname = item["route"]
                 route = routes[rname]
                 rargs = _extract_route_args(item, route)
