@@ -11,7 +11,7 @@
 #   --yes, -y               accept default-Yes prompts automatically
 #   --no-tutorial           do not open the interactive Tutorial at the end
 #   --no-voice              skip background Kokoro local voice install
-#   --no-telemetry          skip anonymous usage stats prompt (keep off)
+#   --no-telemetry          skip privacy-respecting telemetry opt-in prompt (keep off)
 #   --skip-keys             skip binding Right Alt / Left Alt in Hyprland
 
 set -euo pipefail

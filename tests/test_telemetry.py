@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Offline unit tests for Fogg's explicit opt-in privacy-respecting telemetry."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _helpers import HERE, fogg  # noqa: E402
+
+EXPECTED_PROMPT = "do you want fogg to become real fine? then big please do allow privacy-respecting telemetry"
+
+
+class TestTelemetryInitPrompt(unittest.TestCase):
+    """Verify explicit opt-in telemetry prompt in `fogg init` / `install.sh`."""
+
+    def _run_init(self, st_dir, run_dir, cfg_path, argv=(), *, input_fn=None, env_patch=None):
+        from ui import onboarding as ui_onb
+        outputs = []
+        base_cfg = {
+            "model": {"provider": "claude"},
+            "subtitles": {"enabled": True, "backend": "transducer", "model": "auto", "gpu": False},
+            "voice": {"enabled": True, "url": "http://127.0.0.1:8177/stream"},
+        }
+
+        def _load_cfg():
+            merged = {k: dict(v) if isinstance(v, dict) else v for k, v in base_cfg.items()}
+            if os.path.isfile(cfg_path):
+                with open(cfg_path, "rb") as fh:
+                    parsed = tomllib.load(fh)
+                for k, v in parsed.items():
+                    if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                        merged[k] = {**merged[k], **v}
+                    else:
+                        merged[k] = v
+            return merged
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("DO_NOT_TRACK", "FOGG_TELEMETRY")}
+        if env_patch:
+            clean_env.update(env_patch)
+
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(fogg, "STATE_DIR", st_dir), \
+             mock.patch.object(fogg, "RUN", run_dir), \
+             mock.patch.object(fogg, "ensure_plugin_integration", return_value=False), \
+             mock.patch.object(fogg, "_ensure_overlay_ready", return_value=True), \
+             mock.patch.object(fogg, "user_config_path", return_value=cfg_path), \
+             mock.patch.object(fogg, "load_config", side_effect=_load_cfg), \
+             mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+             mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+             mock.patch.object(fogg, "detect_dictation_keys", return_value=["Left Alt"]), \
+             mock.patch.object(fogg, "diagnose_hyprland_fogg_bindings", return_value=[]), \
+             mock.patch.object(ui_onb, "check_hyprland_binding", return_value=True), \
+             mock.patch.object(fogg, "detect_ready_provider", return_value=("claude", "Claude Code")), \
+             mock.patch.object(fogg, "voice_health", return_value={"ready": True}), \
+             mock.patch.object(fogg, "_notify_desktop", return_value=True):
+            rc = fogg.cmd_init(_load_cfg(), ["--no-tutorial", "--no-banner", *argv], input_fn=input_fn, output_fn=outputs.append)
+        return rc, outputs, _load_cfg()
+
+    def test_init_prompts_with_exact_copy_defaults_to_no_and_accepts_explicit_yes(self):
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-default-no-") as td:
+            st_dir = os.path.join(td, "state")
+            run_dir = os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            prompts = []
+
+            def _enter_empty(p):
+                prompts.append(p)
+                return ""
+
+            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=_enter_empty)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(prompts), 1)
+            self.assertIn(EXPECTED_PROMPT, prompts[0])
+            self.assertIn("[y/N]", prompts[0])
+            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
+            self.assertTrue(any("Telemetry" in ln and "off" in ln for ln in out))
+
+            # Re-running init does not re-prompt once answered.
+            prompts2 = []
+            rc2, _out2, cfg2 = self._run_init(st_dir, run_dir, cfg_path, input_fn=lambda p: prompts2.append(p) or "y")
+            self.assertEqual(rc2, 0)
+            self.assertEqual(prompts2, [])
+            self.assertFalse(fogg.telemetry_settings(cfg2)["enabled"])
+
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-yes-") as td:
+            st_dir = os.path.join(td, "state")
+            run_dir = os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            prompts = []
+
+            def _accept(p):
+                prompts.append(p)
+                return "y"
+
+            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=_accept)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(prompts), 1)
+            self.assertIn(EXPECTED_PROMPT, prompts[0])
+            self.assertTrue(fogg.telemetry_settings(cfg)["enabled"])
+            self.assertTrue(any("Telemetry" in ln and "on" in ln for ln in out))
+
+            # Re-running init stays on without re-asking.
+            prompts2 = []
+            rc2, _out2, cfg2 = self._run_init(st_dir, run_dir, cfg_path, input_fn=lambda p: prompts2.append(p) or "n")
+            self.assertEqual(rc2, 0)
+            self.assertEqual(prompts2, [])
+            self.assertTrue(fogg.telemetry_settings(cfg2)["enabled"])
+
+    def test_init_never_silently_enables_on_yes_flag_no_telemetry_or_do_not_track(self):
+        # 1. --yes keeps telemetry off (explicit opt-in only)
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-yesflag-") as td:
+            st_dir, run_dir = os.path.join(td, "state"), os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            prompts = []
+            rc, _out, cfg = self._run_init(st_dir, run_dir, cfg_path, argv=("--yes",), input_fn=lambda p: prompts.append(p) or "y")
+            self.assertEqual(rc, 0)
+            self.assertEqual(prompts, [])
+            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
+
+        # 2. --no-telemetry skips prompt and marks prompted=False
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-notel-") as td:
+            st_dir, run_dir = os.path.join(td, "state"), os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            prompts = []
+            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, argv=("--no-telemetry",), input_fn=lambda p: prompts.append(p) or "y")
+            self.assertEqual(rc, 0)
+            self.assertEqual(prompts, [])
+            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
+            self.assertTrue(any("--no-telemetry" in ln for ln in out))
+            self.assertTrue(os.path.isfile(os.path.join(st_dir, "telemetry_prompted")))
+
+        # 3. DO_NOT_TRACK=1 skips prompt and disables even if config had enabled=true
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-dnt-") as td:
+            st_dir, run_dir = os.path.join(td, "state"), os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write("[telemetry]\nenabled = true\n")
+            prompts = []
+            rc, out, cfg = self._run_init(
+                st_dir, run_dir, cfg_path,
+                input_fn=lambda p: prompts.append(p) or "y",
+                env_patch={"DO_NOT_TRACK": "1"},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(prompts, [])
+            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
+            self.assertTrue(any("DO_NOT_TRACK" in ln for ln in out))
+
+    def test_install_sh_forwards_no_telemetry_flag(self):
+        with open(os.path.join(HERE, "install.sh"), encoding="utf-8") as fh:
+            script = fh.read()
+        self.assertIn("--no-telemetry", script)
+        res = subprocess.run(
+            ["bash", os.path.join(HERE, "install.sh"), "--help"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("--no-telemetry", res.stdout)
+
+
+class TestTelemetryRollupPrivacyAndDelivery(unittest.TestCase):
+    """Verify privacy guarantees, schema v2 payload, CLI commands, and HTTPS delivery."""
+
+    def test_daily_rollup_counts_without_leaking_private_content(self):
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-rollup-") as td:
+            st_dir = os.path.join(td, "state")
+            os.makedirs(st_dir)
+            log_path = os.path.join(st_dir, "log.jsonl")
+            secret_heard = "send secret api token sk-12345 to private-bank.example"
+            secret_title = "My Secret Tax Return 2026.pdf"
+            secret_vocab = "SuperSecretInternalCodename"
+            secret_custom_route = "my_private_company_deploy"
+
+            events = [
+                {
+                    "time": "2026-12-22 10:00:01",
+                    "via": "ptt",
+                    "heard": secret_heard,
+                    "heard_ms": 140,
+                    "model_ms": 420,
+                    "fast": True,
+                    "window": f"foot | {secret_title}",
+                    "did": [
+                        {"route": "open_folder", "args": {"path": "/secret/path"}},
+                        {"route": secret_custom_route, "args": {"cmd": "echo secret"}},
+                    ],
+                },
+                {
+                    "time": "2026-12-22 10:00:06",
+                    "via": "dictate",
+                    "mode": "dictate",
+                    "words": 18,
+                    "chars": 95,
+                    "output": "type",
+                    "heard_ms": 85,
+                    "window": f"code | {secret_title}",
+                },
+                {
+                    "time": "2026-12-22 10:01:00",
+                    "via": "wake",
+                    "heard": "",
+                    "window": "firefox | Private Tab",
+                    "model_error": "model timed out after 15s",
+                    "did": [],
+                },
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev) + "\n")
+
+            cfg = {
+                "model": {"provider": "codex"},
+                "subtitles": {"enabled": True, "backend": "transducer", "transducer_model": "kroko-en"},
+                "voice": {"enabled": True, "speed": 1.15},
+                "vocabulary": {"words": [secret_vocab]},
+                "route": [{"name": "answer"}, {"name": secret_custom_route}],
+            }
+
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0), \
+                 mock.patch.object(fogg, "_hypr_json", return_value=[{"name": "DP-1"}, {"name": "DP-2"}]), \
+                 mock.patch.object(fogg, "detect_activation_keys", return_value=["Right Alt"]), \
+                 mock.patch.object(fogg, "subtitles_endpoint", return_value="http://127.0.0.1:8179/inference"), \
+                 mock.patch.object(fogg, "voice_runtime_installed", return_value=True), \
+                 mock.patch.object(fogg, "aec_status", return_value={"aec_active": False}):
+                payload = fogg.build_daily_rollup(cfg, day="2026-12-22", log_path=log_path)
+
+            serialized = json.dumps(payload)
+            for forbidden in (secret_heard, secret_title, secret_vocab, secret_custom_route, "sk-12345", "Private Tab", "/secret/path"):
+                self.assertNotIn(forbidden, serialized)
+
+            self.assertEqual(payload["schema"], 2)
+            self.assertEqual(payload["day"], "2026-12-22")
+            self.assertEqual(len(payload["client_id"]), 32)
+            self.assertNotEqual(payload["fogg_version"], "dev")
+            self.assertEqual(payload["hw"]["stt_backend"], "transducer")
+            self.assertEqual(payload["hw"]["gpu_vram_tier"], "cpu")
+            self.assertEqual(payload["config"]["provider"], "codex")
+            self.assertEqual(payload["turns"]["ptt"], 1)
+            self.assertEqual(payload["turns"]["dictate"], 1)
+            self.assertEqual(payload["turns"]["words_total"], 18)
+            self.assertEqual(payload["turns"]["wake"], 1)
+            self.assertEqual(payload["turns"]["empty_stt"], 1)
+            self.assertEqual(payload["turns"]["fast_path"], 1)
+            self.assertEqual(payload["routes"].get("open_folder"), 1)
+            self.assertEqual(payload["routes"].get("custom"), 1)
+            self.assertEqual(payload["apps"].get("terminal"), 1)
+            self.assertEqual(payload["apps"].get("editor_ide"), 1)
+            self.assertEqual(payload["apps"].get("browser"), 1)
+            self.assertEqual(payload["errors"].get("model_timeout"), 1)
+            self.assertEqual(payload["latency_ms"]["stt_p50"], 85)
+            self.assertEqual(payload["latency_ms"]["model_p50"], 420)
+
+            # client_id file is 0600 and resettable
+            id_path = os.path.join(st_dir, "telemetry_id")
+            self.assertEqual(stat.S_IMODE(os.stat(id_path).st_mode), 0o600)
+            old_id = payload["client_id"]
+            with mock.patch.object(fogg, "STATE_DIR", st_dir):
+                new_id = fogg.reset_telemetry_client_id()
+            self.assertEqual(len(new_id), 32)
+            self.assertNotEqual(old_id, new_id)
+
+    def test_send_daily_rollup_requires_https_and_posts_valid_json(self):
+        received = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                received.append((self.path, json.loads(body.decode("utf-8"))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="fogg-tel-send-") as td:
+                st_dir = os.path.join(td, "state")
+                os.makedirs(st_dir)
+                cfg_off = {"telemetry": {"enabled": False, "endpoint": f"http://127.0.0.1:{port}/v1/ingest"}}
+                cfg_http = {"telemetry": {"enabled": True, "endpoint": f"http://127.0.0.1:{port}/v1/ingest"}}
+                clean_env = {k: v for k, v in os.environ.items() if k not in ("DO_NOT_TRACK", "FOGG_TELEMETRY", "FOGG_TELEMETRY_ENDPOINT")}
+
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                     mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                     mock.patch.object(fogg, "IS_DEV_SANDBOX", False):
+                    ok_off, _ = fogg.send_daily_rollup(cfg_off)
+                    self.assertFalse(ok_off)
+                    ok_http, reason_http = fogg.send_daily_rollup(cfg_http)
+                    self.assertFalse(ok_http)
+                    self.assertIn("HTTPS", reason_http)
+
+                    ok_send, detail = fogg.send_daily_rollup(cfg_http, allow_http=True, day="2026-12-22")
+                    self.assertTrue(ok_send, detail)
+                    self.assertEqual(len(received), 1)
+                    self.assertEqual(received[0][0], "/v1/ingest")
+                    self.assertEqual(received[0][1]["day"], "2026-12-22")
+                    self.assertFalse(fogg.telemetry_flush_due(cfg_http, day="2026-12-22"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cmd_telemetry_and_status_snapshot_and_ui_contracts(self):
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-cli-") as td:
+            st_dir = os.path.join(td, "state")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write("[telemetry]\nenabled = false\n")
+
+            def _load_cfg():
+                with open(cfg_path, "rb") as fh:
+                    return tomllib.load(fh)
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("DO_NOT_TRACK", "FOGG_TELEMETRY")}
+            with mock.patch.dict(os.environ, clean_env, clear=True), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "user_config_path", return_value=cfg_path):
+                # Before prompting: telemetry_prompt_needed is True
+                self.assertTrue(
+                    fogg.telemetry_env_override() is None
+                    and not fogg.telemetry_prompted()
+                    and not fogg.telemetry_settings(_load_cfg())["enabled"]
+                )
+
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = fogg.cmd_telemetry(_load_cfg(), ["on"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(fogg.telemetry_settings(_load_cfg())["enabled"])
+                self.assertTrue(fogg.telemetry_prompted())
+
+                buf_prev = io.StringIO()
+                with mock.patch("sys.stdout", buf_prev):
+                    rc_prev = fogg.cmd_telemetry(_load_cfg(), ["preview", "2026-12-22"])
+                self.assertEqual(rc_prev, 0)
+                parsed = json.loads(buf_prev.getvalue())
+                self.assertEqual(parsed["day"], "2026-12-22")
+
+                buf_off = io.StringIO()
+                with mock.patch("sys.stdout", buf_off):
+                    rc_off = fogg.cmd_telemetry(_load_cfg(), ["off"])
+                self.assertEqual(rc_off, 0)
+                self.assertFalse(fogg.telemetry_settings(_load_cfg())["enabled"])
+                self.assertTrue(fogg.telemetry_prompted())
+
+                # `fogg telemetry send --if-due --quiet` exits 0 silently when disabled.
+                buf_quiet = io.StringIO()
+                with mock.patch("sys.stdout", buf_quiet), mock.patch("sys.stderr", buf_quiet):
+                    rc_q = fogg.cmd_telemetry(_load_cfg(), ["send", "--if-due", "--quiet"])
+                self.assertEqual(rc_q, 0)
+                self.assertEqual(buf_quiet.getvalue(), "")
+
+        # Verify QML BarWidget, Service, and GTK settings wiring
+        with open(os.path.join(HERE, "BarWidget.qml"), encoding="utf-8") as fh:
+            bar_qml = fh.read()
+        with open(os.path.join(HERE, "Service.qml"), encoding="utf-8") as fh:
+            svc_qml = fh.read()
+        with open(os.path.join(HERE, "ui", "settings.py"), encoding="utf-8") as fh:
+            settings_py = fh.read()
+
+        self.assertIn(EXPECTED_PROMPT, bar_qml)
+        self.assertIn("telemetryPromptNeeded", bar_qml)
+        self.assertIn("triggerSetTelemetryChoice", bar_qml)
+        self.assertIn("telemetry_prompt_needed", svc_qml)
+        self.assertIn("setTelemetryChoice", svc_qml)
+        self.assertIn('"telemetry", "enabled"', settings_py)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1789,6 +1789,7 @@ def _finish_dictation(cfg, session="", text="", *, from_latch=False,
         if clean_res.fallback:
             log_kw["clean_fallback"] = clean_res.fallback_reason or "fallback"
     log_event(**log_kw)
+    _trigger_telemetry_flush_safe(cfg)
 
 
 def _signal_dictation_worker(session):

@@ -66,6 +66,7 @@ def load_fogg_module():
     mod.CONFIG_DIR = os.path.join(_TEST_SANDBOX.name, "config")
     mod.STATE_DIR = os.path.join(_TEST_SANDBOX.name, "state")
     mod.DATA_DIR = os.path.join(_TEST_SANDBOX.name, "data")
+    mod.DEFAULT_TELEMETRY_ENDPOINT = ""
     os.makedirs(mod.RUN, exist_ok=True)
     os.makedirs(mod.CONFIG_DIR, exist_ok=True)
     os.makedirs(mod.STATE_DIR, exist_ok=True)

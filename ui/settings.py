@@ -2936,6 +2936,16 @@ def run_app(argv: list[str]) -> int:
             g_core.add(self._services_exp)
             page.add(g_core)
 
+            g_privacy = Adw.PreferencesGroup(title="Privacy")
+            g_privacy.add(self._switch_row(
+                "Privacy-Respecting Telemetry",
+                "Anonymous daily counts & hardware tiers only — never audio, transcripts, prompts, or window titles",
+                "telemetry", "enabled", False,
+                initial=bool(self.fogg.telemetry_settings(self.cfg)["enabled"]),
+                shortcut="Alt+U",
+            ))
+            page.add(g_privacy)
+
             self._t3_status = self.fogg.t3_code_status(self.cfg)
             si = self.fogg.self_improve_settings(self.cfg)
             evolve_on = bool(self.fogg.self_improve_enabled(self.cfg))

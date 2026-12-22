@@ -25,6 +25,7 @@ _FOGG_PARTS = (
     "t3_connect.py",
     "tasks.py",
     "bug_reports.py",
+    "telemetry.py",
     "harness_cli.py",
 )
 

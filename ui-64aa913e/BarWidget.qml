@@ -52,6 +52,8 @@ BarWidget {
   readonly property string sttInstallDetail: foggService && foggService.sttInstallDetail ? String(foggService.sttInstallDetail) : ""
   readonly property bool setupNeeded: foggService ? foggService.setupNeeded : false
   readonly property var setupMissing: foggService && foggService.setupMissing ? foggService.setupMissing : []
+  readonly property bool telemetryPromptNeeded: foggService ? Boolean(foggService.telemetryPromptNeeded) : false
+  readonly property bool telemetryCardVisible: telemetryPromptNeeded && !setupNeeded
   readonly property bool pauseOther: foggService ? foggService.pauseOther : true
   readonly property bool overlayLive: foggService ? foggService.overlayLive : true
   readonly property bool hasLastReply: foggService ? foggService.hasLastReply : false
@@ -519,6 +521,11 @@ BarWidget {
     root.triggerSetCommandPermissions(root.harnessPermissionless ? "ask" : "permissionless")
   }
 
+  function triggerSetTelemetryChoice(enabled) {
+    if (root.foggService) root.foggService.setTelemetryChoice(Boolean(enabled))
+    else root.runFallback(["telemetry", enabled ? "on" : "off"])
+  }
+
   function triggerTestVoice() {
     if (root.foggService) root.foggService.testVoice()
     else root.runFallback(["voice", "test"])
@@ -655,6 +662,8 @@ BarWidget {
       rows.push([{ kind: "task", id: String(runningTasks[tk].id || "") }])
     for (var r = 0; r < recentReplies.length; r++)
       rows.push([{ kind: "reply", id: String(r), index: r }])
+    if (telemetryCardVisible)
+      rows.push([{ kind: "telemetry", id: "allow" }, { kind: "telemetry", id: "decline" }])
     rows.push([{ kind: "footer", id: "tutorial" }, { kind: "footer", id: "history" }, { kind: "footer", id: "settings" }])
     return rows
   }
@@ -756,6 +765,8 @@ BarWidget {
       triggerFocusTask(t.id)
     } else if (t.kind === "reply") {
       triggerCopyReply(t.index)
+    } else if (t.kind === "telemetry") {
+      triggerSetTelemetryChoice(t.id === "allow")
     } else if (t.kind === "footer") {
       if (t.id === "tutorial") triggerOpenTutorial()
       else if (t.id === "history") enterHistoryView()
@@ -2356,6 +2367,127 @@ BarWidget {
                 hasCursor: root.hasKey("reply", index)
                 onHovered: root.pointAt("reply", index)
                 onClicked: root.triggerCopyReply(index)
+              }
+            }
+          }
+        }
+
+        // ---------- 1-time explicit opt-in telemetry card (for plugin installs without install.sh) ----------
+        Rectangle {
+          id: telemetryCard
+          visible: root.telemetryCardVisible
+          width: parent.width
+          implicitHeight: telemetryCol.implicitHeight + Style.space(18)
+          radius: Style.cornerRadius
+          color: root.alpha(root.popupForeground, 0.04)
+          border.width: 1
+          border.color: root.alpha(root.popupForeground, 0.11)
+
+          Column {
+            id: telemetryCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(11)
+            anchors.rightMargin: Style.space(11)
+            spacing: Style.space(7)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: "do you want fogg to become real fine? then big please do allow privacy-respecting telemetry"
+              color: root.popupForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: "Anonymous daily counts only — never audio, transcripts, or titles."
+              color: root.dimForeground
+              font.family: root.widgetFontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(6)
+              readonly property real btnW: (width - spacing) / 2
+
+              CursorSurface {
+                id: telAllowBtn
+                width: parent.btnW
+                height: Style.space(26)
+                hasCursor: root.hasKey("telemetry", "allow")
+                foreground: root.popupForeground
+                accent: Commons.Color.accent
+                color: hasCursor
+                  ? root.alpha(Commons.Color.accent, 0.28)
+                  : root.alpha(Commons.Color.accent, 0.16)
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: "Allow"
+                  color: Commons.Color.accent
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                MouseArea {
+                  id: telAllowMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: root.pointAt("telemetry", "allow")
+                  onClicked: root.triggerSetTelemetryChoice(true)
+                }
+
+                PanelToolTip {
+                  visible: telAllowMouse.containsMouse
+                  text: "Opt in to anonymous daily stats (inspect via fogg telemetry preview)"
+                  fontFamily: root.widgetFontFamily
+                }
+              }
+
+              CursorSurface {
+                id: telDeclineBtn
+                width: parent.btnW
+                height: Style.space(26)
+                hasCursor: root.hasKey("telemetry", "decline")
+                foreground: root.popupForeground
+                accent: Commons.Color.accent
+                color: hasCursor
+                  ? Style.hoverFillFor(root.popupForeground, Commons.Color.accent)
+                  : root.alpha(root.popupForeground, 0.06)
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: "No thanks"
+                  color: telDeclineBtn.hasCursor ? root.popupForeground : root.dimForeground
+                  font.family: root.widgetFontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                MouseArea {
+                  id: telDeclineMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: root.pointAt("telemetry", "decline")
+                  onClicked: root.triggerSetTelemetryChoice(false)
+                }
+
+                PanelToolTip {
+                  visible: telDeclineMouse.containsMouse
+                  text: "Keep telemetry off (change anytime in Settings)"
+                  fontFamily: root.widgetFontFamily
+                }
               }
             }
           }

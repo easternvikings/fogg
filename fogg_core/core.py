@@ -303,6 +303,7 @@ SETTING_RULES = {
         ("vision", "enabled"), ("vision", "include_cursor"),
         ("hud", "enabled"),
         ("dictation", "enabled"), ("dictation", "live_type"), ("dictation", "clean"),
+        ("telemetry", "enabled"),
     )},
     **{k: ("list_str", None, None, None) for k in (
         ("audio", "ignore"), ("vocabulary", "words"), ("vocabulary", "repo_paths"), ("keys", "double_tap"),
@@ -870,6 +871,8 @@ def apply_setting(section, key, value, path=None):
         set_subtitles(bool(val))
     elif section == "self_improve" and key == "enabled":
         set_self_improve(bool(val))
+    elif section == "telemetry" and key == "enabled":
+        mark_telemetry_prompted(bool(val))
     elif key == "idle_unload_s" and section in ("speech", "voice", "subtitles"):
         try:
             sync_idle_unload_timeout(
@@ -3244,6 +3247,90 @@ def safety_settings(cfg):
     }
 
 
+TELEMETRY_INIT_PROMPT = "do you want fogg to become real fine? then big please do allow privacy-respecting telemetry"
+TELEMETRY_PRIVACY_NOTE = (
+    "Anonymous daily counts & hardware/latency tiers only — never audio, transcripts, "
+    "prompts, or window titles. Inspect with `fogg telemetry preview`."
+)
+
+
+def telemetry_env_override():
+    """Return False when DO_NOT_TRACK or FOGG_TELEMETRY disables telemetry, True if forced on, else None."""
+    dnt = os.environ.get("DO_NOT_TRACK")
+    if dnt is not None and dnt.strip().lower() not in ("", "0", "false", "no", "off"):
+        return False
+    raw = os.environ.get("FOGG_TELEMETRY")
+    if raw is not None and raw.strip() != "":
+        low = raw.strip().lower()
+        if low in ("0", "false", "no", "off"):
+            return False
+        if low in ("1", "true", "yes", "on"):
+            return True
+    return None
+
+
+def telemetry_settings(cfg):
+    """Explicit opt-in privacy-respecting telemetry settings from [telemetry] (off by default)."""
+    t = cfg.get("telemetry", {}) if isinstance(cfg, dict) else {}
+    default_ep = globals().get("DEFAULT_TELEMETRY_ENDPOINT", "https://oma.tail812d9f.ts.net:8443/v1/ingest")
+    return {
+        "enabled": bool(t.get("enabled", False)),
+        "endpoint": str(t.get("endpoint", default_ep) or "").strip(),
+    }
+
+
+def telemetry_enabled(cfg):
+    """Effective telemetry opt-in state after applying DO_NOT_TRACK / FOGG_TELEMETRY overrides."""
+    env = telemetry_env_override()
+    if env is not None:
+        return env
+    return telemetry_settings(cfg)["enabled"]
+
+
+def telemetry_prompted_path():
+    return os.path.join(STATE_DIR, "telemetry_prompted")
+
+
+def telemetry_prompted():
+    return os.path.isfile(telemetry_prompted_path())
+
+
+def mark_telemetry_prompted(enabled):
+    _write_json_atomic(
+        telemetry_prompted_path(),
+        {"prompted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "enabled": bool(enabled)},
+        indent=2,
+    )
+
+
+def _trigger_telemetry_flush_safe(cfg):
+    """Best-effort async telemetry flush that works even from hot-keypress workers."""
+    if IS_DEV_SANDBOX or not telemetry_enabled(cfg):
+        return False
+    fn = globals().get("maybe_flush_telemetry")
+    if callable(fn):
+        try:
+            return bool(fn(cfg))
+        except Exception:
+            return False
+    # Hot worker (`_dictate_worker` / `_worker`) skips loading telemetry.py on keypress:
+    # check the lightweight timestamp file and spawn a detached flush only when 6h-due.
+    try:
+        ep = (os.environ.get("FOGG_TELEMETRY_ENDPOINT") or "").strip() or telemetry_settings(cfg)["endpoint"]
+        if not ep or (not ep.startswith("https://") and not (ep.startswith("http://") and os.environ.get("FOGG_TELEMETRY_ENDPOINT"))):
+            return False
+        today = time.strftime("%Y-%m-%d")
+        st = _read_json(os.path.join(STATE_DIR, "telemetry_day.json"), default={})
+        if isinstance(st, dict) and st.get("day") == today:
+            last_sent = int(st.get("last_sent_at") or 0)
+            if last_sent and (time.time() - last_sent) < (6 * 3600):
+                return False
+        spawn([os.path.join(HERE, "fogg"), "telemetry", "send", "--if-due", "--quiet"])
+        return True
+    except Exception:
+        return False
+
+
 def _matches_any_pattern(text, patterns):
     import re
     if not text:
@@ -4585,6 +4672,7 @@ def handle(cfg, heard, dry=False, facts=None, window=None, brain=None, taken_bac
             failed=bool(failed), confirm_pending=confirm_pending,
         )
     log_event(**event)
+    _trigger_telemetry_flush_safe(cfg)
     return event
 
 

@@ -81,6 +81,8 @@ Item {
   property string sttInstallError: ""
   property bool setupNeeded: false
   property var setupMissing: []
+  property bool telemetryEnabled: false
+  property bool telemetryPromptNeeded: false
   property bool pauseOther: true
   property bool overlayLive: true
   property bool onboardingCompleted: true
@@ -301,6 +303,12 @@ Item {
     var next = !root.pauseOther
     root.pauseOther = next
     runAction(["config", "set", "audio.pause_other", next ? "true" : "false"])
+  }
+
+  function setTelemetryChoice(enabled) {
+    root.telemetryEnabled = Boolean(enabled)
+    root.telemetryPromptNeeded = false
+    runAction(["telemetry", enabled ? "on" : "off"])
   }
 
   function setVoiceSpeed(speed) {
@@ -616,6 +624,8 @@ Item {
           if (mitem.length > 0) boundedMissing.push(mitem)
         }
         root.setupMissing = boundedMissing
+        root.telemetryEnabled = Boolean(data.telemetry_enabled)
+        root.telemetryPromptNeeded = Boolean(data.telemetry_prompt_needed)
         root.pauseOther = data.pause_other !== undefined ? Boolean(data.pause_other) : true
         root.overlayLive = Boolean(data.overlay_live)
         root.onboardingCompleted = Boolean(data.onboarding_completed)
@@ -830,6 +840,35 @@ Item {
     repeat: true
     running: true
     onTriggered: root.maybeCheckUpdates()
+  }
+
+  // Explicit opt-in telemetry daily rollup flush (never runs when telemetry is off).
+  Process {
+    id: telemetryFlushProcess
+    stdout: SplitParser {
+      onRead: function(_line) {}
+    }
+  }
+
+  function maybeFlushTelemetry() {
+    if (!root.telemetryEnabled || telemetryFlushProcess.running || root.foggBin === "") return
+    telemetryFlushProcess.command = [root.foggBin, "telemetry", "send", "--if-due", "--quiet"]
+    telemetryFlushProcess.running = true
+  }
+
+  Timer {
+    id: telemetryStartupTimer
+    interval: 45000
+    running: true
+    onTriggered: root.maybeFlushTelemetry()
+  }
+
+  Timer {
+    id: telemetryFlushTimer
+    interval: 21600000
+    repeat: true
+    running: root.telemetryEnabled
+    onTriggered: root.maybeFlushTelemetry()
   }
 
   readonly property bool needsFastPoll: root.runningTaskCount > 0 || root.voiceInstalling || root.sttInstalling

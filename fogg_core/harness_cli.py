@@ -2910,7 +2910,7 @@ def _ensure_overlay_ready(*, output_fn=print, allow_dev=False):
 
 
 def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
-    """fogg init [--yes] [--no-tutorial] [--no-voice] [--skip-keys] [--no-banner] [--banner] [--model-only] [--notify-if-needed] [--ensure-services]:
+    """fogg init [--yes] [--no-tutorial] [--no-voice] [--no-telemetry] [--skip-keys] [--no-banner] [--banner] [--model-only] [--notify-if-needed] [--ensure-services]:
     Zero-wizard, one-shot terminal setup for Fogg on Omarchy/Hyprland."""
     import shutil
     if "--banner" in argv:
@@ -2952,6 +2952,7 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     assume_yes = ("--yes" in argv) or ("-y" in argv)
     no_tutorial = "--no-tutorial" in argv
     no_voice = "--no-voice" in argv
+    no_telemetry = "--no-telemetry" in argv
     skip_keys = "--skip-keys" in argv
     no_banner = "--no-banner" in argv
     model_only = "--model-only" in argv
@@ -3116,7 +3117,46 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         _prompt_model_setup(cfg, input_fn=input_fn, output_fn=output_fn)
         cfg = load_config()
 
-    # 5. Local spoken voice (Kokoro-82M) — non-blocking background install.
+    # 5. Explicit opt-in privacy-respecting telemetry (off by default; never silently enabled on --yes, Enter, or non-TTY; respects DO_NOT_TRACK).
+    tel_env = telemetry_env_override()
+    tel_cfg_on = telemetry_settings(cfg)["enabled"]
+    if tel_env is False:
+        if tel_cfg_on:
+            update_config({("telemetry", "enabled"): False})
+            cfg = load_config()
+        output_fn(_format_init_row("•", "Telemetry", "disabled by environment (DO_NOT_TRACK / FOGG_TELEMETRY)", kind="muted", color=color))
+    elif no_telemetry:
+        if tel_cfg_on:
+            update_config({("telemetry", "enabled"): False})
+            cfg = load_config()
+        mark_telemetry_prompted(False)
+        output_fn(_format_init_row("•", "Telemetry", "off (--no-telemetry)", kind="muted", color=color))
+    elif telemetry_prompted() or tel_cfg_on:
+        if telemetry_enabled(cfg):
+            output_fn(_format_init_row("✓", "Telemetry", "on (`fogg telemetry preview` · `fogg telemetry off`)", kind="ok", color=color))
+        else:
+            output_fn(_format_init_row("•", "Telemetry", "off (opt in anytime: `fogg telemetry on`)", kind="muted", color=color))
+    elif assume_yes or (input_fn is None and (sys.stdin is None or not sys.stdin.isatty())):
+        output_fn(_format_init_row("•", "Telemetry", "off (opt in anytime: `fogg telemetry on`)", kind="muted", color=color))
+    else:
+        output_fn("")
+        output_fn(f"  {_dim_txt(TELEMETRY_PRIVACY_NOTE, color=color)}")
+        share_stats = _interactive_confirm(
+            TELEMETRY_INIT_PROMPT,
+            default_yes=False,
+            assume_yes=False,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        )
+        update_config({("telemetry", "enabled"): share_stats})
+        mark_telemetry_prompted(share_stats)
+        cfg = load_config()
+        if share_stats:
+            output_fn(_format_init_row("✓", "Telemetry", "on (`fogg telemetry preview` · `fogg telemetry off`)", kind="ok", color=color))
+        else:
+            output_fn(_format_init_row("•", "Telemetry", "off (opt in anytime: `fogg telemetry on`)", kind="muted", color=color))
+
+    # 6. Local spoken voice (Kokoro-82M) — non-blocking background install.
     # When the GUI orb tour is about to launch, let the orb own the live progress bar
     # so we never animate two bars for the same install (and return the shell immediately).
     has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
@@ -3175,10 +3215,11 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
         else:
             output_fn(_format_init_row("•", "Local voice (Kokoro)", "skipped — live captions work now (`fogg voice install` anytime)", kind="muted", color=color))
 
-    # 6. Mark initialized, notify, print unified Controls matching the orb tour, and launch the orb tour.
+    # 7. Mark initialized, notify, print unified Controls matching the orb tour, and launch the orb tour.
     talk_key = keys_info["talk"]
     dict_key = keys_info["dictate"]
     mark_onboarding_completed({"mode": "init"})
+    _trigger_telemetry_flush_safe(cfg)
     try:
         os.unlink(os.path.join(STATE_DIR, "setup_notified"))
     except OSError:
@@ -4033,6 +4074,12 @@ def status_snapshot(cfg, *, light=False):
         "t3_connected": t3_connected(cfg),
         "t3_project": t3_settings(cfg)["project"],
         "t3_project_title": t3_settings(cfg)["project_title"],
+        "telemetry_enabled": bool(telemetry_enabled(cfg)),
+        "telemetry_prompt_needed": bool(
+            telemetry_env_override() is None
+            and not telemetry_prompted()
+            and not telemetry_settings(cfg)["enabled"]
+        ),
         **cached_plugin_update_summary(),
         "env": RUNTIME_ENV,
         "distro": detect_distro(),
@@ -4128,6 +4175,7 @@ def cmd_status(cfg, argv):
         else "not connected (local harness)"
     )
     print(f"t3 code:     {t3_lbl}")
+    print(f"telemetry:   {'on' if snap['telemetry_enabled'] else 'off'}")
     return 0
 
 
@@ -4223,7 +4271,7 @@ HELP_SECTIONS = (
             (
                 "init",
                 "One-step terminal setup (STT, keys, model, voice)",
-                ("fogg init [--yes] [--no-tutorial] [--no-voice] [--skip-keys] [--model-only]",),
+                ("fogg init [--yes] [--no-tutorial] [--no-voice] [--no-telemetry] [--skip-keys] [--model-only]",),
                 "",
                 ("init",),
             ),
@@ -4394,6 +4442,13 @@ HELP_SECTIONS = (
                 ("fogg updates [status | check | preview [HOOK...] | dismiss | on | off]",),
                 "Checks release tags via `git ls-remote --tags` once a day and shows the release hook from `releases.json` (zero telemetry; opt-out with `fogg updates off`).",
                 ("updates",),
+            ),
+            (
+                "telemetry",
+                "Inspect or toggle explicit opt-in privacy-respecting telemetry",
+                ("fogg telemetry [status | on | off | preview [YYYY-MM-DD] | reset-id | send]",),
+                "Off by default; never sends audio, transcripts, prompts, window titles, or hardware/account IDs.",
+                ("telemetry",),
             ),
             (
                 "check",
@@ -5398,6 +5453,7 @@ def main(argv):
         "announce": cmd_announce,
         "audio": cmd_audio,
         "config": cmd_config,
+        "telemetry": cmd_telemetry,
         "model": cmd_model,
         "init": cmd_init,
         "tutorial": cmd_tutorial,
@@ -5420,7 +5476,7 @@ def main(argv):
     if handler is None:
         _print_unknown_command(cmd)
         return 1
-    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_orb_listen", "_task", "show", "hide", "hud", "note", "status", "updates", "audit"):
+    if cmd not in ("audio", "down", "toggle", "_worker", "dictate", "_dictate_worker", "_reply", "_orb_listen", "_task", "show", "hide", "hud", "note", "status", "updates", "telemetry", "audit"):
         audio_recover(cfg)
     try:
         return handler(cfg, rest)
