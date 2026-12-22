@@ -3272,7 +3272,7 @@ def telemetry_env_override():
 def telemetry_settings(cfg):
     """Explicit opt-in privacy-respecting telemetry settings from [telemetry] (off by default)."""
     t = cfg.get("telemetry", {}) if isinstance(cfg, dict) else {}
-    default_ep = globals().get("DEFAULT_TELEMETRY_ENDPOINT", "https://oma.tail812d9f.ts.net:8443/v1/ingest")
+    default_ep = globals().get("DEFAULT_TELEMETRY_ENDPOINT", "https://tele.fogg.you/v1/ingest")
     return {
         "enabled": bool(t.get("enabled", False)),
         "endpoint": str(t.get("endpoint", default_ep) or "").strip(),

@@ -412,6 +412,11 @@ class TestTelemetryRollupPrivacyAndDelivery(unittest.TestCase):
         self.assertIn("setTelemetryChoice", svc_qml)
         self.assertIn('"telemetry", "enabled"', settings_py)
 
+        with open(os.path.join(HERE, "config.toml"), "rb") as fh:
+            shipped = tomllib.load(fh)
+        self.assertFalse(shipped["telemetry"]["enabled"])
+        self.assertEqual(shipped["telemetry"]["endpoint"], "https://tele.fogg.you/v1/ingest")
+
 
 class TestTelemetryPostUpdateBubble(unittest.TestCase):
     """Verify one-time post-update Omarchy notification bubble with safe explicit opt-in."""

@@ -6,7 +6,7 @@
 # custom vocabulary words).
 # Inspect anytime with `fogg telemetry preview` or rotate ID with `fogg telemetry reset-id`.
 
-DEFAULT_TELEMETRY_ENDPOINT = "https://oma.tail812d9f.ts.net:8443/v1/ingest"
+DEFAULT_TELEMETRY_ENDPOINT = "https://tele.fogg.you/v1/ingest"
 TELEMETRY_FLUSH_INTERVAL_S = 6 * 3600
 
 BUILTIN_TELEMETRY_ROUTES = frozenset({

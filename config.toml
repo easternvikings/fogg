@@ -346,7 +346,7 @@ check = true                # check once a day for newer Fogg plugin releases vi
 # Inspect payload: `fogg telemetry preview` · Reset anonymous ID: `fogg telemetry reset-id`
 # Honored overrides: DO_NOT_TRACK=1 or FOGG_TELEMETRY=0 always disable telemetry.
 enabled = false
-endpoint = "https://oma.tail812d9f.ts.net:8443/v1/ingest"
+endpoint = "https://tele.fogg.you/v1/ingest"
 
 # Declarative voice macros (also merged from ~/.config/fogg/routes.d/*.toml).
 # Each alias maps a spoken phrase to one or more fast-path commands (max 5 steps).
