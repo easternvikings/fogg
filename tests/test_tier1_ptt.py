@@ -524,6 +524,7 @@ class TestTier1PttOptimizations(unittest.TestCase):
             ev_list = []
             with mock.patch.object(fogg, "overlay", side_effect=lambda st, **kw: ev_list.append((st, kw)) or True), \
                  mock.patch.object(fogg, "focused_window", return_value={}), \
+                 mock.patch.object(fogg, "volume_run", return_value={"kind": "action", "label": "Volume · +5%", "silent": True}), \
                  mock.patch.object(fogg, "run_command"), \
                  mock.patch.object(fogg, "decide", return_value=([(rname, rargs)], {"model_ms": 1})):
                 fogg.handle(cfg, "test cmd")
