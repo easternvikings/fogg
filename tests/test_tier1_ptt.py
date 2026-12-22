@@ -474,10 +474,16 @@ class TestTier1PttOptimizations(unittest.TestCase):
 
         with mock.patch.object(fogg, "LiveSubtitles", _SparkLive), \
              mock.patch.object(fogg, "focused_window", return_value={}), \
+             mock.patch.object(fogg, "volume_run", return_value={"kind": "action", "label": "Volume · +5%", "silent": True}), \
              mock.patch.object(fogg, "run_command"), \
              mock.patch.object(fogg, "audio_hold"), \
              mock.patch.object(fogg, "audio_release"):
             self.assertEqual(fogg.cmd_worker(cfg, sess), 0)
+
+        # Wait briefly for FakeOverlayServer's reader thread to drain the AF_UNIX socket on slower CI VMs.
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and not any(m.get("state") == "idle" for m in self.server.messages):
+            time.sleep(0.01)
 
         # Entire turn (level + idle + close) used ONE persistent Spark connection with ZERO release-time
         # `thinking` flash on fast-path! `volume` is silent (OSD-backed) -> idle with state_changed=False.

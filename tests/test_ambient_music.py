@@ -390,14 +390,15 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
         )
         base_io = io.BytesIO(audio_stream)
         turn_busy = threading.Event()
+        post_turn_until = [0.0]
 
         class PacedStream:
             def read(self, n):
                 time.sleep(0.002)
-                for _ in range(50):
-                    if not turn_busy.is_set():
+                for _ in range(100):
+                    if not turn_busy.is_set() and time.monotonic() >= post_turn_until[0]:
                         break
-                    time.sleep(0.002)
+                    time.sleep(0.004)
                 return base_io.read(n)
 
         fake_source = mock.MagicMock()
@@ -421,6 +422,7 @@ class TestAmbientNoiseAndMediaPlayback(unittest.TestCase):
                     return {"heard": text, "spoken": True, "did": [{"route": "answer", "args": {"text": "Hi."}}]}
                 return {"heard": text, "spoken": False, "did": [{"route": "ignore", "args": {}}]}
             finally:
+                post_turn_until[0] = time.monotonic() + 0.06
                 turn_busy.clear()
 
         cfg = self._base_listen_cfg()
