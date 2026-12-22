@@ -2502,6 +2502,29 @@ def _interactive_confirm(prompt, *, default_yes=True, assume_yes=False, input_fn
     return ans in ("y", "yes")
 
 
+def _interactive_explicit_choice(prompt, *, input_fn=None, output_fn=print, max_attempts=3):
+    """Unselected [y/n] prompt requiring explicit y/yes or n/no (no pre-selected default).
+
+    Empty Enter or unrecognized input re-prompts instead of silently picking a side;
+    non-TTY, EOF, Ctrl-C, or exhausting max_attempts safely resolves to False (off).
+    """
+    if input_fn is None and (sys.stdin is None or not sys.stdin.isatty()):
+        return False
+    reader = input_fn or input
+    cur_prompt = f"{prompt} [y/n]: "
+    for _ in range(max(1, int(max_attempts))):
+        try:
+            ans = str(reader(cur_prompt)).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if ans in ("y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        cur_prompt = "  Please enter y or n [y/n]: "
+    return False
+
+
 def _interactive_choose(header, options, *, input_fn=None, output_fn=print):
     """Pick one option using `gum choose` on TTY or a numbered fallback."""
     import shutil
@@ -3233,10 +3256,8 @@ def cmd_init(cfg, argv, *, input_fn=None, output_fn=print):
     else:
         output_fn("")
         output_fn(f"  {_dim_txt(TELEMETRY_PRIVACY_NOTE, color=color)}")
-        share_stats = _interactive_confirm(
+        share_stats = _interactive_explicit_choice(
             TELEMETRY_INIT_PROMPT,
-            default_yes=False,
-            assume_yes=False,
             input_fn=input_fn,
             output_fn=output_fn,
         )

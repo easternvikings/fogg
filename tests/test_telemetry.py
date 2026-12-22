@@ -67,50 +67,29 @@ class TestTelemetryInitPrompt(unittest.TestCase):
             rc = fogg.cmd_init(_load_cfg(), ["--no-tutorial", "--no-banner", *argv], input_fn=input_fn, output_fn=outputs.append)
         return rc, outputs, _load_cfg()
 
-    def test_init_prompts_with_exact_copy_defaults_to_no_and_accepts_explicit_yes(self):
-        with tempfile.TemporaryDirectory(prefix="fogg-tel-default-no-") as td:
+    def test_init_prompts_unselected_requires_explicit_choice_and_persists(self):
+        # 1. Empty Enter re-prompts (unselected [y/n]) instead of immediately accepting No; typing 'y' on retry opts in.
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-retry-yes-") as td:
             st_dir = os.path.join(td, "state")
             run_dir = os.path.join(td, "run")
             cfg_path = os.path.join(td, "config.toml")
             os.makedirs(st_dir)
             os.makedirs(run_dir)
             prompts = []
+            answers = iter(["", "maybe", "y"])
 
-            def _enter_empty(p):
+            def _retry_then_yes(p):
                 prompts.append(p)
-                return ""
+                return next(answers, "n")
 
-            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=_enter_empty)
+            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=_retry_then_yes)
             self.assertEqual(rc, 0)
-            self.assertEqual(len(prompts), 1)
+            self.assertEqual(len(prompts), 3)
             self.assertIn(EXPECTED_PROMPT, prompts[0])
-            self.assertIn("[y/N]", prompts[0])
-            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
-            self.assertTrue(any("Telemetry" in ln and "off" in ln for ln in out))
-
-            # Re-running init does not re-prompt once answered.
-            prompts2 = []
-            rc2, _out2, cfg2 = self._run_init(st_dir, run_dir, cfg_path, input_fn=lambda p: prompts2.append(p) or "y")
-            self.assertEqual(rc2, 0)
-            self.assertEqual(prompts2, [])
-            self.assertFalse(fogg.telemetry_settings(cfg2)["enabled"])
-
-        with tempfile.TemporaryDirectory(prefix="fogg-tel-yes-") as td:
-            st_dir = os.path.join(td, "state")
-            run_dir = os.path.join(td, "run")
-            cfg_path = os.path.join(td, "config.toml")
-            os.makedirs(st_dir)
-            os.makedirs(run_dir)
-            prompts = []
-
-            def _accept(p):
-                prompts.append(p)
-                return "y"
-
-            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=_accept)
-            self.assertEqual(rc, 0)
-            self.assertEqual(len(prompts), 1)
-            self.assertIn(EXPECTED_PROMPT, prompts[0])
+            self.assertIn("[y/n]", prompts[0])
+            self.assertNotIn("[y/N]", prompts[0])
+            self.assertNotIn("[Y/n]", prompts[0])
+            self.assertIn("Please enter y or n", prompts[1])
             self.assertTrue(fogg.telemetry_settings(cfg)["enabled"])
             self.assertTrue(any("Telemetry" in ln and "on" in ln for ln in out))
 
@@ -120,6 +99,46 @@ class TestTelemetryInitPrompt(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(prompts2, [])
             self.assertTrue(fogg.telemetry_settings(cfg2)["enabled"])
+
+        # 2. Explicit 'n' opts out cleanly in 1 prompt and never re-prompts.
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-explicit-no-") as td:
+            st_dir = os.path.join(td, "state")
+            run_dir = os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            prompts = []
+
+            def _decline(p):
+                prompts.append(p)
+                return "n"
+
+            rc, out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=_decline)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(prompts), 1)
+            self.assertIn(EXPECTED_PROMPT, prompts[0])
+            self.assertIn("[y/n]", prompts[0])
+            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
+            self.assertTrue(any("Telemetry" in ln and "off" in ln for ln in out))
+
+            prompts2 = []
+            rc2, _out2, cfg2 = self._run_init(st_dir, run_dir, cfg_path, input_fn=lambda p: prompts2.append(p) or "y")
+            self.assertEqual(rc2, 0)
+            self.assertEqual(prompts2, [])
+            self.assertFalse(fogg.telemetry_settings(cfg2)["enabled"])
+
+        # 3. Repeated empty Enters safely fall back to off without hanging.
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-empty-fallback-") as td:
+            st_dir = os.path.join(td, "state")
+            run_dir = os.path.join(td, "run")
+            cfg_path = os.path.join(td, "config.toml")
+            os.makedirs(st_dir)
+            os.makedirs(run_dir)
+            prompts = []
+            rc, _out, cfg = self._run_init(st_dir, run_dir, cfg_path, input_fn=lambda p: prompts.append(p) or "")
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(prompts), 3)
+            self.assertFalse(fogg.telemetry_settings(cfg)["enabled"])
 
     def test_init_never_silently_enables_on_yes_flag_no_telemetry_or_do_not_track(self):
         # 1. --yes keeps telemetry off (explicit opt-in only)
