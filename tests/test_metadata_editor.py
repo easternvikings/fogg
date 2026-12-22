@@ -109,7 +109,7 @@ class TestMetadataStoreParsersAndSerializers(unittest.TestCase):
         # Modify fields including parens, single quotes, double quotes, and desktop entries.
         edited = json.loads(json.dumps(parsed))
         edited["maintainer"] = "Teo <teo@example.com>"
-        edited["pkgver"] = "1.3.0"
+        edited["pkgver"] = "9.9.9"
         edited["pkgrel"] = "2"
         edited["pkgdesc"] = 'Voice "layer" for $Omarchy'
         edited["depends"] = ["python", "wtype", "wl-clipboard", "jq"]
@@ -117,16 +117,16 @@ class TestMetadataStoreParsersAndSerializers(unittest.TestCase):
         edited["desktop_entries"]["fogg-settings.desktop"]["Comment"] = "Configure Fogg voice & plugins"
 
         patched = ms.patch_pkgbuild(raw, edited, original=parsed)
-        self.assertIn("pkgver=1.3.0", patched)
-        self.assertIn("printf '1.3.0'", patched)
-        self.assertIn('or "1.3.0")', patched)
+        self.assertIn("pkgver=9.9.9", patched)
+        self.assertIn("printf '9.9.9'", patched)
+        self.assertIn('or "9.9.9")', patched)
         self.assertIn("pkgrel=2", patched)
         self.assertIn("Comment=Configure Fogg voice & plugins", patched)
 
         # Reparse matches edits exactly.
         reparsed = ms.parse_pkgbuild(patched)
         self.assertEqual(reparsed["maintainer"], edited["maintainer"])
-        self.assertEqual(reparsed["pkgver"], "1.3.0")
+        self.assertEqual(reparsed["pkgver"], "9.9.9")
         self.assertEqual(reparsed["pkgrel"], "2")
         self.assertEqual(reparsed["pkgdesc"], edited["pkgdesc"])
         self.assertEqual(reparsed["depends"], edited["depends"])
@@ -153,9 +153,9 @@ class TestMetadataStoreRoundTripAndValidation(unittest.TestCase):
 
             # Edit manifest, PKGBUILD, releases, and README.
             state["manifest"]["name"] = "Fogg Voice Studio"
-            state["manifest"]["version"] = "1.3.0"
-            state["pkgbuild"]["pkgver"] = "1.3.0"
-            state["releases"]["1.3.0"] = {"hook": "New plugin metadata editor UI.", "notify": True}
+            state["manifest"]["version"] = "9.9.9"
+            state["pkgbuild"]["pkgver"] = "9.9.9"
+            state["releases"]["9.9.9"] = {"hook": "New plugin metadata editor UI.", "notify": True}
             state["docs"]["TRADEMARK.md"] = state["docs"]["TRADEMARK.md"] + "\n"
 
             dirty = store.dirty_files(state)
@@ -168,7 +168,7 @@ class TestMetadataStoreRoundTripAndValidation(unittest.TestCase):
             self.assertIn("a/pkgbuild/PKGBUILD", diff)
             self.assertIn("a/releases.json", diff)
 
-            # Validation should have zero errors (and no missing-hook warning since 1.3.0 has one).
+            # Validation should have zero errors (and no missing-hook warning since 9.9.9 has one).
             issues = store.validate(state)
             self.assertEqual([i for i in issues if i.level == "error"], [])
             self.assertEqual([i for i in issues if i.field == "current_hook"], [])
@@ -179,14 +179,14 @@ class TestMetadataStoreRoundTripAndValidation(unittest.TestCase):
             reloaded = store.new_working_copy()
             self.assertEqual(store.dirty_files(reloaded), [])
             self.assertEqual(reloaded["manifest"]["name"], "Fogg Voice Studio")
-            self.assertEqual(reloaded["pkgbuild"]["pkgver"], "1.3.0")
-            self.assertIn("1.3.0", reloaded["releases"])
+            self.assertEqual(reloaded["pkgbuild"]["pkgver"], "9.9.9")
+            self.assertIn("9.9.9", reloaded["releases"])
 
             # Verify saved releases.json omits redundant notify:true and sorts descending.
             with open(os.path.join(td, "releases.json"), encoding="utf-8") as fh:
                 rel_json = json.load(fh)
-            self.assertEqual(list(rel_json["releases"].keys())[0], "1.3.0")
-            self.assertEqual(rel_json["releases"]["1.3.0"], {"hook": "New plugin metadata editor UI."})
+            self.assertEqual(list(rel_json["releases"].keys())[0], "9.9.9")
+            self.assertEqual(rel_json["releases"]["9.9.9"], {"hook": "New plugin metadata editor UI."})
 
     def test_validation_catches_all_marketplace_and_packaging_errors(self):
         with tempfile.TemporaryDirectory(prefix="fogg-meta-val-") as td:

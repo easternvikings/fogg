@@ -1,6 +1,6 @@
 # Maintainer: Eastern Vikings <hello@easternvikings.tech>
 pkgname=fogg
-pkgver=1.2.9
+pkgver=1.3.0
 pkgrel=1
 pkgdesc="Offline voice dictation and AI voice commands for Hyprland and Omarchy"
 arch=('any')

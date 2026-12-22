@@ -1,6 +1,9 @@
 {
   "schemaVersion": 1,
   "releases": {
+    "1.3.0": {
+      "hook": "Instant ms-speed voice fast-paths, always-listening orb, lower STT RAM, and optional opt-in telemetry."
+    },
     "1.2.9": {
       "hook": "New Silk Ribbon & Nestled Cradle overlays, voice style switching, click-through HUD, and 1-click Omarchy updates."
     },
