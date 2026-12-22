@@ -394,5 +394,104 @@ class TestTelemetryRollupPrivacyAndDelivery(unittest.TestCase):
         self.assertIn('"telemetry", "enabled"', settings_py)
 
 
+class TestTelemetryPostUpdateBubble(unittest.TestCase):
+    """Verify one-time post-update Omarchy notification bubble with safe explicit opt-in."""
+
+    def test_post_update_bubble_fires_once_with_safe_action_order_and_skips_fresh_installs(self):
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-bubble-") as td:
+            st_dir = os.path.join(td, "state")
+            os.makedirs(st_dir)
+            log_path = os.path.join(st_dir, "log.jsonl")
+            captured = []
+
+            def _fake_run(cmd, **kwargs):
+                captured.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def _which_omarchy(name):
+                return "/usr/bin/omarchy-notification-send" if name == "omarchy-notification-send" else None
+
+            base_env = {k: v for k, v in os.environ.items() if k not in ("DO_NOT_TRACK", "FOGG_TELEMETRY")}
+            base_env["WAYLAND_DISPLAY"] = "wayland-1"
+
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "LOG", log_path), \
+                 mock.patch.object(fogg, "IS_DEV_SANDBOX", False), \
+                 mock.patch("subprocess.run", side_effect=_fake_run), \
+                 mock.patch("shutil.which", side_effect=_which_omarchy):
+                # 1. Fresh install (no onboarding/log/updates state) does not pop a duplicate bubble.
+                self.assertFalse(fogg.notify_telemetry_update_once({}, {"setup_needed": False, "telemetry_prompt_needed": True}))
+                self.assertEqual(captured, [])
+
+                # 2. Existing user after update (e.g. updates.json or onboarding.json present): fires once.
+                with open(fogg.updates_state_path(), "w", encoding="utf-8") as fh:
+                    json.dump({"current": "1.2.9"}, fh)
+
+                # Skips while setup_needed is True.
+                self.assertFalse(fogg.notify_telemetry_update_once({}, {"setup_needed": True, "telemetry_prompt_needed": True}))
+                self.assertEqual(captured, [])
+
+                # Fires cleanly once setup_needed is False.
+                self.assertTrue(fogg.notify_telemetry_update_once({}, {"setup_needed": False, "telemetry_prompt_needed": True}))
+                self.assertEqual(len(captured), 1)
+                cmd = captured[0]
+                self.assertEqual(cmd[0], "/usr/bin/omarchy-notification-send")
+                self.assertIn(EXPECTED_PROMPT, cmd)
+                self.assertTrue(any(arg.startswith("Fogg updated to v") for arg in cmd))
+
+                # Action order: "No thanks" MUST precede "Allow" because Omarchy runs action 0 on card-body click.
+                no_idx = cmd.index("No thanks")
+                allow_idx = cmd.index("Allow")
+                self.assertLess(no_idx, allow_idx)
+                self.assertEqual(cmd[no_idx + 2:no_idx + 4], ["telemetry", "off"])
+                self.assertEqual(cmd[allow_idx + 2:allow_idx + 4], ["telemetry", "on"])
+
+                # 3. Does not re-fire on subsequent status polls.
+                self.assertFalse(fogg.notify_telemetry_update_once({}, {"setup_needed": False, "telemetry_prompt_needed": True}))
+                self.assertEqual(len(captured), 1)
+
+    def test_post_update_bubble_respects_do_not_track_prompted_and_notify_send_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-bubble-fb-") as td:
+            st_dir = os.path.join(td, "state")
+            os.makedirs(st_dir)
+            log_path = os.path.join(st_dir, "log.jsonl")
+            open(log_path, "w", encoding="utf-8").close()
+            captured = []
+
+            def _fake_run(cmd, **kwargs):
+                captured.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def _which_notify_send(name):
+                return "/usr/bin/notify-send" if name == "notify-send" else None
+
+            base_env = {k: v for k, v in os.environ.items() if k not in ("DO_NOT_TRACK", "FOGG_TELEMETRY")}
+            base_env["WAYLAND_DISPLAY"] = "wayland-1"
+
+            # DO_NOT_TRACK suppresses bubble
+            with mock.patch.dict(os.environ, {**base_env, "DO_NOT_TRACK": "1"}, clear=True), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "LOG", log_path), \
+                 mock.patch.object(fogg, "IS_DEV_SANDBOX", False), \
+                 mock.patch("subprocess.run", side_effect=_fake_run), \
+                 mock.patch("shutil.which", side_effect=_which_notify_send):
+                self.assertFalse(fogg.notify_telemetry_update_once({}, {"setup_needed": False}))
+                self.assertEqual(captured, [])
+
+            # Non-Omarchy fallback uses notify-send with exact prompt + CLI hint
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                 mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "LOG", log_path), \
+                 mock.patch.object(fogg, "IS_DEV_SANDBOX", False), \
+                 mock.patch("subprocess.run", side_effect=_fake_run), \
+                 mock.patch("shutil.which", side_effect=_which_notify_send):
+                self.assertTrue(fogg.notify_telemetry_update_once({}, {"setup_needed": False, "telemetry_prompt_needed": True}))
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], "/usr/bin/notify-send")
+                self.assertIn(EXPECTED_PROMPT, captured[0][-1])
+                self.assertIn("fogg telemetry on", captured[0][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

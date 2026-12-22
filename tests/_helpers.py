@@ -20,8 +20,8 @@ atexit.register(_TEST_SANDBOX.cleanup)
 # `qs` (in this process or in a daemon it starts) gets this do-nothing stub.
 _STUB_BIN = os.path.join(_TEST_SANDBOX.name, "bin")
 os.makedirs(_STUB_BIN, exist_ok=True)
-# Nor may one play a sound or open the microphone.
-for _stub_name in ("qs", "omarchy", "omarchy-shell", "pw-play", "paplay", "parec"):
+# Nor may one play a sound, pop a desktop toast, or open the microphone.
+for _stub_name in ("qs", "omarchy", "omarchy-shell", "omarchy-notification-send", "notify-send", "pw-play", "paplay", "parec"):
     _stub_path = os.path.join(_STUB_BIN, _stub_name)
     with open(_stub_path, "w", encoding="utf-8") as _stub:
         _stub.write("#!/bin/sh\nexit 0\n")

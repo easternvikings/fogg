@@ -687,6 +687,16 @@ def cmd_telemetry(cfg, argv):
         print(json.dumps(payload, indent=2))
         return 0
 
+    if sub == "notify-preview":
+        fn = globals().get("_notify_telemetry_update_bubble")
+        ver = _telemetry_fogg_version()
+        ok = bool(callable(fn) and fn(version=ver))
+        if ok:
+            print(f"Sent telemetry opt-in bubble preview for Fogg v{ver}.")
+            return 0
+        print("Could not send desktop notification (no graphical notifier available).", file=sys.stderr)
+        return 1
+
     if sub == "send":
         force = "--force" in rest
         if_due = "--if-due" in rest

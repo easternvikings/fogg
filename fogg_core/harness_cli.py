@@ -2376,6 +2376,98 @@ def notify_setup_needed_once(snap=None, *, allow_dev=False):
     return _notify_desktop("Fogg added — finish 1-step setup", detail, timeout_ms=10000)
 
 
+def _notify_telemetry_update_bubble(version=""):
+    """Send a one-time post-update desktop bubble with explicit Allow / No thanks actions."""
+    import shutil
+    import subprocess
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+
+    ver = str(version or "").strip().lstrip("v")
+    title = f"Fogg updated to v{ver}" if ver else "Fogg updated"
+    body = TELEMETRY_INIT_PROMPT
+    fogg_bin = (
+        "/usr/bin/fogg"
+        if (not IS_DEV_SANDBOX and not os.environ.get("FOGG_BIN") and os.path.isfile("/usr/bin/fogg"))
+        else fogg_executable()
+    )
+
+    omarchy_notify = shutil.which("omarchy-notification-send")
+    if omarchy_notify:
+        # Place "No thanks" first: Omarchy runs action 0 on a card-body click,
+        # so clicking the toast body safely keeps telemetry off while "Allow" is explicit opt-in.
+        cmd = [
+            omarchy_notify,
+            "--app-name", "Fogg",
+            "-u", "normal",
+            title,
+            body,
+            "--action", "No thanks", fogg_bin, "telemetry", "off",
+            "--action", "Allow", fogg_bin, "telemetry", "on",
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return False
+    try:
+        r = subprocess.run(
+            [notify_bin, "--app-name=Fogg", title, f"{body}\nRun: fogg telemetry on"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def notify_telemetry_update_once(cfg=None, snap=None, *, allow_dev=False):
+    """Show the telemetry opt-in bubble once for existing users after updating Fogg."""
+    if IS_DEV_SANDBOX and not allow_dev:
+        return False
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+    if isinstance(snap, dict):
+        if snap.get("setup_needed"):
+            return False
+        if snap.get("telemetry_prompt_needed") is False:
+            return False
+    if telemetry_env_override() is not None or telemetry_prompted():
+        return False
+    if telemetry_settings(cfg or {})["enabled"]:
+        return False
+    # Only notify existing/upgraded installs so fresh `install.sh` runs don't duplicate `fogg init`.
+    has_prior_install = bool(
+        onboarding_completed()
+        or (LOG and os.path.isfile(LOG))
+        or os.path.isfile(updates_state_path())
+    )
+    if not has_prior_install:
+        return False
+    marker = os.path.join(STATE_DIR, "telemetry_notified")
+    if os.path.exists(marker):
+        return False
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+    ok = _notify_telemetry_update_bubble(version=_current_plugin_version())
+    if not ok:
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass
+    return ok
+
+
 def maybe_autolaunch_first_run_setup(snap=None, *, here=None, allow_dev=False):
     """Legacy entrypoint retained for compatibility: notifies immediately instead of popping a slow GTK wizard."""
     return notify_setup_needed_once(snap, allow_dev=allow_dev)
@@ -4137,6 +4229,7 @@ def cmd_status(cfg, argv):
                 snap["stt_install_detail"] = str(prog.get("detail") or "")
         print(json.dumps(snap), flush=True)
         notify_setup_needed_once(snap)
+        notify_telemetry_update_once(cfg, snap)
         return 0
     env_label = f"dev sandbox ({snap['install_dir']} · config {snap['config_dir']})" if snap["is_dev_sandbox"] else f"prod ({snap['install_dir']})"
     print(f"environment: {env_label}")
