@@ -3249,8 +3249,10 @@ def safety_settings(cfg):
 
 TELEMETRY_INIT_PROMPT = "do you want fogg to become real fine? then big please do allow privacy-respecting telemetry"
 TELEMETRY_PRIVACY_NOTE = (
-    "Anonymous daily counts & hardware/latency tiers only — never audio, transcripts, "
-    "prompts, or window titles. Inspect with `fogg telemetry preview`."
+    "Sends a resettable random client ID (`fogg telemetry reset-id`), daily usage/latency/error counts, "
+    "coarse hardware/env tiers, and built-in provider/preset/feature flags (custom model, speech-model file, "
+    "and route names are redacted to 'custom'). Never sends audio, transcripts, prompts, window titles, or "
+    "file paths. Inspect exact JSON anytime: `fogg telemetry preview`."
 )
 
 

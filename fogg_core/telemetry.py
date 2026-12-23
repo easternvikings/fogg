@@ -26,6 +26,27 @@ _KNOWN_TELEMETRY_PROVIDERS = frozenset({
     "anthropic", "gemini", "openai", "openrouter", "local",
 })
 
+_BUILTIN_STT_MODELS = frozenset({
+    "auto",
+    "none",
+    "voxtype",
+    "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
+    "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8",
+    "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8",
+    "sherpa-onnx-streaming-zipformer-en-2023-06-26",
+    "ggml-large-v3-turbo-q5_0.bin",
+    "ggml-large-v3-turbo-q8_0.bin",
+    "ggml-large-v3-turbo.bin",
+    "ggml-medium.en.bin",
+    "ggml-small.en.bin",
+    "ggml-base.en.bin",
+    "ggml-tiny.en.bin",
+    "ggml-medium.bin",
+    "ggml-small.bin",
+    "ggml-base.bin",
+    "ggml-tiny.bin",
+})
+
 # Strictly allowlisted window-class tokens -> coarse workflow category (never window titles).
 _APP_CATEGORY_MAP = {
     "terminal": ("foot", "kitty", "alacritty", "ghostty", "wezterm", "konsole", "gnome-terminal", "xfce4-terminal", "tilix", "rio", "st", "urxvt"),
@@ -268,18 +289,44 @@ def _classify_telemetry_error(msg):
     return "route_error"
 
 
+def _telemetry_allowed_provider_models(provider):
+    """Return Fogg's built-in preset/default model IDs for `provider` (never user custom names)."""
+    allowed = {"default"}
+    try:
+        meta = _providers().PROVIDERS.get(provider) or {}
+    except Exception:
+        meta = {}
+    dmod = str(meta.get("default_model") or "").strip()
+    if dmod:
+        allowed.add(dmod)
+    for preset in (meta.get("presets") or ()):
+        if isinstance(preset, (list, tuple)) and len(preset) >= 2:
+            pid = str(preset[1] or "").strip()
+            if pid:
+                allowed.add(pid)
+    return allowed
+
+
 def _telemetry_safe_model_name(cfg, provider):
-    import re
+    """Return only a built-in Fogg preset model ID, or 'local'/'default'/'custom' (never private model IDs)."""
+    if provider == "local":
+        return "local"
     try:
         ps = provider_settings(cfg, provider)
         raw = str(ps.get("model") or "").strip()
     except Exception:
         raw = ""
-    if not raw or provider == "local":
-        return "local" if provider == "local" else "default"
-    tok = raw.split()[0][:48]
-    if re.match(r"^[A-Za-z0-9._:/+-]{1,48}$", tok):
+    if not raw:
+        return "default"
+    if provider not in _KNOWN_TELEMETRY_PROVIDERS:
+        return "custom"
+    tok = raw.split()[0]
+    allowed = _telemetry_allowed_provider_models(provider)
+    if tok in allowed:
         return tok
+    low_map = {a.lower(): a for a in allowed}
+    if tok.lower() in low_map:
+        return low_map[tok.lower()]
     return "custom"
 
 
@@ -307,6 +354,23 @@ def _telemetry_tour_step():
     return "none"
 
 
+def _telemetry_safe_stt_model(raw_model, *, default="none"):
+    """Return only a built-in Fogg STT model ID, or 'custom' (never user/private filenames)."""
+    base = os.path.basename(str(raw_model or "").strip().rstrip("/"))
+    if not base:
+        return default
+    known = set(_BUILTIN_STT_MODELS)
+    for pref in (globals().get("_TRANSDUCER_MODEL_PREFS") or ()):
+        if isinstance(pref, str) and pref.strip():
+            known.add(pref.strip())
+    if base in known:
+        return base
+    low_map = {k.lower(): k for k in known}
+    if base.lower() in low_map:
+        return low_map[base.lower()]
+    return "custom"
+
+
 def _telemetry_stt_summary(cfg):
     ss = subtitles_settings(cfg)
     if not subtitles_enabled(cfg):
@@ -323,14 +387,10 @@ def _telemetry_stt_summary(cfg):
         )
     )
     if use_transducer:
-        raw_model = os.path.basename(str(ss.get("transducer_model") or "").rstrip("/"))
-        if not raw_model:
-            raw_model = str(ss.get("transducer_model_spec") or "auto")
-        return "transducer", _telemetry_safe_token(raw_model, default="auto", max_len=64)
-    raw_model = os.path.basename(str(ss.get("model") or "").rstrip("/"))
-    if not raw_model:
-        raw_model = str(ss.get("model_spec") or "none")
-    return "whisper-server", _telemetry_safe_token(raw_model, default="none", max_len=64)
+        raw_model = str(ss.get("transducer_model") or "").strip() or str(ss.get("transducer_model_spec") or "auto")
+        return "transducer", _telemetry_safe_stt_model(raw_model, default="auto")
+    raw_model = str(ss.get("model") or "").strip() or str(ss.get("model_spec") or "none")
+    return "whisper-server", _telemetry_safe_stt_model(raw_model, default="none")
 
 
 def build_daily_rollup(cfg, *, day=None, log_path=None):

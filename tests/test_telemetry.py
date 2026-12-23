@@ -250,7 +250,7 @@ class TestTelemetryRollupPrivacyAndDelivery(unittest.TestCase):
 
             cfg = {
                 "model": {"provider": "codex"},
-                "subtitles": {"enabled": True, "backend": "transducer", "transducer_model": "kroko-en"},
+                "subtitles": {"enabled": True, "backend": "transducer", "transducer_model": "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"},
                 "voice": {"enabled": True, "speed": 1.15},
                 "vocabulary": {"words": [secret_vocab]},
                 "route": [{"name": "answer"}, {"name": secret_custom_route}],
@@ -299,6 +299,66 @@ class TestTelemetryRollupPrivacyAndDelivery(unittest.TestCase):
                 new_id = fogg.reset_telemetry_client_id()
             self.assertEqual(len(new_id), 32)
             self.assertNotEqual(old_id, new_id)
+
+    def test_custom_llm_and_speech_model_names_are_redacted_while_builtin_presets_pass(self):
+        with tempfile.TemporaryDirectory(prefix="fogg-tel-redact-") as td:
+            st_dir = os.path.join(td, "state")
+            os.makedirs(st_dir)
+            secret_llm = "acme-corp/private-finance-model-v7"
+            secret_stt_file = "/home/user/private-models/acme-legal-whisper-v2.bin"
+            secret_transducer_dir = "/home/user/private-models/company-internal-kroko"
+
+            # 1. Custom LLM model + custom Whisper speech-model filename -> both redacted to "custom".
+            cfg_custom_whisper = {
+                "model": {"provider": "openai", "openai": {"model": secret_llm}},
+                "subtitles": {"enabled": True, "backend": "whisper", "model": secret_stt_file},
+                "voice": {"enabled": False},
+            }
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0), \
+                 mock.patch.object(fogg, "_hypr_json", return_value=[]):
+                p_whisper = fogg.build_daily_rollup(cfg_custom_whisper, day="2026-12-23", log_path=os.path.join(td, "none.jsonl"))
+            s_whisper = json.dumps(p_whisper)
+            self.assertNotIn("acme", s_whisper.lower())
+            self.assertNotIn("private", s_whisper.lower())
+            self.assertEqual(p_whisper["config"]["model"], "custom")
+            self.assertEqual(p_whisper["hw"]["stt_backend"], "whisper-server")
+            self.assertEqual(p_whisper["hw"]["stt_model"], "custom")
+
+            # 2. Custom transducer dir + unknown provider -> redacted to "custom" / "other".
+            cfg_custom_trans = {
+                "model": {"provider": "openrouter", "openrouter": {"model": "private-org/secret-ft:v1"}},
+                "subtitles": {"enabled": True, "backend": "transducer", "transducer_model": secret_transducer_dir},
+                "voice": {"enabled": False},
+            }
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0), \
+                 mock.patch.object(fogg, "_hypr_json", return_value=[]):
+                p_trans = fogg.build_daily_rollup(cfg_custom_trans, day="2026-12-23", log_path=os.path.join(td, "none.jsonl"))
+            s_trans = json.dumps(p_trans)
+            self.assertNotIn("company-internal", s_trans.lower())
+            self.assertNotIn("secret-ft", s_trans.lower())
+            self.assertEqual(p_trans["config"]["model"], "custom")
+            self.assertEqual(p_trans["hw"]["stt_backend"], "transducer")
+            self.assertEqual(p_trans["hw"]["stt_model"], "custom")
+
+            # 3. Built-in presets and built-in speech models pass allowlist cleanly.
+            cfg_builtin = {
+                "model": {"provider": "codex", "codex": {"model": "gpt-5.4"}},
+                "subtitles": {"enabled": True, "backend": "whisper", "model": "/usr/share/whisper/ggml-base.en.bin"},
+                "voice": {"enabled": False},
+            }
+            with mock.patch.object(fogg, "STATE_DIR", st_dir), \
+                 mock.patch.object(fogg, "detect_gpu_vram_mb", return_value=0), \
+                 mock.patch.object(fogg, "_hypr_json", return_value=[]):
+                p_builtin = fogg.build_daily_rollup(cfg_builtin, day="2026-12-23", log_path=os.path.join(td, "none.jsonl"))
+            self.assertEqual(p_builtin["config"]["model"], "gpt-5.4")
+            self.assertEqual(p_builtin["hw"]["stt_model"], "ggml-base.en.bin")
+
+            # 4. Consent copy transparently discloses resettable random ID and built-in preset flags.
+            self.assertIn("random", fogg.TELEMETRY_PRIVACY_NOTE.lower())
+            self.assertIn("reset", fogg.TELEMETRY_PRIVACY_NOTE.lower())
+            self.assertIn("custom", fogg.TELEMETRY_PRIVACY_NOTE.lower())
 
     def test_send_daily_rollup_requires_https_and_posts_valid_json(self):
         received = []
@@ -461,7 +521,7 @@ class TestTelemetryPostUpdateBubble(unittest.TestCase):
                 self.assertEqual(len(captured), 1)
                 cmd = captured[0]
                 self.assertEqual(cmd[0], "/usr/bin/omarchy-notification-send")
-                self.assertIn(EXPECTED_PROMPT, cmd)
+                self.assertTrue(any(EXPECTED_PROMPT in arg and "resettable random ID" in arg for arg in cmd))
                 self.assertTrue(any(arg.startswith("Fogg updated to v") for arg in cmd))
 
                 # Action order: "No thanks" MUST precede "Allow" because Omarchy runs action 0 on card-body click.

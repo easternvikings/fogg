@@ -2939,7 +2939,7 @@ def run_app(argv: list[str]) -> int:
             g_privacy = Adw.PreferencesGroup(title="Privacy")
             g_privacy.add(self._switch_row(
                 "Privacy-Respecting Telemetry",
-                "Anonymous daily counts & hardware tiers only — never audio, transcripts, prompts, or window titles",
+                "Sends a resettable random ID, daily counts, hardware tiers & built-in preset flags (custom model/file names redacted) — never audio, transcripts, prompts, or titles · inspect: fogg telemetry preview",
                 "telemetry", "enabled", False,
                 initial=bool(self.fogg.telemetry_settings(self.cfg)["enabled"]),
                 shortcut="Alt+U",

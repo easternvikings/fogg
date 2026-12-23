@@ -2406,7 +2406,7 @@ BarWidget {
               width: parent.width
               textFormat: Text.PlainText
               wrapMode: Text.WordWrap
-              text: "Anonymous daily counts only — never audio, transcripts, or titles."
+              text: "Sends a resettable random ID, daily counts, hardware tiers, and built-in provider/preset flags (custom model/file names redacted) — never audio, transcripts, or titles. Inspect: fogg telemetry preview"
               color: root.dimForeground
               font.family: root.widgetFontFamily
               font.pixelSize: Style.font.caption

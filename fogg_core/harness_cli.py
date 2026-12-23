@@ -2385,7 +2385,11 @@ def _notify_telemetry_update_bubble(version=""):
 
     ver = str(version or "").strip().lstrip("v")
     title = f"Fogg updated to v{ver}" if ver else "Fogg updated"
-    body = TELEMETRY_INIT_PROMPT
+    body = (
+        f"{TELEMETRY_INIT_PROMPT}\n"
+        "Sends a resettable random ID, daily counts, hardware tiers & built-in preset flags only "
+        "(custom model/file names redacted; never audio, transcripts, or titles). Preview: fogg telemetry preview"
+    )
     fogg_bin = (
         "/usr/bin/fogg"
         if (not IS_DEV_SANDBOX and not os.environ.get("FOGG_BIN") and os.path.isfile("/usr/bin/fogg"))
