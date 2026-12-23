@@ -3919,17 +3919,19 @@ def _fp_match_stage1_query(cfg, routes, raw_trim, phrase, core_raw, core_phrase)
             return [("desktop", {"target": "font", "op": "status"})]
 
     # 5. Safe Math & Unit/Currency conversion + `define`/`wiki` quick lookups.
+    web_ok = web_enabled(cfg)
     if lq_ok:
         for c_raw, c_ph in cands:
             hit = _fp_match_unit_or_math(c_raw)
             if hit is not None:
                 return [hit]
-            dw = _fp_match_define_or_wiki(c_raw, c_ph)
-            if dw is not None:
-                return [dw]
+            if web_ok:
+                dw = _fp_match_define_or_wiki(c_raw, c_ph)
+                if dw is not None:
+                    return [dw]
 
     # 6. Current Weather (`web_answer`, excluding forecast/future/advice).
-    if "web_answer" in routes:
+    if "web_answer" in routes and web_ok:
         for c_raw, c_ph in cands:
             wx = _fp_match_weather(raw_trim, c_ph, c_raw, c_ph)
             if wx is not None:
@@ -4733,7 +4735,7 @@ def _sem_resolve_intent(cfg, routes, intent, raw_trim, phrase, *, has_running_ta
                 return None
         return [("task", {"op": "list"})]
     if intent == "weather":
-        if "web_answer" not in routes:
+        if "web_answer" not in routes or not web_enabled(cfg):
             return None
         if set(phrase.split()) & _FAST_PATH_WEATHER_EXCLUDE:
             return None

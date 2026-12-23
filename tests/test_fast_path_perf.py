@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import importlib.machinery
@@ -2016,27 +2017,61 @@ class TestPhase2OmarchySystemActionsDefineWikiAndPrefetch(unittest.TestCase):
             self.assertEqual(r_dis["answer"], "Mercury is the closest planet.")
             m_web2.assert_called_once()
 
-    def test_speculative_prefetch_readonly_dedupe_and_dangling_guard(self):
+    def test_speculative_prefetch_local_only_no_network_and_dedupe(self):
         fogg._SPEC_SEEN.clear()
         fogg._SPEC_CACHE.clear()
+        local_cfg = copy.deepcopy(self.cfg)
+        local_cfg.setdefault("model", {})["provider"] = "local"
         with tempfile.TemporaryDirectory() as td:
             ran_evt = threading.Event()
             calls = []
-            def _fake_def(word, timeout=1.2, state_dir=None):
-                calls.append(word)
+
+            def _fake_brightness(use_cache=True):
+                calls.append(("brightness", use_cache))
                 ran_evt.set()
-                return "cached"
+                return "72%"
+
             with mock.patch.object(fogg, "STATE_DIR", td), \
-                 mock.patch.object(fogg, "_define_lookup", side_effect=_fake_def):
-                # Dangling prepositions & mutating commands MUST NOT prefetch.
-                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "weather in", session_id="s1"))
+                 mock.patch.object(fogg, "_read_brightness_fast", side_effect=_fake_brightness), \
+                 mock.patch.object(fogg, "_weather_fetch_live", side_effect=AssertionError("speculative weather network forbidden")), \
+                 mock.patch.object(fogg, "_define_lookup", side_effect=AssertionError("speculative define network forbidden")), \
+                 mock.patch.object(fogg, "_wiki_lookup", side_effect=AssertionError("speculative wiki network forbidden")), \
+                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("speculative prefetch must never hit network")):
+                # External-service partials MUST NEVER prefetch before submission (cloud or local mode).
+                for cfg_case in (self.cfg, local_cfg):
+                    for ext_partial in (
+                        "weather in",
+                        "weather in Tokyo",
+                        "what's the weather",
+                        "define ephemeral",
+                        "wiki PipeWire",
+                    ):
+                        self.assertFalse(
+                            fogg.maybe_speculative_prefetch(cfg_case, self.routes, ext_partial, session_id="s1"),
+                            ext_partial,
+                        )
+                        fogg._maybe_wake_speculative_prefetch(
+                            cfg_case, self.routes, f"fogg {ext_partial}", fogg.wake_pattern(cfg_case), session_id="w1",
+                        )
+                # Mutating commands MUST NOT prefetch.
                 self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "mute", session_id="s1"))
                 self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "lock screen", session_id="s1"))
-                # Read-only define triggers ONCE per session (second identical call deduped).
-                self.assertTrue(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "define ephemeral", session_id="s1"))
-                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "define ephemeral", session_id="s1"))
+                # Strictly on-device local hardware probe triggers ONCE per session (second identical call deduped).
+                self.assertTrue(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "what is the brightness", session_id="s1"))
+                self.assertFalse(fogg.maybe_speculative_prefetch(self.cfg, self.routes, "what is the brightness", session_id="s1"))
                 self.assertTrue(ran_evt.wait(timeout=2.0))
-            self.assertEqual(calls, ["ephemeral"])
+            self.assertEqual(calls, [("brightness", False)])
+
+    def test_web_disabled_blocks_define_wiki_and_weather_network(self):
+        cfg_off = copy.deepcopy(self.cfg)
+        cfg_off.setdefault("web", {})["enabled"] = False
+        for phrase in ("define ephemeral", "wiki PipeWire", "weather in Tokyo"):
+            self.assertIsNone(fogg.match_local_fast_path(cfg_off, self.routes, phrase), phrase)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("web disabled must not hit network")):
+            with self.assertRaises(fogg.Problem):
+                fogg.local_query_run(cfg_off, kind="define", target="ephemeral")
+            with self.assertRaises(fogg.Problem):
+                fogg.local_query_run(cfg_off, kind="wiki", target="PipeWire")
 
     def test_history_and_audit_route_via_telemetry(self):
         with tempfile.TemporaryDirectory() as td:

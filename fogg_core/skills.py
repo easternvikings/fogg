@@ -4427,26 +4427,26 @@ def local_query_run(cfg, kind="", target="", expr="", dry=False):
             raise Problem("Specify a word to define")
         if dry:
             return _ans(f"Would define {word}.")
+        if not web_enabled(cfg):
+            raise Problem("Web lookup is disabled")
         ans = _define_lookup(word)
         if ans:
             return _ans(ans, web_source="dictionary")
-        if web_enabled(cfg):
-            w_ans, meta = web_lookup(cfg, query=f"define {word}", kind="web")
-            return _ans(w_ans, web_source=meta.get("source") or "web")
-        return _ans(f"I couldn't find a definition for {word}.")
+        w_ans, meta = web_lookup(cfg, query=f"define {word}", kind="web")
+        return _ans(w_ans, web_source=meta.get("source") or "web")
     if k == "wiki":
         topic = (target or expr).strip()
         if not topic:
             raise Problem("Specify a topic for Wikipedia")
         if dry:
             return _ans(f"Would look up {topic} on Wikipedia.")
+        if not web_enabled(cfg):
+            raise Problem("Web lookup is disabled")
         ans = _wiki_lookup(topic)
         if ans:
             return _ans(ans, web_source="wikipedia")
-        if web_enabled(cfg):
-            w_ans, meta = web_lookup(cfg, query=topic, kind="web")
-            return _ans(w_ans, web_source=meta.get("source") or "web")
-        return _ans(f"I couldn't find a Wikipedia summary for {topic}.")
+        w_ans, meta = web_lookup(cfg, query=topic, kind="web")
+        return _ans(w_ans, web_source=meta.get("source") or "web")
     if k == "alias_error":
         raise Problem(f"Alias '{target}' step could not be resolved: {expr}")
     raise Problem(f"Unknown local query kind: {kind!r}")
@@ -4800,9 +4800,11 @@ _PREFETCH_DANGLING_WORDS = frozenset((
 
 
 def maybe_speculative_prefetch(cfg, routes, partial, session_id=""):
-    """Kick off a strictly READ-ONLY background prefetch during streaming partials.
+    """Kick off a strictly local, on-device, read-only background probe during streaming partials.
 
-    Supported targets: `weather`, `define`, `wiki`, `brightness`, `power_profile`.
+    Supported targets: `brightness`, `power_profile` (local hardware/sysfs/D-Bus reads only).
+    Never performs external network lookups before utterance submission so cancelled or
+    on-device utterances are never disclosed to remote services.
     Deduped per `(session_id, kind, key)`, capped at 2 concurrent daemon threads,
     and silently discards errors or superseded partials.
     """
@@ -4826,30 +4828,17 @@ def maybe_speculative_prefetch(cfg, routes, partial, session_id=""):
     rname, rargs = calls[0]
     rargs = rargs if isinstance(rargs, dict) else {}
     target_spec = None
-    if rname == "web_answer" and str(rargs.get("kind") or "").lower() == "weather":
-        loc = _weather_extract_loc(str(rargs.get("location") or ""), str(rargs.get("query") or txt))
-        if _weather_cache_peek(loc)[1]:
-            return False  # already fresh
-        target_spec = ("weather", _weather_norm_key(loc), loc)
-    elif rname == "local_query":
+    if rname == "local_query":
         lk = str(rargs.get("kind") or "").lower()
         lt = str(rargs.get("target") or "").strip()
-        if lk == "define" and lt:
-            if _lookup_cache_get("define", lt.lower(), _DEFINE_TTL_S):
-                return False
-            target_spec = ("define", lt.lower(), lt)
-        elif lk == "wiki" and lt:
-            if _lookup_cache_get("wiki", lt.lower(), _WIKI_TTL_S):
-                return False
-            target_spec = ("wiki", lt.lower(), lt)
-        elif lk == "system_status" and lt in ("brightness", "power_profile"):
+        if lk == "system_status" and lt in ("brightness", "power_profile"):
             if _speculative_cache_get(lt, ""):
                 return False
             target_spec = (lt, "", "")
     if target_spec is None:
         return False
 
-    kind, key, arg = target_spec
+    kind, key, _arg = target_spec
     sess = str(session_id or "default")
     seen_key = (sess, kind, key)
     now_t = time.monotonic()
@@ -4863,17 +4852,9 @@ def maybe_speculative_prefetch(cfg, routes, partial, session_id=""):
         _SPEC_SEEN[seen_key] = now_t
         _SPEC_ACTIVE[0] += 1
 
-    state_dir = STATE_DIR
-
     def _run():
         try:
-            if kind == "weather":
-                _weather_fetch_live(arg, timeout=3.0, state_dir=state_dir)
-            elif kind == "define":
-                _define_lookup(arg, timeout=1.2, state_dir=state_dir)
-            elif kind == "wiki":
-                _wiki_lookup(arg, timeout=1.2, state_dir=state_dir)
-            elif kind == "brightness":
+            if kind == "brightness":
                 _read_brightness_fast(use_cache=False)
             elif kind == "power_profile":
                 _read_power_profile_fast(use_cache=False)

@@ -1509,6 +1509,7 @@ def cmd_worker(cfg, session):
                 dangling_fn = globals().get("_partial_has_dangling_tail")
                 if not (callable(dangling_fn) and dangling_fn(partial_now)):
                     partial_prefetch_sent = partial_now
+                    # Strictly on-device local hardware probes only (no external network lookups before submission).
                     prefetch_fn = globals().get("maybe_speculative_prefetch")
                     if callable(prefetch_fn):
                         try:

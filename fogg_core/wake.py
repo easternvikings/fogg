@@ -488,7 +488,7 @@ def _wake_early_fast_path_ready(cfg, routes, candidate_raw, pattern, *, audio_s,
 
 
 def _maybe_wake_speculative_prefetch(cfg, routes, partial_text, pattern, *, session_id="", confirm=False):
-    """Kick off read-only speculative prefetch during wake/reply streaming partials."""
+    """Kick off strictly on-device, read-only local probes during wake/reply partials (no network calls)."""
     if confirm:
         return
     prefetch_fn = globals().get("maybe_speculative_prefetch")
